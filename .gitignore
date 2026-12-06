@@ -1,0 +1,31 @@
+# Rust / build
+/target/
+/build/
+/result
+/result-*
+
+# Nix / direnv
+/.direnv/
+
+# Flatpak
+/.flatpak-builder/
+/build-dir/
+/repo/
+*.flatpak
+
+# Agent run workspaces
+/.superpowers/sdd/
+/.muse/
+
+# Local data / secrets
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
