@@ -10,7 +10,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, rust-overlay }:
+  outputs = { nixpkgs, rust-overlay, ... }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
@@ -21,13 +21,12 @@
       toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       qmlPkgs = [
         qt6.qtdeclarative
-        kdePackages.kirigami
+        kdePackages.kirigami.unwrapped
         kdePackages.kirigami-addons
         kdePackages.qqc2-desktop-style
         kdePackages.ki18n
         kdePackages.knotifications
         kdePackages.kcoreaddons
-        kdePackages.breeze
       ];
       pluginPkgs = [
         qt6.qtbase
@@ -35,7 +34,14 @@
         qt6.qtsvg
         kdePackages.qqc2-desktop-style
         kdePackages.breeze
-        kdePackages.kirigami
+        kdePackages.kirigami.unwrapped
+      ];
+      kf6Libs = with kdePackages; [
+        kstatusnotifieritem
+        ki18n
+        kcoreaddons
+        kcrash
+        knotifications
       ];
     in
     {
@@ -79,8 +85,11 @@
         KF6_INCLUDE_DIR = "${kdePackages.kstatusnotifieritem.dev}/include/KF6";
         KF6_LIB_DIR = "${kdePackages.kstatusnotifieritem}/lib";
 
+        PKG_CONFIG_PATH = lib.concatMapStringsSep ":" (p: "${p.dev}/lib/pkgconfig") kf6Libs;
+        CMAKE_PREFIX_PATH = lib.concatMapStringsSep ":" (p: "${p.dev}") kf6Libs;
+
         shellHook = ''
-          export XDG_DATA_DIRS="${kdePackages.breeze-icons}/share:${pkgs.shared-mime-info}/share:$XDG_DATA_DIRS"
+          export XDG_DATA_DIRS="${kdePackages.breeze-icons}/share:${pkgs.shared-mime-info}/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
         '';
       };
     };
