@@ -234,3 +234,111 @@ spike::tray::ffi::set_quit_on_last_window_closed(false);
 ```
 
 Status: fallback (set_initial_properties confirmed; root_objects / quitOnLastWindowClosed via C++ shim)
+
+## §H Encryption
+
+Verified against the **v0.8.0 tag checkout** (`~/.local/share/cargo/git/checkouts/whatsapp-rust-6e26428647c827f3/f326af6`,
+commit `f326af669b36263a23ecbf682ab64580098b1faa`; `labs/whatsapp-rust` is `v0.8.0-32-g224e31c5`, so its
+line numbers differ).
+
+Re-confirmed / corrected facts:
+- `SqliteStore::open(database_url: &str)` takes only a URL — tag `storages/sqlite-storage/src/sqlite_store.rs:1613`
+  (labs: `:1658`). Re-exported as `whatsapp_rust::store::SqliteStore` (not at the crate root).
+- **Correction:** `SqliteDatabaseConfig` (`:1183`) *does* carry a key path: `pub connection_init: Option<ConnectionInitHook>`
+  (`:1245`), set via `SqliteDatabaseConfig::with_connection_init(F)` (`:1335`). `ConnectionInitHook` (`:1109`) is
+  `Arc<dyn Fn(&mut diesel::SqliteConnection) -> Result<(), Box<dyn Error + Send + Sync>> + Send + Sync>`, documented as
+  running first on every pooled connection "before any of the store's own pragmas … WAL setup and migrations" — explicitly
+  for SQLCipher `PRAGMA key`. Re-exported as `whatsapp_rust::store::{ConnectionInitHook, SqliteDatabase, SqliteDatabaseConfig}`.
+  Present in labs HEAD too (`:1109`, `:1243`). The `pool.rs:183` customizer is `pub(crate)` as stated but irrelevant.
+- The storage pulls `libsqlite3-sys 0.40.0` with `bundled` (`storages/sqlite-storage/Cargo.toml:22,37`); diesel 2.4.1 also
+  depends on it. `rusqlite 0.43.0` (also 0.42) requires `libsqlite3-sys ^0.40.0`; 0.40.x requires `^0.38` and fails
+  resolution (`links = "sqlite3"` conflict).
+- `cargo tree -i libsqlite3-sys` → **one** `libsqlite3-sys v0.40.0` (dependents: diesel 2.4.1, rusqlite 0.43.0,
+  whatsapp-rust-sqlite-storage). Features unify to `bundled` + `bundled-sqlcipher`; `libsqlite3-sys-0.40.0/build.rs:141`
+  picks the SQLCipher source when `bundled-sqlcipher` is on → the whole binary links **SQLCipher 4.20.0 community**
+  (sqlite 3.54.1; `PRAGMA cipher_version` from rusqlite = `4.20.0 community`). Also a plain path without key stays
+  plaintext (`SQLite format 3`), as expected.
+- Build needs **OpenSSL headers/libs** (`sqlcipher.c:115478 #include <openssl/crypto.h>`): add `pkgs.openssl` to the dev
+  shell; the Flatpak SDK provides OpenSSL (else use feature `bundled-sqlcipher-vendored-openssl`).
+- Diesel opens with `SQLITE_OPEN_URI` (`diesel-2.4.1/src/sqlite/connection/raw.rs:127`); SQLCipher reads
+  `hexkey`/`key`/`textkey` URI parameters at open (`sqlcipher-src-420…/sqlcipher/sqlcipher.c:197778-197806`).
+
+Spike (`/tmp/opencode/l0v/spike/examples/sqlcipher.rs`, 32-byte key as 64 hex chars), each run creates the store
+(migrations ran, 245760-byte file), then reopens with a wrong and the right key:
+
+| open with | `head -c 16` | wrong key | right key |
+|---|---|---|---|
+| `/tmp/…/x-none.db` | `SQLite format 3` | — | — |
+| `file:/tmp/…/x-key.db?key=<hex>` | random bytes | `Err(database connection error)` | ok |
+| `file:/tmp/…/x-hexkey.db?hexkey=<hex>` | random bytes | `Err(database connection error)` | ok |
+| plain path + `with_connection_init` hook | random bytes | `Err` | ok |
+
+**WHATSAPP_DB: uri-key** — `file:<abs-path>?hexkey=<64 hex chars>` works with `SqliteStore::open`.
+
+Recommended over the URI form, though (same outcome, verified above): the public hook, because the URI form puts
+the key in a string the store keeps (`database_path` = `parse_database_path(url)` at `:1820`, which strips the query
+but leaves the `file:` prefix — breaks the snapshot path) and that can end up in logs:
+
+```rust
+use diesel::RunQueryDsl;   // diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+use whatsapp_rust::store::{SqliteDatabase, SqliteDatabaseConfig};
+let cfg = SqliteDatabaseConfig::default().with_connection_init(move |conn| {
+    diesel::sql_query(format!("PRAGMA key = \"x'{hex}'\";")).execute(conn)?;  // raw 32-byte key
+    diesel::sql_query("SELECT count(*) FROM sqlite_master;").execute(conn)?;  // verify; wrong key → Err
+    Ok(())
+});
+let store = SqliteDatabase::open(path, cfg).await?.store(1);
+```
+
+For `app.db` (rusqlite): `conn.pragma_update(None, "key", format!("x'{hex}'"))` as the first statement, same library.
+Note: SQLCipher prints `ERROR CORE … hmac check failed` to stderr on a wrong key (`PRAGMA cipher_log_level = NONE` or
+`cipher_log` settings silence it) — relevant for the stderr-strict smoke test.
+
+Status: confirmed (no upstream PR needed)
+
+## §I Pinned versions
+
+Resolved 2026-12-06 with `cargo add` in an edition-2024 crate with `rust-version = "1.100"` (MSRV-aware resolver) next to
+`whatsapp-rust` tag v0.8.0; `cargo build` exit 0 with all of them and the usage below (`/tmp/opencode/l0v/pins`).
+
+```toml
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher"] }   # libsqlite3-sys 0.40.0, single copy
+oo7 = "0.7.3"                       # default = ["tokio", "native_crypto"]
+ashpd = { version = "0.14.3", features = ["background"] }   # default = ["tokio"]; `background` gates desktop::background
+qrcode = { version = "0.15.0", default-features = false }  # QrCode::new / width / to_colors; add "svg" for render::svg
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.156"
+getrandom = "0.4.3"                 # API: getrandom::fill(&mut [u8]) -> Result<(), Error>  (src/lib.rs:87)
+async-trait = "0.1.92"
+thiserror = "2.0.21"
+log = "0.4.35"
+env_logger = "0.11.12"
+libc = "0.2.191"
+diesel = { version = "2.4", default-features = false, features = ["sqlite"] }  # only for the §H hook (2.4.1 in tree)
+[dev-dependencies]
+tempfile = "3.27.0"
+```
+
+oo7 0.7.3 (`src/keyring.rs:56,248,286,311`; `Secret: From<&str|String|Vec<u8>|&[u8]>`; attributes: `HashMap`/arrays of `(K,V)`):
+
+```rust
+let keyring = oo7::Keyring::new().await?;
+let attrs = HashMap::from([("app", APP_ID), ("account", account_id)]);
+keyring.create_item("WhatsApp-Plasma database key", &attrs, hex_key, true).await?;   // replace = true
+let items = keyring.search_items(&attrs).await?;  let s: oo7::Secret = items[0].secret().await?;
+keyring.delete(&attrs).await?;
+```
+
+ashpd 0.14.3 (`src/desktop/background.rs:116,245,261,271,277`; `Request::response` `src/desktop/request.rs:266`):
+
+```rust
+use ashpd::desktop::background::Background;
+let r = Background::request().reason("Receive messages in the background").auto_start(true)
+    .command(&["whatsapp-plasma", "--background"]).send().await?.response()?;
+let (_auto, _bg) = (r.auto_start(), r.run_in_background());
+```
+
+oo7 and ashpd share zbus 6.6.0 (one copy). Duplicates in tree: getrandom 0.2/0.3/0.4 (transitive, harmless).
+
+Status: confirmed
