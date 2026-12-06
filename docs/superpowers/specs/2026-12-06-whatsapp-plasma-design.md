@@ -1,4 +1,4 @@
-# WhatsApp Plasma — design (2026-12-06)
+# WhatsApp-Plasma — design (2026-12-06)
 
 Status: draft for builder subagents. "User" = decisions the user made ("user's decision"). "Orchestrator's call" = the orchestrator decided
 ("orchestrator's call"); the builder may challenge these with evidence. Recon inputs (outside git): `labs/recon/backend-api.md`,
@@ -53,8 +53,8 @@ Anti-goals (must never happen)
 - Backend (user): `whatsapp-rust` as a path dependency (`../labs/whatsapp-rust`) or a git dependency pinned to a tag or rev.
   Never vendor or copy it. Features: `default + voip + tracing`.
 - Accounts (user's decision): ONE account in the UI, but all per-account data lives under
-  `$XDG_DATA_HOME/<appid>/accounts/<account-id>/` (`whatsapp.db`, `app.db`, media cache) from day one, with an account
-  registry at the top level of `$XDG_DATA_HOME/<appid>/`. `AppController`/`BackendActor` are designed so a second instance
+  `<data root>/accounts/<account-id>/` (§6; `whatsapp.db`, `app.db`, media cache) from day one, with an account
+  registry at the top level of the data root (§6). `AppController`/`BackendActor` are designed so a second instance
   could be added later. Multi-account UI is not phased.
 - Encryption at rest (user's decision): everything is encrypted. `app.db` uses SQLCipher (rusqlite `bundled-sqlcipher` or
   equivalent); the media cache is encrypted per file (AEAD). The key is generated on first run and stored in the Secret
@@ -68,9 +68,9 @@ Anti-goals (must never happen)
 - Repo layout (user): code in `source-code/` (its own git repo), scratch and research in `labs/` (outside git).
 - Execution (user): Opus-low subagents in parallel worktrees, load-balanced across two Claude accounts. The orchestrator only
   coordinates. One logical change per commit.
-- Legal: unofficial client. Do not use the WhatsApp logo or Meta artwork (orchestrator's call). The working name "WhatsApp Plasma"
-  is a placeholder. The app id is `io.github.<placeholder>.whatsappplasma` and must not be `org.kde.*`, because this is not a KDE project
-  (orchestrator's call). Onboarding states that the client is unofficial and that Meta may ban the account (orchestrator's call).
+- Legal: unofficial client. Do not use the WhatsApp logo or Meta artwork (orchestrator's call). The product name is "WhatsApp-Plasma"
+  (user's decision). The app id is `io.github.whatsapp_plasma.WhatsAppPlasma` (orchestrator's call: reverse-DNS under the namespace
+  `whatsapp_plasma`; dashes are not allowed in the last component, hence the CamelCase; it must not be `org.kde.*`, because this is not a KDE project). Onboarding states that the client is unofficial and that Meta may ban the account (orchestrator's call).
 - License: **GPL-3.0-or-later** (orchestrator's call). We borrow and adapt QML from NeoChat and Kaidan, which are GPL-licensed (mostly
   GPL-2.0-or-later/GPL-3.0-or-later; check each file's SPDX header when borrowing and keep upstream copyright plus SPDX lines).
   whatsapp-rust (MIT), cxx-qt (MIT/Apache) and Kirigami (LGPL) are all compatible.
@@ -145,7 +145,7 @@ a retry action.
 source-code/
   AGENTS.md  CLAUDE.md -> AGENTS.md  .agents/skills/ (exist; methodology + reference docs, §13–14)
   Cargo.toml  build.rs  flake.nix  flake.lock  CMakeLists.txt (install only, Corrosion, per rust-app)  rust-toolchain.toml  README.md
-  data/  io.github.<p>.whatsappplasma.{desktop,metainfo.xml,svg}  autostart/  chat-background.svg (own art)
+  data/  io.github.whatsapp_plasma.WhatsAppPlasma.{desktop,metainfo.xml,svg}  autostart/  chat-background.svg (own art)
   src/
     main.rs               QApplication, KCrash, KAboutData, KI18n, engine load, runtime start
     backend/              tokio side, no Qt types
@@ -203,10 +203,13 @@ shell runs Qt 6.12. The phase gate builds and smoke-launches in both (§8). The 
 
 ## 6. Data store (orchestrator's call)
 
-Per-account layout (user's decision) under `$XDG_DATA_HOME/<appid>/accounts/<account-id>/`, from day one:
+Data root (user's decision): `$XDG_DATA_HOME/whatsapp-plasma/` on the host. Under Flatpak it is `$XDG_DATA_HOME/io.github.whatsapp_plasma.WhatsAppPlasma/`
+(orchestrator's call: the app id, so the path matches the plan; the sandbox data dir is already per-app).
+
+Per-account layout (user's decision) under the data root, `accounts/<account-id>/`, from day one:
 `whatsapp.db` (the crate's `SqliteStore`: crypto and protocol state only), `app.db` (the app's own store: rusqlite, WAL,
 `user_version` migrations), and `media/` (encrypted media cache; evictable, re-downloadable via `media_reupload`). An account
-registry lives at the top level of `$XDG_DATA_HOME/<appid>/`. Downloaded files the user saves go to `xdg-download`.
+registry lives at the top level of the data root (§6). Downloaded files the user saves go to `xdg-download`.
 
 Encryption at rest (user's decision): everything is encrypted. `app.db` uses SQLCipher (rusqlite `bundled-sqlcipher` or
 equivalent); each media file is encrypted (per-file AEAD). The key is generated on first run and kept in the Secret Service /
@@ -266,6 +269,15 @@ Adaptive behaviour (desktop only; narrow = small windows, not a mobile port):
 - Narrow windows: the rail moves into `globalDrawer`, the pageStack becomes SingleColumn (list → chat push), and EmptyChatPage is skipped.
   No touch-first patterns, no mobile form factors.
 
+Launcher name (user's decision; Settings > General, P1):
+- Options: `WhatsApp-Plasma` (default) and `WhatsApp`. The setting tooltip says it is a local cosmetic choice; the default name stays `WhatsApp-Plasma`.
+- Choosing `WhatsApp` writes a user-level override `io.github.whatsapp_plasma.WhatsAppPlasma.desktop` (same basename as the installed file) into
+  `$XDG_DATA_HOME/applications/` with `Name=WhatsApp`; GenericName, Comment, Exec and Icon are unchanged. Switching back deletes the override.
+  The installed desktop file is never edited.
+- Under Flatpak `$XDG_DATA_HOME` is the sandbox's own directory, so the override goes to the host's `~/.local/share/applications/`. That needs
+  `--filesystem=xdg-data/applications:create` in the manifest finish-args (P0, §8 L0e). Trade-off: the app gets write access to that host directory,
+  limited in use to this one override file. The P8 finish-args review (L8a) re-checks it.
+
 Colours:
 - Own bubble: `Qt.tint(background, highlight@0.1)`.
 - Other bubble: `Theme.backgroundColor`.
@@ -304,9 +316,9 @@ Lots inside a phase run in parallel worktrees. File ownership is exclusive per l
   Flatpak), SQLCipher open of `app.db`, pairing events, connect/logout (that account only), and `Command`/`DomainEvent`
   types with unit tests on a mock sink.
 - L0d bridge+UI pairing: `bridge/{app_controller,qr_image}.rs`, `qml/onboarding/*` (warning page, QR with refresh, pair code).
-- L0e packaging (orchestrator's call): Flatpak manifest (`io.github.<p>.whatsappplasma.json`, KDE runtime; cargo-sources,
+- L0e packaging (orchestrator's call): Flatpak manifest (`io.github.whatsapp_plasma.WhatsAppPlasma.json`, KDE runtime; cargo-sources,
   finish-args: network, ipc, wayland, fallback-x11, dri, pulseaudio/pipewire, StatusNotifierWatcher and Notifications
-  talk-names, xdg-download, camera/screencast portals) + `flatpak-builder` build; `.desktop` file, icon placeholder (own art,
+  talk-names, xdg-download, `xdg-data/applications:create` (for the §7 launcher name), camera/screencast portals) + `flatpak-builder` build; `.desktop` file, icon placeholder (own art,
   no WhatsApp logo), and autostart (XDG autostart file, or the Background portal inside Flatpak). Gate: step 6 of the common
   gate passes on the P0 skeleton.
 - Integration: wires L0b to L0e. Gate also includes a manual pair against a real phone (orchestrator checks once).
@@ -322,8 +334,8 @@ Lots inside a phase run in parallel worktrees. File ownership is exclusive per l
   with fixture protos, including duplicate redelivery leaving row counts unchanged.
 - L1c models: `bridge/{chat_list_model,message_model,contact_model}.rs`, delta coalescing, paging.
 - L1d UI: `qml/nav/*`, `qml/chats/*`, `qml/chat/{ChatPage,EmptyChatPage,MessageDelegate,Composer}.qml` (text only), adaptive
-  desktop layout. Locked chats require user auth to view (mechanism per §12; lock/unlock actions stay P3).
-- L1e notify/tray: `qml/system/Notifier.qml`, `data/<appid>.notifyrc` (+ CMake install rule), `src/cpp/tray.*`, `bridge/notifier.rs`,
+  desktop layout, and the Settings > General page with the launcher name setting (§7). Locked chats require user auth to view (mechanism per §12; lock/unlock actions stay P3).
+- L1e notify/tray: `qml/system/Notifier.qml`, `data/io.github.whatsapp_plasma.WhatsAppPlasma.notifyrc` (+ CMake install rule), `src/cpp/tray.*`, `bridge/notifier.rs`,
   close-to-tray, inline reply, unread badge. (Manifest, `.desktop`, icon and autostart already shipped in P0.)
 - L1f send/receipts/presence: `backend/send.rs`, mark-read on view, typing in/out, presence subscribe for the open chat.
   Encrypted media cache (per-file AEAD) lands here with the text path.
@@ -450,7 +462,10 @@ Lots inside a phase run in parallel worktrees. File ownership is exclusive per l
 | Nix flake dev shell pinned to system Qt 6.12 / KF6 6.32 | orchestrator's call |
 | Module layout backend/ store/ bridge/ qml/ cpp/ | orchestrator's call |
 | Event flow store-first then queue; command flow invokable → mpsc → actor | orchestrator's call |
-| Placeholder name "WhatsApp Plasma", id `io.github.<placeholder>.*`, no WA logo, ban warning | orchestrator's call |
+| Product name "WhatsApp-Plasma" (display name, window title, About page, tray tooltip, `.desktop` Name) | user's decision |
+| App id `io.github.whatsapp_plasma.WhatsAppPlasma` (reverse-DNS; no dashes in the last component), binary `whatsapp-plasma`, data root `$XDG_DATA_HOME/whatsapp-plasma/` (app id under Flatpak) | orchestrator's call |
+| Launcher name setting (`WhatsApp-Plasma` default or `WhatsApp` via a user-level `.desktop` override); Flatpak `xdg-data/applications:create` | user's decision |
+| No WA logo, ban warning | orchestrator's call |
 | License GPL-3.0-or-later | orchestrator's call |
 | Single account in UI; per-account dirs + registry from day one; second-instance-ready controller; no multi-account UI phase | user's decision |
 | Encryption at rest (SQLCipher app.db, AEAD media, Secret Service/KWallet key, locked chats need auth; P0/P1) | user's decision |
@@ -460,7 +475,7 @@ Lots inside a phase run in parallel worktrees. File ownership is exclusive per l
 
 ## 12. Left to the builder
 
-- Choosing the final product name and GitHub namespace for the id (ask the user before publishing).
+- Confirming the GitHub namespace `whatsapp_plasma` in the app id before publishing (ask the user before publishing). The product name is decided (§11).
 - The exact cxx-qt 0.8 syntax for the items still unverified in §14.2 (verified in P0 by L0v), and whether the KNotifications QML module covers reply
   actions and pixmaps in KF6 6.32.
 - Paging sizes, the coalescing interval, the DB index set, and FTS tokenizer choice.
