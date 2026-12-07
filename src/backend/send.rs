@@ -1,0 +1,891 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Send path with optimistic pending rows (Task 9).
+//!
+//! [`send_text`] inserts the `pending` row first, then drives the link: the
+//! row exists before the network resolves, so a crash or a failed send never
+//! loses the user's text. `SendResult`/server-ack/receipts advance
+//! `pending → sent → server_ack → delivered → read`; failures land on
+//! `failed` and a retry is a fresh [`send_text`] call (new `req_id`).
+//!
+//! The actor (L1b file, wired separately) maps
+//! `Command::{SendText, MarkRead, SubscribePresence}` onto [`send_text`],
+//! [`mark_read`] and [`subscribe_presence`]; send outcomes return on the
+//! delta path as `ModelDelta::SendResult`. This module never touches cxx-qt;
+//! crate I/O goes through [`SendLink`] (faked in tests, [`ClientLink`] live).
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use rusqlite::Connection;
+use whatsapp_rust::Jid;
+use whatsapp_rust::client::Client;
+use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+use whatsapp_rust::wacore_binary::JidExt;
+use whatsapp_rust::waproto::whatsapp as wa;
+
+use super::messages::history::SharedDb;
+use super::messages::{DomainEvent, ErrorCode, EventSink, ModelDelta, ReceiptMark};
+use crate::store::chats::resolve_canonical;
+use crate::store::messages::{MessageRow, upsert_message};
+
+/// Outgoing message lifecycle stored in `messages.status`.
+pub const STATUS_PENDING: &str = "pending";
+/// Send accepted by the server (`SendResult`).
+pub const STATUS_SENT: &str = "sent";
+/// Server ack for the message id.
+pub const STATUS_SERVER_ACK: &str = "server_ack";
+/// Peer delivery receipt.
+pub const STATUS_DELIVERED: &str = "delivered";
+/// Peer read receipt.
+pub const STATUS_READ: &str = "read";
+/// Send failed; retry is a fresh [`send_text`] call.
+pub const STATUS_FAILED: &str = "failed";
+
+/// Send-path failure, mapped onto [`ErrorCode`] for the delta path.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SendError {
+    /// `chat` is empty or not a parseable JID; no row is written.
+    InvalidChat(String),
+    /// The link call failed; the pending row is marked [`STATUS_FAILED`].
+    Link(String),
+    /// The store call failed.
+    Storage(String),
+}
+
+impl SendError {
+    fn code(&self) -> ErrorCode {
+        match self {
+            SendError::InvalidChat(_) => ErrorCode::Internal,
+            SendError::Link(_) => ErrorCode::Link,
+            SendError::Storage(_) => ErrorCode::Storage,
+        }
+    }
+}
+
+/// Transport behind the send path: faked in tests, [`ClientLink`] in production.
+///
+/// Verified against `labs/whatsapp-rust` (v0.8.0 tag): `Client::send_message`
+/// / `send_text` (`src/send/mod.rs`), `Client::mark_as_read` (`src/receipt.rs`),
+/// `Presence::subscribe` (`src/features/presence.rs`),
+/// `Chatstate::{send_composing, send_paused}` (`src/features/chatstate.rs`).
+#[async_trait]
+pub trait SendLink: Send + Sync {
+    /// Send `body` (quoting `quoted_id` when set); resolves to the server id.
+    async fn send_text_message(
+        &self,
+        chat: &str,
+        body: String,
+        quoted_id: Option<String>,
+    ) -> Result<String, SendError>;
+    /// Send read receipts for `(sender, id)` pairs, grouped per sender.
+    async fn send_read_receipt(
+        &self,
+        chat: &str,
+        message_ids: Vec<(String, String)>,
+    ) -> Result<(), SendError>;
+    /// Subscribe to presence updates for `chat`.
+    async fn subscribe_presence(&self, chat: &str) -> Result<(), SendError>;
+    /// Typing in (`true`) / out (`false`) for `chat`.
+    async fn set_typing(&self, chat: &str, typing: bool) -> Result<(), SendError>;
+}
+
+/// Live [`SendLink`] over `whatsapp_rust::client::Client`.
+pub struct ClientLink {
+    client: Arc<Client>,
+}
+
+impl ClientLink {
+    /// Wrap a connected client (from `BotHandle::client()`).
+    pub fn new(client: Arc<Client>) -> Self {
+        Self { client }
+    }
+
+    fn parse_jid(chat: &str) -> Result<Jid, SendError> {
+        if chat.is_empty() {
+            return Err(SendError::InvalidChat(chat.to_string()));
+        }
+        chat.parse::<Jid>()
+            .map_err(|_| SendError::InvalidChat(chat.to_string()))
+    }
+}
+
+#[async_trait]
+impl SendLink for ClientLink {
+    async fn send_text_message(
+        &self,
+        chat: &str,
+        body: String,
+        quoted_id: Option<String>,
+    ) -> Result<String, SendError> {
+        let to = Self::parse_jid(chat)?;
+        let msg = match quoted_id {
+            Some(q) => {
+                let mut ctx = wa::ContextInfo::default();
+                ctx.stanza_id = Some(q);
+                wa::Message::text_with_context(body, ctx)
+            }
+            None => wa::Message::text(body),
+        };
+        self.client
+            .send_message(to, msg)
+            .await
+            .map(|r| r.message_id.to_string())
+            .map_err(|e| SendError::Link(e.to_string()))
+    }
+
+    async fn send_read_receipt(
+        &self,
+        chat: &str,
+        message_ids: Vec<(String, String)>,
+    ) -> Result<(), SendError> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let chat_jid = Self::parse_jid(chat)?;
+        // Group receipts per sender: group messages name their sender, DMs
+        // send unattributed (matches `mark_as_read`'s contract).
+        let mut by_sender: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (sender, id) in &message_ids {
+            by_sender
+                .entry(sender.clone())
+                .or_default()
+                .push(id.clone());
+        }
+        for (sender, ids) in &by_sender {
+            let sender_jid: Jid = sender
+                .parse()
+                .map_err(|_| SendError::InvalidChat(sender.clone()))?;
+            let sender_ref = chat_jid.is_group().then_some(&sender_jid);
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            self.client
+                .mark_as_read(&chat_jid, sender_ref, &refs)
+                .await
+                .map_err(|e| SendError::Link(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn subscribe_presence(&self, chat: &str) -> Result<(), SendError> {
+        let jid = Self::parse_jid(chat)?;
+        self.client
+            .presence()
+            .subscribe(jid)
+            .await
+            .map_err(|e| SendError::Link(e.to_string()))
+    }
+
+    async fn set_typing(&self, chat: &str, typing: bool) -> Result<(), SendError> {
+        let jid = Self::parse_jid(chat)?;
+        let chatstate = self.client.chatstate();
+        if typing {
+            chatstate.send_composing(&jid).await
+        } else {
+            chatstate.send_paused(&jid).await
+        }
+        .map_err(|e| SendError::Link(e.to_string()))
+    }
+}
+
+/// Owned inputs for the send path (mirrors `ActorDeps`).
+#[derive(Clone)]
+pub struct SendDeps {
+    /// Shared `app.db` handle (same one the intake persists through).
+    pub db: SharedDb,
+    /// Link driver (fake in tests, [`ClientLink`] live).
+    pub link: Arc<dyn SendLink>,
+    /// Delta/error sink.
+    pub sink: Arc<dyn EventSink>,
+    /// Own JID string for `sender` on outbound rows.
+    pub own_id: String,
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn lock_db(deps: &SendDeps) -> std::sync::MutexGuard<'_, Connection> {
+    deps.db.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Queue a text send: insert the `pending` row first, then drive the link.
+///
+/// Emits `MessagesInserted{rows: 1}` + `SendResult{error: None}` on success
+/// (row adopts the server id, status `sent`); on failure the row is marked
+/// `failed` and `SendResult` carries the mapped [`ErrorCode`].
+pub async fn send_text(
+    deps: &SendDeps,
+    req_id: u64,
+    chat: &str,
+    body: &str,
+    quoted_id: Option<&str>,
+) {
+    if chat.is_empty() || chat.parse::<Jid>().is_err() {
+        deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+            req_id,
+            error: Some(SendError::InvalidChat(chat.to_string()).code()),
+        }));
+        return;
+    }
+    let local_id = format!("pending-{req_id}");
+    let now = now_secs();
+    let canonical = {
+        let conn = lock_db(deps);
+        let canonical = resolve_canonical(&conn, chat);
+        upsert_message(
+            &conn,
+            &MessageRow {
+                chat: canonical.clone(),
+                id: local_id.clone(),
+                sender: deps.own_id.clone(),
+                from_me: true,
+                ts: now,
+                server_ts: now,
+                kind: "text".to_string(),
+                body: body.to_string(),
+                quoted_id: quoted_id.map(str::to_string),
+                status: STATUS_PENDING.to_string(),
+                ..MessageRow::default()
+            },
+        );
+        canonical
+    };
+    match deps
+        .link
+        .send_text_message(chat, body.to_string(), quoted_id.map(str::to_string))
+        .await
+    {
+        Ok(server_id) => {
+            {
+                let conn = lock_db(deps);
+                if let Err(e) = conn.execute(
+                    "UPDATE messages SET id = ?, status = ?, server_ts = ?
+                     WHERE chat = ? AND id = ? AND from_me = 1",
+                    rusqlite::params![server_id, STATUS_SENT, now_secs(), canonical, local_id],
+                ) {
+                    log::warn!("send_text adopt id failed for {canonical}:{local_id}: {e}");
+                }
+            }
+            deps.sink
+                .emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                    chat: canonical,
+                    rows: 1,
+                }));
+            deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                req_id,
+                error: None,
+            }));
+        }
+        Err(e) => {
+            {
+                let conn = lock_db(deps);
+                if let Err(db_e) = conn.execute(
+                    "UPDATE messages SET status = ? WHERE chat = ? AND id = ? AND from_me = 1",
+                    rusqlite::params![STATUS_FAILED, canonical, local_id],
+                ) {
+                    log::warn!("send_text mark failed for {canonical}:{local_id}: {db_e}");
+                }
+            }
+            deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                req_id,
+                error: Some(e.code()),
+            }));
+        }
+    }
+}
+
+/// Mark `chat` read up to `up_to_ts`: receipt the inbound rows, then clear
+/// the counters. Counters clear only after the link accepts the receipts, so
+/// an offline tap never pretends the phone knows.
+pub async fn mark_read(deps: &SendDeps, chat: &str, up_to_ts: i64) -> Result<(), SendError> {
+    let (canonical, pending): (String, Vec<(String, String)>) = {
+        let conn = lock_db(deps);
+        let canonical = resolve_canonical(&conn, chat);
+        let mut stmt = conn
+            .prepare(
+                "SELECT sender, id FROM messages
+                 WHERE chat = ? AND ts <= ? AND from_me = 0 ORDER BY ts",
+            )
+            .map_err(|e| SendError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params![canonical, up_to_ts], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| SendError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SendError::Storage(e.to_string()))?;
+        (canonical, rows)
+    };
+    deps.link.send_read_receipt(&canonical, pending).await?;
+    {
+        let conn = lock_db(deps);
+        if let Err(e) = conn.execute(
+            "UPDATE chats SET unread = 0, unread_mention = 0 WHERE jid = ?",
+            rusqlite::params![canonical],
+        ) {
+            log::warn!("mark_read clear unread failed for {canonical}: {e}");
+        }
+    }
+    deps.sink
+        .emit(DomainEvent::Delta(ModelDelta::ReceiptChanged {
+            chat: canonical,
+        }));
+    Ok(())
+}
+
+/// Subscribe presence for `chat` (the open chat); updates arrive as events.
+pub async fn subscribe_presence(deps: &SendDeps, chat: &str) -> Result<(), SendError> {
+    deps.link.subscribe_presence(chat).await
+}
+
+/// Typing in (`true`) / out (`false`) for the open chat.
+pub async fn set_typing(deps: &SendDeps, chat: &str, typing: bool) -> Result<(), SendError> {
+    deps.link.set_typing(chat, typing).await
+}
+
+fn set_status_if(conn: &Connection, chat: &str, msg_id: &str, next: &str, from: &[&str]) {
+    let placeholders = from.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "UPDATE messages SET status = ?
+         WHERE chat = ? AND id = ? AND from_me = 1 AND status IN ({placeholders})"
+    );
+    let mut params: Vec<&str> = vec![next, chat, msg_id];
+    params.extend_from_slice(from);
+    if let Err(e) = conn.execute(&sql, rusqlite::params_from_iter(params)) {
+        log::warn!("set_status_if failed for {chat}:{msg_id} -> {next}: {e}");
+    }
+}
+
+/// Advance an outbound row on the server ack (`sent` → `server_ack`).
+/// Monotonic: `failed`/`delivered`/`read` rows are never regressed.
+pub fn apply_server_ack(conn: &Connection, chat: &str, msg_id: &str) {
+    set_status_if(
+        conn,
+        chat,
+        msg_id,
+        STATUS_SERVER_ACK,
+        &[STATUS_PENDING, STATUS_SENT],
+    );
+}
+
+/// Advance an outbound row on a peer receipt mark (`delivered`/`read`).
+/// Unknown kinds are ignored; advancement is monotonic.
+pub fn apply_receipt_to_status(conn: &Connection, mark: &ReceiptMark) {
+    match mark.kind.as_str() {
+        "delivered" => set_status_if(
+            conn,
+            &mark.chat,
+            &mark.msg_id,
+            STATUS_DELIVERED,
+            &[STATUS_PENDING, STATUS_SENT, STATUS_SERVER_ACK],
+        ),
+        "read" => set_status_if(
+            conn,
+            &mark.chat,
+            &mark.msg_id,
+            STATUS_READ,
+            &[
+                STATUS_PENDING,
+                STATUS_SENT,
+                STATUS_SERVER_ACK,
+                STATUS_DELIVERED,
+            ],
+        ),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Call {
+        SendText {
+            chat: String,
+            body: String,
+            quoted: Option<String>,
+        },
+        ReadReceipt {
+            chat: String,
+            ids: Vec<(String, String)>,
+        },
+        Subscribe(String),
+        Typing(String, bool),
+    }
+
+    struct FakeLink {
+        calls: Mutex<Vec<Call>>,
+        block: AtomicBool,
+        gate: Notify,
+        fail: Mutex<Option<String>>,
+    }
+
+    impl Default for FakeLink {
+        fn default() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                block: AtomicBool::new(false),
+                gate: Notify::new(),
+                fail: Mutex::new(None),
+            }
+        }
+    }
+
+    impl FakeLink {
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    #[async_trait]
+    impl SendLink for FakeLink {
+        async fn send_text_message(
+            &self,
+            chat: &str,
+            body: String,
+            quoted_id: Option<String>,
+        ) -> Result<String, SendError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Call::SendText {
+                    chat: chat.to_string(),
+                    body,
+                    quoted: quoted_id,
+                });
+            if self.block.load(Ordering::SeqCst) {
+                self.gate.notified().await;
+            }
+            if let Some(e) = self.fail.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                return Err(SendError::Link(e));
+            }
+            Ok("SERVERID1".to_string())
+        }
+
+        async fn send_read_receipt(
+            &self,
+            chat: &str,
+            message_ids: Vec<(String, String)>,
+        ) -> Result<(), SendError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Call::ReadReceipt {
+                    chat: chat.to_string(),
+                    ids: message_ids,
+                });
+            if let Some(e) = self.fail.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                return Err(SendError::Link(e));
+            }
+            Ok(())
+        }
+
+        async fn subscribe_presence(&self, chat: &str) -> Result<(), SendError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Call::Subscribe(chat.to_string()));
+            Ok(())
+        }
+
+        async fn set_typing(&self, chat: &str, typing: bool) -> Result<(), SendError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Call::Typing(chat.to_string(), typing));
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct VecSink(Mutex<Vec<DomainEvent>>);
+
+    impl EventSink for VecSink {
+        fn emit(&self, ev: DomainEvent) -> bool {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+            true
+        }
+    }
+
+    impl VecSink {
+        fn events(&self) -> Vec<DomainEvent> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    struct Harness {
+        _dir: tempfile::TempDir,
+        deps: SendDeps,
+        link: Arc<FakeLink>,
+        sink: Arc<VecSink>,
+    }
+
+    fn harness() -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let link = Arc::new(FakeLink::default());
+        let sink = Arc::new(VecSink::default());
+        let deps = SendDeps {
+            db: Arc::new(Mutex::new(conn)),
+            link: link.clone(),
+            sink: sink.clone(),
+            own_id: "me@s.whatsapp.net".to_string(),
+        };
+        Harness {
+            _dir: dir,
+            deps,
+            link,
+            sink,
+        }
+    }
+
+    fn row_status(deps: &SendDeps, chat: &str, id: &str) -> Option<String> {
+        let conn = lock_db(deps);
+        conn.query_row(
+            "SELECT status FROM messages WHERE chat = ?1 AND id = ?2",
+            rusqlite::params![chat, id],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    #[tokio::test]
+    async fn send_inserts_pending_before_link_resolves() {
+        let h = harness();
+        h.link.block.store(true, Ordering::SeqCst);
+        let deps = h.deps.clone();
+        let task =
+            tokio::spawn(
+                async move { send_text(&deps, 7, "peer@s.whatsapp.net", "hi", None).await },
+            );
+        // The pending row must exist while the link is still blocked.
+        let mut pending = None;
+        for _ in 0..400 {
+            pending = row_status(&h.deps, "peer@s.whatsapp.net", "pending-7");
+            if pending.as_deref() == Some(STATUS_PENDING) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(pending.as_deref(), Some(STATUS_PENDING));
+        // No outcome on the delta path yet: the send has not resolved.
+        assert!(
+            !h.sink.events().iter().any(|e| matches!(
+                e,
+                DomainEvent::Delta(ModelDelta::SendResult { req_id: 7, .. })
+            )),
+            "SendResult must not emit before the link resolves"
+        );
+        h.link.gate.notify_one();
+        task.await.unwrap();
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "SERVERID1").as_deref(),
+            Some(STATUS_SENT)
+        );
+        assert_eq!(
+            h.link.calls(),
+            [Call::SendText {
+                chat: "peer@s.whatsapp.net".to_string(),
+                body: "hi".to_string(),
+                quoted: None,
+            }]
+        );
+        let events = h.sink.events();
+        assert!(
+            events.contains(&DomainEvent::Delta(ModelDelta::MessagesInserted {
+                chat: "peer@s.whatsapp.net".to_string(),
+                rows: 1,
+            }))
+        );
+        assert!(events.contains(&DomainEvent::Delta(ModelDelta::SendResult {
+            req_id: 7,
+            error: None,
+        })));
+    }
+
+    #[tokio::test]
+    async fn send_with_quote_passes_stanza_id() {
+        let h = harness();
+        send_text(&h.deps, 1, "peer@s.whatsapp.net", "reply", Some("Q1")).await;
+        assert_eq!(
+            h.link.calls(),
+            [Call::SendText {
+                chat: "peer@s.whatsapp.net".to_string(),
+                body: "reply".to_string(),
+                quoted: Some("Q1".to_string()),
+            }]
+        );
+        let (quoted, body): (Option<String>, String) = {
+            let conn = lock_db(&h.deps);
+            conn.query_row(
+                "SELECT quoted_id, body FROM messages WHERE id = 'SERVERID1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!((quoted.as_deref(), body.as_str()), (Some("Q1"), "reply"));
+    }
+
+    #[tokio::test]
+    async fn invalid_chat_emits_error_without_row() {
+        let h = harness();
+        send_text(&h.deps, 3, "", "hi", None).await;
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id: 3,
+                    error: Some(ErrorCode::Internal),
+                }))
+        );
+        let n: i64 = {
+            let conn = lock_db(&h.deps);
+            conn.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(n, 0);
+    }
+
+    fn outbound_row(chat: &str, id: &str, status: &str) -> MessageRow {
+        MessageRow {
+            chat: chat.to_string(),
+            id: id.to_string(),
+            sender: "me@s.whatsapp.net".to_string(),
+            from_me: true,
+            ts: 1,
+            server_ts: 1,
+            kind: "text".to_string(),
+            body: "hi".to_string(),
+            status: status.to_string(),
+            ..MessageRow::default()
+        }
+    }
+
+    #[test]
+    fn ack_advances_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert!(upsert_message(
+            &conn,
+            &outbound_row("c@s.whatsapp.net", "m1", STATUS_SENT)
+        ));
+        apply_server_ack(&conn, "c@s.whatsapp.net", "m1");
+        apply_receipt_to_status(
+            &conn,
+            &ReceiptMark {
+                chat: "c@s.whatsapp.net".to_string(),
+                msg_id: "m1".to_string(),
+                participant: "peer".to_string(),
+                kind: "delivered".to_string(),
+                ts: 2,
+            },
+        );
+        apply_receipt_to_status(
+            &conn,
+            &ReceiptMark {
+                chat: "c@s.whatsapp.net".to_string(),
+                msg_id: "m1".to_string(),
+                participant: "peer".to_string(),
+                kind: "read".to_string(),
+                ts: 3,
+            },
+        );
+        let status: String = conn
+            .query_row("SELECT status FROM messages WHERE id = 'm1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, STATUS_READ);
+        // Unknown receipt kinds leave the row alone.
+        apply_receipt_to_status(
+            &conn,
+            &ReceiptMark {
+                chat: "c@s.whatsapp.net".to_string(),
+                msg_id: "m1".to_string(),
+                participant: "peer".to_string(),
+                kind: "played".to_string(),
+                ts: 4,
+            },
+        );
+        let status: String = conn
+            .query_row("SELECT status FROM messages WHERE id = 'm1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, STATUS_READ);
+        // A failed row is never regressed by a late ack.
+        assert!(upsert_message(
+            &conn,
+            &outbound_row("c@s.whatsapp.net", "m2", STATUS_FAILED)
+        ));
+        apply_server_ack(&conn, "c@s.whatsapp.net", "m2");
+        let status: String = conn
+            .query_row("SELECT status FROM messages WHERE id = 'm2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, STATUS_FAILED);
+    }
+
+    #[tokio::test]
+    async fn failure_marks_failed_with_retry() {
+        let h = harness();
+        *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = Some("boom".to_string());
+        send_text(&h.deps, 8, "peer@s.whatsapp.net", "hi", None).await;
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "pending-8").as_deref(),
+            Some(STATUS_FAILED)
+        );
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id: 8,
+                    error: Some(ErrorCode::Link),
+                }))
+        );
+        // Retry is a fresh send: the failed row stays as history, the retry
+        // adopts the server id.
+        *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None).await;
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "SERVERID1").as_deref(),
+            Some(STATUS_SENT)
+        );
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "pending-8").as_deref(),
+            Some(STATUS_FAILED)
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_read_clears_unread() {
+        let h = harness();
+        {
+            let conn = lock_db(&h.deps);
+            crate::store::chats::upsert_chat(
+                &conn,
+                &crate::store::chats::ChatRow {
+                    jid: "peer@s.whatsapp.net".to_string(),
+                    unread: 3,
+                    ..crate::store::chats::ChatRow::default()
+                },
+            );
+            for (id, ts) in [("a", 10), ("b", 20)] {
+                assert!(upsert_message(
+                    &conn,
+                    &MessageRow {
+                        chat: "peer@s.whatsapp.net".to_string(),
+                        id: id.to_string(),
+                        sender: "peer@s.whatsapp.net".to_string(),
+                        ts,
+                        server_ts: ts,
+                        kind: "text".to_string(),
+                        body: id.to_string(),
+                        status: STATUS_DELIVERED.to_string(),
+                        ..MessageRow::default()
+                    }
+                ));
+            }
+        }
+        mark_read(&h.deps, "peer@s.whatsapp.net", 20).await.unwrap();
+        assert_eq!(
+            h.link.calls(),
+            [Call::ReadReceipt {
+                chat: "peer@s.whatsapp.net".to_string(),
+                ids: vec![
+                    ("peer@s.whatsapp.net".to_string(), "a".to_string()),
+                    ("peer@s.whatsapp.net".to_string(), "b".to_string()),
+                ],
+            }]
+        );
+        let unread: i64 = {
+            let conn = lock_db(&h.deps);
+            conn.query_row(
+                "SELECT unread FROM chats WHERE jid = 'peer@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(unread, 0);
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::ReceiptChanged {
+                    chat: "peer@s.whatsapp.net".to_string(),
+                }))
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_read_failure_keeps_unread() {
+        let h = harness();
+        {
+            let conn = lock_db(&h.deps);
+            crate::store::chats::upsert_chat(
+                &conn,
+                &crate::store::chats::ChatRow {
+                    jid: "peer@s.whatsapp.net".to_string(),
+                    unread: 2,
+                    ..crate::store::chats::ChatRow::default()
+                },
+            );
+            assert!(upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: "peer@s.whatsapp.net".to_string(),
+                    id: "a".to_string(),
+                    sender: "peer@s.whatsapp.net".to_string(),
+                    ts: 10,
+                    ..MessageRow::default()
+                }
+            ));
+        }
+        *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = Some("offline".to_string());
+        assert!(mark_read(&h.deps, "peer@s.whatsapp.net", 10).await.is_err());
+        let unread: i64 = {
+            let conn = lock_db(&h.deps);
+            conn.query_row(
+                "SELECT unread FROM chats WHERE jid = 'peer@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(unread, 2);
+    }
+
+    #[tokio::test]
+    async fn presence_and_typing_reach_link() {
+        let h = harness();
+        subscribe_presence(&h.deps, "peer@s.whatsapp.net")
+            .await
+            .unwrap();
+        set_typing(&h.deps, "peer@s.whatsapp.net", true)
+            .await
+            .unwrap();
+        set_typing(&h.deps, "peer@s.whatsapp.net", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.link.calls(),
+            [
+                Call::Subscribe("peer@s.whatsapp.net".to_string()),
+                Call::Typing("peer@s.whatsapp.net".to_string(), true),
+                Call::Typing("peer@s.whatsapp.net".to_string(), false),
+            ]
+        );
+    }
+}

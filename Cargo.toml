@@ -37,6 +37,9 @@ log = "0.4.35"
 env_logger = "0.11.12"
 libc = "0.2.191"
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+# L1f media cache: thumbnails (plan pre-approves `image`) + per-file AEAD.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+aes-gcm = "0.11"
 
 [build-dependencies]
 cxx-qt-build = { version = "0.8.1", features = ["link_qt_object_files"] }
