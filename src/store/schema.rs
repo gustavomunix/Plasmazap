@@ -60,10 +60,10 @@ CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
   INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
 END;
 CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-  INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
+  DELETE FROM messages_fts WHERE rowid = old.rowid;
 END;
 CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
-  INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
+  DELETE FROM messages_fts WHERE rowid = old.rowid;
   INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
 END;
 CREATE TABLE IF NOT EXISTS message_edits(
@@ -228,6 +228,61 @@ mod tests {
     use std::collections::HashSet;
 
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn messages_update_delete_keeps_fts_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        conn.execute("INSERT INTO chats(jid) VALUES ('c@s.whatsapp.net')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO messages(chat, id, sender, from_me, body) VALUES ('c@s.whatsapp.net', 'm1', 's', 0, 'hello zebra world')",
+            [],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'zebra'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        conn.execute(
+            "UPDATE messages SET body = 'goodbye world' WHERE chat = 'c@s.whatsapp.net' AND id = 'm1'",
+            [],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'zebra'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'goodbye'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        conn.execute(
+            "DELETE FROM messages WHERE chat = 'c@s.whatsapp.net' AND id = 'm1'",
+            [],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'goodbye'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+    }
 
     #[test]
     fn schema_v1_creates_all_tables() {
