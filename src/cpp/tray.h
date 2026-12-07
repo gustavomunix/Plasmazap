@@ -5,6 +5,8 @@
 
 bool wap_install_tray(QQmlApplicationEngine &engine, const QString &appId, const QString &title);
 
+// Updates the unread badge on the installed tray icon; a count of zero
+// restores the plain app icon. No-op before wap_install_tray ran.
 // C ABI entry for src/desktop/tray.rs: cxx-qt-build 0.8.1 accepts bridge files from one directory only,
-// so the tray binding avoids a bridge module. Strings are UTF-8 (pointer, length).
-extern "C" bool wap_install_tray_c(void *engine, const char *appId, size_t appIdLen, const char *title, size_t titleLen);
+// so the tray binding avoids a bridge module. Count is a plain int.
+extern "C" void wap_tray_set_unread_c(int count);
