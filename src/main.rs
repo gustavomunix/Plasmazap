@@ -60,7 +60,6 @@ fn main() {
             std::process::exit(1);
         }
     }
-    if let Some(app) = app.as_mut() {
-        app.exec();
-    }
+    let code = app.as_mut().map_or(1, |app| app.exec());
+    std::process::exit(code);
 }
