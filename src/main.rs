@@ -128,6 +128,9 @@ fn main() -> ExitCode {
     );
     kde::kde_init_crash();
     QGuiApplication::set_desktop_file_name(&QString::from(APP_ID));
+    // Window/taskbar icon when running uninstalled: installed theme icon
+    // first, bundled SVG resource as fallback (src/app_icon.qrc).
+    kde::kde_set_window_icon_fallback(&QString::from(APP_ID));
 
     let mut engine = QQmlApplicationEngine::new();
     let Some(mut eng) = engine.as_mut() else {

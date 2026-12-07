@@ -32,7 +32,7 @@ Kirigami.Page {
         Repeater {
             id: sections
             model: [
-                { section: "chats", icon: "chat", label: i18nc("@action:button", "Chats") },
+                { section: "chats", icon: "dialog-messages", label: i18nc("@action:button", "Chats") },
                 { section: "updates", icon: "view-refresh", label: i18nc("@action:button", "Updates") },
                 { section: "communities", icon: "system-users", label: i18nc("@action:button", "Communities") },
                 { section: "calls", icon: "call-start", label: i18nc("@action:button", "Calls") },
@@ -93,7 +93,7 @@ Kirigami.Page {
         QQC2.ToolButton {
             Layout.fillWidth: true
             Layout.preferredHeight: Kirigami.Units.gridUnit * 2
-            icon.name: "archive"
+            icon.name: "archive-insert"
             text: rail.labelled ? i18nc("@action:button", "Archived") : ""
             display: rail.labelled ? QQC2.AbstractButton.TextBesideIcon : QQC2.AbstractButton.IconOnly
             QQC2.ToolTip.text: i18nc("@action:button", "Archived")

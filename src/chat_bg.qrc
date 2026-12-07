@@ -1,0 +1,11 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     Chat timeline backdrop (Kaidan data/images/chat-page-background.svg,
+     CC-BY-SA-4.0, see data/images/chat-page-background.svg.license).
+     Same pattern as src/app_icon.qrc: bundled so the QML pages resolve it
+     via qrc:/ even when the app is not installed. Paths are relative to
+     this file. -->
+<RCC>
+  <qresource prefix="/io/github/whatsapp_plasma/WhatsAppPlasma/images">
+    <file alias="chat-page-background.svg">../data/images/chat-page-background.svg</file>
+  </qresource>
+</RCC>

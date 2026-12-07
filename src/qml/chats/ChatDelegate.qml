@@ -1,11 +1,25 @@
+// SPDX-FileCopyrightText: 2017 Linus Jahn <lnj@kaidan.im>
+// SPDX-FileCopyrightText: 2019 Melvin Keskin <melvo@olomono.de>
+// SPDX-FileCopyrightText: 2022 Jonah Brüchert <jbb@kaidan.im>
+// SPDX-FileCopyrightText: 2022 Bhavy Airi <airiragahv@gmail.com>
+// SPDX-FileCopyrightText: 2023 Filipe Azevedo <pasnox@gmail.com>
+// SPDX-FileCopyrightText: 2023 Tibor Csötönyi <work@taibsu.de>
+// SPDX-FileCopyrightText: WhatsApp-Plasma contributors
+//
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One chat row (Kaidan RosterItemDelegate structure, NeoChat RoomDelegate
-// chrome). Locked rows render obscured until `unlockChat`: the store already
-// blanks the name, so the delegate covers the whole row plus a lock marker.
+// One chat row (Kaidan RosterItemDelegate structure): avatar with initials
+// fallback, group icon + bold name + time on the first row, last-message
+// preview with unread counter (Kaidan MessageCounter) on the second. The
+// model exposes no preview roles yet, so preview/prefix read them via
+// guarded access (model.lastMessage ?? …) and degrade without warnings
+// until the backend provides them. Locked rows render obscured.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
+import org.kde.kirigamiaddons.components as Components
+
+import "../elements" as Elements
 
 QQC2.ItemDelegate {
     id: delegate
@@ -27,6 +41,13 @@ QQC2.ItemDelegate {
     property bool searchVisible: true
     property string searchText: ""
 
+    // Guarded preview: these roles do not exist yet and read as undefined.
+    readonly property string lastPreview: model.lastMessage ?? ""
+    readonly property bool lastIsDraft: model.lastMessageIsDraft ?? false
+    readonly property bool lastIsOwn: model.lastMessageIsOwn ?? false
+    readonly property string lastSender: model.lastMessageGroupChatSenderName ?? ""
+    readonly property bool isGroup: delegate.kind === "group" || delegate.kind === "community"
+
     visible: searchVisible
     height: searchVisible ? implicitHeight : 0
     Accessible.name: isLocked ? i18nc("@info:accessibility", "Locked chat") : name
@@ -34,26 +55,17 @@ QQC2.ItemDelegate {
     contentItem: RowLayout {
         spacing: Kirigami.Units.largeSpacing
 
-        // Initial circle (avatar images have no QML provider in P1; the
-        // store blanks locked names, so locked rows show a lock marker).
-        Rectangle {
+        Components.Avatar {
             Layout.preferredWidth: Kirigami.Units.gridUnit * 2
             Layout.preferredHeight: Kirigami.Units.gridUnit * 2
-            radius: width / 2
-            color: Kirigami.Theme.alternateBaseColor
-            border.color: Kirigami.Theme.disabledTextColor
-            QQC2.Label {
-                anchors.centerIn: parent
-                visible: !delegate.isLocked
-                text: delegate.name !== "" ? delegate.name.charAt(0).toUpperCase() : "?"
-            }
-            Kirigami.Icon {
-                anchors.centerIn: parent
-                width: Kirigami.Units.gridUnit
-                height: Kirigami.Units.gridUnit
-                source: "object-locked"
-                visible: delegate.isLocked
-            }
+            name: delegate.isLocked ? "" : delegate.name
+            visible: !delegate.isLocked
+        }
+        Kirigami.Icon {
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 2
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 2
+            source: "object-locked"
+            visible: delegate.isLocked
         }
 
         ColumnLayout {
@@ -64,50 +76,94 @@ QQC2.ItemDelegate {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
 
-                QQC2.Label {
+                Kirigami.Icon {
+                    source: "system-users"
+                    Layout.preferredWidth: nameLabel.height
+                    Layout.preferredHeight: nameLabel.height
+                    visible: delegate.isGroup
+                    Accessible.name: i18nc("@info:accessibility", "Group chat")
+                }
+
+                Kirigami.Heading {
+                    id: nameLabel
                     Layout.fillWidth: true
-                    font.bold: delegate.unreadCount > 0
+                    level: 4
                     elide: Text.ElideRight
+                    maximumLineCount: 1
+                    font.weight: delegate.unreadCount > 0 ? Font.Medium : Font.Normal
                     text: delegate.name !== "" ? delegate.name : i18nc("@info", "Locked chat")
                 }
 
                 QQC2.Label {
-                    visible: delegate.pinned
-                    text: "📌"
-                    Accessible.name: i18nc("@info:accessibility", "Pinned")
-                }
-
-                QQC2.Label {
-                    visible: delegate.isMuted
-                    text: "🔇"
-                    Accessible.name: i18nc("@info:accessibility", "Muted")
-                }
-
-                QQC2.Label {
                     color: Kirigami.Theme.disabledTextColor
+                    font.weight: Font.Light
                     text: delegate.lastTs > 0 ? Qt.formatDateTime(new Date(delegate.lastTs * 1000), Qt.SystemLocaleShortDate) : ""
                 }
             }
 
-            QQC2.Label {
+            RowLayout {
                 Layout.fillWidth: true
-                elide: Text.ElideRight
-                color: Kirigami.Theme.disabledTextColor
-                text: delegate.isLocked ? i18nc("@info", "Unlock to view this chat") : delegate.kind
-            }
-        }
+                spacing: Kirigami.Units.smallSpacing
 
-        Rectangle {
-            Layout.preferredWidth: badgeText.implicitWidth + Kirigami.Units.smallSpacing
-            Layout.preferredHeight: Kirigami.Units.gridUnit
-            radius: height / 2
-            color: Kirigami.Theme.highlightColor
-            visible: delegate.unreadCount > 0
-            QQC2.Label {
-                id: badgeText
-                anchors.centerIn: parent
-                text: delegate.unreadCount > 99 ? i18nc("@info", "99+") : String(Math.round(delegate.unreadCount))
-                color: Kirigami.Theme.highlightedTextColor
+                // Preview prefix (Draft:/Me:/sender:) lights up once the
+                // backend provides the roles; empty until then.
+                QQC2.Label {
+                    visible: text !== ""
+                    textFormat: Text.PlainText
+                    elide: Text.ElideMiddle
+                    Layout.maximumWidth: Kirigami.Units.gridUnit * 6
+                    color: delegate.lastIsDraft ? Kirigami.Theme.activeTextColor : Kirigami.Theme.disabledTextColor
+                    font.italic: delegate.lastIsDraft
+                    text: {
+                        if (delegate.lastIsDraft)
+                            return i18nc("@info:prefix", "Draft:");
+                        if (delegate.lastIsOwn)
+                            return i18nc("@info:prefix", "Me:");
+                        if (delegate.lastSender !== "")
+                            return i18nc("@info:prefix", "%1:", delegate.lastSender);
+                        return "";
+                    }
+                }
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    color: delegate.lastIsDraft ? Kirigami.Theme.activeTextColor : Kirigami.Theme.disabledTextColor
+                    font.italic: !delegate.isLocked && delegate.lastPreview === "" && delegate.lastTs <= 0
+                    text: {
+                        if (delegate.isLocked)
+                            return i18nc("@info", "Unlock to view this chat");
+                        if (delegate.lastPreview !== "")
+                            return delegate.lastPreview;
+                        if (delegate.lastTs <= 0)
+                            return i18nc("@info", "No messages yet");
+                        return delegate.kind;
+                    }
+                }
+
+                Kirigami.Icon {
+                    source: "pin"
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                    visible: delegate.pinned
+                    Accessible.name: i18nc("@info:accessibility", "Pinned")
+                }
+
+                Kirigami.Icon {
+                    source: "audio-volume-muted"
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                    visible: delegate.isMuted
+                    Accessible.name: i18nc("@info:accessibility", "Muted")
+                }
+
+                // Unread counter pill (Kaidan MessageCounter: accent fill,
+                // muted chats dimmed).
+                Elements.MessageCounter {
+                    count: Math.round(delegate.unreadCount)
+                    muted: delegate.isMuted
+                    Accessible.name: i18nc("@info:accessibility", "%1 unread messages", Math.round(delegate.unreadCount))
+                }
             }
         }
     }
@@ -134,6 +190,7 @@ QQC2.ItemDelegate {
         else
             delegate.chatOpened(delegate.jid, delegate.name);
     }
+    onPressAndHold: delegate.contextRequested(delegate.jid, delegate.isLocked)
 
     TapHandler {
         acceptedButtons: Qt.RightButton

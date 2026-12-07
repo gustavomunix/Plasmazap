@@ -1,11 +1,26 @@
+// SPDX-FileCopyrightText: 2017 Linus Jahn <lnj@kaidan.im>
+// SPDX-FileCopyrightText: 2017 Ilya Bizyaev <bizyaev@zoho.com>
+// SPDX-FileCopyrightText: 2019 Jonah Brüchert <jbb@kaidan.im>
+// SPDX-FileCopyrightText: 2019 Xavier <xavi@delape.net>
+// SPDX-FileCopyrightText: 2019 Filipe Azevedo <pasnox@gmail.com>
+// SPDX-FileCopyrightText: 2019 caca hueto <cacahueto@olomono.de>
+// SPDX-FileCopyrightText: 2019 Melvin Keskin <melvo@olomono.de>
+// SPDX-FileCopyrightText: 2020 Yury Gubich <blue@macaw.me>
+// SPDX-FileCopyrightText: 2022 Bhavy Airi <airiragahv@gmail.com>
+// SPDX-FileCopyrightText: 2023 Bhavy Airi <airiraghav@gmail.com>
+// SPDX-FileCopyrightText: WhatsApp-Plasma contributors
+//
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One message bubble (Kaidan ChatMessage structure, NeoChat Bubble chrome):
-// tail-side alignment by `fromMe`, quoted strip, status ticks, date pill and
-// a reactions slot. Reactions/media variants land in P2.
+// One message bubble (Kaidan ChatMessage structure): tail-side alignment
+// by `fromMe` with a sharp outer corner on the group's first bubble,
+// quoted strip, status ticks, date pill (Kaidan ChatInfo) and a reactions
+// slot. Reactions/media variants land in P2.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
+
+import "../elements" as Elements
 
 Item {
     id: message
@@ -26,8 +41,24 @@ Item {
 
     property bool showDateHeader: false
     property string dateLabel: ""
+    // First bubble of a sender run (Kaidan ChatMessage.isGroupBegin, set by
+    // ChatPage from the neighbouring row); sharpens the tail-side corner.
+    property bool groupBegin: true
     property var reactions: []
     property bool locked: false
+
+    // Per-sender tint from theme roles only (Kaidan Utils.userColor idiom:
+    // a hash of the sender id mapped onto theme hues).
+    function senderColor(key) {
+        const palette = [Kirigami.Theme.highlightColor, Kirigami.Theme.positiveTextColor,
+                         Kirigami.Theme.negativeTextColor, Kirigami.Theme.neutralTextColor,
+                         Kirigami.Theme.activeTextColor];
+        const name = key ?? "";
+        let h = 0;
+        for (let i = 0; i < name.length; ++i)
+            h = (h * 31 + name.charCodeAt(i)) >>> 0;
+        return palette[h % palette.length];
+    }
 
     // Width comes from the timeline; height follows the wrapped content.
     height: column.implicitHeight
@@ -39,18 +70,12 @@ Item {
         width: parent.width
         spacing: Kirigami.Units.smallSpacing
 
-        // Date pill (Kaidan `nextDate` section equivalent, NeoChat
-        // `ListSectionHeader` chrome). ChatPage sets `showDateHeader` for the
-        // first message of each day.
-        QQC2.Label {
+        // Date pill (Kaidan ChatInfo). ChatPage sets `showDateHeader` for
+        // the first message of each day.
+        Elements.ChatInfo {
             Layout.alignment: Qt.AlignHCenter
             visible: message.showDateHeader
             text: message.dateLabel
-            color: Kirigami.Theme.disabledTextColor
-            background: Rectangle {
-                color: Kirigami.Theme.backgroundColor
-                radius: height / 2
-            }
         }
 
         RowLayout {
@@ -66,11 +91,11 @@ Item {
                 Layout.preferredWidth: Math.min(bubbleContent.implicitWidth + Kirigami.Units.largeSpacing * 2, message.width - Kirigami.Units.gridUnit * 4)
                 Layout.preferredHeight: bubbleContent.implicitHeight + Kirigami.Units.largeSpacing
                 radius: Kirigami.Units.smallSpacing
-                // Kaidan tail equivalent: the sending side keeps a sharper
-                // outer corner. Full tail shapes land with P2 polish.
-                topRightRadius: message.fromMe ? 0 : Kirigami.Units.smallSpacing
-                topLeftRadius: message.fromMe ? Kirigami.Units.smallSpacing : 0
-                color: message.fromMe ? Qt.tint(Kirigami.Theme.backgroundColor, Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.25)) : Kirigami.Theme.alternateBaseColor
+                // Kaidan tail equivalent: the first bubble of a sender run
+                // keeps a sharp outer corner on its side.
+                topRightRadius: message.fromMe && message.groupBegin ? 0 : Kirigami.Units.smallSpacing
+                topLeftRadius: !message.fromMe && message.groupBegin ? 0 : Kirigami.Units.smallSpacing
+                color: message.fromMe ? Qt.tint(Kirigami.Theme.backgroundColor, Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.1)) : Kirigami.Theme.alternateBaseColor
                 border.color: Kirigami.Theme.disabledTextColor
                 opacity: message.locked ? 0.6 : 1.0
 
@@ -84,7 +109,8 @@ Item {
                         Layout.fillWidth: true
                         visible: !message.fromMe && message.sender !== ""
                         elide: Text.ElideRight
-                        color: Kirigami.Theme.highlightColor
+                        font.weight: Font.Medium
+                        color: message.senderColor(message.sender)
                         text: message.locked ? "" : message.sender
                     }
 
@@ -106,6 +132,7 @@ Item {
 
                         QQC2.Label {
                             color: Kirigami.Theme.disabledTextColor
+                            font: Kirigami.Theme.smallFont
                             text: Qt.formatTime(new Date(message.ts * 1000), Qt.SystemLocaleShortDate)
                         }
 
@@ -113,6 +140,7 @@ Item {
                         // ✓ sent, ✓✓ delivered, blue ✓✓ read.
                         QQC2.Label {
                             visible: message.fromMe
+                            font: Kirigami.Theme.smallFont
                             color: message.ticks >= 4 ? Kirigami.Theme.highlightColor : Kirigami.Theme.disabledTextColor
                             text: message.ticks >= 3 ? "✓✓" : (message.ticks >= 1 ? "✓" : (message.status === "failed" ? "!" : "…"))
                             Accessible.name: message.status === "failed" ? i18nc("@info:accessibility", "Send failed") : i18nc("@info:accessibility", "Delivery status: %1", message.status)

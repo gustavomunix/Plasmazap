@@ -1,15 +1,32 @@
+// SPDX-FileCopyrightText: 2017 Linus Jahn <lnj@kaidan.im>
+// SPDX-FileCopyrightText: 2017 Jonah Brüchert <jbb@kaidan.im>
+// SPDX-FileCopyrightText: 2018 Ilya Bizyaev <bizyaev@zoho.com>
+// SPDX-FileCopyrightText: 2019 Xavier <xavi@delape.net>
+// SPDX-FileCopyrightText: 2019 Robert Maerkisch <zatrox@kaidan.im>
+// SPDX-FileCopyrightText: 2019 Filipe Azevedo <pasnox@gmail.com>
+// SPDX-FileCopyrightText: 2019 Melvin Keskin <melvo@olomono.de>
+// SPDX-FileCopyrightText: 2019 Yury Gubich <blue@macaw.me>
+// SPDX-FileCopyrightText: 2022 Mathis Brüchert <mbb@kaidan.im>
+// SPDX-FileCopyrightText: 2022 Tibor Csötönyi <work@taibsu.de>
+// SPDX-FileCopyrightText: 2023 Bhavy Airi <airiraghav@gmail.com>
+// SPDX-FileCopyrightText: WhatsApp-Plasma contributors
+//
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Conversation column (Kaidan ChatPage structure, NeoChat TimelineView
-// chrome): avatar/name/typing header, end-to-end notice card, date pills,
-// quoted replies, a New-messages divider, delivery ticks, jump-to-bottom
-// with count, composer with reply/edit bar, and a locked-chat gate.
-// Locked chats stay unloadable in the model (`MessageState` refuses);
-// the gate renders the blur plus an unlock action.
+// Conversation column (Kaidan ChatPage structure): avatar/name/typing
+// header, end-to-end notice card, date pills, quoted replies, delivery
+// ticks, jump-to-bottom with count, composer with reply/edit bar, and a
+// locked-chat gate. Kaidan's C++ ChatController/MessageModel do not exist
+// here: `timelineModel` is our MessageModel. Locked chats stay unloadable
+// in the model (`MessageState` refuses); the gate renders the blur plus an
+// unlock action.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
+import org.kde.kirigamiaddons.components as Components
 import io.github.whatsapp_plasma.WhatsAppPlasma
+
+import "../elements" as Elements
 
 Kirigami.ScrollablePage {
     id: page
@@ -24,9 +41,16 @@ Kirigami.ScrollablePage {
 
     title: page.chatName !== "" ? page.chatName : i18nc("@title", "Chat")
 
+    // Tiled timeline backdrop (Kaidan ImageBackground).
+    background: Elements.ImageBackground {}
+
     // First-seen row per day drives the date pills. Model resets (openChat)
     // clear it; delegates are created in row order on first fill.
     property var _firstIndexForDay: ({})
+    // Sender/side/day recorded per row so group begin/end (Kaidan
+    // ChatMessage.isGroupBegin/isGroupEnd) is computed in QML/JS by
+    // comparing with the neighbouring row; the model exposes no such roles.
+    property var _rowInfo: ({})
 
     function dayKey(ts) {
         return Qt.formatDate(new Date(ts * 1000), Qt.locale(), "yyyy-MM-dd");
@@ -43,6 +67,22 @@ Kirigami.ScrollablePage {
 
     function resetDays() {
         page._firstIndexForDay = ({});
+        page._rowInfo = ({});
+    }
+
+    // True when this row starts a new visual group: a day break, a sender
+    // (or side) change, or no recorded neighbour (out-of-order creation).
+    function isGroupBegin(index, sender, fromMe, ts) {
+        const day = page.dayKey(ts);
+        page._rowInfo[index] = {
+            sender: sender,
+            fromMe: fromMe,
+            day: day
+        };
+        const prev = page._rowInfo[index - 1];
+        if (prev === undefined)
+            return true;
+        return prev.day !== day || prev.sender !== sender || prev.fromMe !== fromMe;
     }
 
     header: RowLayout {
@@ -57,16 +97,10 @@ Kirigami.ScrollablePage {
             onClicked: page.navigateBack()
         }
 
-        Rectangle {
+        Components.Avatar {
             Layout.preferredWidth: Kirigami.Units.gridUnit * 2
             Layout.preferredHeight: Kirigami.Units.gridUnit * 2
-            radius: width / 2
-            color: Kirigami.Theme.alternateBaseColor
-            border.color: Kirigami.Theme.disabledTextColor
-            QQC2.Label {
-                anchors.centerIn: parent
-                text: page.chatName !== "" ? page.chatName.charAt(0).toUpperCase() : "?"
-            }
+            name: page.chatName
         }
 
         ColumnLayout {
@@ -123,6 +157,7 @@ Kirigami.ScrollablePage {
             locked: timelineModel.locked
             showDateHeader: page.isDayBreak(index, ts)
             dateLabel: Qt.formatDate(new Date(ts * 1000), Qt.SystemLocaleLongDate)
+            groupBegin: page.isGroupBegin(index, sender, fromMe, ts)
             onReplyRequested: (msgId) => composer.replyToBody = msgId
             onEditRequested: (msgId, body) => composer.editingBody = body
         }
@@ -141,13 +176,14 @@ Kirigami.ScrollablePage {
                 page._newBelow = timeline.count - page._readBaseline;
         }
 
-        // Jump-to-bottom with pending count (Kaidan go-down overlay idiom).
-        QQC2.RoundButton {
-            anchors.right: parent.right
+        // Jump-to-bottom pill, centred (Kaidan ChatInfo + MessageCounter
+        // idiom): pending count plus a go-down affordance.
+        QQC2.ItemDelegate {
+            anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
-            anchors.margins: Kirigami.Units.largeSpacing
+            anchors.bottomMargin: Kirigami.Units.largeSpacing
             icon.name: "go-down-symbolic"
-            text: page._newBelow > 0 ? String(page._newBelow) : ""
+            text: page._newBelow > 0 ? i18nc("@info", "%1 new messages", page._newBelow) : i18nc("@action:button", "Jump to latest")
             Accessible.name: i18nc("@action:button", "Jump to latest messages")
             visible: !timeline.atYEnd && timeline.count > 0
             onClicked: timeline.positionViewAtEnd()

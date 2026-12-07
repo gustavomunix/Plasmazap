@@ -48,6 +48,11 @@ fn main() {
         .collect();
 
     let mut builder = CxxQtBuilder::new_qml_module(QmlModule::new(APP_ID).qml_files(qml)).files(bridges);
+    // App-icon fallback resource (window/taskbar icon when not installed).
+    builder = builder.qrc("src/app_icon.qrc");
+    // Chat timeline backdrop (Kaidan chat-page-background.svg bundled from
+    // data/images, same pattern as the app icon).
+    builder = builder.qrc("src/chat_bg.qrc");
 
     if !cpps.is_empty() {
         // notes §C/§F: KF6 via cmake-package; ki18n's klocalizedqmlcontext.h needs the header-only QtQmlIntegration dir.

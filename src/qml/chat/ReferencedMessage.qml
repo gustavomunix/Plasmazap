@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2024 Melvin Keskin <melvo@olomono.de>
+// SPDX-FileCopyrightText: WhatsApp-Plasma contributors
+//
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Quoted-message strip (Kaidan ReferencedMessage structure): an accent bar
 // plus the quoted sender and snippet. Snippet lookup lands with a later lot;
