@@ -1,0 +1,10 @@
+<RCC>
+  <!-- App icon bundled so the running binary has a window/taskbar icon
+       even when the app is not installed (no hicolor theme lookup yet).
+       CMake install (installed theme icon) stays the primary source;
+       C++ only falls back to this resource when QIcon::fromTheme(appId)
+       is null. Paths are relative to this file. -->
+  <qresource prefix="/io/github/whatsapp_plasma/WhatsAppPlasma/icons">
+    <file alias="app-icon.svg">../data/io.github.whatsapp_plasma.WhatsAppPlasma.svg</file>
+  </qresource>
+</RCC>

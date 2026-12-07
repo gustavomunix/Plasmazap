@@ -22,5 +22,6 @@ pub mod ffi {
         fn kde_i18nc(context: &str, text: &str) -> QString;
         fn kde_root_object(engine: Pin<&mut QQmlApplicationEngine>) -> *mut QObject;
         fn kde_set_quit_on_last_window_closed(quit: bool);
+        fn kde_set_window_icon_fallback(app_id: &QString);
     }
 }

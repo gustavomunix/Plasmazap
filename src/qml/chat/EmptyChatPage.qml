@@ -1,20 +1,39 @@
+// SPDX-FileCopyrightText: 2018 Jonah Brüchert <jbb@kaidan.im>
+// SPDX-FileCopyrightText: 2019 Melvin Keskin <melvo@olomono.de>
+// SPDX-FileCopyrightText: 2021 Linus Jahn <lnj@kaidan.im>
+// SPDX-FileCopyrightText: WhatsApp-Plasma contributors
+//
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Empty conversation pane (Kaidan EmptyChatPage structure): a placeholder
-// shown until a chat is selected.
+// Empty conversation pane (Kaidan EmptyChatPage structure): the tiled chat
+// backdrop with a centred ChatInfo pill until a chat is selected.
 import QtQuick
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
+
+import "../elements" as Elements
 
 Kirigami.ScrollablePage {
     id: pane
 
     title: i18nc("@title", "Plasmazap")
 
-    Kirigami.PlaceholderMessage {
-        anchors.centerIn: parent
-        width: parent.width - Kirigami.Units.gridUnit * 4
-        icon.name: "chat"
-        text: i18nc("@info", "Select a chat to start messaging")
-        explanation: i18nc("@info", "Messages are end-to-end encrypted.")
+    background: Elements.ImageBackground {}
+
+    RowLayout {
+        spacing: 0
+        anchors.fill: parent
+
+        Item {
+            Layout.fillWidth: true
+        }
+
+        Elements.ChatInfo {
+            text: i18nc("@info", "Select a chat to start messaging")
+            Layout.maximumWidth: parent.width
+        }
+
+        Item {
+            Layout.fillWidth: true
+        }
     }
 }

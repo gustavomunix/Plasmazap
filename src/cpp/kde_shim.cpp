@@ -5,6 +5,7 @@
 #include <KLocalizedQmlContext>
 #include <KLocalizedString>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QIcon>
 #include <string>
 
 void kde_set_about_data(const QString &component, const QString &display_name, const QString &version,
@@ -38,3 +39,15 @@ QObject *kde_root_object(QQmlApplicationEngine &engine)
     return roots.isEmpty() ? nullptr : roots.first();
 }
 void kde_set_quit_on_last_window_closed(bool quit) { QGuiApplication::setQuitOnLastWindowClosed(quit); }
+void kde_set_window_icon_fallback(const QString &app_id)
+{
+    // Installed theme icon first (dev-install script and CMake install
+    // both provide it); the bundled resource covers running uninstalled.
+    QIcon icon = QIcon::fromTheme(app_id);
+    if (icon.isNull()) {
+        icon = QIcon(QStringLiteral(":/io/github/whatsapp_plasma/WhatsAppPlasma/icons/app-icon.svg"));
+    }
+    if (!icon.isNull()) {
+        QGuiApplication::setWindowIcon(icon);
+    }
+}

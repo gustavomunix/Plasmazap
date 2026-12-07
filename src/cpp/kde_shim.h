@@ -14,3 +14,4 @@ void kde_setup_localized_context(QQmlApplicationEngine &engine);
 QString kde_i18nc(rust::Str context, rust::Str text);
 QObject *kde_root_object(QQmlApplicationEngine &engine);
 void kde_set_quit_on_last_window_closed(bool quit);
+void kde_set_window_icon_fallback(const QString &app_id);

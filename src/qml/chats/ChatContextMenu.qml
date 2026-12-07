@@ -34,7 +34,7 @@ QQC2.Menu {
     }
     QQC2.MenuItem {
         text: i18nc("@action:menu", "Archive chat")
-        icon.name: "archive"
+        icon.name: "archive-insert"
         onTriggered: menu.archiveRequested(menu.jid)
     }
     QQC2.MenuItem {
