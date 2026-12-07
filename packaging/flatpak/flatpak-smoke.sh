@@ -3,10 +3,10 @@
 # Builds the Flatpak on org.kde.Sdk//6.11 and runs the offscreen --smoke inside the sandbox.
 # Same checks as tests/smoke.sh (duplicated; that file is not edited here).
 set -uo pipefail
-cd "$(dirname "$0")/.."
-
+cd "$(dirname "$0")/../.."
 
 APP=io.github.whatsapp_plasma.WhatsAppPlasma
+MANIFEST="packaging/flatpak/$APP.json"
 
 flatpak install --user --noninteractive flathub \
     org.kde.Platform//6.11 org.kde.Sdk//6.11 || exit 1
@@ -15,7 +15,7 @@ flatpak install --user --noninteractive flathub \
 # extension (1.98.1 on freedesktop 25.08, older than the whatsapp-rust MSRV and Cargo.toml rust-version).
 
 # The nix-store fusermount3 is not setuid, so rofiles-fuse cannot mount.
-flatpak-builder --disable-rofiles-fuse --user --install --force-clean build-dir "$APP.json" || exit 1
+flatpak-builder --disable-rofiles-fuse --user --install --force-clean build-dir "$MANIFEST" || exit 1
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT

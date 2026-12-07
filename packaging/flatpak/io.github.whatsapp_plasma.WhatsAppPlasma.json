@@ -63,7 +63,7 @@
         "cargo-sources.json",
         {
           "type": "dir",
-          "path": "."
+          "path": "../.."
         },
         {
           "type": "shell",
