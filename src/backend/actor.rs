@@ -61,6 +61,21 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                     return;
                 }
                 Some(Command::StartPairing(mode)) => actor.start_pairing(mode).await,
+                // L1b scaffolding: chat commands are defined (Task 4) but
+                // executed by the L1f send path (Task 9); never drop them
+                // silently — surface an explicit error until then.
+                Some(Command::SendText { req_id, .. }) => actor.error(
+                    ErrorCode::Internal,
+                    format!("SendText {req_id} lands in the L1f send path (Task 9)"),
+                ),
+                Some(Command::MarkRead { chat, .. }) => actor.error(
+                    ErrorCode::Internal,
+                    format!("MarkRead {chat} lands in the L1f send path (Task 9)"),
+                ),
+                Some(Command::SubscribePresence { chat }) => actor.error(
+                    ErrorCode::Internal,
+                    format!("SubscribePresence {chat} lands in the L1f send path (Task 9)"),
+                ),
                 Some(Command::Retry) => {
                     if actor.link_rx.is_none() {
                         actor.startup().await;

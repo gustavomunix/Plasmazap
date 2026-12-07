@@ -4,6 +4,13 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
 
+// L1b translation + history-intake modules. They are declared here — not in
+// `backend/mod.rs`, which no lot owns — via explicit `#[path]`, so creating
+// `src/backend/translate.rs` (Task 4) and `src/backend/history.rs` (Task 5)
+// needs no other file: `crate::backend::messages::{translate, history}`.
+#[path = "translate.rs"]
+pub mod translate;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PairMode {
     Qr,
@@ -19,6 +26,20 @@ pub enum Command {
     Retry,
     Logout,
     Shutdown,
+    /// L1b: queue a text send (executed by the L1f send path; the result
+    /// returns on the delta path as `ModelDelta::SendResult`).
+    SendText { req_id: u64, chat: String, body: String, quoted_id: Option<String> },
+    /// L1b: mark `chat` read up to `up_to_ts` (executed by the L1f send path).
+    MarkRead { chat: String, up_to_ts: i64 },
+    /// L1b: subscribe presence for `chat` (executed by the L1f send path).
+    SubscribePresence { chat: String },
+}
+
+/// Correlated result for a `Command` that carries a `req_id` (L1f execution).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandResult {
+    pub req_id: u64,
+    pub result: Result<(), ErrorCode>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +48,42 @@ pub enum ErrorCode {
     Storage,
     Link,
     AlreadyRunning,
+    /// Surfaced internal condition: a dropped full mailbox, or a valid
+    /// command whose execution lands in a later lot (L1f). Never silent.
+    Internal,
+}
+
+/// One inbound chat message, translated to plain data (Task 4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceivedMessage {
+    pub chat: String,
+    pub msg_id: String,
+    pub sender: String,
+    pub from_me: bool,
+    pub ts: i64,
+    pub kind: String,
+    pub body: String,
+    pub media_id: Option<String>,
+}
+
+/// One receipt mark, translated to plain data (Task 4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceiptMark {
+    pub chat: String,
+    pub msg_id: String,
+    pub participant: String,
+    pub kind: String,
+    pub ts: i64,
+}
+
+/// Coalesced model updates for the bridge (Qt) side (L1b; rendered by L1c).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelDelta {
+    ChatUpserted { jid: String },
+    MessagesInserted { chat: String, rows: usize },
+    ReceiptChanged { chat: String },
+    PresenceChanged { chat: String },
+    SendResult { req_id: u64, error: Option<ErrorCode> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +100,20 @@ pub enum DomainEvent {
     LoggedOut { account_id: String },
     TemporaryBan { message: String },
     Error { code: ErrorCode, message: String },
+    /// Translated chat traffic (Task 4): one domain event per crate event;
+    /// batches and multi-id receipts ride as vectors.
+    MessageReceived { messages: Vec<ReceivedMessage> },
+    ReceiptChanged { receipts: Vec<ReceiptMark> },
+    PresenceChanged { jid: String, online: bool },
+    ChatPresenceChanged { chat: String, typing: bool },
+    ContactChanged { jid: String },
+    GroupChanged { jid: String },
+    /// History-sync intake progress (Task 5).
+    SyncProgress { done: u64, total: u64 },
+    /// A history-sync chunk arrived; full decode lands with history import.
+    HistorySynced { sync_type: i32, progress: Option<u32> },
+    /// Coalesced model update for the bridge (Qt) side.
+    Delta(ModelDelta),
 }
 
 pub trait EventSink: Send + Sync {
@@ -119,6 +190,17 @@ mod tests {
     fn hub_send_without_sender_returns_false() {
         let hub = Hub::new();
         assert!(!hub.send(Command::Logout));
+    }
+
+    #[test]
+    fn send_text_command_reaches_receiver() {
+        let hub = Hub::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.set_command_sender(tx);
+        let cmd =
+            Command::SendText { req_id: 7, chat: "a@s.whatsapp.net".into(), body: "hi".into(), quoted_id: None };
+        assert!(hub.send(cmd.clone()));
+        assert_eq!(rx.try_recv(), Ok(cmd));
     }
 
     #[test]
