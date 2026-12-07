@@ -71,6 +71,9 @@ impl IntakeHooks {
                 failed = true;
                 break;
             }
+            // Same transaction: fill an empty DM chat name from the sender's
+            // push name (idempotent: only empty names change).
+            crate::store::messages::ensure_chat_name(conn, &row.chat, m.info.push_name.as_ref());
         }
         if failed {
             let _ = conn.execute_batch("ROLLBACK");
@@ -388,6 +391,24 @@ mod tests {
         assert_eq!(hooks.persist(&batch).await, Ok(()));
         let check = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         assert_eq!(row_count(&check), 1);
+    }
+
+    #[tokio::test]
+    async fn persist_fills_empty_dm_chat_name_from_push_name() {
+        let (dir, conn) = test_db();
+        let hooks = IntakeHooks::new();
+        hooks.set_db(Arc::new(Mutex::new(conn))).await;
+        let mut m = inbound("c@s.whatsapp.net", "M1", "hi");
+        let info = (*m.info).clone();
+        m.info = StdArc::new(MessageInfo { push_name: "Ann".into(), ..info });
+        assert_eq!(hooks.persist(&[m]).await, Ok(()));
+        let check = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let (name, unread, last_ts): (String, i64, i64) = check
+            .query_row("SELECT name, unread, last_ts FROM chats WHERE jid = 'c@s.whatsapp.net'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((name.as_str(), unread, last_ts), ("Ann", 1, TS));
     }
 
     #[test]

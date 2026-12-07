@@ -16,7 +16,7 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString};
 use rusqlite::Connection;
 
-use crate::backend::messages::{DomainEvent, EventSink, ModelDelta, hub};
+use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
 use crate::bridge::chat_list_model::{Cell, ModelOp, SinkGate, cell_to_variant};
 use crate::store::{chats, messages};
 
@@ -109,6 +109,10 @@ pub struct MessageState {
     peer_typing: bool,
     authed: HashSet<String>,
     ops: Vec<ModelOp>,
+    /// Oldest message id already asked from the phone (PDO history-sync
+    /// on-demand). `loadOlder` fires at most one request per oldest row, so a
+    /// phone with nothing older does not get spammed.
+    requested_older_for: Option<String>,
 }
 
 impl Default for MessageState {
@@ -126,7 +130,19 @@ impl MessageState {
             peer_typing: false,
             authed: HashSet::new(),
             ops: Vec::new(),
+            requested_older_for: None,
         }
+    }
+
+    /// Drop the open chat and all rows (logout/account wipe).
+    pub fn clear(&mut self) {
+        self.chat.clear();
+        self.rows.clear();
+        self.has_more = false;
+        self.peer_typing = false;
+        self.authed.clear();
+        self.ops.clear();
+        self.requested_older_for = None;
     }
 
     pub fn chat(&self) -> &str {
@@ -160,6 +176,18 @@ impl MessageState {
         .unwrap_or(false)
     }
 
+    /// Oldest held row for an on-demand history fetch, at most once per
+    /// oldest id. `None` when there is nothing to ask for (no rows) or the
+    /// current oldest was already asked for.
+    pub fn older_fetch(&mut self) -> Option<(String, bool, i64)> {
+        let oldest = self.rows.last()?;
+        if self.requested_older_for.as_deref() == Some(oldest.id.as_str()) {
+            return None;
+        }
+        self.requested_older_for = Some(oldest.id.clone());
+        Some((oldest.id.clone(), oldest.from_me, oldest.ts))
+    }
+
     /// Open (or re-open) a chat: canonicalise, clear, and load the head
     /// window unless the chat is locked and not yet authed (P1 enforcement:
     /// locked rows stay unloadable until `unlockChat`).
@@ -168,6 +196,7 @@ impl MessageState {
         self.chat = canon.clone();
         self.rows.clear();
         self.peer_typing = false;
+        self.requested_older_for = None;
         if Self::is_locked(conn, &canon) && !self.authed.contains(&canon) {
             self.has_more = false;
             return;
@@ -520,7 +549,48 @@ impl qobject::MessageModel {
         }
     }
 
+    /// Claim the actor-published database when this model has none yet
+    /// (mirrors `ChatListModel::try_auto_open`; explicit `openDatabase`
+    /// calls always win). No reload here: rows load on `openChat`.
+    fn try_auto_open(mut self: Pin<&mut Self>) -> bool {
+        if !self.as_mut().rust_mut().db_path.is_empty() {
+            return false;
+        }
+        let Some((path, key)) = crate::store::active_db::active_db() else { return false };
+        self.as_mut().rust_mut().db_path = path.to_string_lossy().into_owned();
+        self.as_mut().rust_mut().key_hex = key;
+        if self.as_mut().db().is_none() {
+            self.as_mut().rust_mut().db_path.clear();
+            self.as_mut().rust_mut().key_hex.clear();
+            return false;
+        }
+        true
+    }
+
+    /// Forget the database (logout/account wipe) and empty the timeline.
+    fn forget_db(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().db_path.clear();
+        self.as_mut().rust_mut().key_hex.clear();
+        let empty = {
+            let st = &self.as_mut().rust_mut().state;
+            st.rows().is_empty() && st.chat().is_empty()
+        };
+        if empty {
+            return;
+        }
+        unsafe {
+            self.as_mut().begin_reset_model();
+        }
+        self.as_mut().rust_mut().state.clear();
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        unsafe {
+            self.as_mut().end_reset_model();
+        }
+        self.as_mut().sync_props();
+    }
+
     fn flush_backlog(mut self: Pin<&mut Self>) {
+        self.as_mut().try_auto_open();
         let events = self
             .as_mut()
             .rust_mut()
@@ -530,6 +600,12 @@ impl qobject::MessageModel {
             .drain(..)
             .collect::<Vec<_>>();
         if events.is_empty() {
+            return;
+        }
+        if events.iter().any(|ev| {
+            matches!(ev, DomainEvent::LoggedOut { .. } | DomainEvent::NeedsOnboarding)
+        }) {
+            self.as_mut().forget_db();
             return;
         }
         let Some(conn) = self.as_mut().db() else { return };
@@ -565,8 +641,24 @@ impl qobject::MessageModel {
         let Some(conn) = self.as_mut().db() else { return };
         let plan = self.as_mut().rust_mut().state.plan_older(&conn);
         if plan.is_empty() {
-            self.as_mut().rust_mut().state.has_more = false;
-            self.as_mut().set_has_more(false);
+            // Local DB exhausted: ask the phone for older history once per
+            // oldest row (PDO history-sync on-demand). The answer re-enters
+            // as ordinary HistorySync events through the import path, which
+            // emits the deltas the timeline applies.
+            let fetch = self.as_mut().rust_mut().state.older_fetch();
+            let Some((oldest_id, from_me, ts)) = fetch else {
+                self.as_mut().rust_mut().state.has_more = false;
+                self.as_mut().set_has_more(false);
+                return;
+            };
+            let chat = self.as_mut().rust_mut().state.chat().to_string();
+            hub().send(Command::FetchOlderHistory {
+                chat,
+                oldest_msg_id: oldest_id,
+                from_me,
+                ts_ms: ts.saturating_mul(1000),
+                count: PAGE_SIZE as i32,
+            });
             return;
         }
         let first = self.as_mut().rust().state.rows().len() as i32;
@@ -654,6 +746,9 @@ impl cxx_qt::Initialize for qobject::MessageModel {
             backlog: self.as_mut().rust_mut().backlog.clone(),
         });
         hub().subscribe(sink);
+        // Same late-startup story as `ChatListModel`: claim the database now
+        // when already published, else on `DatabaseReady`/flush re-check.
+        self.as_mut().try_auto_open();
     }
 }
 
@@ -729,6 +824,28 @@ mod tests {
         assert_eq!(s.commit_older(Vec::new()), None);
         assert!(!s.has_more());
         assert!(s.plan_older(&conn).is_empty());
+    }
+
+    #[test]
+    fn older_fetch_fires_once_per_oldest() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut s = open_with(&conn, 3);
+        // Exhaust the local window: `has_more` is false after the only page.
+        let _ = s.commit_older(s.plan_older(&conn));
+        assert!(!s.has_more());
+        // First ask returns the oldest row (milliseconds come from the caller).
+        assert_eq!(s.older_fetch(), Some(("m1".to_string(), false, 1)));
+        // Same oldest: no second request (no phone spam).
+        assert_eq!(s.older_fetch(), None);
+        // New older rows arriving reset the guard via `open`.
+        assert!(messages::upsert_message(&conn, &msg("m0", 0)));
+        s.open(&conn, CHAT);
+        assert_eq!(s.older_fetch().map(|(id, _, _)| id), Some("m0".to_string()));
+        // No rows at all: nothing to ask for.
+        let mut empty = MessageState::new();
+        empty.open(&conn, "ghost@s.whatsapp.net");
+        assert_eq!(empty.older_fetch(), None);
     }
 
     #[test]

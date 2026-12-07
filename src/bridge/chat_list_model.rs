@@ -189,6 +189,13 @@ impl ChatListState {
         self.rows.iter().map(|r| r.unread).sum()
     }
 
+    /// Drop all rows (logout/account wipe); the next auto-open reloads.
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.authed.clear();
+        self.ops.clear();
+    }
+
     pub fn is_authed(&self, jid: &str) -> bool {
         self.authed.contains(jid)
     }
@@ -513,7 +520,46 @@ impl qobject::ChatListModel {
         }
     }
 
+    /// Claim the actor-published database when this model has none yet
+    /// (models are usually created before the actor finishes startup).
+    /// Explicit `openDatabase` calls always win: a model that already has a
+    /// database never auto-opens.
+    fn try_auto_open(mut self: Pin<&mut Self>) -> bool {
+        if !self.as_mut().rust_mut().db_path.is_empty() {
+            return false;
+        }
+        let Some((path, key)) = crate::store::active_db::active_db() else { return false };
+        self.as_mut().rust_mut().db_path = path.to_string_lossy().into_owned();
+        self.as_mut().rust_mut().key_hex = key;
+        if self.as_mut().db().is_none() {
+            self.as_mut().rust_mut().db_path.clear();
+            self.as_mut().rust_mut().key_hex.clear();
+            return false;
+        }
+        self.as_mut().reload_reset();
+        true
+    }
+
+    /// Forget the database (logout/account wipe) and empty the list.
+    fn forget_db(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().db_path.clear();
+        self.as_mut().rust_mut().key_hex.clear();
+        if self.as_mut().rust_mut().state.rows().is_empty() {
+            return;
+        }
+        unsafe {
+            self.as_mut().begin_reset_model();
+        }
+        self.as_mut().rust_mut().state.clear();
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        unsafe {
+            self.as_mut().end_reset_model();
+        }
+        self.as_mut().sync_totals();
+    }
+
     fn flush_backlog(mut self: Pin<&mut Self>) {
+        self.as_mut().try_auto_open();
         let events = self
             .as_mut()
             .rust_mut()
@@ -523,6 +569,12 @@ impl qobject::ChatListModel {
             .drain(..)
             .collect::<Vec<_>>();
         if events.is_empty() {
+            return;
+        }
+        if events.iter().any(|ev| {
+            matches!(ev, DomainEvent::LoggedOut { .. } | DomainEvent::NeedsOnboarding)
+        }) {
+            self.as_mut().forget_db();
             return;
         }
         let Some(conn) = self.as_mut().db() else { return };
@@ -615,6 +667,10 @@ impl cxx_qt::Initialize for qobject::ChatListModel {
             backlog: self.as_mut().rust_mut().backlog.clone(),
         });
         hub().subscribe(sink);
+        // The actor may already have published the database (e.g. a second
+        // window created after startup); otherwise `DatabaseReady` and the
+        // per-flush re-check pick it up later.
+        self.as_mut().try_auto_open();
     }
 }
 

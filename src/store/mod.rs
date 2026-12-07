@@ -5,6 +5,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+pub mod active_db;
 pub mod calls;
 pub mod chats;
 pub mod contacts;

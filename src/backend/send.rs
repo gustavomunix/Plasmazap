@@ -853,6 +853,18 @@ mod tests {
                 }
             ));
         }
+        let before: i64 = {
+            let conn = lock_db(&h.deps);
+            conn.query_row(
+                "SELECT unread FROM chats WHERE jid = 'peer@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // Intake of the inbound message above already incremented the seeded
+        // counter; the failed send must leave it exactly there.
+        assert_eq!(before, 3);
         *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = Some("offline".to_string());
         assert!(mark_read(&h.deps, "peer@s.whatsapp.net", 10).await.is_err());
         let unread: i64 = {
@@ -864,7 +876,7 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(unread, 2);
+        assert_eq!(unread, before);
     }
 
     #[tokio::test]

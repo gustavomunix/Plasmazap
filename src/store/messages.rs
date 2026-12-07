@@ -29,7 +29,10 @@ pub struct MessageRow {
 /// Insert `msg` under its canonical chat; `true` = inserted, `false` =
 /// duplicate key (or, on unexpected storage errors, not persisted).
 /// The parent chat row is created as a stub when missing so the `chats`
-/// foreign key always holds.
+/// foreign key always holds. Every attempt also advances the chat row:
+/// `last_ts` tracks the newest seen timestamp (monotonic `max`, so replays
+/// are idempotent) and `unread` grows by one per newly inserted inbound
+/// (non-`from_me`) message — duplicates never double-count.
 pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
     let chat = super::chats::resolve_canonical(conn, &msg.chat);
     let sender = super::chats::resolve_canonical(conn, &msg.sender);
@@ -39,7 +42,7 @@ pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
         log::warn!("upsert_message stub chat failed for {chat}: {e}");
         return false;
     }
-    match conn.execute(
+    let inserted = match conn.execute(
         "INSERT INTO messages(chat, id, sender, from_me, ts, server_ts, kind, body,
             content_blob, quoted_chat, quoted_id, edited_ts, revoked, status,
             starred, view_once, expires_at, media_id)
@@ -69,8 +72,43 @@ pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
         Ok(n) => n == 1,
         Err(e) => {
             log::warn!("upsert_message failed for {}:{}: {e}", chat, msg.id);
-            false
+            return false;
         }
+    };
+    touch_chat_for_message(conn, &chat, msg.ts, inserted && !msg.from_me);
+    inserted
+}
+
+/// Advance the chat row for one message intake: `last_ts` is the newest seen
+/// timestamp, `unread` grows only for newly inserted inbound messages.
+fn touch_chat_for_message(conn: &Connection, chat: &str, ts: i64, count_unread: bool) {
+    if let Err(e) = conn.execute(
+        "UPDATE chats SET last_ts = max(last_ts, ?2), unread = unread + ?3 WHERE jid = ?1",
+        rusqlite::params![chat, ts, if count_unread { 1 } else { 0 }],
+    ) {
+        log::warn!("touch_chat_for_message failed for {chat}: {e}");
+    }
+}
+
+/// Fill `chats.name` from a sender display name (push name) when it is still
+/// empty, so the chat list does not show a raw JID while a name is known.
+/// Only direct-message chats take the sender's name — group/newsletter chats
+/// keep their subject (empty until history sync or a subject change provides
+/// one). Never overwrites an existing name.
+pub fn ensure_chat_name(conn: &Connection, jid: &str, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let chat = super::chats::resolve_canonical(conn, jid);
+    if !super::chats::is_dm_jid(&chat) {
+        return;
+    }
+    if let Err(e) = conn.execute(
+        "UPDATE chats SET name = ?2 WHERE jid = ?1 AND name = ''",
+        rusqlite::params![chat, name],
+    ) {
+        log::warn!("ensure_chat_name failed for {chat}: {e}");
     }
 }
 
@@ -181,6 +219,66 @@ mod tests {
             ts: 1,
             ..Default::default()
         }
+    }
+
+    fn chat_meta(conn: &Connection, jid: &str) -> (i64, i64, String) {
+        conn.query_row("SELECT last_ts, unread, name FROM chats WHERE jid = ?1", [jid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn upsert_message_advances_last_ts_and_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Inbound message: last_ts set, unread grows.
+        let mut m1 = msg("m1");
+        m1.ts = 100;
+        assert!(upsert_message(&conn, &m1));
+        assert_eq!(chat_meta(&conn, "chat1@s.whatsapp.net"), (100, 1, String::new()));
+        // Own message: last_ts advances, unread does not.
+        let mut m2 = msg("m2");
+        m2.ts = 200;
+        m2.from_me = true;
+        assert!(upsert_message(&conn, &m2));
+        assert_eq!(chat_meta(&conn, "chat1@s.whatsapp.net"), (200, 1, String::new()));
+        // Redelivered duplicate: nothing moves (idempotent intake).
+        assert!(!upsert_message(&conn, &m1));
+        assert_eq!(chat_meta(&conn, "chat1@s.whatsapp.net"), (200, 1, String::new()));
+        // Older message: unread still grows, last_ts stays at the max.
+        let mut m3 = msg("m3");
+        m3.ts = 50;
+        assert!(upsert_message(&conn, &m3));
+        assert_eq!(chat_meta(&conn, "chat1@s.whatsapp.net"), (200, 2, String::new()));
+    }
+
+    #[test]
+    fn ensure_chat_name_fills_empty_dm_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert!(upsert_message(&conn, &msg("m1")));
+        // Empty DM name takes the sender's push name…
+        super::ensure_chat_name(&conn, "chat1@s.whatsapp.net", "Ann");
+        assert_eq!(chat_meta(&conn, "chat1@s.whatsapp.net").2, "Ann");
+        // …but an existing name is never overwritten.
+        super::ensure_chat_name(&conn, "chat1@s.whatsapp.net", "Annie");
+        assert_eq!(chat_meta(&conn, "chat1@s.whatsapp.net").2, "Ann");
+        // Group rows never take a member's push name.
+        let mut g = msg("g1");
+        g.chat = "group@g.us".to_string();
+        g.sender = "member@s.whatsapp.net".to_string();
+        assert!(upsert_message(&conn, &g));
+        super::ensure_chat_name(&conn, "group@g.us", "Bob");
+        assert_eq!(chat_meta(&conn, "group@g.us").2, "");
+        // Blank names change nothing and create no chat row.
+        super::ensure_chat_name(&conn, "nobody@s.whatsapp.net", "   ");
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM chats WHERE jid = 'nobody@s.whatsapp.net'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]
