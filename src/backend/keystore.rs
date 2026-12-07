@@ -9,8 +9,32 @@ use async_trait::async_trait;
 
 use crate::APP_ID;
 
+/// Overwrites `buf` with zeroes through volatile writes plus a compiler fence,
+/// so the wipe cannot be elided as a dead store. `zeroize` is only a transitive
+/// dependency (see Cargo.lock), so this stays dependency-free on purpose.
+fn wipe_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid exclusive `&mut u8`; a volatile zero store.
+        unsafe {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// A 32-byte SQLCipher key. Wiped from memory on drop; `Debug` is redacted.
+///
+/// Note: hex copies (`to_hex`, PRAGMA strings) live in the allocator and cannot
+/// be wiped — keep them as short-lived temporaries passed straight into the
+/// open call, as `prepare`/`db_config`/`open_app_db` do.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DbKey(pub [u8; 32]);
+
+impl Drop for DbKey {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
+    }
+}
 
 impl DbKey {
     pub fn to_hex(&self) -> String {
@@ -102,16 +126,26 @@ impl SecretStore for Oo7Store {
 #[derive(Default)]
 pub struct MemoryStore {
     keys: Mutex<HashMap<String, DbKey>>,
-    failing: bool,
+    failing: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryStore {
     pub fn failing() -> MemoryStore {
-        MemoryStore { failing: true, ..Default::default() }
+        let s = MemoryStore::default();
+        s.set_failing(true);
+        s
+    }
+
+    pub fn set_failing(&self, failing: bool) {
+        self.failing.store(failing, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn check(&self) -> Result<(), KeystoreError> {
-        if self.failing { Err(KeystoreError::Unavailable("memory store set to fail".into())) } else { Ok(()) }
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(KeystoreError::Unavailable("memory store set to fail".into()))
+        } else {
+            Ok(())
+        }
     }
 
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, DbKey>> {
@@ -170,6 +204,13 @@ mod tests {
     async fn failing_store_propagates_unavailable() {
         let s = MemoryStore::failing();
         assert!(matches!(get_or_create_key(&s, "a").await, Err(KeystoreError::Unavailable(_))));
+    }
+
+    #[test]
+    fn wipe_zeroes_buffer() {
+        let mut raw = [0x5a; 32];
+        wipe_bytes(&mut raw);
+        assert_eq!(raw, [0u8; 32]);
     }
 
     #[test]

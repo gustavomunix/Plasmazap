@@ -14,6 +14,9 @@ pub enum PairMode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     StartPairing(PairMode),
+    /// Re-run startup: resume the paired active account after a resume-path
+    /// failure (e.g. keystore down at relaunch). Ignored while the link runs.
+    Retry,
     Logout,
     Shutdown,
 }

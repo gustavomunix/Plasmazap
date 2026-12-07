@@ -138,7 +138,10 @@ mod tests {
     #[test]
     fn crate_events_map_to_domain_events() {
         use std::time::Duration;
-        use whatsapp_rust::types::events::{Connected, PairingQrCode, PairingQrCodesExhausted};
+        use whatsapp_rust::types::events::{
+            ConnectFailureReason, Connected, LoggedOut, PairSuccess, PairingQrCode, PairingQrCodesExhausted,
+        };
+        use whatsapp_rust::Jid;
         assert_eq!(map_event(&Event::Connected(Connected::builder().build())), Some(DomainEvent::Connected));
         let qr = PairingQrCode::builder().code("2@x".into()).timeout(Duration::from_secs(60)).build();
         assert_eq!(
@@ -147,5 +150,21 @@ mod tests {
         );
         let ex = PairingQrCodesExhausted::builder().disconnected(true).build();
         assert_eq!(map_event(&Event::PairingQrCodesExhausted(ex)), Some(DomainEvent::QrExhausted));
+        // `pn` must come from the phone-number JID (`id.user`), not the LID.
+        let ps = PairSuccess::builder()
+            .id(Jid::pn("5511987654321"))
+            .lid(Jid::lid("987654321"))
+            .business_name(String::new())
+            .platform(String::new())
+            .build();
+        assert_eq!(
+            map_event(&Event::PairSuccess(ps)),
+            Some(DomainEvent::Paired { account_id: String::new(), pn: Some("5511987654321".into()) })
+        );
+        let lo = LoggedOut::builder().on_connect(false).reason(ConnectFailureReason::LoggedOut).build();
+        assert_eq!(
+            map_event(&Event::LoggedOut(Box::new(lo))),
+            Some(DomainEvent::LoggedOut { account_id: String::new() })
+        );
     }
 }

@@ -61,6 +61,11 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                     return;
                 }
                 Some(Command::StartPairing(mode)) => actor.start_pairing(mode).await,
+                Some(Command::Retry) => {
+                    if actor.link_rx.is_none() {
+                        actor.startup().await;
+                    }
+                }
                 Some(Command::Logout) => actor.logout().await,
             },
             ev = recv_link(&mut actor.link_rx) => match ev {
@@ -389,6 +394,24 @@ mod tests {
         assert_eq!(*h.link.starts.lock().unwrap(), vec![None]);
         h.link.inject(DomainEvent::Connected);
         assert_eq!(h.wait_events(2).await[1], DomainEvent::Connected);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resume_keystore_failure_then_retry_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::failing());
+        let events = h.wait_events(1).await;
+        assert!(matches!(events[0], DomainEvent::Error { code: ErrorCode::Keystore, .. }), "{events:?}");
+        assert!(h.link.starts.lock().unwrap().is_empty());
+        assert_eq!(registry(h.root.path()).active.as_deref(), Some("a"));
+        h.keys.set_failing(false);
+        h.tx.send(Command::Retry).unwrap();
+        assert_eq!(h.wait_events(2).await[1], DomainEvent::Connecting);
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        assert_eq!(*h.link.starts.lock().unwrap(), vec![None]);
+        assert_eq!(registry(h.root.path()).active.as_deref(), Some("a"));
         h.shutdown().await;
     }
 
