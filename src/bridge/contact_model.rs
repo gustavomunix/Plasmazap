@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `ContactModel`: QML contact list over `store::contacts`, fed by
+//! `ContactChanged` domain events.
+//!
+//! Same Qt face as `chat_list_model` (notes §A/§B/§E): only `begin_insert_rows`
+//! and `data_changed` on the steady-state path, full reloads via reset. There
+//! is no `list_contacts` store query (Task 2 only added `upsert_contact`), so
+//! the model reads the `contacts` table directly; display names prefer
+//! `saved_name`, then `push_name`, then the JID itself.
+
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use cxx_qt::{CxxQtType, Threading};
+use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString};
+use rusqlite::Connection;
+
+use crate::backend::messages::{DomainEvent, EventSink, hub};
+use crate::bridge::chat_list_model::{Cell, ModelOp, SinkGate, cell_to_variant};
+use crate::store::chats;
+
+pub const ROLE_JID: i32 = 256;
+pub const ROLE_NAME: i32 = 257;
+pub const ROLE_ABOUT: i32 = 258;
+
+/// Plain-data contact row, sorted by display name (case-insensitive).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContactView {
+    pub jid: String,
+    pub name: String,
+    pub about: String,
+}
+
+impl ContactView {
+    fn display_name(saved: &str, push: &str, jid: &str) -> String {
+        if !saved.is_empty() {
+            saved.to_string()
+        } else if !push.is_empty() {
+            push.to_string()
+        } else {
+            jid.to_string()
+        }
+    }
+}
+
+/// Planned single-row change (same bracketing contract as the other models).
+#[derive(Debug, Clone)]
+pub enum ContactPlan {
+    Insert { row: ContactView, pos: usize },
+    Update { row: ContactView, idx: usize },
+    Missing,
+}
+
+pub struct ContactState {
+    rows: Vec<ContactView>,
+    ops: Vec<ModelOp>,
+}
+
+impl Default for ContactState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContactState {
+    pub fn new() -> Self {
+        Self { rows: Vec::new(), ops: Vec::new() }
+    }
+
+    pub fn rows(&self) -> &[ContactView] {
+        &self.rows
+    }
+
+    fn read_all(conn: &Connection) -> Vec<ContactView> {
+        let mut rows = conn
+            .prepare("SELECT jid, push_name, saved_name, about FROM contacts")
+            .and_then(|mut q| {
+                q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(jid, push, saved, about)| ContactView {
+                name: ContactView::display_name(&saved, &push, &jid),
+                jid,
+                about,
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|a| a.name.to_lowercase());
+        rows
+    }
+
+    /// Full reload, name-sorted (Qt wraps it in begin/end reset).
+    pub fn replace(&mut self, conn: &Connection) {
+        self.rows = Self::read_all(conn);
+    }
+
+    pub fn plan_change(&self, conn: &Connection, jid: &str) -> ContactPlan {
+        let canon = chats::resolve_canonical(conn, jid);
+        let row = Self::read_all(conn).into_iter().find(|r| r.jid == canon);
+        let Some(row) = row else {
+            return ContactPlan::Missing;
+        };
+        if let Some(idx) = self.rows.iter().position(|r| r.jid == row.jid) {
+            return ContactPlan::Update { row, idx };
+        }
+        let pos = self
+            .rows
+            .iter()
+            .position(|e| row.name.to_lowercase() < e.name.to_lowercase())
+            .unwrap_or(self.rows.len());
+        ContactPlan::Insert { row, pos }
+    }
+
+    pub fn commit_change(&mut self, plan: ContactPlan) {
+        match plan {
+            ContactPlan::Missing => {}
+            ContactPlan::Update { row, idx } => {
+                self.rows[idx] = row;
+                self.ops.push(ModelOp::DataChanged { first: idx as i32, last: idx as i32 });
+            }
+            ContactPlan::Insert { row, pos } => {
+                self.rows.insert(pos, row);
+                self.ops.push(ModelOp::BeginInsertRows { first: pos as i32, last: pos as i32 });
+            }
+        }
+    }
+
+    pub fn take_ops(&mut self) -> Vec<ModelOp> {
+        std::mem::take(&mut self.ops)
+    }
+
+    pub fn cell(&self, idx: usize, role: i32) -> Cell {
+        let Some(r) = self.rows.get(idx) else {
+            return Cell::Text(String::new());
+        };
+        match role {
+            ROLE_JID => Cell::Text(r.jid.clone()),
+            ROLE_NAME => Cell::Text(r.name.clone()),
+            ROLE_ABOUT => Cell::Text(r.about.clone()),
+            _ => Cell::Text(String::new()),
+        }
+    }
+}
+
+// Qt face: notes §B/§E, same shape as `chat_list_model`.
+#[cxx_qt::bridge]
+pub mod qobject {
+    unsafe extern "C++" {
+        include!(<QtCore/QAbstractListModel>);
+        type QAbstractListModel;
+        include!("cxx-qt-lib/qmodelindex.h");
+        type QModelIndex = cxx_qt_lib::QModelIndex;
+        include!("cxx-qt-lib/qvariant.h");
+        type QVariant = cxx_qt_lib::QVariant;
+        include!("cxx-qt-lib/qhash.h");
+        type QHash_i32_QByteArray = cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray>;
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+    }
+
+    extern "RustQt" {
+        #[qobject]
+        #[base = QAbstractListModel]
+        #[qml_element]
+        type ContactModel = super::ContactModelRust;
+        // (no qproperties: the list is the whole interface)
+
+        #[inherit]
+        #[cxx_name = "beginInsertRows"]
+        unsafe fn begin_insert_rows(
+            self: Pin<&mut ContactModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        #[inherit]
+        #[cxx_name = "endInsertRows"]
+        unsafe fn end_insert_rows(self: Pin<&mut ContactModel>);
+        #[inherit]
+        #[cxx_name = "beginResetModel"]
+        unsafe fn begin_reset_model(self: Pin<&mut ContactModel>);
+        #[inherit]
+        #[cxx_name = "endResetModel"]
+        unsafe fn end_reset_model(self: Pin<&mut ContactModel>);
+        #[inherit]
+        #[cxx_name = "index"]
+        unsafe fn index(
+            self: &ContactModel,
+            row: i32,
+            column: i32,
+            parent: &QModelIndex,
+        ) -> QModelIndex;
+        #[inherit]
+        #[cxx_name = "dataChanged"]
+        unsafe fn data_changed(
+            self: Pin<&mut ContactModel>,
+            top_left: &QModelIndex,
+            bottom_right: &QModelIndex,
+        );
+
+        #[qinvokable]
+        #[cxx_override]
+        #[cxx_name = "rowCount"]
+        fn row_count(self: &ContactModel, parent: &QModelIndex) -> i32;
+        #[qinvokable]
+        #[cxx_override]
+        fn data(self: &ContactModel, index: &QModelIndex, role: i32) -> QVariant;
+        #[qinvokable]
+        #[cxx_override]
+        #[cxx_name = "roleNames"]
+        fn role_names(self: &ContactModel) -> QHash_i32_QByteArray;
+
+        #[qinvokable]
+        #[cxx_name = "openDatabase"]
+        fn open_database(self: Pin<&mut ContactModel>, path: &QString, key_hex: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "refreshNow"]
+        fn refresh_now(self: Pin<&mut ContactModel>);
+    }
+
+    impl cxx_qt::Threading for ContactModel {}
+    impl cxx_qt::Initialize for ContactModel {}
+}
+
+pub struct ContactModelRust {
+    state: ContactState,
+    db_path: String,
+    key_hex: String,
+    gate: Arc<Mutex<SinkGate>>,
+    backlog: Arc<Mutex<Vec<DomainEvent>>>,
+}
+
+impl Default for ContactModelRust {
+    fn default() -> Self {
+        Self {
+            state: ContactState::new(),
+            db_path: String::new(),
+            key_hex: String::new(),
+            gate: Arc::new(Mutex::new(SinkGate::new())),
+            backlog: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl qobject::ContactModel {
+    fn db(&self) -> Option<Connection> {
+        if self.db_path.is_empty() {
+            return None;
+        }
+        crate::store::open_p1(std::path::Path::new(&self.db_path), &self.key_hex).ok()
+    }
+
+    fn reload_reset(mut self: Pin<&mut Self>) {
+        let Some(conn) = self.as_mut().db() else { return };
+        unsafe {
+            self.as_mut().begin_reset_model();
+        }
+        self.as_mut().rust_mut().state.replace(&conn);
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        unsafe {
+            self.as_mut().end_reset_model();
+        }
+    }
+
+    fn apply_one(mut self: Pin<&mut Self>, conn: &Connection, ev: &DomainEvent) {
+        let DomainEvent::ContactChanged { jid } = ev else {
+            return;
+        };
+        let plan = self.as_mut().rust_mut().state.plan_change(conn, jid);
+        match plan {
+            ContactPlan::Missing => {}
+            ContactPlan::Update { row, idx } => {
+                self.as_mut().rust_mut().state.commit_change(ContactPlan::Update { row, idx });
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                let invalid = QModelIndex::default();
+                unsafe {
+                    let top = self.as_mut().index(idx as i32, 0, &invalid);
+                    let bottom = self.as_mut().index(idx as i32, 0, &invalid);
+                    self.as_mut().data_changed(&top, &bottom);
+                }
+            }
+            ContactPlan::Insert { row, pos } => {
+                let at = pos as i32;
+                let invalid = QModelIndex::default();
+                unsafe {
+                    self.as_mut().begin_insert_rows(&invalid, at, at);
+                }
+                self.as_mut().rust_mut().state.commit_change(ContactPlan::Insert { row, pos });
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                unsafe {
+                    self.as_mut().end_insert_rows();
+                }
+            }
+        }
+    }
+
+    fn flush_backlog(mut self: Pin<&mut Self>) {
+        let events = self
+            .as_mut()
+            .rust_mut()
+            .backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect::<Vec<_>>();
+        if events.is_empty() {
+            return;
+        }
+        let Some(conn) = self.as_mut().db() else { return };
+        for ev in &events {
+            self.as_mut().apply_one(&conn, ev);
+        }
+    }
+
+    fn open_database(mut self: Pin<&mut Self>, path: &QString, key_hex: &QString) -> bool {
+        self.as_mut().rust_mut().db_path = path.to_string();
+        self.as_mut().rust_mut().key_hex = key_hex.to_string();
+        if self.as_mut().db().is_none() {
+            return false;
+        }
+        self.as_mut().reload_reset();
+        true
+    }
+
+    fn refresh_now(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_backlog();
+    }
+
+    fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
+        i32::try_from(self.rust().state.rows().len()).unwrap_or(i32::MAX)
+    }
+
+    fn data(&self, index: &qobject::QModelIndex, role: i32) -> qobject::QVariant {
+        cell_to_variant(self.rust().state.cell(index.row() as usize, role))
+    }
+
+    fn role_names(&self) -> qobject::QHash_i32_QByteArray {
+        let mut h = QHash::<QHashPair_i32_QByteArray>::default();
+        h.insert(ROLE_JID, QByteArray::from("jid"));
+        h.insert(ROLE_NAME, QByteArray::from("displayName"));
+        h.insert(ROLE_ABOUT, QByteArray::from("about"));
+        h
+    }
+}
+
+struct QtSink {
+    thread: cxx_qt::CxxQtThread<qobject::ContactModel>,
+    gate: Arc<Mutex<SinkGate>>,
+    backlog: Arc<Mutex<Vec<DomainEvent>>>,
+}
+
+impl EventSink for QtSink {
+    fn emit(&self, ev: DomainEvent) -> bool {
+        let admitted = self.gate.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now());
+        self.backlog.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        if !admitted {
+            return true;
+        }
+        self.thread.queue(|mut o| o.as_mut().flush_backlog()).is_ok()
+    }
+}
+
+impl cxx_qt::Initialize for qobject::ContactModel {
+    fn initialize(mut self: Pin<&mut Self>) {
+        let sink = Arc::new(QtSink {
+            thread: self.as_mut().qt_thread(),
+            gate: self.as_mut().rust_mut().gate.clone(),
+            backlog: self.as_mut().rust_mut().backlog.clone(),
+        });
+        hub().subscribe(sink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::contacts::{self, ContactRow};
+
+    const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn contact(jid: &str, push: &str, saved: &str) -> contacts::ContactRow {
+        contacts::ContactRow {
+            jid: jid.into(),
+            push_name: push.into(),
+            saved_name: saved.into(),
+            ..ContactRow::default()
+        }
+    }
+
+    #[test]
+    fn display_name_prefers_saved_then_push_then_jid() {
+        assert_eq!(ContactView::display_name("Saved", "Push", "j"), "Saved");
+        assert_eq!(ContactView::display_name("", "Push", "j"), "Push");
+        assert_eq!(ContactView::display_name("", "", "j"), "j");
+    }
+
+    #[test]
+    fn reload_lists_sorted_and_change_upserts_single_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        contacts::upsert_contact(&conn, &contact("b@x", "Beta", ""));
+        contacts::upsert_contact(&conn, &contact("a@x", "Ann", "Annie"));
+        let mut s = ContactState::new();
+        s.replace(&conn);
+        assert_eq!(s.rows().iter().map(|r| r.name.clone()).collect::<Vec<_>>(), ["Annie", "Beta"]);
+        // New contact inserts sorted with a single insert op.
+        contacts::upsert_contact(&conn, &contact("c@x", "Cat", "Aaron"));
+        let plan = s.plan_change(&conn, "c@x");
+        assert!(matches!(plan, ContactPlan::Insert { pos: 0, .. }));
+        s.commit_change(plan);
+        assert_eq!(s.rows()[0].jid, "c@x");
+        assert_eq!(s.take_ops(), [ModelOp::BeginInsertRows { first: 0, last: 0 }]);
+        // Known contact updates in place with a single dataChanged op.
+        contacts::upsert_contact(&conn, &contact("b@x", "Beta II", ""));
+        let plan = s.plan_change(&conn, "b@x");
+        assert!(matches!(plan, ContactPlan::Update { .. }));
+        s.commit_change(plan);
+        assert_eq!(s.rows()[2].name, "Beta II");
+        assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: 2, last: 2 }]);
+        assert_eq!(s.cell(0, ROLE_NAME), Cell::Text("Aaron".into()));
+    }
+
+    #[test]
+    fn unknown_contact_plans_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let s = ContactState::new();
+        assert!(matches!(s.plan_change(&conn, "ghost@x"), ContactPlan::Missing));
+    }
+}
