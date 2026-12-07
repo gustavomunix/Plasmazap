@@ -5,8 +5,33 @@ use std::path::{Path, PathBuf};
 use crate::{APP_ID, BIN_NAME};
 
 pub fn in_flatpak() -> bool {
-    std::env::var_os("FLATPAK_ID").is_some()
+    std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists()
 }
+
+/// Pure failure kinds from [`set_autostart`]. Carries data only — no translated strings:
+/// resolving user-visible text needs the Qt thread (see `bridge::desktop`), while this
+/// runs on the tokio worker. Verified against the cxx-qt 0.8 book threading notes (§E).
+#[derive(Debug)]
+pub enum AutostartError {
+    /// Host `.desktop` file write/remove failed.
+    Io(io::Error),
+    /// The background-portal request itself failed.
+    Portal(String),
+    /// The portal answered but did not grant the requested state.
+    Denied,
+}
+
+impl std::fmt::Display for AutostartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "autostart file: {e}"),
+            Self::Portal(e) => write!(f, "autostart portal: {e}"),
+            Self::Denied => write!(f, "autostart request denied"),
+        }
+    }
+}
+
+impl std::error::Error for AutostartError {}
 
 pub fn autostart_desktop_entry() -> String {
     format!(
@@ -51,22 +76,23 @@ pub fn config_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
 }
 
-pub async fn set_autostart(enabled: bool) -> Result<(), String> {
+/// Applies the autostart state. `reason` is shown by the portal prompt and must already
+/// be translated: callers resolve it on the Qt thread before spawning this future.
+pub async fn set_autostart(enabled: bool, reason: &str) -> Result<(), AutostartError> {
     if !in_flatpak() {
-        return set_host_autostart(&config_home(), enabled).map_err(|e| e.to_string());
+        return set_host_autostart(&config_home(), enabled).map_err(AutostartError::Io);
     }
     use ashpd::desktop::background::Background;
-    let reason = crate::kde_shim::ffi::kde_i18nc("@info", "Receive messages while the window is closed").to_string();
     let response = Background::request()
         .auto_start(enabled)
         .command([BIN_NAME, "--minimized"])
-        .reason(reason.as_str())
+        .reason(reason)
         .send()
         .await
         .and_then(|r| r.response())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| AutostartError::Portal(e.to_string()))?;
     if response.auto_start() != enabled {
-        return Err(crate::kde_shim::ffi::kde_i18nc("@info", "Autostart was not allowed").to_string());
+        return Err(AutostartError::Denied);
     }
     Ok(())
 }

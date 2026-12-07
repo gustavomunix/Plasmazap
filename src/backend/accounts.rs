@@ -9,10 +9,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::APP_ID;
+use crate::{APP_ID, BIN_NAME};
 
 const REGISTRY: &str = "accounts.json";
 
+/// `$XDG_DATA_HOME/whatsapp-plasma` on the host, `$XDG_DATA_HOME/<app id>` only under
+/// Flatpak (detected via `/.flatpak-info` or `FLATPAK_ID`). The single data root for the
+/// whole app; every other module delegates here.
 pub fn data_root() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
@@ -21,7 +24,7 @@ pub fn data_root() -> PathBuf {
             let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
             home.join(".local/share")
         });
-    base.join(APP_ID)
+    base.join(if crate::desktop::autostart::in_flatpak() { APP_ID } else { BIN_NAME })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +147,75 @@ pub fn acquire_instance_lock(root: &Path) -> io::Result<Option<InstanceLock>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    /// Process env is global: serialize every test that mutates it.
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvGuard {
+        xdg: Option<std::ffi::OsString>,
+        flatpak_id: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        /// Sets `XDG_DATA_HOME` to `dir` and `FLATPAK_ID` to `flatpak_id`
+        /// (or removes it), remembering the previous values for restore.
+        fn hold(dir: &Path, flatpak_id: Option<&str>) -> (MutexGuard<'static, ()>, Self) {
+            let guard = env_lock().lock().unwrap();
+            let saved = Self {
+                xdg: std::env::var_os("XDG_DATA_HOME"),
+            flatpak_id: std::env::var_os("FLATPAK_ID"),
+            };
+            unsafe {
+                std::env::set_var("XDG_DATA_HOME", dir);
+                match flatpak_id {
+                    Some(id) => std::env::set_var("FLATPAK_ID", id),
+                    None => std::env::remove_var("FLATPAK_ID"),
+                }
+            }
+            (guard, saved)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: still holding the mutex, so no other test observes this.
+            unsafe {
+                match &self.xdg {
+                    Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                    None => std::env::remove_var("XDG_DATA_HOME"),
+                }
+                match &self.flatpak_id {
+                    Some(v) => std::env::set_var("FLATPAK_ID", v),
+                    None => std::env::remove_var("FLATPAK_ID"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn data_root_on_host_uses_bin_name() {
+        let d = tempfile::tempdir().unwrap();
+        // Declared `_env` first: tuple fields drop in declaration order, so the
+        // env is restored while the mutex is still held.
+        let (_env, _lock) = EnvGuard::hold(d.path(), None);
+        if Path::new("/.flatpak-info").exists() {
+            eprintln!("note: /.flatpak-info present; host branch not observable here");
+            return;
+        }
+        assert_eq!(data_root(), d.path().join(BIN_NAME));
+    }
+
+    #[test]
+    fn data_root_under_flatpak_uses_app_id() {
+        let d = tempfile::tempdir().unwrap();
+        // See above: `_env` first so restore runs before the mutex is released.
+        let (_env, _lock) = EnvGuard::hold(d.path(), Some("org.example.App"));
+        assert_eq!(data_root(), d.path().join(APP_ID));
+    }
 
     fn entry(id: &str) -> AccountEntry {
         AccountEntry { id: id.into(), pn: None, paired: false, created_unix: 1 }
