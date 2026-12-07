@@ -37,7 +37,7 @@ pub fn autostart_desktop_entry() -> String {
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=WhatsApp-Plasma\n\
+         Name=Plasmazap\n\
          Exec={BIN_NAME} --minimized\n\
          Icon={APP_ID}\n\
          X-KDE-autostart-phase=2\n\
@@ -70,8 +70,8 @@ pub fn host_autostart_enabled(config_home: &Path) -> bool {
 }
 
 /// Launcher display-name options (Settings > General, spec §7). The default
-/// stays `WhatsApp-Plasma`; choosing `WhatsApp` writes a user-level override.
-pub const LAUNCHER_NAME_DEFAULT: &str = "WhatsApp-Plasma";
+/// stays `Plasmazap`; choosing `WhatsApp` writes a user-level override.
+pub const LAUNCHER_NAME_DEFAULT: &str = "Plasmazap";
 pub const LAUNCHER_NAME_SHORT: &str = "WhatsApp";
 
 /// User-level desktop-file override: same basename as the installed file, so
@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(path, dir.path().join("autostart/io.github.whatsapp_plasma.WhatsAppPlasma.desktop"));
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "[Desktop Entry]\nType=Application\nName=WhatsApp-Plasma\nExec=whatsapp-plasma --minimized\n\
+            "[Desktop Entry]\nType=Application\nName=Plasmazap\nExec=whatsapp-plasma --minimized\n\
              Icon=io.github.whatsapp_plasma.WhatsAppPlasma\nX-KDE-autostart-phase=2\n\
              X-GNOME-Autostart-enabled=true\nNoDisplay=true\n"
         );

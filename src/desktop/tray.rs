@@ -12,7 +12,7 @@ unsafe extern "C" {
 
 /// Installs the KStatusNotifierItem for the first root window; false (and no changes) when there is none.
 pub fn install_tray(engine: Pin<&mut QQmlApplicationEngine>) -> bool {
-    let title = crate::kde_shim::ffi::kde_i18nc("@title", "WhatsApp-Plasma").to_string();
+    let title = crate::kde_shim::ffi::kde_i18nc("@title", "Plasmazap").to_string();
     let app_id = crate::APP_ID;
     // SAFETY: the engine is only borrowed for the call and never moved; strings outlive the call.
     unsafe {

@@ -8,7 +8,7 @@ import org.kde.kirigami as Kirigami
 Kirigami.ScrollablePage {
     id: pane
 
-    title: i18nc("@title", "WhatsApp-Plasma")
+    title: i18nc("@title", "Plasmazap")
 
     Kirigami.PlaceholderMessage {
         anchors.centerIn: parent

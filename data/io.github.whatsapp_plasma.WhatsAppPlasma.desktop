@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 [Desktop Entry]
-Name=WhatsApp-Plasma
+Name=Plasmazap
 GenericName=Messaging Client
 Comment=Unofficial WhatsApp client for Plasma
 Exec=whatsapp-plasma

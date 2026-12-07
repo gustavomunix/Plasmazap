@@ -10,7 +10,7 @@ FormCard.FormCardPage {
     title: i18nc("@title", "About")
 
     FormCard.FormHeader {
-        title: i18nc("@title:group", "WhatsApp-Plasma")
+        title: i18nc("@title:group", "Plasmazap")
     }
 
     FormCard.FormCard {
