@@ -1,14 +1,13 @@
 {
   "id": "io.github.whatsapp_plasma.WhatsAppPlasma",
   "runtime": "org.kde.Platform",
-  "runtime-version": "6.9",
+  "runtime-version": "6.11",
   "sdk": "org.kde.Sdk",
   "command": "whatsapp-plasma",
-  "sdk-extensions": [
-    "org.freedesktop.Sdk.Extension.rust-stable"
-  ],
   "build-options": {
-    "append-path": "/usr/lib/sdk/rust-stable/bin"
+    "append-path": "/app/rust-toolchain/bin",
+    "strip": false,
+    "no-debuginfo": true
   },
   "finish-args": [
     "--share=ipc",
@@ -25,6 +24,27 @@
   ],
   "modules": [
     {
+      "name": "rust-toolchain",
+      "//": "Pinned toolchain (rust-toolchain.toml, Cargo.toml rust-version 1.100). The runtime's rust-stable extension on freedesktop 25.08 is 1.98.1, older than 1.100, so the official 1.100.0 archive is installed into /app/rust-toolchain at build time and removed by cleanup. Trade-off: not the runtime-provided toolchain, so it needs a manual bump with rust-toolchain.toml and is a ~200 MB download (sha256-pinned, fetched by flatpak-builder before the build, so the build itself stays offline). Top-level build-options strip=false/no-debuginfo=true are needed: flatpak-builder otherwise runs eu-strip on the toolchain libraries and corrupts them (libLLVM 'no loadable segments').",
+      "buildsystem": "simple",
+      "cleanup": [
+        "*"
+      ],
+      "build-commands": [
+        "./install.sh --prefix=/app/rust-toolchain --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu --disable-ldconfig"
+      ],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://static.rust-lang.org/dist/rust-1.100.0-x86_64-unknown-linux-gnu.tar.xz",
+          "sha256": "98ee6bec240e1cfe944f17e7092412dc5ef6e008484bb668c6936d35a7d15acd",
+          "only-arches": [
+            "x86_64"
+          ]
+        }
+      ]
+    },
+    {
       "buildsystem": "cmake",
       "name": "corrosion",
       "sources": [
@@ -38,7 +58,7 @@
     {
       "buildsystem": "cmake",
       "name": "whatsapp-plasma",
-      "//": "kstatusnotifieritem ships in the KDE runtime 6.9; if find_package(KF6 StatusNotifierItem) fails, add it as a module from its KDE tarball.",
+      "//": "kstatusnotifieritem ships in the KDE runtime 6.11 (freedesktop 25.08); if find_package(KF6 StatusNotifierItem) fails, add it as a module from its KDE tarball.",
       "sources": [
         "cargo-sources.json",
         {

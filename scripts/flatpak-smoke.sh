@@ -1,25 +1,21 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds the Flatpak on org.kde.Sdk//6.9 and runs the offscreen --smoke inside the sandbox.
+# Builds the Flatpak on org.kde.Sdk//6.11 and runs the offscreen --smoke inside the sandbox.
 # Same checks as tests/smoke.sh (duplicated; that file is not edited here).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+
 APP=io.github.whatsapp_plasma.WhatsAppPlasma
-MIN_RUST=1.95
 
 flatpak install --user --noninteractive flathub \
-    org.kde.Platform//6.9 org.kde.Sdk//6.9 org.freedesktop.Sdk.Extension.rust-stable//24.08 || exit 1
+    org.kde.Platform//6.11 org.kde.Sdk//6.11 || exit 1
 
-rv=$(flatpak run --user --command=sh --filesystem=host:ro org.kde.Sdk//6.9 -c \
-    '/usr/lib/sdk/rust-stable/bin/rustc --version' 2>/dev/null | awk '{print $2}')
-echo "SDK rustc: ${rv:-unknown}"
-if [ -z "$rv" ] || [ "$(printf '%s\n%s\n' "$MIN_RUST" "$rv" | sort -V | head -n1)" != "$MIN_RUST" ]; then
-    echo "FAIL: rust-stable extension ${rv:-unknown} is older than $MIN_RUST (whatsapp-rust MSRV)" >&2
-    exit 1
-fi
+# The toolchain (rustc 1.100.0) comes from the manifest's rust-toolchain module, not the runtime's rust-stable
+# extension (1.98.1 on freedesktop 25.08, older than the whatsapp-rust MSRV and Cargo.toml rust-version).
 
-flatpak-builder --user --install --force-clean build-dir "$APP.json" || exit 1
+# The nix-store fusermount3 is not setuid, so rofiles-fuse cannot mount.
+flatpak-builder --disable-rofiles-fuse --user --install --force-clean build-dir "$APP.json" || exit 1
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
