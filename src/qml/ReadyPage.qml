@@ -31,6 +31,7 @@ Kirigami.ScrollablePage {
         QQC2.Switch {
             Layout.alignment: Qt.AlignHCenter
             text: i18nc("@option:check", "Start at login, minimised to the tray")
+            Accessible.name: i18nc("@info:accessibility", "Start at login, minimised to the tray")
             checked: Desktop.autostart
             onToggled: Desktop.requestAutostart(checked)
         }
@@ -46,6 +47,7 @@ Kirigami.ScrollablePage {
             Layout.alignment: Qt.AlignHCenter
             icon.name: "system-log-out"
             text: i18nc("@action:button", "Log out")
+            Accessible.name: i18nc("@info:accessibility", "Log out and delete this account's local data")
             onClicked: logoutDialog.open()
         }
     }

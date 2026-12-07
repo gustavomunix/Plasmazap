@@ -3,6 +3,7 @@ import QtQuick
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kirigamiaddons.formcard as FormCard
+import io.github.whatsapp_plasma.WhatsAppPlasma
 
 FormCard.FormCardPage {
     id: page
@@ -10,6 +11,14 @@ FormCard.FormCardPage {
     signal accepted(string method)
 
     title: i18nc("@title", "Welcome")
+
+    Kirigami.InlineMessage {
+        Layout.fillWidth: true
+        Layout.margins: Kirigami.Units.largeSpacing
+        type: Kirigami.MessageType.Error
+        visible: AppController.errorText !== ""
+        text: AppController.errorText
+    }
 
     Kirigami.InlineMessage {
         Layout.fillWidth: true

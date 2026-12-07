@@ -33,7 +33,6 @@ impl EventSink for HubSink {
 struct Args {
     smoke: bool,
     smoke_page: Option<String>,
-    minimized: bool,
 }
 
 impl Args {
@@ -49,8 +48,6 @@ fn parse_args() -> Args {
             a.smoke = true;
         } else if let Some(p) = arg.strip_prefix("--smoke-page=") {
             a.smoke_page = Some(p.to_owned());
-        } else if arg == "--minimized" {
-            a.minimized = true;
         }
     }
     a
@@ -135,12 +132,14 @@ fn main() -> ExitCode {
     let mut engine = QQmlApplicationEngine::new();
     let Some(mut eng) = engine.as_mut() else {
         eprintln!("failed to create the QML engine");
+        hub().send(Command::Shutdown);
         return ExitCode::FAILURE;
     };
     kde::kde_setup_localized_context(eng.as_mut());
     eng.as_mut().load(&QUrl::from(MAIN_QML));
     if kde::kde_root_object(eng.as_mut()).is_null() {
         eprintln!("failed to load {MAIN_QML}");
+        hub().send(Command::Shutdown);
         return ExitCode::FAILURE;
     }
     if !smoke {

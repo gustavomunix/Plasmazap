@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::autostart;
-use crate::APP_ID;
+use super::autostart::{self, AutostartError};
+use crate::backend::accounts::data_root;
 
 #[derive(Default)]
 pub struct DesktopRust {
@@ -18,15 +18,6 @@ pub struct DesktopRust {
 #[derive(Serialize, Deserialize)]
 struct DesktopFile {
     autostart: bool,
-}
-
-/// `$XDG_DATA_HOME/whatsapp-plasma` on the host, `$XDG_DATA_HOME/<app id>` under Flatpak.
-pub fn data_root() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
-    base.join(if autostart::in_flatpak() { APP_ID } else { crate::BIN_NAME })
 }
 
 pub fn desktop_json_path(data_root: &Path) -> PathBuf {
@@ -61,10 +52,12 @@ pub fn initial_autostart() -> bool {
 }
 
 /// Runs on `runtime()`: applies the change and, under Flatpak, records the accepted value.
-pub async fn apply_autostart(enabled: bool) -> Result<bool, String> {
-    autostart::set_autostart(enabled).await?;
+/// Returns the pure [`AutostartError`] kind; user-visible text is resolved on the Qt
+/// thread by the caller (see `bridge::desktop`).
+pub async fn apply_autostart(enabled: bool, reason: &str) -> Result<bool, AutostartError> {
+    autostart::set_autostart(enabled, reason).await?;
     if autostart::in_flatpak() {
-        save_flatpak_autostart(&data_root(), enabled).map_err(|e| e.to_string())?;
+        save_flatpak_autostart(&data_root(), enabled).map_err(AutostartError::Io)?;
     }
     Ok(enabled)
 }
@@ -75,13 +68,13 @@ impl DesktopRust {
     }
 
     /// Result queued back to the Qt thread: on error the old value stays and `error_text` is set.
-    pub fn apply_result(&mut self, result: Result<bool, String>) {
+    pub fn apply_result(&mut self, result: Result<bool, AutostartError>) {
         match result {
             Ok(v) => {
                 self.autostart = v;
                 self.error_text.clear();
             }
-            Err(e) => self.error_text = e,
+            Err(e) => self.error_text = e.to_string(),
         }
     }
 }
@@ -107,9 +100,9 @@ mod tests {
     #[test]
     fn error_keeps_old_value() {
         let mut d = DesktopRust { autostart: true, error_text: String::new() };
-        d.apply_result(Err("denied".into()));
+        d.apply_result(Err(AutostartError::Denied));
         assert!(d.autostart);
-        assert_eq!(d.error_text, "denied");
+        assert_eq!(d.error_text, "autostart request denied");
         d.apply_result(Ok(false));
         assert!(!d.autostart);
         assert!(d.error_text.is_empty());

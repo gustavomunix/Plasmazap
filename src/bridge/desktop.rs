@@ -8,6 +8,9 @@ use std::pin::Pin;
 use cxx_qt::Threading;
 use cxx_qt_lib::QString;
 
+use crate::desktop::autostart::AutostartError;
+use crate::kde_shim::ffi as kde;
+
 #[cxx_qt::bridge]
 pub mod qobject {
     unsafe extern "C++" {
@@ -48,14 +51,25 @@ impl Default for DesktopRust {
 impl qobject::Desktop {
     fn request_autostart(self: Pin<&mut Self>, enabled: bool) {
         let thread = self.qt_thread();
+        // Qt thread: resolve every user-visible string here and in the `queue`
+        // closure below. The worker future runs on the tokio pool and only
+        // carries the pure `AutostartError` kind back.
+        let reason = kde::kde_i18nc("@info", "Receive messages while the window is closed").to_string();
         crate::runtime().spawn(async move {
-            let result = crate::desktop::desktop_bridge::apply_autostart(enabled).await;
+            let result = crate::desktop::desktop_bridge::apply_autostart(enabled, &reason).await;
             let _ = thread.queue(move |mut o| match result {
                 Ok(v) => {
                     o.as_mut().set_error_text(QString::default());
                     o.as_mut().set_autostart(v);
                 }
-                Err(e) => o.as_mut().set_error_text(QString::from(&e)),
+                Err(e) => {
+                    let text = match &e {
+                        AutostartError::Denied => kde::kde_i18nc("@info", "Autostart was not allowed"),
+                        AutostartError::Io(ioe) => QString::from(&ioe.to_string()),
+                        AutostartError::Portal(detail) => QString::from(detail),
+                    };
+                    o.as_mut().set_error_text(text);
+                }
             });
         });
     }
