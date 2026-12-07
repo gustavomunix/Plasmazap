@@ -1,0 +1,58 @@
+{
+  "id": "io.github.whatsapp_plasma.WhatsAppPlasma",
+  "runtime": "org.kde.Platform",
+  "runtime-version": "6.9",
+  "sdk": "org.kde.Sdk",
+  "command": "whatsapp-plasma",
+  "sdk-extensions": [
+    "org.freedesktop.Sdk.Extension.rust-stable"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin"
+  },
+  "finish-args": [
+    "--share=ipc",
+    "--share=network",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--socket=pulseaudio",
+    "--filesystem=xdg-run/pipewire-0",
+    "--filesystem=xdg-download",
+    "--filesystem=xdg-data/applications:create",
+    "--talk-name=org.kde.StatusNotifierWatcher",
+    "--talk-name=org.freedesktop.Notifications"
+  ],
+  "modules": [
+    {
+      "buildsystem": "cmake",
+      "name": "corrosion",
+      "sources": [
+        {
+          "type": "git",
+          "url": "https://github.com/corrosion-rs/corrosion.git",
+          "tag": "v0.6.1"
+        }
+      ]
+    },
+    {
+      "buildsystem": "cmake",
+      "name": "whatsapp-plasma",
+      "//": "kstatusnotifieritem ships in the KDE runtime 6.9; if find_package(KF6 StatusNotifierItem) fails, add it as a module from its KDE tarball.",
+      "sources": [
+        "cargo-sources.json",
+        {
+          "type": "dir",
+          "path": "."
+        },
+        {
+          "type": "shell",
+          "commands": [
+            "mkdir -p .cargo",
+            "cp -vf cargo/config .cargo/config.toml"
+          ]
+        }
+      ]
+    }
+  ]
+}
