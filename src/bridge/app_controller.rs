@@ -87,6 +87,17 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
             s.error = message.clone();
         }
         DomainEvent::Disconnected => {}
+        // L1b knock-on (mechanical exhaustiveness): chat/history/delta traffic
+        // does not affect the pairing state machine; L1c models consume it.
+        DomainEvent::MessageReceived { .. }
+        | DomainEvent::ReceiptChanged { .. }
+        | DomainEvent::PresenceChanged { .. }
+        | DomainEvent::ChatPresenceChanged { .. }
+        | DomainEvent::ContactChanged { .. }
+        | DomainEvent::GroupChanged { .. }
+        | DomainEvent::SyncProgress { .. }
+        | DomainEvent::HistorySynced { .. }
+        | DomainEvent::Delta(_) => {}
     }
 }
 

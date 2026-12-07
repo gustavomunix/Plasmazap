@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The backend actor: owns the registry, keys and the link; turns `Command`s into `DomainEvent`s.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,8 +14,12 @@ use super::accounts::{
     remove_account, save_registry,
 };
 use super::keystore::{DbKey, SecretStore, get_or_create_key};
-use super::messages::{Command, DomainEvent, ErrorCode, EventSink, PairMode};
-use crate::store::open_app_db;
+use super::messages::{
+    Command, DomainEvent, ErrorCode, EventSink, ModelDelta, PairMode, ReceiptMark, ReceivedMessage,
+};
+use super::messages::history::{SharedDb, persist_receipts, received_to_row};
+use crate::store::messages::upsert_message;
+use crate::store::open_p1;
 
 #[async_trait]
 pub trait LinkDriver: Send + Sync {
@@ -28,6 +33,11 @@ pub trait LinkDriver: Send + Sync {
     ) -> Result<(), String>;
     async fn logout(&self) -> Result<(), String>;
     async fn stop(&self);
+    /// Event-mailbox drops observed by the link since start (`0` = none or
+    /// unknown). The actor surfaces increases as `DomainEvent::Error{Internal}`.
+    fn dropped_full(&self) -> u64 {
+        0
+    }
 }
 
 pub struct ActorDeps {
@@ -41,6 +51,10 @@ struct Actor {
     deps: ActorDeps,
     reg: Registry,
     link_rx: Option<mpsc::UnboundedReceiver<DomainEvent>>,
+    /// `app.db` of the active account, opened after the key check (Task 5).
+    db: Option<SharedDb>,
+    /// Last `dropped_full` count surfaced; increases become `Error{Internal}`.
+    last_dropped: u64,
 }
 
 pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Command>) {
@@ -51,7 +65,7 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
             Registry::default()
         }
     };
-    let mut actor = Actor { deps, reg, link_rx: None };
+    let mut actor = Actor { deps, reg, link_rx: None, db: None, last_dropped: 0 };
     actor.startup().await;
     loop {
         tokio::select! {
@@ -61,6 +75,21 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                     return;
                 }
                 Some(Command::StartPairing(mode)) => actor.start_pairing(mode).await,
+                // L1b scaffolding: chat commands are defined (Task 4) but
+                // executed by the L1f send path (Task 9); never drop them
+                // silently — surface an explicit error until then.
+                Some(Command::SendText { req_id, .. }) => actor.error(
+                    ErrorCode::Internal,
+                    format!("SendText {req_id} lands in the L1f send path (Task 9)"),
+                ),
+                Some(Command::MarkRead { chat, .. }) => actor.error(
+                    ErrorCode::Internal,
+                    format!("MarkRead {chat} lands in the L1f send path (Task 9)"),
+                ),
+                Some(Command::SubscribePresence { chat }) => actor.error(
+                    ErrorCode::Internal,
+                    format!("SubscribePresence {chat} lands in the L1f send path (Task 9)"),
+                ),
                 Some(Command::Retry) => {
                     if actor.link_rx.is_none() {
                         actor.startup().await;
@@ -109,13 +138,16 @@ impl Actor {
             return;
         };
         let paths = account_paths(&self.deps.root, &id);
-        let Some(key) = self.prepare(&paths, &id).await else { return };
+        let Some((key, db)) = self.prepare(&paths, &id).await else { return };
+        self.db = Some(db);
         self.emit(DomainEvent::Connecting);
         self.start_link(&paths, &key, None).await;
     }
 
-    /// Key, then `app.db`. Never opens a database without a key.
-    async fn prepare(&self, paths: &AccountPaths, id: &str) -> Option<DbKey> {
+    /// Key, then `app.db` at schema v1 (migrations applied). Never opens a
+    /// database without a key. Returns the key plus the shared handle the
+    /// Task 5 intake persists through.
+    async fn prepare(&self, paths: &AccountPaths, id: &str) -> Option<(DbKey, SharedDb)> {
         let key = match get_or_create_key(self.deps.keys.as_ref(), id).await {
             Ok(k) => k,
             Err(e) => {
@@ -123,14 +155,13 @@ impl Actor {
                 return None;
             }
         };
-        match open_app_db(&paths.app_db, &key.to_hex()) {
-            Ok(conn) => drop(conn),
+        match open_p1(&paths.app_db, &key.to_hex()) {
+            Ok(conn) => Some((key, Arc::new(std::sync::Mutex::new(conn)))),
             Err(e) => {
                 self.error(ErrorCode::Storage, e.to_string());
-                return None;
+                None
             }
         }
-        Some(key)
     }
 
     async fn start_link(&mut self, paths: &AccountPaths, key: &DbKey, mode: Option<PairMode>) {
@@ -143,6 +174,23 @@ impl Actor {
     }
 
     async fn start_pairing(&mut self, mode: PairMode) {
+        // A paired active entry resumes instead of spawning an orphan second
+        // entry (P0 Important): the failure that dropped the link (e.g. the
+        // keystore down at relaunch) leaves the account itself intact, so the
+        // pairing-page retry is a resume with no mode.
+        if let Some(entry) = self.active_entry()
+            && entry.paired
+        {
+            let id = entry.id.clone();
+            let paths = account_paths(&self.deps.root, &id);
+            let Some((key, db)) = self.prepare(&paths, &id).await else { return };
+            self.db = Some(db);
+            self.deps.link.stop().await;
+            self.link_rx = None;
+            self.emit(DomainEvent::Connecting);
+            self.start_link(&paths, &key, None).await;
+            return;
+        }
         let reuse = self.active_entry().filter(|a| !a.paired).map(|a| a.id.clone());
         let created = reuse.is_none();
         let id = match reuse {
@@ -161,18 +209,20 @@ impl Actor {
             }
         };
         let paths = account_paths(&self.deps.root, &id);
-        let Some(key) = self.prepare(&paths, &id).await else {
+        let Some((key, db)) = self.prepare(&paths, &id).await else {
             if created && let Err(e) = remove_account(&self.deps.root, &mut self.reg, &id) {
                 log::warn!("could not remove account {id} after failure: {e}");
             }
             return;
         };
+        self.db = Some(db);
         self.deps.link.stop().await;
         self.link_rx = None;
         self.start_link(&paths, &key, Some(mode)).await;
     }
 
     async fn on_link_event(&mut self, ev: DomainEvent) {
+        self.check_dropped();
         match ev {
             DomainEvent::Paired { pn, .. } => {
                 let Some(id) = self.reg.active.clone() else { return };
@@ -184,7 +234,67 @@ impl Actor {
                 self.emit(DomainEvent::Paired { account_id: id, pn });
             }
             DomainEvent::LoggedOut { .. } => self.wipe_active().await,
+            DomainEvent::MessageReceived { messages } => self.intake_messages(messages),
+            DomainEvent::ReceiptChanged { receipts } => self.intake_receipts(receipts),
             other => self.emit(other),
+        }
+    }
+
+    /// Surface event-mailbox drops instead of hiding them: a full Bot mailbox
+    /// drops events the receipt already covered, so every increase becomes an
+    /// explicit `Error{Internal}` (the durable store is unaffected — only the
+    /// notification was lost).
+    fn check_dropped(&mut self) {
+        let dropped = self.deps.link.dropped_full();
+        if dropped > self.last_dropped {
+            self.last_dropped = dropped;
+            self.error(
+                ErrorCode::Internal,
+                format!("link event mailbox dropped {dropped} event(s); durable store unaffected"),
+            );
+        }
+    }
+
+    /// Idempotent message intake: the durability hook already committed the
+    /// same rows on the production path, and `upsert_message` is
+    /// insert-or-ignore, so hook redelivery and history replay converge.
+    /// Emits one `MessagesInserted` delta per chat with a nonzero count.
+    fn intake_messages(&self, messages: Vec<ReceivedMessage>) {
+        if messages.is_empty() {
+            return;
+        }
+        let Some(db) = self.db.as_ref() else { return };
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inserted: HashMap<&str, usize> = HashMap::new();
+        for m in &messages {
+            if upsert_message(&conn, &received_to_row(m)) {
+                *inserted.entry(m.chat.as_str()).or_default() += 1;
+            }
+        }
+        for (chat, rows) in inserted {
+            if rows > 0 {
+                self.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                    chat: chat.to_string(),
+                    rows,
+                }));
+            }
+        }
+    }
+
+    /// Idempotent receipt intake: later writes overwrite earlier ones.
+    fn intake_receipts(&self, receipts: Vec<ReceiptMark>) {
+        if receipts.is_empty() {
+            return;
+        }
+        let Some(db) = self.db.as_ref() else { return };
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        persist_receipts(&conn, &receipts);
+        let mut chats: HashSet<&str> = HashSet::new();
+        for r in &receipts {
+            chats.insert(r.chat.as_str());
+        }
+        for chat in chats {
+            self.emit(DomainEvent::Delta(ModelDelta::ReceiptChanged { chat: chat.to_string() }));
         }
     }
 
@@ -198,6 +308,7 @@ impl Actor {
     async fn wipe_active(&mut self) {
         self.deps.link.stop().await;
         self.link_rx = None;
+        self.db = None;
         let Some(id) = self.reg.active.clone() else {
             self.emit(DomainEvent::NeedsOnboarding);
             return;
@@ -225,6 +336,7 @@ mod tests {
     struct FakeLink {
         starts: Mutex<Vec<Option<PairMode>>>,
         logouts: Mutex<usize>,
+        drops: Mutex<u64>,
         tx: Mutex<Option<mpsc::UnboundedSender<DomainEvent>>>,
     }
 
@@ -246,11 +358,18 @@ mod tests {
             Ok(())
         }
         async fn stop(&self) {}
+        fn dropped_full(&self) -> u64 {
+            *self.drops.lock().unwrap()
+        }
     }
 
     impl FakeLink {
         fn inject(&self, ev: DomainEvent) {
             self.tx.lock().unwrap().as_ref().expect("link started").send(ev).unwrap();
+        }
+
+        fn set_dropped(&self, n: u64) {
+            *self.drops.lock().unwrap() = n;
         }
     }
 
@@ -454,6 +573,58 @@ mod tests {
         h.tx.send(Command::Logout).unwrap();
         until(|| *h.link.logouts.lock().unwrap() == 1).await;
         assert_wiped_only_a(h, 3).await;
+    }
+
+    #[tokio::test]
+    async fn dropped_full_surfaces_error() {
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        // A full mailbox drops events the receipt already covered: surface it
+        // instead of hiding the gap.
+        h.link.set_dropped(2);
+        h.link.inject(DomainEvent::Connected);
+        let events = h.wait_events(3).await;
+        let found = events.iter().find_map(|e| match e {
+            DomainEvent::Error { code, message } => Some((code.clone(), message.clone())),
+            _ => None,
+        });
+        let Some((code, message)) = found else {
+            panic!("expected dropped_full Error, got {events:?}");
+        };
+        assert_eq!(code, ErrorCode::Internal);
+        assert!(message.contains('2'), "{message}");
+        // Same count again: no duplicate error.
+        let seen = h.sink.events().len();
+        h.link.inject(DomainEvent::Disconnected);
+        until(|| h.sink.events().len() > seen).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(h.sink.events().len(), seen + 1);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn no_orphan_paired_entry_after_resume_failure() {
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::failing());
+        let events = h.wait_events(1).await;
+        assert!(matches!(events[0], DomainEvent::Error { code: ErrorCode::Keystore, .. }));
+        assert!(h.link.starts.lock().unwrap().is_empty());
+        h.keys.set_failing(false);
+        // Pairing UI retry with a paired active entry resumes it instead of
+        // creating an orphan second entry.
+        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        assert_eq!(*h.link.starts.lock().unwrap(), vec![None]);
+        let reg = registry(h.root.path());
+        assert_eq!(reg.accounts.len(), 1);
+        assert_eq!(reg.accounts[0].id, "a");
+        assert!(reg.accounts[0].paired);
+        assert_eq!(reg.active.as_deref(), Some("a"));
+        h.shutdown().await;
     }
 
     #[tokio::test]
