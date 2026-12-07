@@ -20,6 +20,9 @@ pub struct ControllerState {
     pub phone: String,
     pub error: String,
     pub banned: bool,
+    /// History-sync progress (0–100); -1 while idle. Fed by the backend
+    /// `SyncProgress` delta path so `ChatListPage` can show it.
+    pub sync_progress: i32,
 }
 
 impl Default for ControllerState {
@@ -33,8 +36,19 @@ impl Default for ControllerState {
             phone: String::new(),
             error: String::new(),
             banned: false,
+            sync_progress: -1,
         }
     }
+}
+
+/// Clamp a backend chunk ratio to the 0–100 QML range; `total == 0` means
+/// no chunks are expected yet, so report 0 rather than dividing by zero.
+fn sync_percent(done: u64, total: u64) -> i32 {
+    if total == 0 {
+        return 0;
+    }
+    let pct = done.saturating_mul(100).saturating_div(total);
+    i32::try_from(pct).unwrap_or(i32::MAX).clamp(0, 100)
 }
 
 pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
@@ -48,6 +62,7 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
             s.phone.clear();
             s.error.clear();
             s.banned = false;
+            s.sync_progress = -1;
         }
         DomainEvent::QrCode { code, timeout_secs } => {
             s.state = "pairing";
@@ -85,22 +100,35 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
             s.error.clear();
             // Reaching ready clears a stale ban the same way pairing does.
             s.banned = false;
+            // Sync is done once we are ready; drop back to the idle marker
+            // so the chat list empty state shows its static fallback again.
+            s.sync_progress = -1;
         }
         DomainEvent::TemporaryBan { message } => {
             s.banned = true;
             s.error = message.clone();
         }
         DomainEvent::Disconnected => {}
-        // L1b knock-on (mechanical exhaustiveness): chat/history/delta traffic
-        // does not affect the pairing state machine; L1c models consume it.
+        // L1b knock-on (mechanical exhaustiveness): chat/delta traffic does
+        // not affect the pairing state machine; L1c models consume it.
+        // History-sync traffic only moves `sync_progress`, never `state`.
+        DomainEvent::SyncProgress { done, total } => {
+            s.sync_progress = sync_percent(*done, *total);
+        }
+        DomainEvent::HistorySynced { progress, .. } => {
+            // The actor already forwards `Some(p)` as `SyncProgress`, so this
+            // arm only matters for the terminal `None` completion signal.
+            match progress {
+                Some(p) => s.sync_progress = (*p).clamp(0, 100) as i32,
+                None => s.sync_progress = -1,
+            }
+        }
         DomainEvent::MessageReceived { .. }
         | DomainEvent::ReceiptChanged { .. }
         | DomainEvent::PresenceChanged { .. }
         | DomainEvent::ChatPresenceChanged { .. }
         | DomainEvent::ContactChanged { .. }
         | DomainEvent::GroupChanged { .. }
-        | DomainEvent::SyncProgress { .. }
-        | DomainEvent::HistorySynced { .. }
         | DomainEvent::Delta(_) => {}
     }
 }
@@ -160,6 +188,7 @@ pub mod qobject {
         #[qproperty(QString, phone_number)]
         #[qproperty(QString, error_text)]
         #[qproperty(bool, banned)]
+        #[qproperty(i32, sync_progress)]
         type AppController = super::AppControllerRust;
 
         #[qinvokable]
@@ -188,6 +217,7 @@ pub struct AppControllerRust {
     phone_number: QString,
     error_text: QString,
     banned: bool,
+    sync_progress: i32,
     ctl: ControllerState,
 }
 
@@ -204,6 +234,7 @@ impl Default for AppControllerRust {
             phone_number: QString::default(),
             error_text: QString::default(),
             banned: false,
+            sync_progress: ctl.sync_progress,
             ctl,
         }
     }
@@ -222,6 +253,7 @@ impl qobject::AppController {
         self.as_mut().set_phone_number(QString::from(&c.phone));
         self.as_mut().set_error_text(QString::from(&c.error));
         self.as_mut().set_banned(c.banned);
+        self.as_mut().set_sync_progress(c.sync_progress);
     }
 
     fn apply(mut self: Pin<&mut Self>, ev: &DomainEvent) {
@@ -432,6 +464,20 @@ mod tests {
         st.unlock("locked@x");
         assert!(matches!(st.cell(0, ROLE_LOCKED, 0), crate::bridge::chat_list_model::Cell::Bool(false)));
         assert!(matches!(st.cell(0, ROLE_NAME, 0), crate::bridge::chat_list_model::Cell::Text(ref n) if n == "Secret"));
+    }
+
+    #[test]
+    fn sync_progress_reaches_qml_state() {
+        let mut s = ControllerState::default();
+        assert_eq!(s.sync_progress, -1);
+        reduce(&mut s, &DomainEvent::SyncProgress { done: 50, total: 100 });
+        assert_eq!(s.sync_progress, 50);
+        reduce(&mut s, &DomainEvent::HistorySynced { sync_type: 0, progress: None });
+        assert_eq!(s.sync_progress, -1);
+        reduce(&mut s, &DomainEvent::SyncProgress { done: 3, total: 4 });
+        assert_eq!(s.sync_progress, 75);
+        reduce(&mut s, &DomainEvent::Connected);
+        assert_eq!(s.sync_progress, -1);
     }
 
     #[test]

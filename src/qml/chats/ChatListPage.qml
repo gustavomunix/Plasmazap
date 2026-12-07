@@ -60,6 +60,15 @@ Kirigami.ScrollablePage {
         id: chatModel
     }
 
+    // Feeds `page.syncProgress` from the controller's `sync_progress`
+    // property (-1 idle, else 0-100) so the empty state shows live progress.
+    Connections {
+        target: AppController
+        function onSyncProgressChanged() {
+            page.syncProgress = AppController.syncProgress;
+        }
+    }
+
     ListView {
         id: roster
         model: chatModel
