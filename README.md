@@ -15,9 +15,22 @@ P0 covers the app shell and account lifecycle: onboarding pairing over QR
 code or phone number, session restore on relaunch, close-to-tray with tray
 quit, single-instance guard, autostart request, and logout.
 
-**P0 does not do chats or messages yet.** There is no conversation list, no
-message sending or receiving, and no media or notifications for chats.
-That is P1 work.
+## Status (alpha — P1 chats)
+
+Alpha adds text chats end to end on top of the P0 shell: conversation list
+with All/Unread/Favorites/Groups/Archived filters, chat pages with windowed
+history, date pills, ticks and reactions display, send with optimistic
+pending rows (`pending → sent → server_ack → delivered → read`, failed with
+retry), mark-read, typing/presence for the open chat, encrypted history
+sync with durability hooks (a receipt is only covered once the batch is
+durable, so a crash replays instead of losing), full-text search, and
+per-message notifications with inline reply and mark-read.
+
+**Alpha does not do yet:** media/voice/poll messages (text only; timeline
+delegates for the rest land in P2), calls (P6 — the notification actions
+are UI only), status/updates/communities/media pages (placeholders), group
+info management, or message edits beyond display. The store schema is v1
+(`accounts/<id>/app.db`, `user_version = 2`).
 
 ## Requirements
 
@@ -58,6 +71,14 @@ Pages added in a phase are also smoke-loaded one by one:
 ./tests/smoke.sh <page>...
 ```
 
+P1 adds the fixture gate — seed replay proof plus every P1 page, then the
+kill-9 no-loss gate:
+
+```sh
+./tests/smoke-p1.sh
+./scripts/kill9-gate.sh
+```
+
 Packaging check — builds the Nix package and runs the same offscreen smoke
 test against `./result/bin/whatsapp-plasma`:
 
@@ -79,6 +100,20 @@ prints a PASS/FAIL summary:
 ```sh
 ./scripts/live-smoke.sh
 ```
+
+### Live text-chat extension (alpha, manual)
+
+`scripts/live-smoke.sh` stops at pairing; extend the same walkthrough by
+hand with the secondary phone paired:
+
+1. Send a text from the phone → it appears in the conversation list (unread
+   badge) and the chat page.
+2. Reply from the app → the phone shows the message; the row advances to
+   `read` once the phone reads it.
+3. Mark-read from the app → the unread badge clears.
+4. `kill -9` the app mid-receive, restart → the message is present (the
+   receipt was withheld until the batch was durable, so the batch
+   redelivered instead of being lost).
 
 ## Packaging
 
