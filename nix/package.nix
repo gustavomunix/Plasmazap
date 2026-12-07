@@ -41,7 +41,7 @@ stdenv.mkDerivation (finalAttrs: {
   # so the Corrosion cargo build below runs fully offline.
   cargoDeps = rustPlatform.fetchCargoVendor {
     inherit (finalAttrs) src;
-    hash = "sha256-sDDS1988AbmXobuXc2xw6SYZ0v/2yQy0bLXtWLwWH78=";
+    hash = "sha256-Ro/DgUiLHnaHLVPXxWFv4cKqeyi2jQrvPT7DsCSwKPA=";
   };
 
   nativeBuildInputs = [

@@ -1,0 +1,781 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `MessageModel`: one open chat's windowed message list, fed by `ModelDelta`s.
+//!
+//! Same Qt face as `chat_list_model` (notes §A/§B/§E). Steady-state updates use
+//! only `begin_insert_rows` (new head rows, older pages) and `data_changed`
+//! (receipt ticks); opening another chat or (un)locking reloads via reset.
+//! Paging delegates to `store::messages::page_messages` (`PAGE_SIZE` rows per
+//! window); rows already held are never duplicated.
+
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use cxx_qt::{CxxQtType, Threading};
+use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString};
+use rusqlite::Connection;
+
+use crate::backend::messages::{DomainEvent, EventSink, ModelDelta, hub};
+use crate::bridge::chat_list_model::{Cell, ModelOp, SinkGate, cell_to_variant};
+use crate::store::{chats, messages};
+
+/// Rows per window (matches the plan's 20 + 10 paging shape).
+pub const PAGE_SIZE: i64 = 20;
+
+pub const ROLE_ID: i32 = 256;
+pub const ROLE_SENDER: i32 = 257;
+pub const ROLE_FROM_ME: i32 = 258;
+pub const ROLE_TS: i32 = 259;
+pub const ROLE_KIND: i32 = 260;
+pub const ROLE_BODY: i32 = 261;
+pub const ROLE_STATUS: i32 = 262;
+pub const ROLE_TICKS: i32 = 263;
+pub const ROLE_MEDIA_ID: i32 = 264;
+pub const ROLE_QUOTED_ID: i32 = 265;
+
+/// Plain-data message row, newest-first in the model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageView {
+    pub id: String,
+    pub sender: String,
+    pub from_me: bool,
+    pub ts: i64,
+    pub kind: String,
+    pub body: String,
+    pub status: String,
+    pub media_id: Option<String>,
+    pub quoted_id: Option<String>,
+}
+
+impl From<&messages::MessageRow> for MessageView {
+    fn from(r: &messages::MessageRow) -> Self {
+        Self {
+            id: r.id.clone(),
+            sender: r.sender.clone(),
+            from_me: r.from_me,
+            ts: r.ts,
+            kind: r.kind.clone(),
+            body: r.body.clone(),
+            status: r.status.clone(),
+            media_id: r.media_id.clone(),
+            quoted_id: r.quoted_id.clone(),
+        }
+    }
+}
+
+/// Delivery rank for ticks: pending/failed 0, sent 1, server_ack 2,
+/// delivered 3, read/played 4. `failed` never upgrades (needs retry, L1f).
+fn status_rank(s: &str) -> i64 {
+    match s {
+        "read" | "played" => 4,
+        "delivered" => 3,
+        "server_ack" => 2,
+        "sent" => 1,
+        _ => 0,
+    }
+}
+
+/// Receipt wire kinds (`receipt_to_store`, Task 4) fold into the same ranks.
+fn receipt_rank(kind: &str) -> i64 {
+    let k = kind.to_lowercase();
+    if k.contains("read") || k.contains("play") {
+        4
+    } else if k.contains("deliver") {
+        3
+    } else if k.contains("server") {
+        2
+    } else if k.contains("sent") {
+        1
+    } else {
+        0
+    }
+}
+
+fn rank_to_status(rank: i64) -> &'static str {
+    match rank {
+        4 => "read",
+        3 => "delivered",
+        2 => "server_ack",
+        1 => "sent",
+        _ => "sent",
+    }
+}
+
+pub struct MessageState {
+    chat: String,
+    rows: Vec<MessageView>,
+    has_more: bool,
+    peer_typing: bool,
+    authed: HashSet<String>,
+    ops: Vec<ModelOp>,
+}
+
+impl Default for MessageState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MessageState {
+    pub fn new() -> Self {
+        Self {
+            chat: String::new(),
+            rows: Vec::new(),
+            has_more: false,
+            peer_typing: false,
+            authed: HashSet::new(),
+            ops: Vec::new(),
+        }
+    }
+
+    pub fn chat(&self) -> &str {
+        &self.chat
+    }
+
+    pub fn rows(&self) -> &[MessageView] {
+        &self.rows
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.has_more
+    }
+
+    pub fn peer_typing(&self) -> bool {
+        self.peer_typing
+    }
+
+    pub fn set_typing(&mut self, typing: bool) {
+        self.peer_typing = typing;
+    }
+
+    pub fn unlock(&mut self, jid: &str) {
+        self.authed.insert(jid.to_string());
+    }
+
+    fn is_locked(conn: &Connection, chat: &str) -> bool {
+        conn.query_row("SELECT locked FROM chats WHERE jid = ?1", [chat], |r| {
+            r.get::<_, bool>(0)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Open (or re-open) a chat: canonicalise, clear, and load the head
+    /// window unless the chat is locked and not yet authed (P1 enforcement:
+    /// locked rows stay unloadable until `unlockChat`).
+    pub fn open(&mut self, conn: &Connection, jid: &str) {
+        let canon = chats::resolve_canonical(conn, jid);
+        self.chat = canon.clone();
+        self.rows.clear();
+        self.peer_typing = false;
+        if Self::is_locked(conn, &canon) && !self.authed.contains(&canon) {
+            self.has_more = false;
+            return;
+        }
+        let rows = messages::page_messages(conn, &canon, i64::MAX, PAGE_SIZE);
+        self.has_more = rows.len() as i64 == PAGE_SIZE;
+        self.rows = rows.iter().map(MessageView::from).collect();
+    }
+
+    pub fn is_open_locked(&self, conn: &Connection) -> bool {
+        !self.chat.is_empty()
+            && Self::is_locked(conn, &self.chat)
+            && !self.authed.contains(&self.chat)
+    }
+
+    fn known_ids(&self) -> HashSet<&str> {
+        self.rows.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    /// Plan the next older window without mutating (wrapper brackets commit).
+    /// Already-held ids are filtered so redelivered batches never duplicate.
+    pub fn plan_older(&self, conn: &Connection) -> Vec<MessageView> {
+        if !self.has_more || self.rows.is_empty() {
+            return Vec::new();
+        }
+        let before = self.rows.last().map(|r| r.ts).unwrap_or(i64::MAX);
+        let known = self.known_ids();
+        messages::page_messages(conn, &self.chat, before, PAGE_SIZE)
+            .iter()
+            .map(MessageView::from)
+            .filter(|r| !known.contains(r.id.as_str()))
+            .collect()
+    }
+
+    /// Commit an older window; exactly one Qt primitive (or none).
+    pub fn commit_older(&mut self, rows: Vec<MessageView>) -> Option<ModelOp> {
+        if rows.is_empty() {
+            self.has_more = false;
+            return None;
+        }
+        // `page_messages` returns newest-first; appending keeps the order.
+        let first = self.rows.len() as i32;
+        self.rows.extend(rows);
+        let last = self.rows.len() as i32 - 1;
+        let op = ModelOp::BeginInsertRows { first, last };
+        self.ops.push(op);
+        Some(op)
+    }
+
+    /// Plan prepending the `n` newest rows (delta heads), minus known ids.
+    pub fn plan_head(&self, conn: &Connection, n: usize) -> Vec<MessageView> {
+        if self.chat.is_empty() || n == 0 {
+            return Vec::new();
+        }
+        let known = self.known_ids();
+        messages::page_messages(conn, &self.chat, i64::MAX, n as i64)
+            .iter()
+            .map(MessageView::from)
+            .filter(|r| !known.contains(r.id.as_str()))
+            .collect()
+    }
+
+    /// Commit a head plan; exactly one insert pair (or none when redelivered).
+    pub fn commit_head(&mut self, rows: Vec<MessageView>) -> Option<ModelOp> {
+        if rows.is_empty() {
+            return None;
+        }
+        let k = rows.len() as i32;
+        let mut head = rows;
+        head.append(&mut self.rows);
+        self.rows = head;
+        let op = ModelOp::BeginInsertRows { first: 0, last: k - 1 };
+        self.ops.push(op);
+        Some(op)
+    }
+
+    /// Fold the `receipts` table into row statuses; one `dataChanged` range.
+    pub fn refresh_ticks(&mut self, conn: &Connection) -> Option<ModelOp> {
+        let mut ranks: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        if let Ok(mut q) = conn.prepare("SELECT msg_id, kind FROM receipts WHERE chat = ?1")
+            && let Ok(list) = q.query_map([self.chat.as_str()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+        {
+            for row in list.flatten() {
+                let e = ranks.entry(row.0).or_insert(0);
+                *e = (*e).max(receipt_rank(&row.1));
+            }
+        }
+        let mut changed: Option<(i32, i32)> = None;
+        for (idx, row) in self.rows.iter_mut().enumerate() {
+            let Some(&rank) = ranks.get(&row.id) else { continue };
+            if row.status != "failed" && rank > status_rank(&row.status) {
+                row.status = rank_to_status(rank).to_string();
+                let i = idx as i32;
+                changed = Some(match changed {
+                    Some((a, b)) => (a.min(i), b.max(i)),
+                    None => (i, i),
+                });
+            }
+        }
+        changed.map(|(first, last)| {
+            let op = ModelOp::DataChanged { first, last };
+            self.ops.push(op);
+            op
+        })
+    }
+
+    pub fn take_ops(&mut self) -> Vec<ModelOp> {
+        std::mem::take(&mut self.ops)
+    }
+
+    pub fn cell(&self, idx: usize, role: i32) -> Cell {
+        let Some(r) = self.rows.get(idx) else {
+            return Cell::Text(String::new());
+        };
+        match role {
+            ROLE_ID => Cell::Text(r.id.clone()),
+            ROLE_SENDER => Cell::Text(r.sender.clone()),
+            ROLE_FROM_ME => Cell::Bool(r.from_me),
+            ROLE_TS => Cell::Int(r.ts),
+            ROLE_KIND => Cell::Text(r.kind.clone()),
+            ROLE_BODY => Cell::Text(r.body.clone()),
+            ROLE_STATUS => Cell::Text(r.status.clone()),
+            ROLE_TICKS => Cell::Int(status_rank(&r.status)),
+            ROLE_MEDIA_ID => Cell::Text(r.media_id.clone().unwrap_or_default()),
+            ROLE_QUOTED_ID => Cell::Text(r.quoted_id.clone().unwrap_or_default()),
+            _ => Cell::Text(String::new()),
+        }
+    }
+}
+
+// Qt face: notes §B/§E, same shape as `chat_list_model`.
+#[cxx_qt::bridge]
+pub mod qobject {
+    unsafe extern "C++" {
+        include!(<QtCore/QAbstractListModel>);
+        type QAbstractListModel;
+        include!("cxx-qt-lib/qmodelindex.h");
+        type QModelIndex = cxx_qt_lib::QModelIndex;
+        include!("cxx-qt-lib/qvariant.h");
+        type QVariant = cxx_qt_lib::QVariant;
+        include!("cxx-qt-lib/qhash.h");
+        type QHash_i32_QByteArray = cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray>;
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+    }
+
+    extern "RustQt" {
+        #[qobject]
+        #[base = QAbstractListModel]
+        #[qml_element]
+        #[qproperty(QString, chat_jid)]
+        #[qproperty(bool, has_more)]
+        #[qproperty(bool, peer_typing)]
+        #[qproperty(bool, locked)]
+        type MessageModel = super::MessageModelRust;
+
+        #[inherit]
+        #[cxx_name = "beginInsertRows"]
+        unsafe fn begin_insert_rows(
+            self: Pin<&mut MessageModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        #[inherit]
+        #[cxx_name = "endInsertRows"]
+        unsafe fn end_insert_rows(self: Pin<&mut MessageModel>);
+        #[inherit]
+        #[cxx_name = "beginResetModel"]
+        unsafe fn begin_reset_model(self: Pin<&mut MessageModel>);
+        #[inherit]
+        #[cxx_name = "endResetModel"]
+        unsafe fn end_reset_model(self: Pin<&mut MessageModel>);
+        #[inherit]
+        #[cxx_name = "index"]
+        unsafe fn index(
+            self: &MessageModel,
+            row: i32,
+            column: i32,
+            parent: &QModelIndex,
+        ) -> QModelIndex;
+        #[inherit]
+        #[cxx_name = "dataChanged"]
+        unsafe fn data_changed(
+            self: Pin<&mut MessageModel>,
+            top_left: &QModelIndex,
+            bottom_right: &QModelIndex,
+        );
+
+        #[qinvokable]
+        #[cxx_override]
+        #[cxx_name = "rowCount"]
+        fn row_count(self: &MessageModel, parent: &QModelIndex) -> i32;
+        #[qinvokable]
+        #[cxx_override]
+        fn data(self: &MessageModel, index: &QModelIndex, role: i32) -> QVariant;
+        #[qinvokable]
+        #[cxx_override]
+        #[cxx_name = "roleNames"]
+        fn role_names(self: &MessageModel) -> QHash_i32_QByteArray;
+
+        #[qinvokable]
+        #[cxx_name = "openDatabase"]
+        fn open_database(self: Pin<&mut MessageModel>, path: &QString, key_hex: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "openChat"]
+        fn open_chat(self: Pin<&mut MessageModel>, jid: &QString);
+        #[qinvokable]
+        #[cxx_name = "loadOlder"]
+        fn load_older(self: Pin<&mut MessageModel>);
+        #[qinvokable]
+        #[cxx_name = "unlockChat"]
+        fn unlock_chat(self: Pin<&mut MessageModel>, jid: &QString);
+        #[qinvokable]
+        #[cxx_name = "refreshNow"]
+        fn refresh_now(self: Pin<&mut MessageModel>);
+    }
+
+    impl cxx_qt::Threading for MessageModel {}
+    impl cxx_qt::Initialize for MessageModel {}
+}
+
+pub struct MessageModelRust {
+    chat_jid: QString,
+    has_more: bool,
+    peer_typing: bool,
+    locked: bool,
+    state: MessageState,
+    db_path: String,
+    key_hex: String,
+    gate: Arc<Mutex<SinkGate>>,
+    backlog: Arc<Mutex<Vec<DomainEvent>>>,
+}
+
+impl Default for MessageModelRust {
+    fn default() -> Self {
+        Self {
+            chat_jid: QString::default(),
+            has_more: false,
+            peer_typing: false,
+            locked: false,
+            state: MessageState::new(),
+            db_path: String::new(),
+            key_hex: String::new(),
+            gate: Arc::new(Mutex::new(SinkGate::new())),
+            backlog: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl qobject::MessageModel {
+    fn db(&self) -> Option<Connection> {
+        if self.db_path.is_empty() {
+            return None;
+        }
+        crate::store::open_p1(std::path::Path::new(&self.db_path), &self.key_hex).ok()
+    }
+
+    fn sync_props(mut self: Pin<&mut Self>) {
+        let (has_more, typing, chat) = {
+            let st = &self.as_mut().rust_mut().state;
+            (st.has_more(), st.peer_typing(), st.chat().to_string())
+        };
+        self.as_mut().set_has_more(has_more);
+        self.as_mut().set_peer_typing(typing);
+        self.as_mut().set_chat_jid(QString::from(&chat));
+        let locked = match self.as_mut().db() {
+            Some(conn) => self.as_mut().rust_mut().state.is_open_locked(&conn),
+            None => false,
+        };
+        self.as_mut().set_locked(locked);
+    }
+
+    fn emit_data_changed(mut self: Pin<&mut Self>, first: i32, last: i32) {
+        let invalid = QModelIndex::default();
+        unsafe {
+            let top = self.as_mut().index(first, 0, &invalid);
+            let bottom = self.as_mut().index(last, 0, &invalid);
+            self.as_mut().data_changed(&top, &bottom);
+        }
+    }
+
+    /// Apply one backlog event (plan → begin → commit → end for inserts).
+    fn apply_one(mut self: Pin<&mut Self>, conn: &Connection, ev: &DomainEvent) {
+        let open = self.as_mut().rust_mut().state.chat().to_string();
+        if open.is_empty() {
+            return;
+        }
+        match ev {
+            DomainEvent::Delta(ModelDelta::MessagesInserted { chat, rows }) => {
+                if *chat != open {
+                    return;
+                }
+                let plan = self.as_mut().rust_mut().state.plan_head(conn, *rows);
+                if plan.is_empty() {
+                    return;
+                }
+                let invalid = QModelIndex::default();
+                let last = plan.len() as i32 - 1;
+                unsafe {
+                    self.as_mut().begin_insert_rows(&invalid, 0, last);
+                }
+                let op = self.as_mut().rust_mut().state.commit_head(plan);
+                debug_assert!(matches!(op, Some(ModelOp::BeginInsertRows { .. })));
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                unsafe {
+                    self.as_mut().end_insert_rows();
+                }
+            }
+            DomainEvent::MessageReceived { messages } => {
+                let n = messages.iter().filter(|m| m.chat == open).count();
+                if n == 0 {
+                    return;
+                }
+                let plan = self.as_mut().rust_mut().state.plan_head(conn, n);
+                if plan.is_empty() {
+                    return;
+                }
+                let invalid = QModelIndex::default();
+                let last = plan.len() as i32 - 1;
+                unsafe {
+                    self.as_mut().begin_insert_rows(&invalid, 0, last);
+                }
+                let _ = self.as_mut().rust_mut().state.commit_head(plan);
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                unsafe {
+                    self.as_mut().end_insert_rows();
+                }
+            }
+            DomainEvent::Delta(ModelDelta::ReceiptChanged { .. })
+            | DomainEvent::ReceiptChanged { .. }
+                if chat_or_first(ev) == open =>
+            {
+                let op = self.as_mut().rust_mut().state.refresh_ticks(conn);
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                if let Some(ModelOp::DataChanged { first, last }) = op {
+                    self.as_mut().emit_data_changed(first, last);
+                }
+            }
+            DomainEvent::ChatPresenceChanged { chat, typing } => {
+                if *chat != open {
+                    return;
+                }
+                self.as_mut().rust_mut().state.set_typing(*typing);
+                self.as_mut().set_peer_typing(*typing);
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_backlog(mut self: Pin<&mut Self>) {
+        let events = self
+            .as_mut()
+            .rust_mut()
+            .backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect::<Vec<_>>();
+        if events.is_empty() {
+            return;
+        }
+        let Some(conn) = self.as_mut().db() else { return };
+        for ev in &events {
+            self.as_mut().apply_one(&conn, ev);
+        }
+        self.as_mut().sync_props();
+    }
+
+    fn open_database(mut self: Pin<&mut Self>, path: &QString, key_hex: &QString) -> bool {
+        self.as_mut().rust_mut().db_path = path.to_string();
+        self.as_mut().rust_mut().key_hex = key_hex.to_string();
+        self.as_mut().db().is_some()
+    }
+
+    fn open_chat(mut self: Pin<&mut Self>, jid: &QString) {
+        self.as_mut().flush_backlog();
+        let Some(conn) = self.as_mut().db() else { return };
+        let jid = jid.to_string();
+        unsafe {
+            self.as_mut().begin_reset_model();
+        }
+        self.as_mut().rust_mut().state.open(&conn, &jid);
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        unsafe {
+            self.as_mut().end_reset_model();
+        }
+        self.as_mut().sync_props();
+    }
+
+    fn load_older(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_backlog();
+        let Some(conn) = self.as_mut().db() else { return };
+        let plan = self.as_mut().rust_mut().state.plan_older(&conn);
+        if plan.is_empty() {
+            self.as_mut().rust_mut().state.has_more = false;
+            self.as_mut().set_has_more(false);
+            return;
+        }
+        let first = self.as_mut().rust().state.rows().len() as i32;
+        let last = first + plan.len() as i32 - 1;
+        let invalid = QModelIndex::default();
+        unsafe {
+            self.as_mut().begin_insert_rows(&invalid, first, last);
+        }
+        let _ = self.as_mut().rust_mut().state.commit_older(plan);
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        unsafe {
+            self.as_mut().end_insert_rows();
+        }
+        let has_more = self.as_mut().rust_mut().state.has_more();
+        self.as_mut().set_has_more(has_more);
+    }
+
+    fn unlock_chat(mut self: Pin<&mut Self>, jid: &QString) {
+        let jid = jid.to_string();
+        self.as_mut().rust_mut().state.unlock(&jid);
+        self.as_mut().open_chat(&QString::from(&jid));
+    }
+
+    fn refresh_now(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_backlog();
+    }
+
+    fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
+        i32::try_from(self.rust().state.rows().len()).unwrap_or(i32::MAX)
+    }
+
+    fn data(&self, index: &qobject::QModelIndex, role: i32) -> qobject::QVariant {
+        cell_to_variant(self.rust().state.cell(index.row() as usize, role))
+    }
+
+    fn role_names(&self) -> qobject::QHash_i32_QByteArray {
+        let mut h = QHash::<QHashPair_i32_QByteArray>::default();
+        h.insert(ROLE_ID, QByteArray::from("msgId"));
+        h.insert(ROLE_SENDER, QByteArray::from("sender"));
+        h.insert(ROLE_FROM_ME, QByteArray::from("fromMe"));
+        h.insert(ROLE_TS, QByteArray::from("ts"));
+        h.insert(ROLE_KIND, QByteArray::from("kind"));
+        h.insert(ROLE_BODY, QByteArray::from("body"));
+        h.insert(ROLE_STATUS, QByteArray::from("status"));
+        h.insert(ROLE_TICKS, QByteArray::from("ticks"));
+        h.insert(ROLE_MEDIA_ID, QByteArray::from("mediaId"));
+        h.insert(ROLE_QUOTED_ID, QByteArray::from("quotedId"));
+        h
+    }
+}
+
+/// Chat JID carried by a receipt-ish event (delta or domain form).
+fn chat_or_first(ev: &DomainEvent) -> String {
+    match ev {
+        DomainEvent::Delta(ModelDelta::ReceiptChanged { chat }) => chat.clone(),
+        DomainEvent::ReceiptChanged { receipts } => {
+            receipts.first().map(|r| r.chat.clone()).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+struct QtSink {
+    thread: cxx_qt::CxxQtThread<qobject::MessageModel>,
+    gate: Arc<Mutex<SinkGate>>,
+    backlog: Arc<Mutex<Vec<DomainEvent>>>,
+}
+
+impl EventSink for QtSink {
+    fn emit(&self, ev: DomainEvent) -> bool {
+        let admitted = self.gate.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now());
+        self.backlog.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        if !admitted {
+            return true;
+        }
+        self.thread.queue(|mut o| o.as_mut().flush_backlog()).is_ok()
+    }
+}
+
+impl cxx_qt::Initialize for qobject::MessageModel {
+    fn initialize(mut self: Pin<&mut Self>) {
+        let sink = Arc::new(QtSink {
+            thread: self.as_mut().qt_thread(),
+            gate: self.as_mut().rust_mut().gate.clone(),
+            backlog: self.as_mut().rust_mut().backlog.clone(),
+        });
+        hub().subscribe(sink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const CHAT: &str = "peer@s.whatsapp.net";
+
+    fn msg(id: &str, ts: i64) -> messages::MessageRow {
+        messages::MessageRow {
+            chat: CHAT.into(),
+            id: id.into(),
+            sender: "peer@s.whatsapp.net".into(),
+            body: format!("body {id}"),
+            status: "sent".into(),
+            ts,
+            ..Default::default()
+        }
+    }
+
+    fn seed(conn: &Connection, n: i64) {
+        for ts in 1..=n {
+            assert!(messages::upsert_message(conn, &msg(&format!("m{ts}"), ts)));
+        }
+    }
+
+    fn open_with(conn: &Connection, n: i64) -> MessageState {
+        seed(conn, n);
+        let mut s = MessageState::new();
+        s.open(conn, CHAT);
+        s
+    }
+
+    #[test]
+    fn insert_rows_called_once_per_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut s = open_with(&conn, 5);
+        assert_eq!(s.rows().len(), 5);
+        // One delta carrying three rows → one insert pair, newest-first.
+        for ts in 6..=8 {
+            assert!(messages::upsert_message(&conn, &msg(&format!("m{ts}"), ts)));
+        }
+        let plan = s.plan_head(&conn, 3);
+        assert_eq!(plan.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), ["m8", "m7", "m6"]);
+        assert_eq!(s.commit_head(plan), Some(ModelOp::BeginInsertRows { first: 0, last: 2 }));
+        assert_eq!(s.take_ops(), [ModelOp::BeginInsertRows { first: 0, last: 2 }]);
+        assert_eq!(s.rows().len(), 8);
+        assert_eq!(s.rows()[0].id, "m8");
+        // Redelivery of the same batch plans nothing (idempotent).
+        assert!(s.plan_head(&conn, 3).is_empty());
+        assert_eq!(s.commit_head(Vec::new()), None);
+    }
+
+    #[test]
+    fn load_older_appends_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut s = open_with(&conn, 30);
+        assert_eq!(s.rows().len(), 20);
+        assert_eq!(s.rows()[0].ts, 30);
+        assert!(s.has_more());
+        let plan = s.plan_older(&conn);
+        assert_eq!(plan.len(), 10);
+        assert_eq!(s.commit_older(plan), Some(ModelOp::BeginInsertRows { first: 20, last: 29 }));
+        assert_eq!(s.rows().len(), 30);
+        let ids: HashSet<&str> = s.rows().iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), 30);
+        // Exhausted: empty plan clears `has_more`, never duplicates.
+        assert!(s.plan_older(&conn).is_empty());
+        assert_eq!(s.commit_older(Vec::new()), None);
+        assert!(!s.has_more());
+        assert!(s.plan_older(&conn).is_empty());
+    }
+
+    #[test]
+    fn receipt_delta_updates_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut s = open_with(&conn, 2);
+        assert_eq!(s.cell(1, ROLE_TICKS), Cell::Int(1));
+        messages::set_receipt(&conn, CHAT, "m1", "peer", "read", 99);
+        assert_eq!(
+            s.refresh_ticks(&conn),
+            Some(ModelOp::DataChanged { first: 1, last: 1 })
+        );
+        assert_eq!(s.rows()[1].status, "read");
+        assert_eq!(s.cell(1, ROLE_TICKS), Cell::Int(4));
+        assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: 1, last: 1 }]);
+        // `failed` never upgrades: it needs an explicit retry (L1f).
+        s.rows[0].status = "failed".into();
+        messages::set_receipt(&conn, CHAT, "m2", "peer", "read", 100);
+        assert_eq!(s.refresh_ticks(&conn), None);
+        assert_eq!(s.rows()[0].status, "failed");
+    }
+
+    #[test]
+    fn locked_chat_stays_unloaded_until_authed() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn, 3);
+        conn.execute("UPDATE chats SET locked = 1 WHERE jid = ?1", [CHAT]).unwrap();
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert!(s.rows().is_empty());
+        assert!(s.is_open_locked(&conn));
+        s.unlock(CHAT);
+        s.open(&conn, CHAT);
+        assert_eq!(s.rows().len(), 3);
+        assert!(!s.is_open_locked(&conn));
+    }
+
+    #[test]
+    fn typing_flag_tracks_presence() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut s = open_with(&conn, 1);
+        assert!(!s.peer_typing());
+        s.set_typing(true);
+        assert!(s.peer_typing());
+    }
+}
+

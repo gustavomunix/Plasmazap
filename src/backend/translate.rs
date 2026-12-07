@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Crate event → domain event translation (Task 4).
+//!
+//! Pure functions only: no DB, no network. Rows reach `app.db` through the
+//! durability hook / actor intake (`history.rs`), never here.
+
+use whatsapp_rust::types::events::{
+    ChatPresenceUpdate, ContactUpdate, ContactUpdated, Event, GroupUpdate, InboundMessage,
+    PresenceUpdate, Receipt,
+};
+use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus};
+use whatsapp_rust::waproto::whatsapp as wa;
+
+use super::{DomainEvent, ReceiptMark, ReceivedMessage};
+use crate::store::messages::MessageRow;
+
+/// Translated message payload.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MessageContent {
+    Text { body: String },
+    Media { media_id: Option<String>, kind: String, caption: Option<String> },
+    Reaction { text: String },
+    Poll { question: String },
+    /// Unknown type: still renders a placeholder row (never drops traffic).
+    Unsupported,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+/// Content-addressed media id: the plaintext SHA-256 the phone sent, so the
+/// L1f media cache can key downloads before any store row exists.
+fn media_id_of(sha256: &Option<Vec<u8>>) -> Option<String> {
+    sha256.as_ref().map(|b| hex(b))
+}
+
+/// Classify a decrypted `wa::Message` (field reads only, never copied code).
+pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
+    if let Some(body) = msg.conversation.clone() {
+        return MessageContent::Text { body };
+    }
+    if let Some(ext) = msg.extended_text_message.as_option()
+        && let Some(body) = ext.text.clone()
+    {
+        return MessageContent::Text { body };
+    }
+    // Media kinds share the same shape (content-addressed by `file_sha256`);
+    // only image/video carry a plain-string caption in v1.
+    if let Some(img) = msg.image_message.as_option() {
+        return MessageContent::Media {
+            media_id: media_id_of(&img.file_sha256),
+            kind: "image".to_string(),
+            caption: img.caption.clone(),
+        };
+    }
+    if let Some(vid) = msg.video_message.as_option() {
+        return MessageContent::Media {
+            media_id: media_id_of(&vid.file_sha256),
+            kind: "video".to_string(),
+            caption: vid.caption.clone(),
+        };
+    }
+    if let Some(doc) = msg.document_message.as_option() {
+        return MessageContent::Media {
+            media_id: media_id_of(&doc.file_sha256),
+            kind: "document".to_string(),
+            caption: doc.title.clone(),
+        };
+    }
+    if let Some(aud) = msg.audio_message.as_option() {
+        return MessageContent::Media {
+            media_id: media_id_of(&aud.file_sha256),
+            kind: "audio".to_string(),
+            caption: None,
+        };
+    }
+    if let Some(st) = msg.sticker_message.as_option() {
+        return MessageContent::Media {
+            media_id: media_id_of(&st.file_sha256),
+            kind: "sticker".to_string(),
+            caption: None,
+        };
+    }
+    if let Some(re) = msg.reaction_message.as_option() {
+        return MessageContent::Reaction { text: re.text.clone().unwrap_or_default() };
+    }
+    // v4 is an opaque `FutureProofMessage` on this crate version: not decoded.
+    for poll in [
+        &msg.poll_creation_message,
+        &msg.poll_creation_message_v2,
+        &msg.poll_creation_message_v3,
+        &msg.poll_creation_message_v5,
+        &msg.poll_creation_message_v6,
+    ] {
+        if let Some(p) = poll.as_option() {
+            return MessageContent::Poll { question: p.name.clone().unwrap_or_default() };
+        }
+    }
+    MessageContent::Unsupported
+}
+
+/// Whole-row translation of one inbound message for idempotent intake.
+pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
+    let info = &m.info;
+    let (kind, body, media_id) = match wa_to_content(&m.message) {
+        MessageContent::Text { body } => ("text".to_string(), body, None),
+        MessageContent::Media { media_id, kind, caption } => {
+            (kind, caption.unwrap_or_default(), media_id)
+        }
+        MessageContent::Reaction { text } => ("reaction".to_string(), text, None),
+        MessageContent::Poll { question } => ("poll".to_string(), question, None),
+        MessageContent::Unsupported => ("unsupported".to_string(), String::new(), None),
+    };
+    let ts = info.timestamp.as_secs();
+    MessageRow {
+        chat: info.source.chat.to_string(),
+        id: info.id.to_string(),
+        sender: info.source.sender.to_string(),
+        from_me: info.source.is_from_me,
+        ts,
+        server_ts: ts,
+        kind,
+        body,
+        media_id,
+        status: if info.source.is_from_me { "sent".to_string() } else { "delivered".to_string() },
+        ..MessageRow::default()
+    }
+}
+
+/// One store-ready receipt mark per referenced message id.
+pub fn receipt_to_store(r: &Receipt) -> Vec<ReceiptMark> {
+    let chat = r.source.chat.to_string();
+    let participant = r.source.sender.to_string();
+    let kind = r.r#type.as_wire_str().to_string();
+    let ts = r.timestamp.as_secs();
+    r.message_ids
+        .iter()
+        .map(|id| ReceiptMark {
+            chat: chat.clone(),
+            msg_id: id.to_string(),
+            participant: participant.clone(),
+            kind: kind.clone(),
+            ts,
+        })
+        .collect()
+}
+
+fn presence_to_domain(p: &PresenceUpdate) -> DomainEvent {
+    DomainEvent::PresenceChanged {
+        jid: p.from.to_string(),
+        online: p.status == PresenceStatus::Available,
+    }
+}
+
+fn chat_presence_to_domain(c: &ChatPresenceUpdate) -> DomainEvent {
+    DomainEvent::ChatPresenceChanged {
+        chat: c.source.chat.to_string(),
+        typing: matches!(c.state, ChatActivity::Typing | ChatActivity::RecordingAudio),
+    }
+}
+
+fn contact_to_domain(u: &ContactUpdate) -> DomainEvent {
+    DomainEvent::ContactChanged { jid: u.jid.to_string() }
+}
+
+fn contact_updated_to_domain(u: &ContactUpdated) -> DomainEvent {
+    DomainEvent::ContactChanged { jid: u.jid.to_string() }
+}
+
+fn group_to_domain(g: &GroupUpdate) -> DomainEvent {
+    DomainEvent::GroupChanged { jid: g.group_jid.to_string() }
+}
+
+fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
+    let row = inbound_to_row(m);
+    ReceivedMessage {
+        chat: row.chat,
+        msg_id: row.id,
+        sender: row.sender,
+        from_me: row.from_me,
+        ts: row.ts,
+        kind: row.kind,
+        body: row.body,
+        media_id: row.media_id,
+    }
+}
+
+/// Map a crate event to a domain event; `None` for events P1 ignores.
+/// Extends the P0 `map_event` (now delegated to this function): pairing and
+/// connection lifecycle arms are preserved verbatim.
+pub fn event_to_domain(ev: &Event) -> Option<DomainEvent> {
+    Some(match ev {
+        Event::PairingQrCode(qr) => {
+            DomainEvent::QrCode { code: qr.code.clone(), timeout_secs: qr.timeout.as_secs() }
+        }
+        Event::PairingCode(pc) => {
+            DomainEvent::PairCode { code: pc.code.clone(), timeout_secs: pc.timeout.as_secs() }
+        }
+        Event::PairingCodeError(e) => DomainEvent::PairCodeError { message: format!("{e:?}") },
+        Event::PairingQrCodesExhausted(_) => DomainEvent::QrExhausted,
+        Event::PairSuccess(p) => {
+            DomainEvent::Paired { account_id: String::new(), pn: Some(p.id.user.to_string()) }
+        }
+        Event::Connected(_) => DomainEvent::Connected,
+        Event::Disconnected(_) => DomainEvent::Disconnected,
+        Event::LoggedOut(_) => DomainEvent::LoggedOut { account_id: String::new() },
+        Event::TemporaryBan(ban) => DomainEvent::TemporaryBan {
+            message: ban
+                .message
+                .clone()
+                .unwrap_or_else(|| format!("{:?}, {}s", ban.code, ban.expire.as_secs())),
+        },
+        Event::Messages(batch) => DomainEvent::MessageReceived {
+            messages: batch.iter().map(received_from_inbound).collect(),
+        },
+        Event::Receipt(r) => DomainEvent::ReceiptChanged { receipts: receipt_to_store(r) },
+        Event::Presence(p) => presence_to_domain(p),
+        Event::ChatPresence(c) => chat_presence_to_domain(c),
+        Event::ContactUpdate(u) => contact_to_domain(u),
+        Event::ContactUpdated(u) => contact_updated_to_domain(u),
+        Event::GroupUpdate(g) => group_to_domain(g),
+        Event::HistorySync(sync) => DomainEvent::HistorySynced {
+            sync_type: sync.sync_type(),
+            progress: sync.progress(),
+        },
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use whatsapp_rust::types::events::{
+        Connected, LoggedOut, PairSuccess, PairingQrCode, PairingQrCodesExhausted,
+    };
+    use whatsapp_rust::types::events::{ConnectFailureReason, MessageBatch};
+    use whatsapp_rust::types::message::{MessageInfo, MessageSource};
+    use whatsapp_rust::waproto::protobuf::MessageField;
+    use whatsapp_rust::{Jid, Timestamp};
+    use wa::message::{ExtendedTextMessage, ImageMessage, ReactionMessage};
+
+    const TS_MILLIS: i64 = 1_700_000_000_000;
+
+    fn ts() -> Timestamp {
+        Timestamp::from_millis(TS_MILLIS).expect("fixture timestamp in range")
+    }
+
+    fn source(chat: &str, sender: &str, from_me: bool) -> MessageSource {
+        MessageSource {
+            chat: chat.parse().expect("fixture chat parses as Jid"),
+            sender: sender.parse().expect("fixture sender parses as Jid"),
+            is_from_me: from_me,
+            is_group: false,
+            ..Default::default()
+        }
+    }
+
+    fn info(chat: &str, sender: &str, id: &str, from_me: bool) -> Arc<MessageInfo> {
+        Arc::new(MessageInfo {
+            source: source(chat, sender, from_me),
+            id: id.into(),
+            push_name: "Ann".into(),
+            timestamp: ts(),
+            ..Default::default()
+        })
+    }
+
+    fn inbound(msg: wa::Message, chat: &str, sender: &str, id: &str) -> InboundMessage {
+        InboundMessage::builder().message(Arc::new(msg)).info(info(chat, sender, id, false)).build()
+    }
+
+    fn text_msg(body: &str) -> wa::Message {
+        let mut msg = wa::Message::default();
+        msg.conversation = Some(body.to_string());
+        msg
+    }
+
+    #[test]
+    fn text_maps_to_body() {
+        assert_eq!(
+            wa_to_content(&text_msg("hello")),
+            MessageContent::Text { body: "hello".to_string() }
+        );
+        let mut msg = wa::Message::default();
+        let mut ext = ExtendedTextMessage::default();
+        ext.text = Some("rich hello".to_string());
+        msg.extended_text_message = MessageField::some(ext);
+        assert_eq!(
+            wa_to_content(&msg),
+            MessageContent::Text { body: "rich hello".to_string() }
+        );
+    }
+
+    #[test]
+    fn media_maps_to_media_id() {
+        let mut img = ImageMessage::default();
+        img.file_sha256 = Some(vec![0xab, 0xcd]);
+        img.caption = Some("beach".to_string());
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(img);
+        assert_eq!(
+            wa_to_content(&msg),
+            MessageContent::Media {
+                media_id: Some("abcd".to_string()),
+                kind: "image".to_string(),
+                caption: Some("beach".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_type_maps_to_unsupported_row() {
+        assert_eq!(wa_to_content(&wa::Message::default()), MessageContent::Unsupported);
+        let row = inbound_to_row(&inbound(
+            wa::Message::default(),
+            "a@s.whatsapp.net",
+            "a@s.whatsapp.net",
+            "M1",
+        ));
+        assert_eq!(row.kind, "unsupported");
+        assert_eq!(row.chat, "a@s.whatsapp.net");
+        assert_eq!(row.id, "M1");
+    }
+
+    #[test]
+    fn receipt_maps_participant_and_kind() {
+        use whatsapp_rust::types::presence::ReceiptType;
+        let r = Receipt::builder()
+            .source(source("g@g.us", "p@s.whatsapp.net", false))
+            .message_ids(vec!["M1".into(), "M2".into()])
+            .timestamp(ts())
+            .r#type(ReceiptType::Read)
+            .offline(false)
+            .build();
+        let rows = receipt_to_store(&r);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].participant, "p@s.whatsapp.net");
+        assert_eq!(rows[0].kind, "read");
+        assert_eq!(rows[0].msg_id, "M1");
+        assert_eq!(rows[0].ts, TS_MILLIS / 1000);
+        assert_eq!(rows[1].msg_id, "M2");
+    }
+
+    #[test]
+    fn presence_maps_online_offline() {
+        let mk = |status| {
+            PresenceUpdate::builder()
+                .from(Jid::pn("5511987654321"))
+                .status(status)
+                .build()
+        };
+        assert_eq!(
+            event_to_domain(&Event::Presence(mk(PresenceStatus::Available))),
+            Some(DomainEvent::PresenceChanged { jid: "5511987654321@s.whatsapp.net".into(), online: true })
+        );
+        assert_eq!(
+            event_to_domain(&Event::Presence(mk(PresenceStatus::Unavailable))),
+            Some(DomainEvent::PresenceChanged {
+                jid: "5511987654321@s.whatsapp.net".into(),
+                online: false
+            })
+        );
+    }
+
+    #[test]
+    fn messages_batch_maps_all_rows() {
+        let batch = MessageBatch::builder()
+            .messages(Arc::from(vec![
+                inbound(text_msg("one"), "c@s.whatsapp.net", "a@s.whatsapp.net", "M1"),
+                inbound(text_msg("two"), "c@s.whatsapp.net", "a@s.whatsapp.net", "M2"),
+            ]))
+            .origin(whatsapp_rust::types::events::BatchOrigin::Live)
+            .build();
+        let ev = event_to_domain(&Event::Messages(batch));
+        let Some(DomainEvent::MessageReceived { messages }) = ev else {
+            panic!("expected MessageReceived, got {ev:?}");
+        };
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].body, "one");
+        assert_eq!(messages[1].msg_id, "M2");
+        assert_eq!(messages[0].chat, "c@s.whatsapp.net");
+    }
+
+    #[test]
+    fn reaction_and_poll_map_to_rows() {
+        let mut re = ReactionMessage::default();
+        re.text = Some("👍".to_string());
+        let mut msg = wa::Message::default();
+        msg.reaction_message = MessageField::some(re);
+        let row =
+            inbound_to_row(&inbound(msg, "c@s.whatsapp.net", "a@s.whatsapp.net", "R1"));
+        assert_eq!((row.kind.as_str(), row.body.as_str()), ("reaction", "👍"));
+    }
+
+    #[test]
+    fn pairing_and_lifecycle_arms_preserved() {
+        use std::time::Duration;
+        assert_eq!(
+            event_to_domain(&Event::Connected(Connected::builder().build())),
+            Some(DomainEvent::Connected)
+        );
+        let qr = PairingQrCode::builder().code("2@x".into()).timeout(Duration::from_secs(60)).build();
+        assert_eq!(
+            event_to_domain(&Event::PairingQrCode(qr)),
+            Some(DomainEvent::QrCode { code: "2@x".into(), timeout_secs: 60 })
+        );
+        let ex = PairingQrCodesExhausted::builder().disconnected(true).build();
+        assert_eq!(event_to_domain(&Event::PairingQrCodesExhausted(ex)), Some(DomainEvent::QrExhausted));
+        let ps = PairSuccess::builder()
+            .id(Jid::pn("5511987654321"))
+            .lid(Jid::lid("987654321"))
+            .business_name(String::new())
+            .platform(String::new())
+            .build();
+        assert_eq!(
+            event_to_domain(&Event::PairSuccess(ps)),
+            Some(DomainEvent::Paired { account_id: String::new(), pn: Some("5511987654321".into()) })
+        );
+        let lo = LoggedOut::builder().on_connect(false).reason(ConnectFailureReason::LoggedOut).build();
+        assert_eq!(
+            event_to_domain(&Event::LoggedOut(Box::new(lo))),
+            Some(DomainEvent::LoggedOut { account_id: String::new() })
+        );
+    }
+}

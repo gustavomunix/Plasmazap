@@ -17,7 +17,13 @@ use whatsapp_rust::waproto::whatsapp::device_props::{AppVersion, PlatformType};
 use super::accounts::AccountPaths;
 use super::actor::LinkDriver;
 use super::keystore::DbKey;
+use super::messages::history::{IntakeHooks, SharedDb};
+use super::messages::translate;
 use super::messages::{DomainEvent, PairMode};
+use crate::store::open_p1;
+use whatsapp_rust::client::Client;
+use whatsapp_rust::types::events::{EventInterest, Subscription};
+use whatsapp_rust::{CallbackEventHandler, EventDelivery};
 
 /// Notes §H, ruling 2: `whatsapp.db` is encrypted through `SqliteDatabaseConfig::with_connection_init`,
 /// so the URL is the plain path and never carries the key.
@@ -71,27 +77,24 @@ fn read_hostname() -> String {
     hostname.to_string_lossy().trim().to_string()
 }
 
-/// Maps a crate event to a domain event; `None` for events P0 ignores.
+/// Maps a crate event to a domain event; `None` for events P1 ignores.
+/// Delegates to `translate::event_to_domain`, which preserves the P0
+/// pairing/connection arms and adds chat traffic (Task 4).
 fn map_event(event: &Event) -> Option<DomainEvent> {
-    Some(match event {
-        Event::PairingQrCode(qr) => DomainEvent::QrCode { code: qr.code.clone(), timeout_secs: qr.timeout.as_secs() },
-        Event::PairingCode(pc) => DomainEvent::PairCode { code: pc.code.clone(), timeout_secs: pc.timeout.as_secs() },
-        Event::PairingCodeError(e) => DomainEvent::PairCodeError { message: format!("{e:?}") },
-        Event::PairingQrCodesExhausted(_) => DomainEvent::QrExhausted,
-        Event::PairSuccess(p) => DomainEvent::Paired { account_id: String::new(), pn: Some(p.id.user.to_string()) },
-        Event::Connected(_) => DomainEvent::Connected,
-        Event::Disconnected(_) => DomainEvent::Disconnected,
-        Event::LoggedOut(_) => DomainEvent::LoggedOut { account_id: String::new() },
-        Event::TemporaryBan(b) => DomainEvent::TemporaryBan {
-            message: b.message.clone().unwrap_or_else(|| format!("{:?}, {}s", b.code, b.expire.as_secs())),
-        },
-        _ => return None,
-    })
+    translate::event_to_domain(event)
+}
+
+/// Live event subscription: kept so the `dropped_full` monitor stays
+/// observable (the builder-owned adapter exposes no stats handle).
+struct ActiveEvents {
+    _subscription: Subscription,
+    handler: Arc<CallbackEventHandler>,
 }
 
 #[derive(Default)]
 pub struct WaLink {
     handle: Mutex<Option<BotHandle>>,
+    events: std::sync::Mutex<Option<ActiveEvents>>,
 }
 
 impl WaLink {
@@ -113,6 +116,12 @@ impl LinkDriver for WaLink {
         let db = SqliteDatabase::open(&whatsapp_db_url(paths, key), db_config(key))
             .await
             .map_err(|e| format!("opening whatsapp.db: {e}"))?;
+        // L1b: `app.db` at schema v1, shared by every durability hook below.
+        let app_db = open_p1(&paths.app_db, &key.to_hex())
+            .map_err(|e| format!("opening app.db: {e}"))?;
+        let shared: SharedDb = Arc::new(std::sync::Mutex::new(app_db));
+        let hooks = Arc::new(IntakeHooks::new());
+        hooks.set_db(shared).await;
         let mut builder = Bot::builder()
             .with_backend(db.store(1))
             .with_push_name("WhatsApp-Plasma")
@@ -122,12 +131,30 @@ impl LinkDriver for WaLink {
                     .with_version(current_app_version())
                     .with_platform_type(PlatformType::DESKTOP),
             )
-            .with_presence_policy(PresencePolicy::Manual);
+            .with_presence_policy(PresencePolicy::Manual)
+            // L1b: durability + history-sync hooks (R-SB1). One shared
+            // instance serves every hook: the inbound hook commits batches
+            // through `app.db` and withholds the receipt while not durable.
+            .with_inbound_durability_hook_arc(hooks.clone())
+            .with_group_notification_durability_hook_arc(hooks.clone())
+            .with_history_sync_durability_hook_arc(hooks.clone())
+            .with_history_sync_capture_hook_arc(hooks.clone())
+            .with_history_sync_admission_arc(hooks);
         if let Some(PairMode::Code { phone }) = mode {
             builder = builder.with_pair_code(PairCodeOptions { phone_number: phone, ..Default::default() });
         }
-        let bot = builder
-            .on_event(move |event: Arc<Event>, client| {
+        let bot = builder.build().await.map_err(|e| format!("building the WhatsApp client: {e}"))?;
+        // L1b: subscribe the consumer post-spawn instead of `Bot::on_event`
+        // so the delivery adapter stays observable for the `dropped_full`
+        // monitor. Same interest (ALL) and bounds (256 queued, 16 workers)
+        // as the builder default.
+        let handle = bot.spawn();
+        let client = handle.client();
+        let consumer = CallbackEventHandler::from_callback(
+            &client,
+            EventInterest::ALL,
+            EventDelivery::BoundedConcurrent { capacity: 256, max_concurrency: 16 },
+            move |event: Arc<Event>, client: Arc<Client>| {
                 if let Some(ev) = map_event(&event) {
                     let _ = events.send(ev);
                 }
@@ -141,11 +168,12 @@ impl LinkDriver for WaLink {
                         // TODO(P1): send available presence when the window gains focus.
                     }
                 }
-            })
-            .build()
-            .await
-            .map_err(|e| format!("building the WhatsApp client: {e}"))?;
-        *self.handle.lock().await = Some(bot.spawn());
+            },
+        );
+        let subscription = client.subscribe_handler(consumer.clone());
+        *self.events.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(ActiveEvents { _subscription: subscription, handler: consumer });
+        *self.handle.lock().await = Some(handle);
         Ok(())
     }
 
@@ -165,6 +193,16 @@ impl LinkDriver for WaLink {
                 log::warn!("WhatsApp client shut down uncleanly: {report:?}");
             }
         }
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    fn dropped_full(&self) -> u64 {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|e| e.handler.stats().dropped_full)
+            .unwrap_or(0)
     }
 }
 
