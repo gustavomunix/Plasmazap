@@ -45,7 +45,7 @@ mod tests {
     #[test]
     fn realistic_payload_encodes() {
         let seg = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZn";
-        let payload = format!("2@{seg}{seg},{seg},{seg},{seg}");
+        let payload = format!("2@{seg},{seg},{seg},{seg}");
         assert!(payload.len() >= 160);
         let (side, s) = qr_matrix(&payload).unwrap();
         assert_eq!(s.len(), (side * side) as usize);

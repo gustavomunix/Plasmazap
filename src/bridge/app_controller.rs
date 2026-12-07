@@ -46,30 +46,42 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
             s.qr_exhausted = false;
             s.pair_code.clear();
             s.phone.clear();
+            s.error.clear();
+            s.banned = false;
         }
         DomainEvent::QrCode { code, timeout_secs } => {
             s.state = "pairing";
-            s.qr = qr_matrix(code);
-            s.qr_timeout_secs = *timeout_secs;
+            // Keep the previous code when the new payload is unencodable
+            // instead of leaving the page stuck on "Waiting for a code…".
+            if let Some(matrix) = qr_matrix(code) {
+                s.qr = Some(matrix);
+                s.qr_timeout_secs = *timeout_secs;
+            }
             s.qr_exhausted = false;
+            s.error.clear();
         }
         DomainEvent::QrExhausted => s.qr_exhausted = true,
         DomainEvent::PairCode { code, .. } => {
             s.state = "pairing";
             s.pair_code = format_pair_code(code);
+            s.error.clear();
         }
         DomainEvent::PairCodeError { message }
         | DomainEvent::Error { message, .. } => s.error = message.clone(),
         DomainEvent::Paired { pn, .. } => {
             s.state = "syncing";
             s.phone = pn.clone().unwrap_or_default();
+            s.error.clear();
         }
         DomainEvent::Connecting => {
             if s.state != "ready" {
                 s.state = "syncing";
             }
         }
-        DomainEvent::Connected => s.state = "ready",
+        DomainEvent::Connected => {
+            s.state = "ready";
+            s.error.clear();
+        }
         DomainEvent::TemporaryBan { message } => {
             s.banned = true;
             s.error = message.clone();
@@ -96,8 +108,10 @@ pub fn normalize_phone(input: &str) -> Option<String> {
 pub fn format_pair_code(code: &str) -> String {
     let code: String = code.chars().filter(|c| *c != '-').collect();
     if code.chars().count() == 8 {
-        let (a, b) = code.split_at(4);
-        format!("{a}-{b}")
+        // Char-boundary-safe split: byte `split_at(4)` panics on multi-byte input.
+        let head: String = code.chars().take(4).collect();
+        let tail: String = code.chars().skip(4).collect();
+        format!("{head}-{tail}")
     } else {
         code
     }
@@ -302,5 +316,53 @@ mod tests {
         reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
         assert!(s.banned);
         assert_eq!(s.error, "banned");
+    }
+
+    #[test]
+    fn format_pair_code_multibyte_does_not_panic() {
+        assert_eq!(format_pair_code("ääääääää"), "ääää-ääää");
+        assert_eq!(format_pair_code("🔑🔑🔑🔑🔑🔑🔑🔑"), "🔑🔑🔑🔑-🔑🔑🔑🔑");
+    }
+
+    #[test]
+    fn reduce_clears_stale_error_on_success() {
+        let mut s = ControllerState::default();
+        reduce(&mut s, &DomainEvent::Error { code: crate::backend::messages::ErrorCode::Link, message: "boom".into() });
+        assert_eq!(s.error, "boom");
+        reduce(&mut s, &DomainEvent::QrCode { code: "2@abc,def,ghi,jkl".into(), timeout_secs: 60 });
+        assert!(s.error.is_empty());
+        reduce(&mut s, &DomainEvent::PairCodeError { message: "bad code".into() });
+        reduce(&mut s, &DomainEvent::PairCode { code: "ABCDEFGH".into(), timeout_secs: 60 });
+        assert!(s.error.is_empty());
+        reduce(&mut s, &DomainEvent::Error { code: crate::backend::messages::ErrorCode::Link, message: "again".into() });
+        reduce(&mut s, &DomainEvent::Paired { account_id: "a".into(), pn: Some("551199".into()) });
+        assert!(s.error.is_empty());
+        reduce(&mut s, &DomainEvent::Error { code: crate::backend::messages::ErrorCode::Link, message: "once more".into() });
+        reduce(&mut s, &DomainEvent::Connected);
+        assert!(s.error.is_empty());
+    }
+
+    #[test]
+    fn reduce_logout_resets_error_and_banned() {
+        let mut s = ControllerState::default();
+        reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
+        assert!(s.banned);
+        reduce(&mut s, &DomainEvent::LoggedOut { account_id: "a".into() });
+        assert!(!s.banned);
+        assert!(s.error.is_empty());
+        reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
+        reduce(&mut s, &DomainEvent::NeedsOnboarding);
+        assert!(!s.banned);
+        assert!(s.error.is_empty());
+    }
+
+    #[test]
+    fn reduce_unencodable_qr_keeps_previous_code() {
+        let mut s = ControllerState::default();
+        reduce(&mut s, &DomainEvent::QrCode { code: "2@abc,def,ghi,jkl".into(), timeout_secs: 60 });
+        assert!(s.qr.is_some());
+        reduce(&mut s, &DomainEvent::QrCode { code: String::new(), timeout_secs: 30 });
+        assert!(s.qr.is_some());
+        assert_eq!(s.qr_timeout_secs, 60);
     }
 }

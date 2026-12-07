@@ -34,6 +34,7 @@ FormCard.FormCardPage {
                 id: phoneField
                 inputMethodHints: Qt.ImhDialableCharactersOnly
                 placeholderText: i18nc("@info:placeholder", "Phone number with country code")
+                Accessible.name: i18nc("@info:accessibility", "Phone number with country code")
                 onAccepted: page.requestCode()
             }
         }
@@ -100,6 +101,8 @@ FormCard.FormCardPage {
         }
     }
 
+    // Hidden helper: copies `pairCode` via selectAll()/copy() since there is no
+    // QML-only clipboard write API in this stack; exercised manually, not by smoke tests.
     TextEdit {
         id: clipboardHelper
         visible: false

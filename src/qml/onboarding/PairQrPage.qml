@@ -29,6 +29,9 @@ Kirigami.ScrollablePage {
             qr.requestPaint();
             page.restartCountdown();
         }
+        function onQrTimeoutSecsChanged() {
+            page.restartCountdown();
+        }
     }
 
     Timer {
@@ -58,6 +61,8 @@ Kirigami.ScrollablePage {
 
         Canvas {
             id: qr
+            Accessible.role: Accessible.Graphic
+            Accessible.name: i18nc("@info:accessibility", "QR code to link this device to your WhatsApp account. Scan it with your phone.")
 
             readonly property int quietZone: 4
             readonly property bool textIsDark: Kirigami.ColorUtils.brightnessForColor(Kirigami.Theme.textColor) === Kirigami.ColorUtils.Dark
@@ -102,6 +107,7 @@ Kirigami.ScrollablePage {
 
             QQC2.Label {
                 text: i18nc("@info", "Waiting for a code…")
+                Accessible.name: i18nc("@info:accessibility", "Waiting for a pairing code.")
             }
         }
 
@@ -109,6 +115,7 @@ Kirigami.ScrollablePage {
             Layout.alignment: Qt.AlignHCenter
             visible: page.hasCode && !page.needsRefresh
             text: i18ncp("@info", "The code expires in %1 second.", "The code expires in %1 seconds.", page.remaining)
+            Accessible.name: i18ncp("@info:accessibility", "The pairing code expires in %1 second.", "The pairing code expires in %1 seconds.", page.remaining)
         }
 
         QQC2.Button {
