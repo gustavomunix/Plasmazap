@@ -31,6 +31,18 @@ fn user_part(jid: &str) -> &str {
     jid.split('@').next().unwrap_or(jid)
 }
 
+/// JID domain (after `@`); empty when the JID carries none.
+fn domain_part(jid: &str) -> &str {
+    jid.split('@').nth(1).unwrap_or("")
+}
+
+/// True for the two user-identity domains whose numeric parts name the same
+/// person across LID∼PN aliases. Every other domain (groups, newsletters,
+/// status, …) is a different chat kind and must never alias into these.
+fn is_user_domain(domain: &str) -> bool {
+    matches!(domain, "s.whatsapp.net" | "lid")
+}
+
 fn lookup_alias(conn: &Connection, alias: &str) -> Result<Option<String>, rusqlite::Error> {
     conn.query_row(
         "SELECT canonical FROM jid_alias WHERE alias = ?1",
@@ -53,7 +65,10 @@ fn record_alias(conn: &Connection, alias: &str, canonical: &str) -> Result<(), r
 }
 
 /// Insert or replace the chat row for `chat.jid` (after canonicalisation).
-/// Storage errors are logged and swallowed so callers never lose traffic.
+/// `last_ts`/`unread` only advance monotonically so an out-of-order replay
+/// of an older snapshot can never regress them; every other column stays
+/// last-writer-wins. Storage errors are logged and swallowed so callers
+/// never lose traffic.
 pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
     let jid = resolve_canonical(conn, &chat.jid);
     let r = conn.execute(
@@ -63,8 +78,10 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
          ON CONFLICT(jid) DO UPDATE SET
            kind = excluded.kind, name = excluded.name, avatar_id = excluded.avatar_id,
-           last_msg_key = excluded.last_msg_key, last_ts = excluded.last_ts,
-           unread = excluded.unread, unread_mention = excluded.unread_mention,
+           last_msg_key = excluded.last_msg_key,
+           last_ts = max(last_ts, excluded.last_ts),
+           unread = max(unread, excluded.unread),
+           unread_mention = excluded.unread_mention,
            pinned_ts = excluded.pinned_ts, muted_until = excluded.muted_until,
            archived = excluded.archived, locked = excluded.locked,
            favorite = excluded.favorite, ephemeral_secs = excluded.ephemeral_secs,
@@ -98,9 +115,11 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
 
 /// Canonical JID for `jid` via `jid_alias`, recording first sightings.
 ///
-/// Same user part under another domain (LID∼PN) maps to the first-seen
-/// canonical JID; unknown JIDs map to themselves. Never fails: on storage
-/// errors the input is returned unchanged so traffic still persists.
+/// Same user part under the other user-identity domain (LID∼PN) maps to
+/// the first-seen canonical JID; unknown JIDs map to themselves. Merges
+/// never cross chat kinds: a group (`g.us`) or any other non-user domain
+/// only ever maps within its own domain. Never fails: on storage errors
+/// the input is returned unchanged so traffic still persists.
 pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
     match lookup_alias(conn, jid) {
         Ok(Some(canonical)) => return canonical,
@@ -119,13 +138,28 @@ pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
     match seen {
         Ok(pairs) => {
             let user = user_part(jid);
+            let domain = domain_part(jid);
             for (alias, canonical) in &pairs {
-                if alias != jid && user_part(alias) == user {
-                    if let Err(e) = record_alias(conn, jid, canonical) {
-                        log::warn!("resolve_canonical record failed for {jid}: {e}");
-                    }
-                    return canonical.clone();
+                if alias == jid || user_part(alias) != user {
+                    continue;
                 }
+                // Kind guard: LID∼PN aliasing applies only within the
+                // user-identity pair; every other domain merges only with
+                // itself, so a group `N@g.us` never folds into a user
+                // `N@s.whatsapp.net` sharing the numeric part.
+                let alias_domain = domain_part(alias);
+                let same_kind = if is_user_domain(domain) || is_user_domain(alias_domain) {
+                    is_user_domain(domain) && is_user_domain(alias_domain)
+                } else {
+                    alias_domain == domain
+                };
+                if !same_kind {
+                    continue;
+                }
+                if let Err(e) = record_alias(conn, jid, canonical) {
+                    log::warn!("resolve_canonical record failed for {jid}: {e}");
+                }
+                return canonical.clone();
             }
             if let Err(e) = record_alias(conn, jid, jid) {
                 log::warn!("resolve_canonical record failed for {jid}: {e}");
@@ -251,6 +285,76 @@ mod tests {
             )
             .unwrap();
         assert_eq!(under_canonical, 2);
+    }
+
+    #[test]
+    fn alias_never_merges_group_and_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Same numeric part, different kinds: group first, then user.
+        upsert_chat(&conn, &ChatRow {
+            jid: "12345@g.us".to_string(),
+            kind: "group".to_string(),
+            ..ChatRow::default()
+        });
+        upsert_chat(&conn, &ChatRow {
+            jid: "12345@s.whatsapp.net".to_string(),
+            kind: "dm".to_string(),
+            ..ChatRow::default()
+        });
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chats, 2);
+        assert_eq!(resolve_canonical(&conn, "12345@g.us"), "12345@g.us");
+        assert_eq!(
+            resolve_canonical(&conn, "12345@s.whatsapp.net"),
+            "12345@s.whatsapp.net"
+        );
+        // Reverse sighting order stays split too.
+        upsert_chat(&conn, &ChatRow {
+            jid: "67890@s.whatsapp.net".to_string(),
+            kind: "dm".to_string(),
+            ..ChatRow::default()
+        });
+        upsert_chat(&conn, &ChatRow {
+            jid: "67890@g.us".to_string(),
+            kind: "group".to_string(),
+            ..ChatRow::default()
+        });
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chats, 4);
+    }
+
+    #[test]
+    fn out_of_order_replay_does_not_regress_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let row = |last_ts, unread| ChatRow {
+            jid: "c@s.whatsapp.net".to_string(),
+            last_ts,
+            unread,
+            ..ChatRow::default()
+        };
+        upsert_chat(&conn, &row(100, 5));
+        // Stale replay of an older snapshot must not move the counters back.
+        upsert_chat(&conn, &row(50, 2));
+        let (last_ts, unread): (i64, i64) = conn
+            .query_row("SELECT last_ts, unread FROM chats", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((last_ts, unread), (100, 5));
+        // A newer snapshot still advances.
+        upsert_chat(&conn, &row(120, 6));
+        let (last_ts, unread): (i64, i64) = conn
+            .query_row("SELECT last_ts, unread FROM chats", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((last_ts, unread), (120, 6));
     }
 
     #[test]

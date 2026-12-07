@@ -32,6 +32,7 @@ pub struct MessageRow {
 /// foreign key always holds.
 pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
     let chat = super::chats::resolve_canonical(conn, &msg.chat);
+    let sender = super::chats::resolve_canonical(conn, &msg.sender);
     if let Err(e) =
         conn.execute("INSERT INTO chats(jid) VALUES (?1) ON CONFLICT(jid) DO NOTHING", [&chat])
     {
@@ -47,7 +48,7 @@ pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
         rusqlite::params![
             chat,
             msg.id,
-            msg.sender,
+            sender,
             msg.from_me,
             msg.ts,
             msg.server_ts,
@@ -247,6 +248,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!((n, kind.as_str(), ts), (1, "read", 20));
+    }
+
+    #[test]
+    fn sender_stored_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // First sighting over LID fixes the canonical form; a later PN
+        // sender naming the same person is stored canonicalised.
+        let mut first = msg("m1");
+        first.sender = "5511999999999@lid".to_string();
+        assert!(upsert_message(&conn, &first));
+        let mut second = msg("m2");
+        second.sender = "5511999999999@s.whatsapp.net".to_string();
+        assert!(upsert_message(&conn, &second));
+        let mut senders: Vec<String> = conn
+            .prepare("SELECT DISTINCT sender FROM messages")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        senders.sort();
+        assert_eq!(senders, ["5511999999999@lid"]);
     }
 
     #[test]
