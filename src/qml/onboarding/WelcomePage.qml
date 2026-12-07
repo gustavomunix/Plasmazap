@@ -25,7 +25,7 @@ FormCard.FormCardPage {
         Layout.margins: Kirigami.Units.largeSpacing
         type: Kirigami.MessageType.Warning
         visible: true
-        text: i18nc("@info", "WhatsApp-Plasma is an unofficial client. It is not made or endorsed by WhatsApp or Meta. Using it may get your WhatsApp account temporarily or permanently banned.")
+        text: i18nc("@info", "Plasmazap is an unofficial client. It is not made or endorsed by WhatsApp or Meta. Using it may get your WhatsApp account temporarily or permanently banned.")
     }
 
     FormCard.FormCard {

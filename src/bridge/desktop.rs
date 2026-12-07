@@ -31,7 +31,7 @@ pub mod qobject {
         #[qinvokable]
         fn request_autostart(self: Pin<&mut Desktop>, enabled: bool);
 
-        /// Applies a launcher display name (`WhatsApp-Plasma` or `WhatsApp`,
+        /// Applies a launcher display name (`Plasmazap` or `WhatsApp`,
         /// spec §7). The default deletes the user-level override.
         #[qinvokable]
         fn request_launcher_name(self: Pin<&mut Desktop>, name: QString);

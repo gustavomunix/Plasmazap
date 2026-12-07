@@ -14,11 +14,11 @@ Kirigami.ApplicationWindow {
     property bool smokeDone: false
     property string currentKind: ""
 
-    title: i18nc("@title:window", "WhatsApp-Plasma")
+    title: i18nc("@title:window", "Plasmazap")
     visible: false
 
     pageStack.initialPage: Kirigami.Page {
-        title: i18nc("@title", "WhatsApp-Plasma")
+        title: i18nc("@title", "Plasmazap")
     }
 
     function smokeReport() {
@@ -116,7 +116,7 @@ Kirigami.ApplicationWindow {
         id: readyShell
         Kirigami.Page {
             id: readyPage
-            title: i18nc("@title", "WhatsApp-Plasma")
+            title: i18nc("@title", "Plasmazap")
 
             property string selectedChat: ""
             property string selectedName: ""
@@ -230,7 +230,7 @@ Kirigami.ApplicationWindow {
     Component {
         id: syncingPage
         Kirigami.Page {
-            title: i18nc("@title", "WhatsApp-Plasma")
+            title: i18nc("@title", "Plasmazap")
             ColumnLayout {
                 anchors.centerIn: parent
                 width: Math.min(parent.width - Kirigami.Units.largeSpacing * 2, Kirigami.Units.gridUnit * 24)

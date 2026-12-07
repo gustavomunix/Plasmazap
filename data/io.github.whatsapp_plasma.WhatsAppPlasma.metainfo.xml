@@ -3,11 +3,11 @@
 <component type="desktop-application">
   <id>io.github.whatsapp_plasma.WhatsAppPlasma</id>
   <launchable type="desktop-id">io.github.whatsapp_plasma.WhatsAppPlasma.desktop</launchable>
-  <name>WhatsApp-Plasma</name>
+  <name>Plasmazap</name>
   <summary>Unofficial WhatsApp client for Plasma</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
-  <url type="homepage">https://github.com/whatsapp-plasma/WhatsApp-Plasma</url>
+  <url type="homepage">https://github.com/gustavomunix/Plasmazap</url>
   <developer id="io.github.whatsapp_plasma">
     <name>WhatsApp-Plasma contributors</name>
   </developer>

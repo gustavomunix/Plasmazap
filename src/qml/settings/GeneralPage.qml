@@ -35,10 +35,10 @@ FormCard.FormCardPage {
         FormCard.FormComboBoxDelegate {
             id: launcherCombo
             text: i18nc("@label", "Application name")
-            description: i18nc("@info", "A local cosmetic choice. The default name stays WhatsApp-Plasma.")
-            model: [i18nc("@item:inlistbox", "WhatsApp-Plasma (default)"), i18nc("@item:inlistbox", "WhatsApp")]
+            description: i18nc("@info", "A local cosmetic choice. The default name stays Plasmazap.")
+            model: [i18nc("@item:inlistbox", "Plasmazap (default)"), i18nc("@item:inlistbox", "WhatsApp")]
             currentIndex: Desktop.launcherName === "WhatsApp" ? 1 : 0
-            onActivated: index => Desktop.requestLauncherName(index === 1 ? "WhatsApp" : "WhatsApp-Plasma")
+            onActivated: index => Desktop.requestLauncherName(index === 1 ? "WhatsApp" : "Plasmazap")
         }
     }
 

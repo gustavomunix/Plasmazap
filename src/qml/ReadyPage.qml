@@ -8,7 +8,7 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 Kirigami.ScrollablePage {
     id: page
 
-    title: i18nc("@title", "WhatsApp-Plasma")
+    title: i18nc("@title", "Plasmazap")
 
     ColumnLayout {
         spacing: Kirigami.Units.largeSpacing
