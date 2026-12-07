@@ -14,9 +14,11 @@ pub struct ContactRow {
     pub is_on_wa: bool,
 }
 
-/// Insert or replace the contact row for `contact.jid`.
+/// Insert or replace the contact row for `contact.jid` (after
+/// canonicalisation, so LID∼PN sightings of one person share a single row).
 /// Storage errors are logged and swallowed so intake never loses traffic.
 pub fn upsert_contact(conn: &rusqlite::Connection, contact: &ContactRow) {
+    let jid = super::chats::resolve_canonical(conn, &contact.jid);
     if let Err(e) = conn.execute(
         "INSERT INTO contacts(jid, push_name, saved_name, business_name, about,
             avatar_id, blocked, is_on_wa)
@@ -27,7 +29,7 @@ pub fn upsert_contact(conn: &rusqlite::Connection, contact: &ContactRow) {
            avatar_id = excluded.avatar_id, blocked = excluded.blocked,
            is_on_wa = excluded.is_on_wa",
         rusqlite::params![
-            contact.jid,
+            jid,
             contact.push_name,
             contact.saved_name,
             contact.business_name,
@@ -69,6 +71,31 @@ mod tests {
             .unwrap();
         assert_eq!((n, push.as_str(), saved.as_str()), (1, "Ann Updated", "Annie"));
         let _ = ContactRow::default();
+    }
+
+    #[test]
+    fn contact_lid_pn_dedupes() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Same person sighted first over LID, then over PN: one contact row
+        // kept under the first-seen canonical JID.
+        upsert_contact(&conn, &ContactRow {
+            jid: "5511999999999@lid".to_string(),
+            push_name: "Ann".to_string(),
+            ..ContactRow::default()
+        });
+        upsert_contact(&conn, &ContactRow {
+            jid: "5511999999999@s.whatsapp.net".to_string(),
+            push_name: "Ann PN".to_string(),
+            ..ContactRow::default()
+        });
+        let (n, jid): (i64, String) = conn
+            .query_row("SELECT count(*), jid FROM contacts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(jid, "5511999999999@lid");
     }
 
     #[test]
