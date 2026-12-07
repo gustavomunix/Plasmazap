@@ -31,6 +31,17 @@ pub enum Command {
     /// L1b: queue a text send (executed by the L1f send path; the result
     /// returns on the delta path as `ModelDelta::SendResult`).
     SendText { req_id: u64, chat: String, body: String, quoted_id: Option<String> },
+    /// Ask the phone for older history of `chat` via PDO
+    /// (`Client::fetch_message_history`): the answer arrives later as
+    /// ordinary `HistorySync` events through the existing import path.
+    /// Sent by `MessageModel.loadOlder` when the local DB has nothing older.
+    FetchOlderHistory {
+        chat: String,
+        oldest_msg_id: String,
+        from_me: bool,
+        ts_ms: i64,
+        count: i32,
+    },
     /// L1b: mark `chat` read up to `up_to_ts` (executed by the L1f send path).
     MarkRead { chat: String, up_to_ts: i64 },
     /// L1b: subscribe presence for `chat` (executed by the L1f send path).
@@ -66,6 +77,9 @@ pub struct ReceivedMessage {
     pub kind: String,
     pub body: String,
     pub media_id: Option<String>,
+    /// The sender's `notify` display name (`MessageInfo.push_name`); used to
+    /// fill an empty DM chat name. Empty when the stanza carried none.
+    pub push_name: String,
 }
 
 /// One receipt mark, translated to plain data (Task 4).
@@ -116,6 +130,10 @@ pub enum DomainEvent {
     HistorySynced { sync_type: i32, progress: Option<u32> },
     /// Coalesced model update for the bridge (Qt) side.
     Delta(ModelDelta),
+    /// The actor opened the active account's `app.db` and published it in
+    /// the `active_db` registry. Models created before startup finished pick
+    /// it up from here (plus a registry re-check on every backlog flush).
+    DatabaseReady,
 }
 
 pub trait EventSink: Send + Sync {

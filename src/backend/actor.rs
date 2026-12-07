@@ -18,7 +18,8 @@ use super::messages::{
     Command, DomainEvent, ErrorCode, EventSink, ModelDelta, PairMode, ReceiptMark, ReceivedMessage,
 };
 use super::messages::history::{SharedDb, persist_receipts, received_to_row};
-use crate::store::messages::upsert_message;
+use crate::store::active_db::{clear_active_db, set_active_db};
+use crate::store::messages::{ensure_chat_name, upsert_message};
 use crate::store::open_p1;
 
 #[async_trait]
@@ -30,6 +31,17 @@ pub trait LinkDriver: Send + Sync {
         key: &DbKey,
         mode: Option<PairMode>,
         events: mpsc::UnboundedSender<DomainEvent>,
+    ) -> Result<(), String>;
+    /// Ask the phone for older history of `chat` (PDO history-sync
+    /// on-demand). Fire-and-forget: the answer arrives later as ordinary
+    /// `HistorySync` events through the existing import path.
+    async fn fetch_history(
+        &self,
+        chat: String,
+        oldest_msg_id: String,
+        from_me: bool,
+        ts_ms: i64,
+        count: i32,
     ) -> Result<(), String>;
     async fn logout(&self) -> Result<(), String>;
     async fn stop(&self);
@@ -95,6 +107,9 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                         actor.startup().await;
                     }
                 }
+                Some(Command::FetchOlderHistory { chat, oldest_msg_id, from_me, ts_ms, count }) => {
+                    actor.fetch_older_history(chat, oldest_msg_id, from_me, ts_ms, count).await;
+                }
                 Some(Command::Logout) => actor.logout().await,
             },
             ev = recv_link(&mut actor.link_rx) => match ev {
@@ -140,8 +155,16 @@ impl Actor {
         let paths = account_paths(&self.deps.root, &id);
         let Some((key, db)) = self.prepare(&paths, &id).await else { return };
         self.db = Some(db);
+        self.publish_db(&paths.app_db, &key);
         self.emit(DomainEvent::Connecting);
         self.start_link(&paths, &key, None).await;
+    }
+
+    /// Publish the active `app.db` for the Qt models (which must never see
+    /// the key through QML) and wake them via `DatabaseReady`.
+    fn publish_db(&self, app_db: &std::path::Path, key: &DbKey) {
+        set_active_db(app_db, &key.to_hex());
+        self.emit(DomainEvent::DatabaseReady);
     }
 
     /// Key, then `app.db` at schema v1 (migrations applied). Never opens a
@@ -185,6 +208,7 @@ impl Actor {
             let paths = account_paths(&self.deps.root, &id);
             let Some((key, db)) = self.prepare(&paths, &id).await else { return };
             self.db = Some(db);
+            self.publish_db(&paths.app_db, &key);
             self.deps.link.stop().await;
             self.link_rx = None;
             self.emit(DomainEvent::Connecting);
@@ -216,6 +240,7 @@ impl Actor {
             return;
         };
         self.db = Some(db);
+        self.publish_db(&paths.app_db, &key);
         self.deps.link.stop().await;
         self.link_rx = None;
         self.start_link(&paths, &key, Some(mode)).await;
@@ -267,26 +292,49 @@ impl Actor {
     /// Idempotent message intake: the durability hook already committed the
     /// same rows on the production path, and `upsert_message` is
     /// insert-or-ignore, so hook redelivery and history replay converge.
-    /// Emits one `MessagesInserted` delta per chat with a nonzero count.
+    /// Emits one `MessagesInserted` delta per chat that received messages —
+    /// counted from the batch, not from `upsert_message`'s return value,
+    /// which is `false` for every row the hook already persisted.
     fn intake_messages(&self, messages: Vec<ReceivedMessage>) {
         if messages.is_empty() {
             return;
         }
         let Some(db) = self.db.as_ref() else { return };
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut inserted: HashMap<&str, usize> = HashMap::new();
+        let mut received: HashMap<&str, usize> = HashMap::new();
         for m in &messages {
-            if upsert_message(&conn, &received_to_row(m)) {
-                *inserted.entry(m.chat.as_str()).or_default() += 1;
-            }
+            // Backstop for paths where the hook did not run (e.g. direct
+            // event injection): idempotent, and a no-op when the hook
+            // already committed the row. Chat metadata (`last_ts`/`unread`)
+            // only moves on actual inserts inside `upsert_message`.
+            upsert_message(&conn, &received_to_row(m));
+            // Idempotent: only fills still-empty DM chat names.
+            ensure_chat_name(&conn, &m.chat, &m.push_name);
+            *received.entry(m.chat.as_str()).or_default() += 1;
         }
-        for (chat, rows) in inserted {
-            if rows > 0 {
-                self.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
-                    chat: chat.to_string(),
-                    rows,
-                }));
-            }
+        for (chat, rows) in received {
+            self.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                chat: chat.to_string(),
+                rows,
+            }));
+        }
+    }
+
+    /// Fire a PDO history-sync on-demand request at the phone. The answer
+    /// arrives later as ordinary `HistorySync` events through the existing
+    /// history import path (`import_history_sync`), which emits the deltas.
+    async fn fetch_older_history(
+        &self,
+        chat: String,
+        oldest_msg_id: String,
+        from_me: bool,
+        ts_ms: i64,
+        count: i32,
+    ) {
+        if let Err(e) =
+            self.deps.link.fetch_history(chat, oldest_msg_id, from_me, ts_ms, count).await
+        {
+            self.error(ErrorCode::Link, e);
         }
     }
 
@@ -318,6 +366,7 @@ impl Actor {
         self.deps.link.stop().await;
         self.link_rx = None;
         self.db = None;
+        clear_active_db();
         let Some(id) = self.reg.active.clone() else {
             self.emit(DomainEvent::NeedsOnboarding);
             return;
@@ -341,10 +390,15 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    /// One recorded `fetch_history` call: chat, oldest id, from-me, oldest
+    /// timestamp (ms), requested count.
+    type FetchCall = (String, String, bool, i64, i32);
+
     #[derive(Default)]
     struct FakeLink {
         starts: Mutex<Vec<Option<PairMode>>>,
         logouts: Mutex<usize>,
+        fetches: Mutex<Vec<FetchCall>>,
         drops: Mutex<u64>,
         tx: Mutex<Option<mpsc::UnboundedSender<DomainEvent>>>,
     }
@@ -360,6 +414,17 @@ mod tests {
         ) -> Result<(), String> {
             self.starts.lock().unwrap().push(mode);
             *self.tx.lock().unwrap() = Some(events);
+            Ok(())
+        }
+        async fn fetch_history(
+            &self,
+            chat: String,
+            oldest_msg_id: String,
+            from_me: bool,
+            ts_ms: i64,
+            count: i32,
+        ) -> Result<(), String> {
+            self.fetches.lock().unwrap().push((chat, oldest_msg_id, from_me, ts_ms, count));
             Ok(())
         }
         async fn logout(&self) -> Result<(), String> {
@@ -472,6 +537,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_start_needs_onboarding() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::default());
         assert_eq!(h.wait_events(1).await[0], DomainEvent::NeedsOnboarding);
         let root = h.shutdown().await;
@@ -480,6 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn pairing_creates_account_and_encrypted_db() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::default());
         h.wait_events(1).await;
         h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
@@ -496,17 +563,20 @@ mod tests {
 
     #[tokio::test]
     async fn paired_event_marks_registry() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::default());
         h.wait_events(1).await;
         h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
         h.link.inject(DomainEvent::Paired { account_id: "".into(), pn: Some("5511987654321".into()) });
-        let events = h.wait_events(2).await;
+        // Startup publishes the database before connecting, so the pairing
+        // completion is the third event.
+        let events = h.wait_events(3).await;
         let reg = registry(h.root.path());
         assert!(reg.accounts[0].paired);
         assert_eq!(reg.accounts[0].pn.as_deref(), Some("5511987654321"));
         assert_eq!(
-            events[1],
+            events[2],
             DomainEvent::Paired { account_id: reg.accounts[0].id.clone(), pn: Some("5511987654321".into()) }
         );
         h.shutdown().await;
@@ -514,19 +584,24 @@ mod tests {
 
     #[tokio::test]
     async fn actor_resumes_paired_account() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let root = tempfile::tempdir().unwrap();
         seed(root.path(), &[("a", true)], "a");
         let h = spawn_with(root, MemoryStore::default());
-        assert_eq!(h.wait_events(1).await[0], DomainEvent::Connecting);
+        // Startup publishes the database (`DatabaseReady`) before the link
+        // starts (`Connecting`).
+        let started = h.wait_events(2).await;
+        assert_eq!((&started[0], &started[1]), (&DomainEvent::DatabaseReady, &DomainEvent::Connecting));
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
         assert_eq!(*h.link.starts.lock().unwrap(), vec![None]);
         h.link.inject(DomainEvent::Connected);
-        assert_eq!(h.wait_events(2).await[1], DomainEvent::Connected);
+        assert_eq!(h.wait_events(3).await[2], DomainEvent::Connected);
         h.shutdown().await;
     }
 
     #[tokio::test]
     async fn resume_keystore_failure_then_retry_recovers() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let root = tempfile::tempdir().unwrap();
         seed(root.path(), &[("a", true)], "a");
         let h = spawn_with(root, MemoryStore::failing());
@@ -536,7 +611,8 @@ mod tests {
         assert_eq!(registry(h.root.path()).active.as_deref(), Some("a"));
         h.keys.set_failing(false);
         h.tx.send(Command::Retry).unwrap();
-        assert_eq!(h.wait_events(2).await[1], DomainEvent::Connecting);
+        // Retry republishes the database before reconnecting.
+        assert_eq!(h.wait_events(3).await[2], DomainEvent::Connecting);
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
         assert_eq!(*h.link.starts.lock().unwrap(), vec![None]);
         assert_eq!(registry(h.root.path()).active.as_deref(), Some("a"));
@@ -545,6 +621,7 @@ mod tests {
 
     #[tokio::test]
     async fn actor_keystore_failure_emits_error_and_creates_no_db() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::failing());
         h.wait_events(1).await;
         h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
@@ -574,6 +651,7 @@ mod tests {
 
     #[tokio::test]
     async fn logout_wipes_only_that_account() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let root = tempfile::tempdir().unwrap();
         seed(root.path(), &[("a", true), ("b", true)], "a");
         let h = spawn_with(root, MemoryStore::default());
@@ -581,11 +659,13 @@ mod tests {
         assert!(h.keys.get("a").await.unwrap().is_some());
         h.tx.send(Command::Logout).unwrap();
         until(|| *h.link.logouts.lock().unwrap() == 1).await;
-        assert_wiped_only_a(h, 3).await;
+        // Four events now: DatabaseReady + Connecting precede the wipe pair.
+        assert_wiped_only_a(h, 4).await;
     }
 
     #[tokio::test]
     async fn dropped_full_surfaces_error() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let root = tempfile::tempdir().unwrap();
         seed(root.path(), &[("a", true)], "a");
         let h = spawn_with(root, MemoryStore::default());
@@ -616,6 +696,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_orphan_paired_entry_after_resume_failure() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let root = tempfile::tempdir().unwrap();
         seed(root.path(), &[("a", true)], "a");
         let h = spawn_with(root, MemoryStore::failing());
@@ -638,17 +719,20 @@ mod tests {
 
     #[tokio::test]
     async fn server_logged_out_wipes_account() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let root = tempfile::tempdir().unwrap();
         seed(root.path(), &[("a", true), ("b", true)], "a");
         let h = spawn_with(root, MemoryStore::default());
         h.wait_events(1).await;
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
         h.link.inject(DomainEvent::LoggedOut { account_id: String::new() });
-        assert_wiped_only_a(h, 3).await;
+        // Four events now: DatabaseReady + Connecting precede the wipe pair.
+        assert_wiped_only_a(h, 4).await;
     }
 
     #[tokio::test]
     async fn history_synced_arm_emits_progress_and_forwards() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
         let root = tempfile::tempdir().unwrap();
         seed(root.path(), &[("a", true)], "a");
         let h = spawn_with(root, MemoryStore::default());
@@ -660,6 +744,91 @@ mod tests {
         assert!(
             events.contains(&DomainEvent::HistorySynced { sync_type: 0, progress: Some(42) }),
             "{events:?}"
+        );
+        h.shutdown().await;
+    }
+
+    fn received(chat: &str, id: &str) -> ReceivedMessage {
+        ReceivedMessage {
+            chat: chat.into(),
+            msg_id: id.into(),
+            sender: chat.into(),
+            from_me: false,
+            ts: 1_700_000_001,
+            kind: "text".into(),
+            body: format!("body-{id}"),
+            media_id: None,
+            push_name: "Ann".into(),
+        }
+    }
+
+    /// The production defect: the durability hook already committed the rows,
+    /// so `upsert_message` returns `false` for all of them — the delta must
+    /// still fire, counted from the batch.
+    #[tokio::test]
+    async fn intake_messages_emits_delta_when_hook_preinserted_rows() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        // Simulate the hook path: rows already durable before the event.
+        {
+            let paths = account_paths(h.root.path(), &registry(h.root.path()).accounts[0].id);
+            let key = h.keys.get("a").await.unwrap().expect("key created at startup").to_hex();
+            let conn = open_p1(&paths.app_db, &key).unwrap();
+            for m in [received("c@s.whatsapp.net", "M1"), received("c@s.whatsapp.net", "M2")] {
+                assert!(upsert_message(&conn, &crate::backend::messages::history::received_to_row(&m)));
+            }
+        }
+        h.link.inject(DomainEvent::MessageReceived {
+            messages: vec![received("c@s.whatsapp.net", "M1"), received("c@s.whatsapp.net", "M2")],
+        });
+        // DatabaseReady + Connecting precede the intake delta.
+        let events = h.wait_events(3).await;
+        assert!(
+            events.contains(&DomainEvent::Delta(ModelDelta::MessagesInserted {
+                chat: "c@s.whatsapp.net".into(),
+                rows: 2,
+            })),
+            "{events:?}"
+        );
+        // Intake backstop converged: still exactly the two rows, unread counted once.
+        let paths = account_paths(h.root.path(), &registry(h.root.path()).accounts[0].id);
+        let key = h.keys.get("a").await.unwrap().expect("key created at startup").to_hex();
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let (n, unread): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM messages), (SELECT unread FROM chats WHERE jid = 'c@s.whatsapp.net')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((n, unread), (2, 2));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fetch_older_history_reaches_link() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        h.tx.send(Command::FetchOlderHistory {
+            chat: "c@s.whatsapp.net".into(),
+            oldest_msg_id: "M9".into(),
+            from_me: false,
+            ts_ms: 1_700_000_000_000,
+            count: 20,
+        })
+        .unwrap();
+        until(|| !h.link.fetches.lock().unwrap().is_empty()).await;
+        assert_eq!(
+            *h.link.fetches.lock().unwrap(),
+            [("c@s.whatsapp.net".to_string(), "M9".to_string(), false, 1_700_000_000_000, 20)]
         );
         h.shutdown().await;
     }

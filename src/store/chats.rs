@@ -43,6 +43,12 @@ fn is_user_domain(domain: &str) -> bool {
     matches!(domain, "s.whatsapp.net" | "lid")
 }
 
+/// True for direct-message chats (user-identity domains only). Used by the
+/// sender-name fallback so a group's row never takes a member's push name.
+pub fn is_dm_jid(jid: &str) -> bool {
+    is_user_domain(domain_part(jid))
+}
+
 fn lookup_alias(conn: &Connection, alias: &str) -> Result<Option<String>, rusqlite::Error> {
     conn.query_row(
         "SELECT canonical FROM jid_alias WHERE alias = ?1",

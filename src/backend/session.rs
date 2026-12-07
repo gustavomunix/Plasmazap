@@ -177,6 +177,23 @@ impl LinkDriver for WaLink {
         Ok(())
     }
 
+    async fn fetch_history(
+        &self,
+        chat: String,
+        oldest_msg_id: String,
+        from_me: bool,
+        ts_ms: i64,
+        count: i32,
+    ) -> Result<(), String> {
+        let client = self.handle.lock().await.as_ref().map(|h| h.client()).ok_or("not connected")?;
+        let jid: whatsapp_rust::Jid = chat.parse().map_err(|e| format!("invalid chat JID: {e}"))?;
+        client
+            .fetch_message_history(&jid, &oldest_msg_id, from_me, ts_ms, count)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     async fn logout(&self) -> Result<(), String> {
         let client = self.handle.lock().await.as_ref().map(|h| h.client()).ok_or("not connected")?;
         let report = client.logout().await;

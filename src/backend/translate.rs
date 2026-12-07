@@ -272,6 +272,7 @@ fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
         kind: row.kind,
         body: row.body,
         media_id: row.media_id,
+        push_name: m.info.push_name.to_string(),
     }
 }
 
