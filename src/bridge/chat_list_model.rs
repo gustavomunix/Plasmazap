@@ -1,0 +1,717 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `ChatListModel`: QML chat list over `store::chats`, fed by `ModelDelta`s.
+//!
+//! Qt face follows notes §A (Threading: `queue` closures carry plain Rust data
+//! only; a `queue` `Err` drops the sink) and §B (`QAbstractListModel` overrides)
+//! with §E (QML element + properties). Steady-state delta application uses only
+//! `begin_insert_rows` (new chats) and `data_changed` (row updates); full
+//! reloads (initial load, filter switch) use begin/end reset.
+//!
+//! Coalescing (plan Task 7, at most one `queue` per 16 ms per model): the hub
+//! sink admits the first event per window and parks later ones in a shared
+//! backlog; the admitted `queue` closure flushes the whole backlog at once.
+//! A trailing backlog is also flushed by every QML invokable, so at most one
+//! window of staleness can survive without further traffic.
+
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cxx_qt::{CxxQtType, Threading};
+use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
+use rusqlite::Connection;
+
+use crate::backend::messages::{DomainEvent, EventSink, ModelDelta, hub};
+use crate::store::chats::{self, CHAT_COLS, ChatFilter, ChatRow};
+
+/// Coalescing window: at most one `queue` per model per window (Task 7).
+pub const COALESCE_WINDOW: Duration = Duration::from_millis(16);
+
+/// Minimal Qt mutation primitives a delta flush may emit (Task 7:
+/// `begin_insert_rows`/`data_changed` only — no removes, no moves).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelOp {
+    BeginInsertRows { first: i32, last: i32 },
+    DataChanged { first: i32, last: i32 },
+}
+
+/// Window gate for the hub sink: first event per window is admitted (exactly
+/// one `queue`), later events park until the next admission or invokable.
+#[derive(Debug)]
+pub struct SinkGate {
+    window: Duration,
+    last_admit: Option<Instant>,
+}
+
+impl SinkGate {
+    pub fn new() -> Self {
+        Self { window: COALESCE_WINDOW, last_admit: None }
+    }
+
+    /// True when `now` may `queue`; records the admission instant.
+    pub fn admit(&mut self, now: Instant) -> bool {
+        let due = self.last_admit.is_none_or(|t| now.duration_since(t) >= self.window);
+        if due {
+            self.last_admit = Some(now);
+        }
+        due
+    }
+}
+
+impl Default for SinkGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// Roles mirror `ChatRowView` fields; QML names in `role_names()`.
+pub const ROLE_JID: i32 = 256;
+pub const ROLE_NAME: i32 = 257;
+pub const ROLE_KIND: i32 = 258;
+pub const ROLE_LAST_TS: i32 = 259;
+pub const ROLE_UNREAD: i32 = 260;
+pub const ROLE_MUTED: i32 = 261;
+pub const ROLE_LOCKED: i32 = 262;
+pub const ROLE_PINNED: i32 = 263;
+pub const ROLE_ARCHIVED: i32 = 264;
+pub const ROLE_FAVORITE: i32 = 265;
+
+/// Plain-data chat row for the model (store order: pinned first, then recency).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatRowView {
+    pub jid: String,
+    pub name: String,
+    pub kind: String,
+    pub last_ts: i64,
+    pub unread: i64,
+    pub pinned_ts: i64,
+    pub muted_until: i64,
+    pub archived: bool,
+    pub locked: bool,
+    pub favorite: bool,
+}
+
+impl From<&ChatRow> for ChatRowView {
+    fn from(r: &ChatRow) -> Self {
+        Self {
+            jid: r.jid.clone(),
+            name: r.name.clone(),
+            kind: r.kind.clone(),
+            last_ts: r.last_ts,
+            unread: r.unread,
+            pinned_ts: r.pinned_ts,
+            muted_until: r.muted_until,
+            archived: r.archived,
+            locked: r.locked,
+            favorite: r.favorite,
+        }
+    }
+}
+
+/// Mirrors `list_chats` ordering: pinned first (by `pinned_ts`), then recency.
+fn sort_key(v: &ChatRowView) -> (bool, i64, i64) {
+    (v.pinned_ts > 0, v.pinned_ts, v.last_ts)
+}
+
+/// Qt-neutral cell value; the bridge maps it to `QVariant`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cell {
+    Text(String),
+    Int(i64),
+    Bool(bool),
+}
+
+/// Filter chips (§7): 0 All, 1 Unread, 2 Favorites, 3 Groups, 4 Archived.
+pub fn filter_from_int(v: i32) -> ChatFilter {
+    match v {
+        1 => ChatFilter::Unread,
+        2 => ChatFilter::Favorites,
+        3 => ChatFilter::Groups,
+        4 => ChatFilter::Archived,
+        _ => ChatFilter::All,
+    }
+}
+
+pub fn filter_to_int(f: ChatFilter) -> i32 {
+    match f {
+        ChatFilter::All => 0,
+        ChatFilter::Unread => 1,
+        ChatFilter::Favorites => 2,
+        ChatFilter::Groups => 3,
+        ChatFilter::Archived => 4,
+    }
+}
+
+/// Planned single-row upsert: computed before any Qt signal so the wrapper can
+/// `begin_insert_rows` first, then commit, then `end_insert_rows`.
+#[derive(Debug, Clone)]
+pub enum UpsertPlan {
+    Insert { row: ChatRowView, pos: usize },
+    Update { row: ChatRowView, idx: usize },
+    Missing,
+}
+
+/// Headless state: sorted rows, filter, per-session locked-chat auth, op log.
+/// The op log records what the Qt wrapper must emit; tests assert on it
+/// without a Qt event loop.
+pub struct ChatListState {
+    rows: Vec<ChatRowView>,
+    filter: ChatFilter,
+    authed: HashSet<String>,
+    ops: Vec<ModelOp>,
+}
+
+impl Default for ChatListState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChatListState {
+    pub fn new() -> Self {
+        Self { rows: Vec::new(), filter: ChatFilter::All, authed: HashSet::new(), ops: Vec::new() }
+    }
+
+    pub fn rows(&self) -> &[ChatRowView] {
+        &self.rows
+    }
+
+    pub fn filter(&self) -> ChatFilter {
+        self.filter
+    }
+
+    pub fn set_filter(&mut self, filter: ChatFilter) {
+        self.filter = filter;
+    }
+
+    pub fn total_unread(&self) -> i64 {
+        self.rows.iter().map(|r| r.unread).sum()
+    }
+
+    pub fn is_authed(&self, jid: &str) -> bool {
+        self.authed.contains(jid)
+    }
+
+    /// Per-session auth for a locked chat (P1 mechanism; lock/unlock actions
+    /// stay P3). Until authed, the row renders blurred (`isLocked`) and the
+    /// name stays hidden.
+    pub fn unlock(&mut self, jid: &str) {
+        self.authed.insert(jid.to_string());
+    }
+
+    /// `muted_until` is seconds-epoch (store timestamps are `as_secs`); a
+    /// zero/past value means unmuted.
+    pub fn is_muted_at(muted_until: i64, now_secs: i64) -> bool {
+        muted_until > now_secs
+    }
+
+    /// Cell value for `data()`; locked rows hide the name until authed.
+    pub fn cell(&self, idx: usize, role: i32, now_secs: i64) -> Cell {
+        let Some(r) = self.rows.get(idx) else {
+            return Cell::Text(String::new());
+        };
+        let hidden = r.locked && !self.authed.contains(&r.jid);
+        match role {
+            ROLE_JID => Cell::Text(r.jid.clone()),
+            ROLE_NAME => Cell::Text(if hidden { String::new() } else { r.name.clone() }),
+            ROLE_KIND => Cell::Text(r.kind.clone()),
+            ROLE_LAST_TS => Cell::Int(r.last_ts),
+            ROLE_UNREAD => Cell::Int(r.unread),
+            ROLE_MUTED => Cell::Bool(Self::is_muted_at(r.muted_until, now_secs)),
+            ROLE_LOCKED => Cell::Bool(r.locked && !self.authed.contains(&r.jid)),
+            ROLE_PINNED => Cell::Bool(r.pinned_ts > 0),
+            ROLE_ARCHIVED => Cell::Bool(r.archived),
+            ROLE_FAVORITE => Cell::Bool(r.favorite),
+            _ => Cell::Text(String::new()),
+        }
+    }
+
+    /// Full reload honoring the filter (Qt wraps it in begin/end reset).
+    pub fn replace(&mut self, conn: &Connection) {
+        self.rows = chats::list_chats(conn, self.filter, 1000, 0)
+            .iter()
+            .map(ChatRowView::from)
+            .collect();
+    }
+
+    fn read_one(conn: &Connection, jid: &str) -> Option<ChatRowView> {
+        let sql = format!("SELECT {CHAT_COLS} FROM chats WHERE jid = ?1");
+        conn.prepare(&sql)
+            .and_then(|mut q| {
+                q.query_row([jid], |r| {
+                    Ok(ChatRow {
+                        jid: r.get(0)?,
+                        kind: r.get(1)?,
+                        name: r.get(2)?,
+                        avatar_id: r.get(3)?,
+                        last_msg_key: r.get(4)?,
+                        last_ts: r.get(5)?,
+                        unread: r.get(6)?,
+                        unread_mention: r.get(7)?,
+                        pinned_ts: r.get(8)?,
+                        muted_until: r.get(9)?,
+                        archived: r.get(10)?,
+                        locked: r.get(11)?,
+                        favorite: r.get(12)?,
+                        ephemeral_secs: r.get(13)?,
+                        draft: r.get(14)?,
+                        parent_community: r.get(15)?,
+                        read_only: r.get(16)?,
+                        cleared_ts: r.get(17)?,
+                    })
+                })
+            })
+            .ok()
+            .map(|r| ChatRowView::from(&r))
+    }
+
+    /// Plan a single-row upsert without mutating, so the Qt wrapper can emit
+    /// `begin_insert_rows` before committing.
+    pub fn plan_upsert(&self, conn: &Connection, jid: &str) -> UpsertPlan {
+        let canon = chats::resolve_canonical(conn, jid);
+        let Some(row) = Self::read_one(conn, &canon) else {
+            return UpsertPlan::Missing;
+        };
+        if let Some(idx) = self.rows.iter().position(|r| r.jid == row.jid) {
+            return UpsertPlan::Update { row, idx };
+        }
+        let pos = self
+            .rows
+            .iter()
+            .position(|e| sort_key(&row) > sort_key(e))
+            .unwrap_or(self.rows.len());
+        UpsertPlan::Insert { row, pos }
+    }
+
+    /// Commit a plan, recording the single Qt primitive the wrapper must emit.
+    pub fn commit_upsert(&mut self, plan: UpsertPlan) {
+        match plan {
+            UpsertPlan::Missing => {}
+            UpsertPlan::Update { row, idx } => {
+                self.rows[idx] = row;
+                self.ops.push(ModelOp::DataChanged { first: idx as i32, last: idx as i32 });
+            }
+            UpsertPlan::Insert { row, pos } => {
+                self.rows.insert(pos, row);
+                self.ops.push(ModelOp::BeginInsertRows { first: pos as i32, last: pos as i32 });
+            }
+        }
+    }
+
+    /// Drain the recorded Qt primitives (one entry per applied delta at most).
+    pub fn take_ops(&mut self) -> Vec<ModelOp> {
+        std::mem::take(&mut self.ops)
+    }
+
+    /// Collect the chat JIDs an event may have changed; the Qt wrapper plans
+    /// one upsert per JID. Empty for events this model ignores.
+    pub fn jids_for_event(ev: &DomainEvent) -> Vec<String> {
+        match ev {
+            DomainEvent::Delta(ModelDelta::ChatUpserted { jid }) => vec![jid.clone()],
+            DomainEvent::GroupChanged { jid } => vec![jid.clone()],
+            DomainEvent::Delta(ModelDelta::MessagesInserted { chat, .. }) => vec![chat.clone()],
+            DomainEvent::Delta(ModelDelta::ReceiptChanged { chat }) => vec![chat.clone()],
+            DomainEvent::MessageReceived { messages } => {
+                let mut seen = HashSet::new();
+                messages.iter().map(|m| m.chat.clone()).filter(|c| seen.insert(c.clone())).collect()
+            }
+            DomainEvent::ReceiptChanged { receipts } => {
+                let mut seen = HashSet::new();
+                receipts.iter().map(|r| r.chat.clone()).filter(|c| seen.insert(c.clone())).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+// Verified list-model shape: notes §B (inherit + overrides), §A (Threading),
+// §E (QML element; `auto_cxx_name` lives on the block, never on the type).
+#[cxx_qt::bridge]
+pub mod qobject {
+    unsafe extern "C++" {
+        include!(<QtCore/QAbstractListModel>);
+        type QAbstractListModel;
+        include!("cxx-qt-lib/qmodelindex.h");
+        type QModelIndex = cxx_qt_lib::QModelIndex;
+        include!("cxx-qt-lib/qvariant.h");
+        type QVariant = cxx_qt_lib::QVariant;
+        include!("cxx-qt-lib/qhash.h");
+        type QHash_i32_QByteArray = cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray>;
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+    }
+
+    extern "RustQt" {
+        #[qobject]
+        #[base = QAbstractListModel]
+        #[qml_element]
+        #[qproperty(i32, chat_filter)]
+        #[qproperty(i32, total_unread)]
+        type ChatListModel = super::ChatListModelRust;
+
+        #[inherit]
+        #[cxx_name = "beginInsertRows"]
+        unsafe fn begin_insert_rows(
+            self: Pin<&mut ChatListModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        #[inherit]
+        #[cxx_name = "endInsertRows"]
+        unsafe fn end_insert_rows(self: Pin<&mut ChatListModel>);
+        #[inherit]
+        #[cxx_name = "beginResetModel"]
+        unsafe fn begin_reset_model(self: Pin<&mut ChatListModel>);
+        #[inherit]
+        #[cxx_name = "endResetModel"]
+        unsafe fn end_reset_model(self: Pin<&mut ChatListModel>);
+        #[inherit]
+        #[cxx_name = "index"]
+        unsafe fn index(
+            self: &ChatListModel,
+            row: i32,
+            column: i32,
+            parent: &QModelIndex,
+        ) -> QModelIndex;
+        #[inherit]
+        #[cxx_name = "dataChanged"]
+        unsafe fn data_changed(
+            self: Pin<&mut ChatListModel>,
+            top_left: &QModelIndex,
+            bottom_right: &QModelIndex,
+        );
+
+        #[qinvokable]
+        #[cxx_override]
+        #[cxx_name = "rowCount"]
+        fn row_count(self: &ChatListModel, parent: &QModelIndex) -> i32;
+        #[qinvokable]
+        #[cxx_override]
+        fn data(self: &ChatListModel, index: &QModelIndex, role: i32) -> QVariant;
+        #[qinvokable]
+        #[cxx_override]
+        #[cxx_name = "roleNames"]
+        fn role_names(self: &ChatListModel) -> QHash_i32_QByteArray;
+
+        #[qinvokable]
+        #[cxx_name = "openDatabase"]
+        fn open_database(self: Pin<&mut ChatListModel>, path: &QString, key_hex: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "requestChatFilter"]
+        fn request_chat_filter(self: Pin<&mut ChatListModel>, filter: i32);
+        #[qinvokable]
+        #[cxx_name = "unlockChat"]
+        fn unlock_chat(self: Pin<&mut ChatListModel>, jid: &QString);
+        #[qinvokable]
+        #[cxx_name = "refreshNow"]
+        fn refresh_now(self: Pin<&mut ChatListModel>);
+    }
+
+    impl cxx_qt::Threading for ChatListModel {}
+    impl cxx_qt::Initialize for ChatListModel {}
+}
+
+pub struct ChatListModelRust {
+    chat_filter: i32,
+    total_unread: i32,
+    state: ChatListState,
+    db_path: String,
+    key_hex: String,
+    gate: Arc<Mutex<SinkGate>>,
+    backlog: Arc<Mutex<Vec<DomainEvent>>>,
+}
+
+impl Default for ChatListModelRust {
+    fn default() -> Self {
+        Self {
+            chat_filter: 0,
+            total_unread: 0,
+            state: ChatListState::new(),
+            db_path: String::new(),
+            key_hex: String::new(),
+            gate: Arc::new(Mutex::new(SinkGate::new())),
+            backlog: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+pub(crate) fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn cell_to_variant(cell: Cell) -> QVariant {
+    match cell {
+        Cell::Text(s) => QVariant::from(&QString::from(&s)),
+        Cell::Int(v) => QVariant::from(&v),
+        Cell::Bool(v) => QVariant::from(&v),
+    }
+}
+
+impl qobject::ChatListModel {
+    fn db(&self) -> Option<Connection> {
+        if self.db_path.is_empty() {
+            return None;
+        }
+        crate::store::open_p1(std::path::Path::new(&self.db_path), &self.key_hex).ok()
+    }
+
+    fn sync_totals(mut self: Pin<&mut Self>) {
+        let total = self.as_mut().rust_mut().state.total_unread();
+        self.as_mut().set_total_unread(i32::try_from(total).unwrap_or(i32::MAX));
+        let filter = self.as_mut().rust_mut().state.filter();
+        self.as_mut().set_chat_filter(filter_to_int(filter));
+    }
+
+    fn reload_reset(mut self: Pin<&mut Self>) {
+        let Some(conn) = self.as_mut().db() else { return };
+        unsafe {
+            self.as_mut().begin_reset_model();
+        }
+        self.as_mut().rust_mut().state.replace(&conn);
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        unsafe {
+            self.as_mut().end_reset_model();
+        }
+        self.as_mut().sync_totals();
+    }
+
+    /// Apply one backlog event with correct Qt bracketing (plan → begin →
+    /// commit → end for inserts; commit → dataChanged for updates).
+    fn apply_one(mut self: Pin<&mut Self>, conn: &Connection, ev: &DomainEvent) {
+        for jid in ChatListState::jids_for_event(ev) {
+            let plan = self.as_mut().rust_mut().state.plan_upsert(conn, &jid);
+            match plan {
+                UpsertPlan::Missing => {}
+                UpsertPlan::Update { row, idx } => {
+                    self.as_mut().rust_mut().state.commit_upsert(UpsertPlan::Update { row, idx });
+                    let _ = self.as_mut().rust_mut().state.take_ops();
+                    let invalid = QModelIndex::default();
+                    unsafe {
+                        let top = self.as_mut().index(idx as i32, 0, &invalid);
+                        let bottom = self.as_mut().index(idx as i32, 0, &invalid);
+                        self.as_mut().data_changed(&top, &bottom);
+                    }
+                }
+                UpsertPlan::Insert { row, pos } => {
+                    let at = pos as i32;
+                    let invalid = QModelIndex::default();
+                    unsafe {
+                        self.as_mut().begin_insert_rows(&invalid, at, at);
+                    }
+                    self.as_mut().rust_mut().state.commit_upsert(UpsertPlan::Insert { row, pos });
+                    let _ = self.as_mut().rust_mut().state.take_ops();
+                    unsafe {
+                        self.as_mut().end_insert_rows();
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_backlog(mut self: Pin<&mut Self>) {
+        let events = self
+            .as_mut()
+            .rust_mut()
+            .backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect::<Vec<_>>();
+        if events.is_empty() {
+            return;
+        }
+        let Some(conn) = self.as_mut().db() else { return };
+        let needs_reset = self.as_mut().rust_mut().state.filter() != ChatFilter::All;
+        if needs_reset {
+            self.as_mut().reload_reset();
+            return;
+        }
+        for ev in &events {
+            self.as_mut().apply_one(&conn, ev);
+        }
+        self.as_mut().sync_totals();
+    }
+
+    fn open_database(mut self: Pin<&mut Self>, path: &QString, key_hex: &QString) -> bool {
+        self.as_mut().rust_mut().db_path = path.to_string();
+        self.as_mut().rust_mut().key_hex = key_hex.to_string();
+        if self.as_mut().db().is_none() {
+            return false;
+        }
+        self.as_mut().reload_reset();
+        true
+    }
+
+    fn request_chat_filter(mut self: Pin<&mut Self>, filter: i32) {
+        self.as_mut().rust_mut().state.set_filter(filter_from_int(filter));
+        self.as_mut().flush_backlog();
+        self.as_mut().reload_reset();
+    }
+
+    fn unlock_chat(mut self: Pin<&mut Self>, jid: &QString) {
+        self.as_mut().rust_mut().state.unlock(&jid.to_string());
+        self.as_mut().flush_backlog();
+        self.as_mut().reload_reset();
+    }
+
+    fn refresh_now(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_backlog();
+    }
+
+    fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
+        i32::try_from(self.rust().state.rows().len()).unwrap_or(i32::MAX)
+    }
+
+    fn data(&self, index: &qobject::QModelIndex, role: i32) -> qobject::QVariant {
+        cell_to_variant(self.rust().state.cell(index.row() as usize, role, now_secs()))
+    }
+
+    fn role_names(&self) -> qobject::QHash_i32_QByteArray {
+        let mut h = QHash::<QHashPair_i32_QByteArray>::default();
+        h.insert(ROLE_JID, QByteArray::from("jid"));
+        h.insert(ROLE_NAME, QByteArray::from("name"));
+        h.insert(ROLE_KIND, QByteArray::from("kind"));
+        h.insert(ROLE_LAST_TS, QByteArray::from("lastTs"));
+        h.insert(ROLE_UNREAD, QByteArray::from("unreadCount"));
+        h.insert(ROLE_MUTED, QByteArray::from("isMuted"));
+        h.insert(ROLE_LOCKED, QByteArray::from("isLocked"));
+        h.insert(ROLE_PINNED, QByteArray::from("pinned"));
+        h.insert(ROLE_ARCHIVED, QByteArray::from("archived"));
+        h.insert(ROLE_FAVORITE, QByteArray::from("favorite"));
+        h
+    }
+}
+
+struct QtSink {
+    thread: cxx_qt::CxxQtThread<qobject::ChatListModel>,
+    gate: Arc<Mutex<SinkGate>>,
+    backlog: Arc<Mutex<Vec<DomainEvent>>>,
+}
+
+impl EventSink for QtSink {
+    fn emit(&self, ev: DomainEvent) -> bool {
+        // Admit at most one `queue` per window; park the rest (Task 7).
+        let admitted = self.gate.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now());
+        self.backlog.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        if !admitted {
+            return true;
+        }
+        // The closure carries no data: it flushes the shared backlog, which
+        // holds every parked event including this one (notes §A).
+        self.thread.queue(|mut o| o.as_mut().flush_backlog()).is_ok()
+    }
+}
+
+impl cxx_qt::Initialize for qobject::ChatListModel {
+    fn initialize(mut self: Pin<&mut Self>) {
+        let sink = Arc::new(QtSink {
+            thread: self.as_mut().qt_thread(),
+            gate: self.as_mut().rust_mut().gate.clone(),
+            backlog: self.as_mut().rust_mut().backlog.clone(),
+        });
+        hub().subscribe(sink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn chat(jid: &str, unread: i64, last_ts: i64) -> ChatRow {
+        ChatRow { jid: jid.into(), kind: "dm".into(), name: jid.into(), last_ts, unread, ..ChatRow::default() }
+    }
+
+    fn seed(conn: &Connection) {
+        chats::upsert_chat(conn, &chat("a@x", 5, 30));
+        chats::upsert_chat(conn, &chat("b@x", 0, 20));
+        chats::upsert_chat(conn, &chat("c@x", 0, 10));
+    }
+
+    #[test]
+    fn sink_gate_admits_once_per_window() {
+        let mut g = SinkGate::new();
+        let t0 = Instant::now();
+        assert!(g.admit(t0));
+        assert!(!g.admit(t0));
+        assert!(!g.admit(t0 + COALESCE_WINDOW - Duration::from_nanos(1)));
+        assert!(g.admit(t0 + COALESCE_WINDOW));
+    }
+
+    #[test]
+    fn chat_filter_unread_hides_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn);
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 3);
+        s.set_filter(ChatFilter::Unread);
+        s.replace(&conn);
+        assert_eq!(s.rows().iter().map(|r| r.jid.clone()).collect::<Vec<_>>(), ["a@x"]);
+        assert_eq!(s.total_unread(), 5);
+    }
+
+    #[test]
+    fn plan_upsert_inserts_new_and_updates_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn);
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        // New chat lands sorted by recency with a single insert op.
+        chats::upsert_chat(&conn, &chat("n@x", 1, 99));
+        let plan = s.plan_upsert(&conn, "n@x");
+        assert!(matches!(plan, UpsertPlan::Insert { pos: 0, .. }));
+        s.commit_upsert(plan);
+        assert_eq!(s.rows()[0].jid, "n@x");
+        assert_eq!(s.take_ops(), [ModelOp::BeginInsertRows { first: 0, last: 0 }]);
+        // Known chat updates in place with a single dataChanged op.
+        chats::upsert_chat(&conn, &chat("b@x", 7, 20));
+        let plan = s.plan_upsert(&conn, "b@x");
+        assert!(matches!(plan, UpsertPlan::Update { .. }));
+        s.commit_upsert(plan);
+        assert_eq!(s.rows().iter().find(|r| r.jid == "b@x").unwrap().unread, 7);
+        assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: 2, last: 2 }]);
+    }
+
+    #[test]
+    fn unknown_jid_plans_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let s = ChatListState::new();
+        assert!(matches!(s.plan_upsert(&conn, "ghost@x"), UpsertPlan::Missing));
+    }
+
+    #[test]
+    fn locked_row_hides_name_until_authed() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut locked = chat("l@x", 2, 40);
+        locked.locked = true;
+        locked.name = "Secret".into();
+        chats::upsert_chat(&conn, &locked);
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        assert_eq!(s.cell(0, ROLE_NAME, 0), Cell::Text(String::new()));
+        assert_eq!(s.cell(0, ROLE_LOCKED, 0), Cell::Bool(true));
+        s.unlock("l@x");
+        assert_eq!(s.cell(0, ROLE_NAME, 0), Cell::Text("Secret".into()));
+        assert_eq!(s.cell(0, ROLE_LOCKED, 0), Cell::Bool(false));
+    }
+
+    #[test]
+    fn muted_compares_seconds_epoch() {
+        assert!(ChatListState::is_muted_at(9_999_999_999, 100));
+        assert!(!ChatListState::is_muted_at(0, 100));
+        assert!(!ChatListState::is_muted_at(50, 100));
+    }
+}
+
+
