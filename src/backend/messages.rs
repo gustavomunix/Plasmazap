@@ -10,6 +10,8 @@ use tokio::sync::mpsc;
 // needs no other file: `crate::backend::messages::{translate, history}`.
 #[path = "translate.rs"]
 pub mod translate;
+#[path = "history.rs"]
+pub mod history;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PairMode {
