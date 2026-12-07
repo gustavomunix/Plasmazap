@@ -90,9 +90,14 @@ impl Default for IntakeHooks {
 }
 
 fn message_exists(conn: &Connection, row: &MessageRow) -> bool {
+    // Mirror `upsert_message`: rows persist under the canonical JID, so the
+    // exists-check must canonicalise too, or a redelivered batch for an
+    // aliased (LID/PN) chat misses and withholds receipts forever.
+    let chat = crate::store::chats::resolve_canonical(conn, &row.chat);
+    let sender = crate::store::chats::resolve_canonical(conn, &row.sender);
     conn.query_row(
         "SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND from_me = ?3 AND sender = ?4",
-        rusqlite::params![row.chat, row.id, row.from_me, row.sender],
+        rusqlite::params![chat, row.id, row.from_me, sender],
         |_| Ok(()),
     )
     .is_ok()
@@ -356,6 +361,20 @@ mod tests {
             assert_eq!(total, 1200);
             last = done;
         }
+    }
+
+    #[test]
+    fn redelivered_aliased_batch_returns_ok_with_zero_new() {
+        let (_dir, conn) = test_db();
+        // Seed canonical rows via the LID sighting.
+        let first = [inbound("5511999999999@lid", "M1", "hi")];
+        assert_eq!(IntakeHooks::persist_batch(&conn, &first), Ok(()));
+        assert_eq!(row_count(&conn), 1);
+        // Redelivered batch for the same person under the PN alias:
+        // canonical-conflict on upsert, but the row is already durable.
+        let replay = [inbound("5511999999999@s.whatsapp.net", "M1", "hi")];
+        assert_eq!(IntakeHooks::persist_batch(&conn, &replay), Ok(()));
+        assert_eq!(row_count(&conn), 1);
     }
 
     #[test]
