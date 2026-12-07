@@ -45,7 +45,9 @@ Kirigami.ApplicationWindow {
             if (smokePage !== "") {
                 let page = null;
                 try {
-                    page = pageStack.push(Qt.resolvedUrl(smokePage + ".qml"));
+                    const comp = Qt.createComponent(Qt.resolvedUrl(smokePage + ".qml"));
+                    const obj = comp.status === Component.Ready ? comp.createObject(pageStack) : null;
+                    page = obj ? pageStack.push(obj) : null;
                 } catch (e) {
                     page = null;
                 }
