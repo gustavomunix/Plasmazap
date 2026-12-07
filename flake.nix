@@ -47,6 +47,10 @@
       ];
     in
     {
+      packages.${system}.default = pkgs.callPackage ./nix/package.nix {
+        inherit toolchain qtEnv;
+      };
+
       devShells.${system}.default = pkgs.mkShell {
         packages = [
           toolchain
@@ -78,6 +82,8 @@
           pkgs.flatpak-builder
           pkgs.appstream
           pkgs.desktop-file-utils
+          pkgs.dpkg
+          pkgs.rpm
           (pkgs.python3.withPackages (p: [ p.aiohttp p.pyyaml p.tomlkit ]))
         ];
 
