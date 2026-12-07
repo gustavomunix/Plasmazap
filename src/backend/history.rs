@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Durability hooks + idempotent history intake (Task 5).
+//! Durability hooks + idempotent history intake (Task 5, history import F4).
 //!
 //! [`IntakeHooks`] is the single shared hook instance behind every crate
 //! hook: inbound batches commit through `app.db` here, so a crash between
 //! receipt and persist cannot lose a message the receipt already covered.
-//! `Err` withholds the receipt (at-least-once redelivery). Group and
-//! history-sync hooks admit-and-log in v1: no durable outbox table exists in
-//! the L1a schema, so the typed `GroupUpdate`/history events carry the
-//! materialization and these hooks only gate the crate's ACK path. The actor
-//! handlers stay read-only/notify and idempotent.
+//! `Err` withholds the receipt (at-least-once redelivery). The history-sync
+//! capture hook decodes each chunk (`lazy.get()`) and imports conversations
+//! and messages through the durable path. Group notifications admit-and-log
+//! in v1: no durable outbox table exists in the L1a schema, so the typed
+//! `GroupUpdate` events carry the materialization and that hook only gates
+//! the crate's ACK path. The actor handlers stay read-only/notify and
+//! idempotent.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use rusqlite::Connection;
+use whatsapp_rust::bytes::Bytes;
 use whatsapp_rust::client::Client;
-use whatsapp_rust::types::events::InboundMessage;
+use whatsapp_rust::types::events::{InboundMessage, LazyHistorySync};
+use whatsapp_rust::wacore::history_sync::MAX_DECOMPRESSED;
+use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{
     GroupNotificationDurabilityHook, HistorySyncAdmission, HistorySyncCaptureHook, HistorySyncDecision,
     HistorySyncDurabilityHook, HistorySyncKey, HistorySyncMetadata, InboundDurabilityHook,
@@ -23,7 +29,8 @@ use whatsapp_rust::{
 };
 
 use super::{DomainEvent, EventSink, ModelDelta, ReceiptMark, ReceivedMessage};
-use super::translate::inbound_to_row;
+use super::translate::{history_sync_to_rows, inbound_to_row};
+use crate::store::chats::upsert_chat;
 use crate::store::messages::{MessageRow, set_receipt, upsert_message};
 
 /// Shareable `app.db` handle for the hooks and the actor intake.
@@ -81,6 +88,72 @@ impl IntakeHooks {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
         Self::persist_batch(&conn, batch)
     }
+
+    /// Durable history-chunk intake for the capture hook (F4): `Err` while
+    /// no database is attached (withholds the receipt, like [`IntakeHooks::persist`]);
+    /// undecodable bytes admit with 0 rows (redelivery could not fix them).
+    /// Deltas cross to Qt through the hub.
+    /// Same contract shape as [`IntakeHooks::persist_batch`].
+    #[allow(clippy::result_unit_err)]
+    pub async fn import_history_chunk(&self, compressed: &[u8]) -> Result<usize, ()> {
+        let db = self.db.lock().await.clone();
+        let Some(db) = db else { return Err(()) };
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sync) = decode_history_sync(compressed) else {
+            log::warn!("history chunk did not decode; admitting without rows");
+            return Ok(0);
+        };
+        Ok(import_history_sync(&conn, super::hub(), &sync))
+    }
+}
+
+/// Decode one history-sync chunk (F4): inflate (capped at
+/// `MAX_DECOMPRESSED`, the crate's bound for unknown-size payloads) then
+/// proto-decode through the crate's lazy wrapper. `None` on tampered or
+/// undecodable payloads. The wrapper's sync-type slot is metadata only — the
+/// real type travels inside the decoded proto — so it stays unset here.
+pub fn decode_history_sync(compressed: &[u8]) -> Option<wa::HistorySync> {
+    LazyHistorySync::new(
+        Bytes::copy_from_slice(compressed),
+        MAX_DECOMPRESSED as usize,
+        0,
+        None,
+        None,
+    )
+    .get()
+    .cloned()
+}
+
+/// Idempotent history import (F4): upserts one chat row per conversation,
+/// then ingests each chat's messages through [`ingest_batch`] (~500
+/// rows/txn with per-chunk deltas + `SyncProgress`). Returns newly inserted
+/// message rows, so a replayed chunk imports 0.
+pub fn import_history_sync(
+    conn: &Connection,
+    sink: &dyn EventSink,
+    sync: &wa::HistorySync,
+) -> usize {
+    let (chats, messages) = history_sync_to_rows(sync);
+    for chat in &chats {
+        upsert_chat(conn, chat);
+    }
+    let total = messages.len() as u64;
+    let mut by_chat: HashMap<String, Vec<MessageRow>> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for row in messages {
+        let chat = row.chat.clone();
+        if !by_chat.contains_key(&chat) {
+            order.push(chat.clone());
+            by_chat.insert(chat.clone(), Vec::new());
+        }
+        by_chat.get_mut(&chat).expect("inserted above").push(row);
+    }
+    let mut inserted = 0usize;
+    for chat in &order {
+        let rows = by_chat.get(chat).expect("inserted above");
+        inserted += ingest_batch(conn, sink, chat, rows, total);
+    }
+    inserted
 }
 
 impl Default for IntakeHooks {
@@ -194,9 +267,10 @@ impl HistorySyncDurabilityHook for IntakeHooks {
         _metadata: &HistorySyncMetadata<'_>,
         _notification: &[u8],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // v1 admits: chunk bytes are captured by
-        // `HistorySyncCaptureHook::on_history_sync`; full history decode
-        // lands with the history import.
+        // Gate the receipt on durability like `on_messages`: no database, no ACK.
+        if self.db.lock().await.is_none() {
+            return Err("app.db persist failed; receipt withheld".into());
+        }
         Ok(())
     }
 
@@ -206,6 +280,11 @@ impl HistorySyncDurabilityHook for IntakeHooks {
         _metadata: &HistorySyncMetadata<'_>,
         _compressed: &[u8],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Same durability gate: the chunk bytes are captured by
+        // `HistorySyncCaptureHook::on_history_sync`.
+        if self.db.lock().await.is_none() {
+            return Err("app.db persist failed; receipt withheld".into());
+        }
         Ok(())
     }
 }
@@ -217,11 +296,15 @@ impl HistorySyncCaptureHook for IntakeHooks {
         _client: Arc<Client>,
         _message_id: &str,
         _sync_type: Option<whatsapp_rust::waproto::whatsapp::message::HistorySyncType>,
-        _compressed: &[u8],
+        compressed: &[u8],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // v1 admits: capture persistence lands with the history import; the
-        // admission keeps the crate's `hist_sync` receipt path enabled.
-        Ok(())
+        // Full history import (F4): decode the chunk and persist
+        // conversations + messages through the durable path. `Err` withholds
+        // the receipt (at-least-once redelivery), like `on_messages`.
+        self.import_history_chunk(compressed)
+            .await
+            .map(|_| ())
+            .map_err(|()| "app.db persist failed; receipt withheld".into())
     }
 }
 
@@ -386,12 +469,159 @@ mod tests {
         );
     }
 
+    fn history_msg(
+        chat: &str,
+        id: &str,
+        from_me: bool,
+        body: &str,
+        ts: u64,
+    ) -> whatsapp_rust::waproto::whatsapp::HistorySyncMsg {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+        use whatsapp_rust::waproto::whatsapp as wa;
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some(chat.to_string());
+        key.from_me = Some(from_me);
+        key.id = Some(id.to_string());
+        let mut payload = wa::Message::default();
+        payload.conversation = Some(body.to_string());
+        let mut info = wa::WebMessageInfo::default();
+        info.key = MessageField::some(key);
+        info.message = MessageField::some(payload);
+        info.message_timestamp = Some(ts);
+        let mut out = wa::HistorySyncMsg::default();
+        out.message = MessageField::some(info);
+        out.msg_order_id = Some(1);
+        out
+    }
+
+    fn fixture_sync() -> whatsapp_rust::waproto::whatsapp::HistorySync {
+        use whatsapp_rust::waproto::whatsapp as wa;
+        let chat = "5511999999999@s.whatsapp.net";
+        let mut sync = wa::HistorySync::default();
+        sync.sync_type = wa::history_sync::HistorySyncType::INITIAL_BOOTSTRAP;
+        let mut conv = wa::Conversation::default();
+        conv.id = chat.to_string();
+        conv.messages = vec![
+            history_msg(chat, "H1", false, "hello one", 1_700_000_001),
+            history_msg(chat, "H2", false, "hello two", 1_700_000_002),
+        ];
+        sync.conversations = vec![conv];
+        sync
+    }
+
+    /// Minimal zlib encoder (stored blocks + Adler-32): the plan forbids new
+    /// crates, so tests fabricate the compressed chunk without flate2. Stored
+    /// blocks are valid zlib and exercise the genuine inflate+decode path.
+    fn zlib_store(raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78u8, 0x01];
+        let (mut a, mut b) = (1u32, 0u32);
+        let blocks: Vec<&[u8]> =
+            if raw.is_empty() { vec![&raw[..0]] } else { raw.chunks(65535).collect() };
+        for (i, block) in blocks.iter().enumerate() {
+            out.push(u8::from(i + 1 == blocks.len()));
+            let len = block.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(block);
+            for byte in block.iter() {
+                a = (a + u32::from(*byte)) % 65521;
+                b = (b + a) % 65521;
+            }
+        }
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    fn chat_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0)).unwrap()
+    }
+
+    fn compressed_fixture() -> Vec<u8> {
+        let raw = whatsapp_rust::waproto::codec::history_sync_to_vec(&fixture_sync());
+        zlib_store(&raw)
+    }
+
+    #[test]
+    fn history_chunk_imports_chat_and_messages() {
+        let (_dir, conn) = test_db();
+        let sink = VecSink(std::sync::Mutex::new(Vec::new()));
+        let decoded = decode_history_sync(&compressed_fixture()).expect("chunk decodes");
+        assert_eq!(decoded.conversations.len(), 1);
+        assert_eq!(import_history_sync(&conn, &sink, &decoded), 2);
+        assert_eq!(chat_count(&conn), 1);
+        assert_eq!(row_count(&conn), 2);
+        let body: String = conn
+            .query_row("SELECT body FROM messages WHERE id = 'H1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body, "hello one");
+        let events = sink.0.lock().unwrap().clone();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                DomainEvent::Delta(ModelDelta::MessagesInserted { rows: 2, .. })
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, DomainEvent::SyncProgress { .. })),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn history_chunk_redelivery_inserts_zero_new() {
+        let (_dir, conn) = test_db();
+        let sink = VecSink(std::sync::Mutex::new(Vec::new()));
+        let decoded = decode_history_sync(&compressed_fixture()).expect("chunk decodes");
+        assert_eq!(import_history_sync(&conn, &sink, &decoded), 2);
+        assert_eq!(import_history_sync(&conn, &sink, &decoded), 0);
+        assert_eq!(chat_count(&conn), 1);
+        assert_eq!(row_count(&conn), 2);
+    }
+
+    #[test]
+    fn history_chunk_garbage_does_not_decode() {
+        assert!(decode_history_sync(b"definitely not a zlib stream").is_none());
+        assert!(decode_history_sync(&[]).is_none());
+    }
+
     #[tokio::test]
-    async fn history_hooks_admit_without_client() {
+    async fn history_hooks_withhold_while_not_durable() {
         let hooks = IntakeHooks::new();
+        assert_eq!(hooks.import_history_chunk(b"bytes").await, Err(()));
         let key = HistorySyncKey::new("c@s.whatsapp.net", "s@s.whatsapp.net", "N1");
         let meta = HistorySyncMetadata::default();
-        assert!(HistorySyncDurabilityHook::on_notification(&hooks, &key, &meta, b"bytes").await.is_ok());
-        assert!(hooks.on_compressed_chunk(&key, &meta, b"bytes").await.is_ok());
+        assert!(
+            HistorySyncDurabilityHook::on_notification(&hooks, &key, &meta, b"bytes")
+                .await
+                .is_err()
+        );
+        assert!(
+            HistorySyncDurabilityHook::on_compressed_chunk(&hooks, &key, &meta, b"bytes")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn history_hooks_admit_once_durable() {
+        let (_dir, conn) = test_db();
+        let hooks = IntakeHooks::new();
+        hooks.set_db(Arc::new(Mutex::new(conn))).await;
+        let key = HistorySyncKey::new("c@s.whatsapp.net", "s@s.whatsapp.net", "N1");
+        let meta = HistorySyncMetadata::default();
+        assert!(
+            HistorySyncDurabilityHook::on_notification(&hooks, &key, &meta, b"bytes")
+                .await
+                .is_ok()
+        );
+        assert!(
+            HistorySyncDurabilityHook::on_compressed_chunk(&hooks, &key, &meta, b"bytes")
+                .await
+                .is_ok()
+        );
+        assert_eq!(hooks.import_history_chunk(&compressed_fixture()).await, Ok(2));
+        // Undecodable bytes admit without rows: redelivery could never fix them.
+        assert_eq!(hooks.import_history_chunk(b"garbage").await, Ok(0));
     }
 }

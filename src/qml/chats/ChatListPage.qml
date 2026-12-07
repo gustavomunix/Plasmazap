@@ -16,6 +16,9 @@ Kirigami.ScrollablePage {
     title: i18nc("@title", "Chats")
     property string searchText: ""
     property int unreadTotal: chatModel.total_unread
+    // History-sync progress (0-100); -1 while idle so the empty state falls
+    // back to the static string. Fed by the backend SyncProgress delta path.
+    property int syncProgress: -1
 
     header: ColumnLayout {
         spacing: Kirigami.Units.smallSpacing
@@ -67,7 +70,9 @@ Kirigami.ScrollablePage {
             width: parent.width - Kirigami.Units.gridUnit * 2
             icon.name: "chat"
             text: i18nc("@info", "No chats here yet")
-            explanation: i18nc("@info", "Chats will appear once history syncs.")
+            explanation: page.syncProgress >= 0
+                ? i18nc("@info", "Syncing chats… %1%", page.syncProgress)
+                : i18nc("@info", "Chats will appear once history syncs.")
             visible: roster.count === 0
         }
 

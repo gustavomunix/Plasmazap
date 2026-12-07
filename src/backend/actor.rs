@@ -236,6 +236,15 @@ impl Actor {
             DomainEvent::LoggedOut { .. } => self.wipe_active().await,
             DomainEvent::MessageReceived { messages } => self.intake_messages(messages),
             DomainEvent::ReceiptChanged { receipts } => self.intake_receipts(receipts),
+            DomainEvent::HistorySynced { sync_type, progress } => {
+                // F4: surface sync progress for the history import (0-100, when
+                // the crate reports it) so the UI can replace the idle
+                // empty-state text; the metadata event still forwards.
+                if let Some(p) = progress {
+                    self.emit(DomainEvent::SyncProgress { done: p as u64, total: 100 });
+                }
+                self.emit(DomainEvent::HistorySynced { sync_type, progress });
+            }
             other => self.emit(other),
         }
     }
@@ -636,5 +645,22 @@ mod tests {
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
         h.link.inject(DomainEvent::LoggedOut { account_id: String::new() });
         assert_wiped_only_a(h, 3).await;
+    }
+
+    #[tokio::test]
+    async fn history_synced_arm_emits_progress_and_forwards() {
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        h.link.inject(DomainEvent::HistorySynced { sync_type: 0, progress: Some(42) });
+        let events = h.wait_events(3).await;
+        assert!(events.contains(&DomainEvent::SyncProgress { done: 42, total: 100 }), "{events:?}");
+        assert!(
+            events.contains(&DomainEvent::HistorySynced { sync_type: 0, progress: Some(42) }),
+            "{events:?}"
+        );
+        h.shutdown().await;
     }
 }

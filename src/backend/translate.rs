@@ -12,6 +12,7 @@ use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use super::{DomainEvent, ReceiptMark, ReceivedMessage};
+use crate::store::chats::ChatRow;
 use crate::store::messages::MessageRow;
 
 /// Translated message payload.
@@ -106,10 +107,10 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
     MessageContent::Unsupported
 }
 
-/// Whole-row translation of one inbound message for idempotent intake.
-pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
-    let info = &m.info;
-    let (kind, body, media_id) = match wa_to_content(&m.message) {
+/// Row kind/body/media for one classified payload (shared by the live and
+/// history-sync intake paths so both render the same rows).
+fn content_to_row_parts(content: MessageContent) -> (String, String, Option<String>) {
+    match content {
         MessageContent::Text { body } => ("text".to_string(), body, None),
         MessageContent::Media { media_id, kind, caption } => {
             (kind, caption.unwrap_or_default(), media_id)
@@ -117,7 +118,13 @@ pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
         MessageContent::Reaction { text } => ("reaction".to_string(), text, None),
         MessageContent::Poll { question } => ("poll".to_string(), question, None),
         MessageContent::Unsupported => ("unsupported".to_string(), String::new(), None),
-    };
+    }
+}
+
+/// Whole-row translation of one inbound message for idempotent intake.
+pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
+    let info = &m.info;
+    let (kind, body, media_id) = content_to_row_parts(wa_to_content(&m.message));
     let ts = info.timestamp.as_secs();
     MessageRow {
         chat: info.source.chat.to_string(),
@@ -132,6 +139,82 @@ pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
         status: if info.source.is_from_me { "sent".to_string() } else { "delivered".to_string() },
         ..MessageRow::default()
     }
+}
+
+/// One chat row per history-sync conversation. Pure: canonicalisation happens
+/// at the store boundary (`upsert_chat`), never here.
+fn history_conversation_to_chat(conv: &wa::Conversation) -> ChatRow {
+    ChatRow {
+        jid: conv.id.clone(),
+        kind: if conv.id.ends_with("@g.us") { "group".to_string() } else { "dm".to_string() },
+        name: conv
+            .display_name
+            .clone()
+            .or_else(|| conv.name.clone())
+            .or_else(|| conv.username.clone())
+            .unwrap_or_default(),
+        last_ts: conv
+            .last_msg_timestamp
+            .or(conv.conversation_timestamp)
+            .map(|t| t as i64)
+            .unwrap_or(0),
+        unread: conv.unread_count.map(|u| u as i64).unwrap_or(0),
+        unread_mention: conv.unread_mention_count.map(|u| u as i64).unwrap_or(0),
+        pinned_ts: conv.pinned.map(|p| p as i64).unwrap_or(0),
+        archived: conv.archived.unwrap_or(false),
+        locked: conv.locked.unwrap_or(false),
+        ..ChatRow::default()
+    }
+}
+
+/// One store row per history-sync message, or `None` when the entry carries
+/// no keyable payload (nothing to upsert idempotently; never drops traffic
+/// that has an id).
+fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<MessageRow> {
+    let info = msg.message.as_option()?;
+    let key = info.key.as_option()?;
+    let id = key.id.clone()?;
+    let from_me = key.from_me.unwrap_or(false);
+    let sender = key
+        .participant
+        .clone()
+        .or_else(|| info.participant.clone())
+        .unwrap_or_else(|| chat.to_string());
+    let (kind, body, media_id) = match info.message.as_option() {
+        Some(payload) => content_to_row_parts(wa_to_content(payload)),
+        None => ("unsupported".to_string(), String::new(), None),
+    };
+    let ts = info.message_timestamp.unwrap_or(0) as i64;
+    Some(MessageRow {
+        chat: chat.to_string(),
+        id,
+        sender,
+        from_me,
+        ts,
+        server_ts: ts,
+        kind,
+        body,
+        media_id,
+        status: if from_me { "sent".to_string() } else { "delivered".to_string() },
+        ..MessageRow::default()
+    })
+}
+
+/// History-sync decode helper (F4): one chat row per conversation plus one
+/// message row per keyed message, mirroring the live `inbound_to_row`
+/// mapping. Pure: no DB, no network.
+pub fn history_sync_to_rows(sync: &wa::HistorySync) -> (Vec<ChatRow>, Vec<MessageRow>) {
+    let mut chats = Vec::with_capacity(sync.conversations.len());
+    let mut messages = Vec::new();
+    for conv in &sync.conversations {
+        chats.push(history_conversation_to_chat(conv));
+        for msg in &conv.messages {
+            if let Some(row) = history_message_to_row(&conv.id, msg) {
+                messages.push(row);
+            }
+        }
+    }
+    (chats, messages)
 }
 
 /// One store-ready receipt mark per referenced message id.
