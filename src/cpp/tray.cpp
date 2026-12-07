@@ -16,6 +16,12 @@ bool wap_install_tray(QQmlApplicationEngine &engine, const QString &appId, const
     if (!window) {
         return false;
     }
+    // Re-install guard: a second install_tray call must not create a second
+    // KStatusNotifierItem. No test: KStatusNotifierItem registers on the
+    // session bus, so this cannot run offscreen without a session bus.
+    if (window->property("trayActive").toBool()) {
+        return true;
+    }
     auto *item = new KStatusNotifierItem(appId, qApp);
     item->setIconByName(appId);
     item->setTitle(title);
