@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "whatsappplasma"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.100"
+
+[lib]
+name = "whatsappplasma"
+path = "src/lib.rs"
+
+[[bin]]
+name = "whatsapp-plasma"
+path = "src/main.rs"
+
+[workspace]
+exclude = [".agents"]
+
+[dependencies]
+cxx = "1.0.194"
+cxx-qt = "0.8.1"
+cxx-qt-lib = { version = "0.8.1", features = ["qt_full"] }
+cxx-qt-lib-extras = "0.8.1"
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", tag = "v0.8.0", features = ["voip", "tracing"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher"] }
+oo7 = "0.7.3"
+ashpd = { version = "0.14.3", features = ["background"] }
+qrcode = { version = "0.15.0", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.156"
+getrandom = "0.4.3"
+async-trait = "0.1.92"
+thiserror = "2.0.21"
+log = "0.4.35"
+env_logger = "0.11.12"
+libc = "0.2.191"
+diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+
+[build-dependencies]
+cxx-qt-build = { version = "0.8.1", features = ["link_qt_object_files"] }
+cmake-package = "0.3.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"

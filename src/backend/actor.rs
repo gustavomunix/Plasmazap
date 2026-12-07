@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The backend actor: owns the registry, keys and the link; turns `Command`s into `DomainEvent`s.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+
+use super::accounts::{
+    AccountEntry, AccountPaths, Registry, account_paths, create_account_dir, load_registry, new_account_id,
+    remove_account, save_registry,
+};
+use super::keystore::{DbKey, SecretStore, get_or_create_key};
+use super::messages::{Command, DomainEvent, ErrorCode, EventSink, PairMode};
+use crate::store::open_app_db;
+
+#[async_trait]
+pub trait LinkDriver: Send + Sync {
+    /// `mode: None` resumes an already-paired account.
+    async fn start(
+        &self,
+        paths: &AccountPaths,
+        key: &DbKey,
+        mode: Option<PairMode>,
+        events: mpsc::UnboundedSender<DomainEvent>,
+    ) -> Result<(), String>;
+    async fn logout(&self) -> Result<(), String>;
+    async fn stop(&self);
+}
+
+pub struct ActorDeps {
+    pub root: PathBuf,
+    pub link: Arc<dyn LinkDriver>,
+    pub keys: Arc<dyn SecretStore>,
+    pub sink: Arc<dyn EventSink>,
+}
+
+struct Actor {
+    deps: ActorDeps,
+    reg: Registry,
+    link_rx: Option<mpsc::UnboundedReceiver<DomainEvent>>,
+}
+
+pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Command>) {
+    let reg = match load_registry(&deps.root) {
+        Ok(r) => r,
+        Err(e) => {
+            deps.sink.emit(DomainEvent::Error { code: ErrorCode::Storage, message: e.to_string() });
+            Registry::default()
+        }
+    };
+    let mut actor = Actor { deps, reg, link_rx: None };
+    actor.startup().await;
+    loop {
+        tokio::select! {
+            cmd = commands.recv() => match cmd {
+                None | Some(Command::Shutdown) => {
+                    actor.deps.link.stop().await;
+                    return;
+                }
+                Some(Command::StartPairing(mode)) => actor.start_pairing(mode).await,
+                Some(Command::Retry) => {
+                    if actor.link_rx.is_none() {
+                        actor.startup().await;
+                    }
+                }
+                Some(Command::Logout) => actor.logout().await,
+            },
+            ev = recv_link(&mut actor.link_rx) => match ev {
+                Some(ev) => actor.on_link_event(ev).await,
+                None => actor.link_rx = None,
+            },
+        }
+    }
+}
+
+async fn recv_link(rx: &mut Option<mpsc::UnboundedReceiver<DomainEvent>>) -> Option<DomainEvent> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Actor {
+    fn emit(&self, ev: DomainEvent) {
+        self.deps.sink.emit(ev);
+    }
+
+    fn error(&self, code: ErrorCode, message: impl Into<String>) {
+        self.emit(DomainEvent::Error { code, message: message.into() });
+    }
+
+    fn active_entry(&self) -> Option<&AccountEntry> {
+        let id = self.reg.active.as_deref()?;
+        self.reg.accounts.iter().find(|a| a.id == id)
+    }
+
+    fn save(&self) {
+        if let Err(e) = save_registry(&self.deps.root, &self.reg) {
+            self.error(ErrorCode::Storage, e.to_string());
+        }
+    }
+
+    async fn startup(&mut self) {
+        let Some(id) = self.active_entry().filter(|a| a.paired).map(|a| a.id.clone()) else {
+            self.emit(DomainEvent::NeedsOnboarding);
+            return;
+        };
+        let paths = account_paths(&self.deps.root, &id);
+        let Some(key) = self.prepare(&paths, &id).await else { return };
+        self.emit(DomainEvent::Connecting);
+        self.start_link(&paths, &key, None).await;
+    }
+
+    /// Key, then `app.db`. Never opens a database without a key.
+    async fn prepare(&self, paths: &AccountPaths, id: &str) -> Option<DbKey> {
+        let key = match get_or_create_key(self.deps.keys.as_ref(), id).await {
+            Ok(k) => k,
+            Err(e) => {
+                self.error(ErrorCode::Keystore, e.to_string());
+                return None;
+            }
+        };
+        match open_app_db(&paths.app_db, &key.to_hex()) {
+            Ok(conn) => drop(conn),
+            Err(e) => {
+                self.error(ErrorCode::Storage, e.to_string());
+                return None;
+            }
+        }
+        Some(key)
+    }
+
+    async fn start_link(&mut self, paths: &AccountPaths, key: &DbKey, mode: Option<PairMode>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.link_rx = Some(rx);
+        if let Err(e) = self.deps.link.start(paths, key, mode, tx).await {
+            self.link_rx = None;
+            self.error(ErrorCode::Link, e);
+        }
+    }
+
+    async fn start_pairing(&mut self, mode: PairMode) {
+        let reuse = self.active_entry().filter(|a| !a.paired).map(|a| a.id.clone());
+        let created = reuse.is_none();
+        let id = match reuse {
+            Some(id) => id,
+            None => {
+                let id = new_account_id();
+                if let Err(e) = create_account_dir(&self.deps.root, &id) {
+                    self.error(ErrorCode::Storage, e.to_string());
+                    return;
+                }
+                let created_unix = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                self.reg.accounts.push(AccountEntry { id: id.clone(), pn: None, paired: false, created_unix });
+                self.reg.active = Some(id.clone());
+                self.save();
+                id
+            }
+        };
+        let paths = account_paths(&self.deps.root, &id);
+        let Some(key) = self.prepare(&paths, &id).await else {
+            if created && let Err(e) = remove_account(&self.deps.root, &mut self.reg, &id) {
+                log::warn!("could not remove account {id} after failure: {e}");
+            }
+            return;
+        };
+        self.deps.link.stop().await;
+        self.link_rx = None;
+        self.start_link(&paths, &key, Some(mode)).await;
+    }
+
+    async fn on_link_event(&mut self, ev: DomainEvent) {
+        match ev {
+            DomainEvent::Paired { pn, .. } => {
+                let Some(id) = self.reg.active.clone() else { return };
+                if let Some(a) = self.reg.accounts.iter_mut().find(|a| a.id == id) {
+                    a.paired = true;
+                    a.pn = pn.clone();
+                }
+                self.save();
+                self.emit(DomainEvent::Paired { account_id: id, pn });
+            }
+            DomainEvent::LoggedOut { .. } => self.wipe_active().await,
+            other => self.emit(other),
+        }
+    }
+
+    async fn logout(&mut self) {
+        if let Err(e) = self.deps.link.logout().await {
+            log::warn!("server logout failed, wiping locally anyway: {e}");
+        }
+        self.wipe_active().await;
+    }
+
+    async fn wipe_active(&mut self) {
+        self.deps.link.stop().await;
+        self.link_rx = None;
+        let Some(id) = self.reg.active.clone() else {
+            self.emit(DomainEvent::NeedsOnboarding);
+            return;
+        };
+        if let Err(e) = remove_account(&self.deps.root, &mut self.reg, &id) {
+            self.error(ErrorCode::Storage, e.to_string());
+        }
+        if let Err(e) = self.deps.keys.delete(&id).await {
+            log::warn!("could not delete key of account {id}: {e}");
+        }
+        self.emit(DomainEvent::LoggedOut { account_id: id });
+        self.emit(DomainEvent::NeedsOnboarding);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::keystore::MemoryStore;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct FakeLink {
+        starts: Mutex<Vec<Option<PairMode>>>,
+        logouts: Mutex<usize>,
+        tx: Mutex<Option<mpsc::UnboundedSender<DomainEvent>>>,
+    }
+
+    #[async_trait]
+    impl LinkDriver for FakeLink {
+        async fn start(
+            &self,
+            _paths: &AccountPaths,
+            _key: &DbKey,
+            mode: Option<PairMode>,
+            events: mpsc::UnboundedSender<DomainEvent>,
+        ) -> Result<(), String> {
+            self.starts.lock().unwrap().push(mode);
+            *self.tx.lock().unwrap() = Some(events);
+            Ok(())
+        }
+        async fn logout(&self) -> Result<(), String> {
+            *self.logouts.lock().unwrap() += 1;
+            Ok(())
+        }
+        async fn stop(&self) {}
+    }
+
+    impl FakeLink {
+        fn inject(&self, ev: DomainEvent) {
+            self.tx.lock().unwrap().as_ref().expect("link started").send(ev).unwrap();
+        }
+    }
+
+    #[derive(Default)]
+    struct VecSink(Mutex<Vec<DomainEvent>>);
+
+    impl EventSink for VecSink {
+        fn emit(&self, ev: DomainEvent) -> bool {
+            self.0.lock().unwrap().push(ev);
+            true
+        }
+    }
+
+    impl VecSink {
+        fn events(&self) -> Vec<DomainEvent> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct Harness {
+        root: tempfile::TempDir,
+        link: Arc<FakeLink>,
+        keys: Arc<MemoryStore>,
+        sink: Arc<VecSink>,
+        tx: mpsc::UnboundedSender<Command>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn spawn_with(root: tempfile::TempDir, keys: MemoryStore) -> Harness {
+        let link = Arc::new(FakeLink::default());
+        let keys = Arc::new(keys);
+        let sink = Arc::new(VecSink::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let deps = ActorDeps {
+            root: root.path().to_path_buf(),
+            link: link.clone(),
+            keys: keys.clone(),
+            sink: sink.clone(),
+        };
+        let task = tokio::spawn(run_actor(deps, rx));
+        Harness { root, link, keys, sink, tx, task }
+    }
+
+    async fn until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    impl Harness {
+        async fn wait_events(&self, n: usize) -> Vec<DomainEvent> {
+            until(|| self.sink.events().len() >= n).await;
+            self.sink.events()
+        }
+        async fn shutdown(self) -> tempfile::TempDir {
+            self.tx.send(Command::Shutdown).unwrap();
+            self.task.await.unwrap();
+            self.root
+        }
+    }
+
+    fn registry(root: &Path) -> Registry {
+        load_registry(root).unwrap()
+    }
+
+    fn find_files(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                find_files(&p, name, out);
+            } else if p.file_name().is_some_and(|n| n == name) {
+                out.push(p);
+            }
+        }
+    }
+
+    fn seed(root: &Path, ids: &[(&str, bool)], active: &str) {
+        let accounts = ids
+            .iter()
+            .map(|(id, paired)| {
+                create_account_dir(root, id).unwrap();
+                AccountEntry { id: (*id).into(), pn: None, paired: *paired, created_unix: 1 }
+            })
+            .collect();
+        save_registry(root, &Registry { version: 1, active: Some(active.into()), accounts }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_start_needs_onboarding() {
+        let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::default());
+        assert_eq!(h.wait_events(1).await[0], DomainEvent::NeedsOnboarding);
+        let root = h.shutdown().await;
+        assert!(!root.path().join("accounts").exists());
+    }
+
+    #[tokio::test]
+    async fn pairing_creates_account_and_encrypted_db() {
+        let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::default());
+        h.wait_events(1).await;
+        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        assert_eq!(*h.link.starts.lock().unwrap(), vec![Some(PairMode::Qr)]);
+        let reg = registry(h.root.path());
+        assert_eq!(reg.accounts.len(), 1);
+        assert!(!reg.accounts[0].paired);
+        let db = account_paths(h.root.path(), &reg.accounts[0].id).app_db;
+        let bytes = std::fs::read(&db).unwrap();
+        assert_ne!(&bytes[..16], b"SQLite format 3\0");
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn paired_event_marks_registry() {
+        let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::default());
+        h.wait_events(1).await;
+        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        h.link.inject(DomainEvent::Paired { account_id: "".into(), pn: Some("5511987654321".into()) });
+        let events = h.wait_events(2).await;
+        let reg = registry(h.root.path());
+        assert!(reg.accounts[0].paired);
+        assert_eq!(reg.accounts[0].pn.as_deref(), Some("5511987654321"));
+        assert_eq!(
+            events[1],
+            DomainEvent::Paired { account_id: reg.accounts[0].id.clone(), pn: Some("5511987654321".into()) }
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn actor_resumes_paired_account() {
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        assert_eq!(h.wait_events(1).await[0], DomainEvent::Connecting);
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        assert_eq!(*h.link.starts.lock().unwrap(), vec![None]);
+        h.link.inject(DomainEvent::Connected);
+        assert_eq!(h.wait_events(2).await[1], DomainEvent::Connected);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resume_keystore_failure_then_retry_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::failing());
+        let events = h.wait_events(1).await;
+        assert!(matches!(events[0], DomainEvent::Error { code: ErrorCode::Keystore, .. }), "{events:?}");
+        assert!(h.link.starts.lock().unwrap().is_empty());
+        assert_eq!(registry(h.root.path()).active.as_deref(), Some("a"));
+        h.keys.set_failing(false);
+        h.tx.send(Command::Retry).unwrap();
+        assert_eq!(h.wait_events(2).await[1], DomainEvent::Connecting);
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        assert_eq!(*h.link.starts.lock().unwrap(), vec![None]);
+        assert_eq!(registry(h.root.path()).active.as_deref(), Some("a"));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn actor_keystore_failure_emits_error_and_creates_no_db() {
+        let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::failing());
+        h.wait_events(1).await;
+        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        let events = h.wait_events(2).await;
+        assert!(matches!(events[1], DomainEvent::Error { code: ErrorCode::Keystore, .. }));
+        let root = h.shutdown().await;
+        let mut found = Vec::new();
+        find_files(root.path(), "app.db", &mut found);
+        assert!(found.is_empty(), "{found:?}");
+        assert!(registry(root.path()).accounts.is_empty());
+    }
+
+    async fn assert_wiped_only_a(h: Harness, n: usize) {
+        let events = h.wait_events(n).await;
+        assert_eq!(
+            events[n - 2..],
+            [DomainEvent::LoggedOut { account_id: "a".into() }, DomainEvent::NeedsOnboarding]
+        );
+        assert!(h.keys.get("a").await.unwrap().is_none());
+        let root = h.shutdown().await;
+        assert!(!account_paths(root.path(), "a").dir.exists());
+        assert!(account_paths(root.path(), "b").dir.exists());
+        let reg = registry(root.path());
+        assert_eq!(reg.active, None);
+        assert_eq!(reg.accounts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["b"]);
+    }
+
+    #[tokio::test]
+    async fn logout_wipes_only_that_account() {
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true), ("b", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        assert!(h.keys.get("a").await.unwrap().is_some());
+        h.tx.send(Command::Logout).unwrap();
+        until(|| *h.link.logouts.lock().unwrap() == 1).await;
+        assert_wiped_only_a(h, 3).await;
+    }
+
+    #[tokio::test]
+    async fn server_logged_out_wipes_account() {
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true), ("b", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        h.link.inject(DomainEvent::LoggedOut { account_id: String::new() });
+        assert_wiped_only_a(h, 3).await;
+    }
+}

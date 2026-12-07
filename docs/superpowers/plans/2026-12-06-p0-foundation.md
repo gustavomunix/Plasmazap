@@ -2,11 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A Rust + cxx-qt + Kirigami app that launches, shows an onboarding page with the unofficial/ban warning, links to WhatsApp by QR or phone code, keeps encrypted per-account data under `accounts/<id>/`, has a tray icon, ships `.desktop` + autostart, and builds as a Flatpak.
+**Goal:** A Rust + cxx-qt + Kirigami app that launches, shows an onboarding page with the unofficial/ban warning, links to WhatsApp by QR or phone code, keeps encrypted per-account data under `accounts/<id>/`, has a tray icon, ships `.desktop` + autostart, and ships as a Nix package plus a CPack tarball (DEB/RPM via CPack; Flatpak is experimental and out of P0).
 
 **Architecture:** One process (spec §4 A). Qt owns `main`; a multi-thread tokio runtime (`whatsappplasma::runtime()`) runs a per-account `BackendActor` that drives the `whatsapp-rust` `Bot`. QML calls `#[qinvokable]`s that push `Command`s into a `Hub`; the actor emits `DomainEvent`s back through the `Hub`, and each bridge object turns them into property changes on the Qt thread with `CxxQtThread::queue`. The crate is a lib (`src/lib.rs`, all modules) plus a thin bin (`src/main.rs`); `build.rs` auto-discovers bridge files, QML files and C++ files so parallel lots never edit it.
 
-**Tech Stack:** Rust 1.100.0 (edition 2024), cxx 1.0.194, cxx-qt / cxx-qt-lib (`qt_full`) / cxx-qt-lib-extras / cxx-qt-build (`link_qt_object_files`) 0.8.1, cxx-kde-frameworks (git, pinned `rev`), whatsapp-rust v0.8.0 (git tag, features `default + voip + tracing`), tokio, rusqlite (`bundled-sqlcipher`), oo7 (Secret Service / Secret portal), ashpd (Background portal), qrcode, serde/serde_json, getrandom, Kirigami, KirigamiAddons, KStatusNotifierItem (C++ shim), Nix flake dev shell, Corrosion 0.6.1 CMake install, Flatpak `org.kde.Platform` 6.9.
+**Tech Stack:** Rust 1.100.0 (edition 2024), cxx 1.0.194, cxx-qt / cxx-qt-lib (`qt_full`) / cxx-qt-lib-extras / cxx-qt-build (`link_qt_object_files`) 0.8.1, `src/cpp/kde_shim.{h,cpp}` (KCrash/KAboutData/KI18n; cxx-kde-frameworks dropped, user's decision), whatsapp-rust v0.8.0 (git tag, features `default + voip + tracing`), tokio, rusqlite (`bundled-sqlcipher`), oo7 (Secret Service / Secret portal), ashpd (Background portal), qrcode, serde/serde_json, getrandom, Kirigami, KirigamiAddons, KStatusNotifierItem (C++ shim), Nix flake dev shell + `nix/package.nix` (`packages.default`), Corrosion 0.6.1 CMake install, CPack (TGZ/DEB/RPM). Minimum API level = Plasma 6.6 (Qt ≥ 6.10.0, KF6 ≥ 6.22.0, KirigamiAddons ≥ 0.10.0).
 
 **Spec:** `docs/superpowers/specs/2026-12-06-whatsapp-plasma-design.md` (P0 = §8 "P0"; also §3, §5, §6, §9, §14). Read it alongside this plan.
 
@@ -22,8 +22,8 @@ Each lot runs in its own worktree `lot/p0-<lot>` (spec §13.3). A lot only creat
 | 3 | L0c backend | 7, 8, 9, 10, 11 | `src/backend/{accounts,keystore,actor,session}.rs`, `src/store/mod.rs` | L0b |
 | 3 | L0d bridge+UI | 12, 13, 14 | `src/bridge/{app_controller,qr_image}.rs`, `src/qml/onboarding/{WelcomePage,PairQrPage,PairCodePage}.qml` | L0b |
 | 3 | L0f desktop | 15, 16 | `src/desktop/{tray,autostart,desktop_bridge}.rs`, `src/cpp/tray.{h,cpp}` (or `src/qml/system/Tray.qml` on the fallback) | L0b |
-| 3 | L0e packaging | 17, 18 | `data/io.github.whatsapp_plasma.WhatsAppPlasma.{desktop,svg,metainfo.xml}`, `CMakeLists.txt`, `io.github.whatsapp_plasma.WhatsAppPlasma.json`, `cargo-sources.json`, `scripts/gen-cargo-sources.sh`, `scripts/flatpak-smoke.sh` | L0b |
-| 4 | L0i integration | 19, 20 | `src/main.rs`, `src/qml/Main.qml`, `src/qml/ReadyPage.qml`, `scripts/live-smoke.sh`, `README.md`, `cargo-sources.json` (refresh) | all |
+| 3 | L0e packaging | 17, 18 | `data/io.github.whatsapp_plasma.WhatsAppPlasma.{desktop,svg,metainfo.xml}`, `CMakeLists.txt`, `nix/package.nix`, `scripts/nix-smoke.sh` | L0b |
+| 4 | L0i integration | 19, 20 | `src/main.rs`, `src/qml/Main.qml`, `src/qml/ReadyPage.qml`, `src/bridge/desktop.rs`, `src/bridge/mod.rs` (register it), `scripts/live-smoke.sh`, `README.md` | all |
 
 Merge order: wave 1 → wave 2 → wave 3 lots in any order (disjoint files) → L0i rebases last. Each wave 3 lot runs the full gate in its own worktree before merge.
 
@@ -35,15 +35,15 @@ Merge order: wave 1 → wave 2 → wave 3 lots in any order (disjoint files) →
   2. `nix develop -c cargo clippy --all-targets -- -D warnings`
   3. `nix develop -c cargo test`
   4. `QT_QPA_PLATFORM=offscreen timeout 20 nix develop -c cargo run -- --smoke` prints `SMOKE: window shown <w>x<h>` and exits 0; `nix develop -c tests/smoke.sh` (Task 6) additionally fails on any QML warning/error on stderr. Pages added in P0 are also smoke-loaded with `--smoke-page=<name>`.
-  5. From Task 18 on: `nix develop -c scripts/flatpak-smoke.sh` (flatpak-builder build in `org.kde.Sdk//6.9` + `flatpak run` offscreen `--smoke`) passes.
-- Rust: edition 2024, toolchain 1.100.0 (`rust-toolchain.toml`). Qt/KF6 API floor = the Flatpak runtime's (Qt 6.9); the dev shell runs Qt 6.12.0 / KF6 6.32.0 from nixpkgs rev `ddb397fda8b255035d717e1d2b9170f57a8edfc7`.
+  5. From Task 18 on: `nix build .#default` succeeds, then `QT_QPA_PLATFORM=offscreen timeout 20 ./result/bin/whatsapp-plasma --smoke` passes with the same `SMOKE:`/stderr checks as step 4, and `cpack -G TGZ` (from the CMake/CPack build dir) succeeds.
+- Rust: edition 2024, toolchain 1.100.0 (`rust-toolchain.toml`). Qt/KF6/KirigamiAddons API floor = Plasma 6.6 (Qt ≥ 6.10.0, KF6 ≥ 6.22.0, KirigamiAddons ≥ 0.10.0; spec §3); the dev shell runs Qt 6.12.0 / KF6 6.32.0 from nixpkgs rev `ddb397fda8b255035d717e1d2b9170f57a8edfc7`. CMake `find_package` calls pin these floors.
 - cxx-qt 0.8.1 API only (`CxxQtBuilder::new_qml_module(QmlModule::new(uri).qml_files(..)).files(..)`); never the 0.7 API. Any cxx-qt syntax beyond the KDE docs comes from `docs/superpowers/notes/cxx-qt-verified.md` (Task 2) — cite the section in a code comment.
 - App id, QML URI and desktop-file name: `io.github.whatsapp_plasma.WhatsAppPlasma` (decided per spec §3 and §11; one constant `APP_ID` in `src/lib.rs`). Binary and KAboutData component name: `whatsapp-plasma` (the crate and lib stay `whatsappplasma`). Display name: `WhatsApp-Plasma`. Never `org.kde.*`, never the WhatsApp logo or Meta artwork.
 - qrc path of the root QML: `qrc:/qt/qml/io/github/whatsapp_plasma/WhatsAppPlasma/src/qml/Main.qml`.
 - Data root: `$XDG_DATA_HOME/whatsapp-plasma/` on the host (fallback `$HOME/.local/share/whatsapp-plasma/`); under Flatpak, `$XDG_DATA_HOME/io.github.whatsapp_plasma.WhatsAppPlasma/` (the app id; the sandbox data dir is already per-app); registry `accounts.json` there; per account `accounts/<account-id>/{whatsapp.db,app.db,media/}`; directories mode 0700.
 - Ownership: `backend/` and `store/` never import cxx-qt; `bridge/` never calls `whatsapp_rust`. Only `Command`s go to the backend and only `DomainEvent`s come back.
 - Qt types never leave the Qt thread; closures passed to `queue` carry only plain Rust data. If `queue` returns `Err`, the sink reports itself dead and the `Hub` drops it.
-- QML: no literal colours, pixel sizes or fonts (`Kirigami.Theme`, `Kirigami.Units`, `Kirigami.Heading`); every user-visible string through `i18n()`/`i18nc()`; Rust user-visible strings through `cxx_kde_frameworks::ki18n::i18nc`.
+- QML: no literal colours, pixel sizes or fonts (`Kirigami.Theme`, `Kirigami.Units`, `Kirigami.Heading`); every user-visible string through `i18n()`/`i18nc()`; Rust user-visible strings through the `kde_shim` KI18n binding.
 - `Cargo.toml` has `[workspace]` with `exclude = [".agents"]`; nothing under `.agents/` or `../labs/` is ever a workspace member, imported, or committed.
 - No network in automated tests; the real WhatsApp link is only exercised by `scripts/live-smoke.sh` (Task 20), by a human, with a secondary phone number.
 - License GPL-3.0-or-later: every new source file starts with `// SPDX-License-Identifier: GPL-3.0-or-later` (QML/C++ `//`, shell/TOML/Nix `#`).
@@ -121,12 +121,12 @@ Merge order: wave 1 → wave 2 → wave 3 lots in any order (disjoint files) →
 - Create empty stubs (owned later): `src/backend/{accounts,keystore,actor,session}.rs`, `src/store/mod.rs`, `src/bridge/{app_controller,qr_image}.rs`, `src/desktop/{tray,autostart,desktop_bridge}.rs` (each just the SPDX line)
 
 **Interfaces:**
-- Consumes: Task 1 shell env; notes §C, §D, §E, §F, §I.
+- Consumes: Task 1 shell env; notes §C, §D, §E, §I (kde_shim replaces notes §F; all bridges live in `src/bridge/`).
 - Produces: `pub const APP_ID: &str = "io.github.whatsapp_plasma.WhatsAppPlasma";` `pub const BIN_NAME: &str = "whatsapp-plasma";` `pub fn runtime() -> &'static tokio::runtime::Runtime` (lazy `OnceLock`, multi-thread, thread name `wap-tokio`) in `src/lib.rs`; `pub mod backend; pub mod bridge; pub mod desktop; pub mod store;`. `backend/mod.rs`: `pub mod accounts; pub mod actor; pub mod keystore; pub mod messages; pub mod session;`. `bridge/mod.rs`: `pub mod app_controller; pub mod qr_image;`. `desktop/mod.rs`: `pub mod autostart; pub mod desktop_bridge; pub mod tray;`. The build.rs discovery rules below.
 
-- [ ] **Step 1: `Cargo.toml`**: `[package] name = "whatsappplasma"`, `edition = "2024"`, `license = "GPL-3.0-or-later"`, `rust-version = "1.100"`; `[lib] path = "src/lib.rs"`, `[[bin]] name = "whatsapp-plasma" path = "src/main.rs"`; `[workspace]` with `exclude = [".agents"]`. Dependencies copied from `references/kirigami/setup-rust/Cargo.toml` (cxx 1.0.194, cxx-qt 0.8.1, cxx-qt-lib 0.8.1 `qt_full`, cxx-qt-lib-extras 0.8.1, build-dep cxx-qt-build 0.8.1 `link_qt_object_files`), `cxx-kde-frameworks = { git = "https://invent.kde.org/libraries/cxx-kde-frameworks.git", rev = "<notes §F>" }`, `whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", tag = "v0.8.0", features = ["voip", "tracing"] }` (git, not path, so worktrees and Flatpak resolve it), and every crate of notes §I at its pinned version.
+- [ ] **Step 1: `Cargo.toml`**: `[package] name = "whatsappplasma"`, `edition = "2024"`, `license = "GPL-3.0-or-later"`, `rust-version = "1.100"`; `[lib] path = "src/lib.rs"`, `[[bin]] name = "whatsapp-plasma" path = "src/main.rs"`; `[workspace]` with `exclude = [".agents"]`. Dependencies copied from `references/kirigami/setup-rust/Cargo.toml` (cxx 1.0.194, cxx-qt 0.8.1, cxx-qt-lib 0.8.1 `qt_full`, cxx-qt-lib-extras 0.8.1, build-dep cxx-qt-build 0.8.1 `link_qt_object_files`), `whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", tag = "v0.8.0", features = ["voip", "tracing"] }` (git, not path, so worktrees resolve it; no cxx-kde-frameworks — KCrash/KAboutData/KI18n via `src/cpp/kde_shim`, user's decision), and every crate of notes §I at its pinned version.
 - [ ] **Step 2: `build.rs`**: `CxxQtBuilder::new_qml_module(QmlModule::new("io.github.whatsapp_plasma.WhatsAppPlasma").qml_files(<all *.qml under src/qml, sorted>)).files(<every .rs under src/ whose text contains "#[cxx_qt::bridge">)`; if `src/cpp/*.cpp` exist, compile them with the notes §C hook, add include dirs `$KF6_INCLUDE_DIR/KStatusNotifierItem` (default `/usr/include/KF6`), link-search `$KF6_LIB_DIR` when set, link `KF6StatusNotifierItem`, Qt modules `Widgets` and `DBus`. Emit `cargo:rerun-if-changed=src` and `cargo:rerun-if-env-changed=KF6_INCLUDE_DIR`/`KF6_LIB_DIR`. Add any lib→bin init macro from notes §D.
-- [ ] **Step 3: `src/main.rs`** per `references/rust/rust-bindings/main.rs`: `QApplication::new()`, `KCrash::initialize()`, `KLocalizedString::set_application_domain("whatsapp-plasma")`, `QGuiApplication::set_desktop_file_name(APP_ID)`, the `QQuickStyle` `org.kde.desktop` fallback, `KAboutData::from("whatsapp-plasma", i18nc("@title", "WhatsApp-Plasma"), "0.1.0", i18nc("@info", "Unofficial WhatsApp client for Plasma"), License::GPL_V3)`, `ki18n::setup_localized_context`, load the qrc path from Global Constraints, `app.exec()`. Parse args before Qt: `--smoke`, `--smoke-page=<name>`, `--minimized` (unknown args ignored; QML reads `Qt.application.arguments` itself).
+- [ ] **Step 3: `src/main.rs`** per `references/rust/rust-bindings/main.rs`, with KCrash/KAboutData/KI18n through `src/cpp/kde_shim.{h,cpp}` (user's decision: cxx-kde-frameworks dropped): `QApplication::new()`, shim `KCrash::initialize()`, `set_application_domain("whatsapp-plasma")`, `QGuiApplication::set_desktop_file_name(APP_ID)`, the `QQuickStyle` `org.kde.desktop` fallback, shim `KAboutData` setup, `ki18n::setup_localized_context`, load the qrc path from Global Constraints, `app.exec()`. Parse args before Qt: `--smoke`, `--smoke-page=<name>`, `--minimized` (unknown args ignored; QML reads `Qt.application.arguments` itself).
 - [ ] **Step 4: `src/qml/Main.qml`**: `Kirigami.ApplicationWindow { id: root; title: i18nc("@title:window", "WhatsApp-Plasma"); property bool trayActive: false; visible: false }` with an initial `Kirigami.Page` placeholder; `Component.onCompleted: Qt.callLater(() => root.show())`. Smoke hook: if `Qt.application.arguments` contains `--smoke` or a `--smoke-page=<name>` arg, on the first `onFrameSwapped` print `console.info("SMOKE: window shown " + width + "x" + height)` then `Qt.quit()`; with `--smoke-page=<name>`, first `pageStack.push(Qt.resolvedUrl(name + ".qml"))` and print after that page's `Component.onCompleted`. If the push fails, print `SMOKE: page failed <name>` and `Qt.exit(1)`.
 - [ ] **Step 5: Verify**: run gate steps 1–4. Expected: build/clippy/test pass; `SMOKE: window shown` printed, exit 0.
 - [ ] **Step 6: Commit**: `git add -A Cargo.toml Cargo.lock build.rs src && git commit -m "feat: cargo skeleton with auto-discovering build.rs and Kirigami window"`
@@ -263,9 +263,9 @@ Merge order: wave 1 → wave 2 → wave 3 lots in any order (disjoint files) →
 
 **Interfaces:**
 - Consumes: `LinkDriver` (Task 10), notes §H (`WHATSAPP_DB` outcome), whatsapp-rust v0.8.0: `Bot::builder().with_backend(SqliteStore::open(url).await?)`, `.on_qr_code(|code: String, timeout: Duration| ..)`, `.on_pair_code(|code, timeout| ..)`, `.on_pair_code_error(|err: PairingCodeError, client| ..)`, `.on_connected(|client| ..)`, `.on_logged_out(|ev: LoggedOut| ..)`, `.on_event(..)` for `PairSuccess`, `PairingQrCodesExhausted`, `Disconnected`, `TemporaryBan`, `.with_pair_code(PairCodeOptions { phone_number, ..Default::default() })`, `.with_push_name("WhatsApp-Plasma")`, `.build().await` → `Bot`, `bot.client()`, `bot.spawn()` → `BotHandle` (`shutdown()`), `client.logout()`. Check field names in `labs/whatsapp-rust/wacore/src/types/events.rs` and `src/bot.rs:1222-1330` (reading only; never copy code).
-- Produces: `pub struct WaLink` with `pub fn new() -> Self`, `impl LinkDriver for WaLink`; `pub fn whatsapp_db_url(paths: &AccountPaths, key: &DbKey) -> String` — `uri-key` outcome: the URI form recorded in notes §H; `plaintext-gap`: `paths.whatsapp_db` as a plain path, plus a `log::warn!` once at start naming spec §9.
+- Produces: `pub struct WaLink` with `pub fn new() -> Self`, `impl LinkDriver for WaLink`; `pub fn whatsapp_db_url(paths: &AccountPaths, key: &DbKey) -> String` — the form recorded in notes §H (`WHATSAPP_DB`), with encryption via `SqliteDatabaseConfig::with_connection_init` (PRAGMA key; user's decision).
 
-- [ ] **Step 1: Failing test**: `whatsapp_db_url_points_into_account_dir` (URL contains `accounts/<id>/whatsapp.db`; for `uri-key` also contains the key hex; for `plaintext-gap` does not).
+- [ ] **Step 1: Failing test**: `whatsapp_db_url_points_into_account_dir` (URL contains `accounts/<id>/whatsapp.db`).
 - [ ] **Step 2: Run**: `nix develop -c cargo test backend::session` → FAIL.
 - [ ] **Step 3: Implement** `WaLink`: `start` builds and `spawn`s the bot (stores the `BotHandle` and `Arc<Client>` in a `tokio::sync::Mutex<Option<..>>`), maps crate callbacks to `DomainEvent` (`timeout.as_secs()`; `PairSuccess` → `Paired{account_id: String::new(), pn: Some(<jid user>)}`; the actor fills the id); `stop` = `shutdown()` on the handle; `logout` = `client.logout().await` mapped to `String` errors. Register no durability hook in P0 (P1 L1b owns that; P0 receives no messages into `app.db`).
 - [ ] **Step 4: Run** → PASS; full gate 1–3.
@@ -290,6 +290,7 @@ Merge order: wave 1 → wave 2 → wave 3 lots in any order (disjoint files) →
 
 **Files:**
 - Modify (stub → owned): `src/bridge/app_controller.rs`
+- Create: `src/bridge/kde_shim.rs` (the Rust bridge for `src/cpp/kde_shim.{h,cpp}`; C++ stays with L0b; all bridges live in `src/bridge/`, user's decision)
 
 **Interfaces:**
 - Consumes: `hub()`, `Command`, `PairMode`, `DomainEvent`, `EventSink` (Task 5); `qr_matrix` (Task 12); notes §A (Threading), §E (singleton).
@@ -362,7 +363,7 @@ Merge order: wave 1 → wave 2 → wave 3 lots in any order (disjoint files) →
   - `pub fn autostart_path(config_home: &Path) -> PathBuf` (`<config_home>/autostart/io.github.whatsapp_plasma.WhatsAppPlasma.desktop`)
   - `pub fn set_host_autostart(config_home: &Path, enabled: bool) -> io::Result<()>` / `pub fn host_autostart_enabled(config_home: &Path) -> bool`
   - `pub async fn set_autostart(enabled: bool) -> Result<(), String>` (Flatpak → ashpd Background request with `auto_start(enabled)`, command `["whatsapp-plasma", "--minimized"]`, reason `i18nc("@info", "Receive messages while the window is closed")` converted to `String`; host → `set_host_autostart` on `$XDG_CONFIG_HOME` or `~/.config`)
-  - QML singleton `Desktop`: property `autostart: bool` (host: `host_autostart_enabled` at init; Flatpak: the portal cannot be queried, so the last accepted value is kept in `<data_root>/desktop.json` as `{"autostart": bool}`), invokable `setAutostart(enabled: bool)` which runs `set_autostart` on `runtime()` and queues the result back (on error keep the old value and set `errorText: QString`).
+  - QML singleton `Desktop` (created in Task 19 as `src/bridge/desktop.rs`; all bridges live in `src/bridge/`): property `autostart: bool` (host: `host_autostart_enabled` at init; Flatpak: the portal cannot be queried, so the last accepted value is kept in `<data_root>/desktop.json` as `{"autostart": bool}`), invokable `requestAutostart(enabled: bool)` (user's decision) which runs `set_autostart` on `runtime()` and queues the result back (on error keep the old value and set `errorText: QString`).
 
 - [ ] **Step 1: Failing tests**: `host_autostart_roundtrip` (temp config dir: enable → file exists with exact content; `host_autostart_enabled` true; disable → file gone); `desktop_entry_validates` (write the entry to a temp file and run `desktop-file-validate` via `std::process::Command`; skip with a printed note if the tool is absent).
 - [ ] **Step 2: Run**: `nix develop -c cargo test desktop::autostart` → FAIL.
@@ -377,7 +378,7 @@ Merge order: wave 1 → wave 2 → wave 3 lots in any order (disjoint files) →
 
 **Interfaces:**
 - Consumes: `references/desktop-file/_index.md`, `references/rust/rust-app/simplemdviewer_final/CMakeLists.txt`, `references/icons/features/_index.md`.
-- Produces: installable files used by the Flatpak (Task 18).
+- Produces: installable files used by the Nix package and CPack (Task 18).
 
 - [ ] **Step 1: `.desktop`**: `Name=WhatsApp-Plasma`, `GenericName=Messaging Client`, `Comment=Unofficial WhatsApp client for Plasma`, `Exec=whatsapp-plasma`, `Icon=io.github.whatsapp_plasma.WhatsAppPlasma`, `Type=Application`, `Terminal=false`, `Categories=Network;InstantMessaging;Chat;Qt;KDE;`, `StartupNotify=true`, `StartupWMClass=whatsapp-plasma`.
 - [ ] **Step 2: Icon**: own art, 128×128 viewBox scalable SVG: a rounded speech bubble with three dots in Breeze-style flat colours (icons are artwork, not UI styling, so literal colours are allowed here). No phone handset, no WhatsApp glyph or green #25D366 circle.
@@ -386,26 +387,27 @@ Merge order: wave 1 → wave 2 → wave 3 lots in any order (disjoint files) →
 - [ ] **Step 5: Verify**: `nix develop -c desktop-file-validate data/*.desktop` → no output; `nix develop -c appstreamcli validate --no-net data/*.metainfo.xml` → `Validation was successful`; `nix develop -c sh -c 'cmake -B /tmp/opencode/wap-cmake -DCMAKE_INSTALL_PREFIX=/tmp/opencode/wap-prefix && cmake --build /tmp/opencode/wap-cmake && cmake --install /tmp/opencode/wap-cmake'` → binary, desktop, metainfo and icon under the prefix.
 - [ ] **Step 6: Commit**: `git add data CMakeLists.txt && git commit -m "feat: desktop file, own icon, metainfo and CMake install"`
 
-### Task 18: Flatpak manifest and runtime smoke
+### Task 18: Nix package, CPack tarball/deb/rpm and install smoke
 
 **Files:**
-- Create: `io.github.whatsapp_plasma.WhatsAppPlasma.json`, `scripts/gen-cargo-sources.sh`, `cargo-sources.json`, `scripts/flatpak-smoke.sh`
+- Create: `nix/package.nix`, `scripts/nix-smoke.sh`
+- Modify: `flake.nix` (`packages.x86_64-linux.default`), `CMakeLists.txt` (CPack)
 
 **Interfaces:**
-- Consumes: `references/rust/rust-flatpak/index.md`, `references/rust/rust-app/simplemdviewer_final/org.kde.simplemdviewer.json`, `references/flatpak/{manifest,integration}.md`; Task 17's CMake.
-- Produces: gate step 5 (`scripts/flatpak-smoke.sh`).
+- Consumes: Task 17's CMake; spec §3 (Plasma 6.6 floor), §5.6.
+- Produces: gate step 5 (`scripts/nix-smoke.sh`).
 
-- [ ] **Step 1: Manifest**: copy `org.kde.simplemdviewer.json` exactly (runtime `org.kde.Platform` `6.9`, `org.kde.Sdk`, `org.freedesktop.Sdk.Extension.rust-stable`, `append-path`, Corrosion module tag `v0.6.1`, `cargo-sources.json` + `dir` + the `.cargo/config.toml` shell source), drop `desktop-file-name-suffix`, set `id` `io.github.whatsapp_plasma.WhatsAppPlasma`, `command` `whatsapp-plasma`, add a `kstatusnotifieritem` check note (it ships in the KDE runtime 6.9; if `find_package` fails, add it as a module from its KDE tarball). `finish-args`: `--share=ipc`, `--share=network`, `--socket=wayland`, `--socket=fallback-x11`, `--device=dri`, `--socket=pulseaudio`, `--filesystem=xdg-run/pipewire-0`, `--filesystem=xdg-download`, `--filesystem=xdg-data/applications:create`, `--talk-name=org.kde.StatusNotifierWatcher`, `--talk-name=org.freedesktop.Notifications`. (Camera, ScreenCast, Secret and Background are portals and need no finish-arg.) `xdg-data/applications:create` is for the P1 launcher name setting (spec §7): the override `.desktop` file goes to the host's `~/.local/share/applications/`. Trade-off: the app gets write access to that host directory, limited in use to that one override file. The P8 finish-args review (spec L8a) re-checks it.
-- [ ] **Step 2: `scripts/gen-cargo-sources.sh`**: downloads `flatpak-cargo-generator.py` from `https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/<commit>/cargo/flatpak-cargo-generator.py` (pin the commit hash current at execution time and check a `sha256sum` constant in the script) into `/tmp/opencode/`, then `python3 … Cargo.lock -o cargo-sources.json`. Run it via `nix develop -c scripts/gen-cargo-sources.sh`; commit the generated `cargo-sources.json`.
-- [ ] **Step 3: `scripts/flatpak-smoke.sh`**: `flatpak install --user --noninteractive flathub org.kde.Platform//6.9 org.kde.Sdk//6.9 org.freedesktop.Sdk.Extension.rust-stable//24.08` (idempotent), `flatpak-builder --user --install --force-clean build-dir io.github.whatsapp_plasma.WhatsAppPlasma.json`, then `timeout 30 flatpak run --env=QT_QPA_PLATFORM=offscreen io.github.whatsapp_plasma.WhatsAppPlasma --smoke`, applying the same stdout/stderr checks as `tests/smoke.sh` (duplicate the regex; `tests/smoke.sh` is owned by L0b and is not edited). Note: the runtime's `rust-stable` must be ≥ 1.95 (whatsapp-rust MSRV); the script prints `rustc --version` from the SDK and fails with a clear message if older.
-- [ ] **Step 4: Run**: `nix develop -c scripts/flatpak-smoke.sh` → Expected: `SMOKE: window shown`, exit 0.
-- [ ] **Step 5: Commit**: `git add io.github.whatsapp_plasma.WhatsAppPlasma.json cargo-sources.json scripts && git commit -m "build: Flatpak manifest on KDE runtime 6.9 with offscreen smoke"`
+- [ ] **Step 1: `nix/package.nix`**: builds the crate with the Rust toolchain, runs the Corrosion CMake install from Task 17 under `wrapQtAppsHook`; expose as `packages.x86_64-linux.default` in `flake.nix`. CMake `find_package` floors pin the Plasma 6.6 minimum (Qt6 6.10, KF6 6.22, KF6KirigamiAddons 0.10.0; spec §3).
+- [ ] **Step 2: CPack** (in `CMakeLists.txt`): `CPACK_GENERATOR "TGZ;DEB;RPM"`, package name/vendor/contact metadata, then `cpack -G TGZ` succeeds from the CMake build dir.
+- [ ] **Step 3: `scripts/nix-smoke.sh`**: `nix build .#default`, then `QT_QPA_PLATFORM=offscreen timeout 20 ./result/bin/whatsapp-plasma --smoke`, applying the same stdout/stderr checks as `tests/smoke.sh` (duplicate the regex; `tests/smoke.sh` is owned by L0b and is not edited).
+- [ ] **Step 4: Run**: `nix develop -c scripts/nix-smoke.sh` → Expected: `SMOKE: window shown`, exit 0. Flatpak files (if any) live under `packaging/flatpak/` as experimental: unbuilt, out of all gates.
+- [ ] **Step 5: Commit**: `git add nix flake.nix flake.lock CMakeLists.txt scripts && git commit -m "build: Nix package and CPack TGZ/DEB/RPM with offscreen smoke"`
 
 ### Task 19: Wire runtime, actor, tray and onboarding flow in main.rs and Main.qml
 
 **Files:**
-- Modify: `src/main.rs`, `src/qml/Main.qml`
-- Create: `src/qml/ReadyPage.qml`
+- Modify: `src/main.rs`, `src/qml/Main.qml`, `src/bridge/mod.rs` (register `desktop`)
+- Create: `src/qml/ReadyPage.qml`, `src/bridge/desktop.rs` (the `Desktop` QML singleton; all bridges live in `src/bridge/`)
 
 **Interfaces:**
 - Consumes: `runtime()`, `hub()`, `run_actor`, `ActorDeps`, `WaLink`, `Oo7Store`, `acquire_instance_lock`, `data_root` (L0c); `AppController` (L0d); `install_tray`, `Desktop` (L0f).
@@ -413,9 +415,9 @@ Merge order: wave 1 → wave 2 → wave 3 lots in any order (disjoint files) →
 
 - [ ] **Step 1: `main.rs`** order: parse args; if `--smoke`/`--smoke-page`, set `XDG_DATA_HOME`/`XDG_CONFIG_HOME` to a fresh temp dir (kept for the process lifetime) and do NOT start the actor; else `acquire_instance_lock(&data_root())` → `None` ⇒ print `"WhatsApp-Plasma is already running"` to stderr (log line, not UI), exit 0. Init `env_logger`. Create `mpsc::unbounded_channel`, `hub().set_command_sender(tx)`, `runtime().spawn(run_actor(ActorDeps{ root: data_root(), link: Arc::new(WaLink::new()), keys: Arc::new(Oo7Store), sink: Arc::new(HubSink) /* forwards to hub() */ }, rx))`. Then the Task 4 Qt setup, `engine.load`, and unless smoke: `install_tray(engine)`. After `app.exec()` returns: `hub().send(Command::Shutdown)` and give the runtime ≤ 2 s (`shutdown_timeout`).
 - [ ] **Step 2: `Main.qml`** state machine on `AppController.state`: `onboarding` → `pageStack.replace` WelcomePage (its `accepted("qr"|"code")` pushes PairQrPage/PairCodePage; their `useOtherMethod()` swaps); `pairing` keeps the current pair page; `syncing` → a `Kirigami.Page` with `QQC2.BusyIndicator` and `i18nc("@info", "Linking…")`; `ready` → `ReadyPage`. `onClosing: (close) => { if (root.trayActive) { close.accepted = false; root.hide() } }`. Show logic: `Component.onCompleted: Qt.callLater(() => { if (!(Qt.application.arguments.includes("--minimized") && root.trayActive)) root.show() })`. Keep Task 4's smoke hook; with `--smoke`, state stays `onboarding` so the smoke covers WelcomePage.
-- [ ] **Step 3: `ReadyPage.qml`**: `Kirigami.PlaceholderMessage` `i18nc("@info", "Linked as +%1", AppController.phoneNumber)` with explanatory text that chats arrive in the next version; a `QQC2.Switch` `i18nc("@option:check", "Start at login, minimised to the tray")` bound to `Desktop.autostart` → `Desktop.setAutostart(checked)`; a "Log out" button that opens a `Kirigami.PromptDialog` (`i18nc("@info", "Log out and delete this account's local data?")`) and calls `AppController.logout()` on accept; a `Kirigami.InlineMessage` (Error) when `AppController.banned`.
-- [ ] **Step 4: Gate** 1–4 plus `nix develop -c tests/smoke.sh onboarding/WelcomePage onboarding/PairQrPage onboarding/PairCodePage ReadyPage` and gate 5 (`nix develop -c scripts/gen-cargo-sources.sh && nix develop -c scripts/flatpak-smoke.sh`, committing the refreshed `cargo-sources.json`). `tests/smoke.sh` keeps its own `XDG_*` exports (harmless duplicate).
-- [ ] **Step 5: Commit**: `git add src/main.rs src/qml cargo-sources.json && git commit -m "feat: wire backend actor, tray and onboarding flow"`
+- [ ] **Step 3: `ReadyPage.qml`**: `Kirigami.PlaceholderMessage` `i18nc("@info", "Linked as +%1", AppController.phoneNumber)` with explanatory text that chats arrive in the next version; a `QQC2.Switch` `i18nc("@option:check", "Start at login, minimised to the tray")` bound to `Desktop.autostart` → `Desktop.requestAutostart(checked)`; a "Log out" button that opens a `Kirigami.PromptDialog` (`i18nc("@info", "Log out and delete this account's local data?")`) and calls `AppController.logout()` on accept; a `Kirigami.InlineMessage` (Error) when `AppController.banned`.
+- [ ] **Step 4: Gate** 1–4 plus `nix develop -c tests/smoke.sh onboarding/WelcomePage onboarding/PairQrPage onboarding/PairCodePage ReadyPage` and gate 5 (`nix develop -c scripts/nix-smoke.sh`). `tests/smoke.sh` keeps its own `XDG_*` exports (harmless duplicate).
+- [ ] **Step 5: Commit**: `git add src/main.rs src/qml src/bridge && git commit -m "feat: wire backend actor, tray and onboarding flow"`
 
 ### Task 20: Manual live-pairing smoke script and README
 
@@ -434,6 +436,6 @@ Merge order: wave 1 → wave 2 → wave 3 lots in any order (disjoint files) →
   5. "Log out from the app" → check `accounts/<id>` is gone and `accounts.json` has no entries.
   6. Repeat 1 with "Link with phone number" instead of QR.
   Prints a PASS/FAIL summary.
-- [ ] **Step 2: `README.md`**: what it is (unofficial; ban warning), `nix develop`, gate commands, Flatpak build, `scripts/live-smoke.sh`, data layout, the P0 deviations: QR drawn by QML `Canvas` instead of a QImage provider; `Command`/`DomainEvent` live in `backend/messages.rs`; registry code in `backend/accounts.rs`; tray moved from P1 to P0; `whatsapp.db` encryption status per notes §H.
+- [ ] **Step 2: `README.md`**: what it is (unofficial; ban warning), `nix develop`, gate commands, `nix build` + `cpack -G TGZ`, `scripts/live-smoke.sh`, data layout, the minimum platform (Plasma 6.6: Qt ≥ 6.10.0, KF6 ≥ 6.22.0, KirigamiAddons ≥ 0.10.0), the P0 deviations: QR drawn by QML `Canvas` instead of a QImage provider; `Command`/`DomainEvent` live in `backend/messages.rs`; registry code in `backend/accounts.rs`; tray moved from P1 to P0; kde_shim instead of cxx-kde-frameworks; all bridges in `src/bridge/`; autostart invokable is `requestAutostart`; `whatsapp.db` encrypted via `with_connection_init` per notes §H.
 - [ ] **Step 3: Verify**: `nix develop -c sh -n scripts/live-smoke.sh` (syntax) and the full gate 1–5 on the merged tree.
 - [ ] **Step 4: Commit**: `git add scripts/live-smoke.sh README.md && git commit -m "docs: README and manual live-pairing smoke script"`

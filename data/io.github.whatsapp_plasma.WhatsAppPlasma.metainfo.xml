@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<component type="desktop-application">
+  <id>io.github.whatsapp_plasma.WhatsAppPlasma</id>
+  <launchable type="desktop-id">io.github.whatsapp_plasma.WhatsAppPlasma.desktop</launchable>
+  <name>WhatsApp-Plasma</name>
+  <summary>Unofficial WhatsApp client for Plasma</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <url type="homepage">https://github.com/whatsapp-plasma/WhatsApp-Plasma</url>
+  <developer id="io.github.whatsapp_plasma">
+    <name>WhatsApp-Plasma contributors</name>
+  </developer>
+  <description>
+    <p>WhatsApp-Plasma is an unofficial, native WhatsApp client for KDE Plasma, built with Rust and Kirigami. It is not affiliated with, endorsed by or connected to WhatsApp or Meta.</p>
+  </description>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+  </content_rating>
+  <releases>
+    <release version="0.1.0" date="2026-12-06"/>
+  </releases>
+</component>
