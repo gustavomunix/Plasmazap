@@ -6,7 +6,8 @@
 #include "rust/cxx.h"
 
 void kde_set_about_data(const QString &component, const QString &display_name, const QString &version,
-                        const QString &short_description, const QString &homepage);
+                        const QString &short_description, const QString &homepage,
+                        const QString &organization_domain, const QString &desktop_file_name, const QString &bug_address);
 void kde_set_application_domain(rust::Str domain);
 void kde_init_crash();
 void kde_setup_localized_context(QQmlApplicationEngine &engine);

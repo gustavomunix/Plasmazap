@@ -8,10 +8,16 @@
 #include <string>
 
 void kde_set_about_data(const QString &component, const QString &display_name, const QString &version,
-                        const QString &short_description, const QString &homepage)
+                        const QString &short_description, const QString &homepage,
+                        const QString &organization_domain, const QString &desktop_file_name, const QString &bug_address)
 {
     KAboutData about(component, display_name, version, short_description, KAboutLicense::GPL_V3);
     about.setHomepage(homepage);
+    // Never fall back to the KDE defaults (org.kde.*, submit@bugs.kde.org): a non-KDE bug address keeps
+    // KCrash/DrKonqi from offering reports to KDE's Bugzilla.
+    about.setOrganizationDomain(organization_domain.toUtf8());
+    about.setDesktopFileName(desktop_file_name);
+    about.setBugAddress(bug_address.toUtf8());
     KAboutData::setApplicationData(about);
 }
 void kde_set_application_domain(rust::Str domain)

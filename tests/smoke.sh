@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 
 cargo build --locked || exit 1
 
-BIN=./target/debug/whatsapp-plasma
+BIN="${CARGO_TARGET_DIR:-target}/debug/whatsapp-plasma"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 export QT_QPA_PLATFORM=offscreen

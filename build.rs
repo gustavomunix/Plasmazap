@@ -61,11 +61,14 @@ fn main() {
         if let Ok(d) = std::env::var("KF6_LIB_DIR") {
             println!("cargo:rustc-link-search=native={d}");
         }
+        // The ONLY place KF6 frameworks are linked; it already covers everything P0 needs
+        // (CoreAddons, I18n, Crash, StatusNotifierItem, Notifications) so later lots never edit build.rs.
         for (pkg, targets) in [
             ("KF6StatusNotifierItem", &["KF6::StatusNotifierItem"][..]),
             ("KF6CoreAddons", &["KF6::CoreAddons"]),
             ("KF6I18n", &["KF6::I18n", "KF6::I18nQml"]),
             ("KF6Crash", &["KF6::Crash"]),
+            ("KF6Notifications", &["KF6::Notifications"]),
         ] {
             let p = find_package(pkg).find().unwrap_or_else(|e| panic!("{pkg}: {e:?}"));
             for t in targets {
