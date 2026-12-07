@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <component type="desktop-application">
   <id>io.github.whatsapp_plasma.WhatsAppPlasma</id>
   <launchable type="desktop-id">io.github.whatsapp_plasma.WhatsAppPlasma.desktop</launchable>
