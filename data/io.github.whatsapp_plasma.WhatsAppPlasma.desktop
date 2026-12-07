@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=WhatsApp-Plasma
+GenericName=Messaging Client
+Comment=Unofficial WhatsApp client for Plasma
+Exec=whatsapp-plasma
+Icon=io.github.whatsapp_plasma.WhatsAppPlasma
+Type=Application
+Terminal=false
+Categories=Network;InstantMessaging;Chat;Qt;KDE;
+StartupNotify=true
+StartupWMClass=whatsapp-plasma

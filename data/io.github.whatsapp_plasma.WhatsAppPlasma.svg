@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <path d="M30 14h68c9.4 0 16 6.6 16 16v46c0 9.4-6.6 16-16 16H62L38 114V92h-8c-9.4 0-16-6.6-16-16V30c0-9.4 6.6-16 16-16z" fill="#3daee9"/>
+  <path d="M30 14h68c9.4 0 16 6.6 16 16v6H14v-6c0-9.4 6.6-16 16-16z" fill="#fcfcfc" fill-opacity=".2"/>
+  <circle cx="40" cy="53" r="8" fill="#fcfcfc"/>
+  <circle cx="64" cy="53" r="8" fill="#fcfcfc"/>
+  <circle cx="88" cy="53" r="8" fill="#fcfcfc"/>
+</svg>
