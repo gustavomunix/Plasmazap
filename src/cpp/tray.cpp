@@ -1,8 +1,62 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "tray.h"
+#include <KLocalizedString>
 #include <KStatusNotifierItem>
+#include <QAction>
+#include <QMenu>
+#include <QtCore/QCoreApplication>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QIcon>
+#include <QtGui/QPainter>
+#include <QtGui/QPixmap>
 #include <QtGui/QWindow>
+
+// Single-window app: one installed item, remembered for the unread badge.
+namespace {
+KStatusNotifierItem *s_item = nullptr;
+QString s_appId;
+int s_unread = 0;
+QAction *s_toggle = nullptr;
+
+void refresh_icon()
+{
+    if (!s_item) {
+        return;
+    }
+    if (s_unread <= 0) {
+        s_item->setIconByName(s_appId);
+        s_item->setToolTipSubTitle(QString());
+        return;
+    }
+    // Badge: app icon with a count pill bottom-right. The QML Notification
+    // API exposes no pixmap (docs check, Task 14: iconName only), so the
+    // badge is composed here onto the icon pixmap instead.
+    QPixmap pm = QIcon::fromTheme(s_appId).pixmap(64, 64);
+    if (pm.isNull()) {
+        pm = QPixmap(64, 64);
+        pm.fill(Qt::transparent);
+    }
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QString label = s_unread > 99 ? QStringLiteral("99+") : QString::number(s_unread);
+    QFont f = p.font();
+    f.setBold(true);
+    p.setFont(f);
+    const int pad = 6;
+    const QRect bounds = p.boundingRect(pm.rect(), Qt::AlignLeft, label);
+    const QSize pill(bounds.width() + pad * 2, bounds.height() + pad);
+    const QPoint origin(pm.width() - pill.width(), pm.height() - pill.height());
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0xDA, 0x44, 0x53)); // Kirigami negative red is QML-only; match it here.
+    p.drawRoundedRect(QRect(origin, pill), pill.height() / 2, pill.height() / 2);
+    p.setPen(Qt::white);
+    p.drawText(QRect(origin, pill), Qt::AlignCenter, label);
+    p.end();
+    s_item->setIconByPixmap(pm);
+    s_item->setToolTipSubTitle(
+        i18ncp("@info:tooltip", "%1 unread message", "%1 unread messages", s_unread));
+}
+} // namespace
 
 bool wap_install_tray(QQmlApplicationEngine &engine, const QString &appId, const QString &title)
 {
@@ -29,9 +83,45 @@ bool wap_install_tray(QQmlApplicationEngine &engine, const QString &appId, const
     item->setCategory(KStatusNotifierItem::Communications);
     item->setStatus(KStatusNotifierItem::Active);
     item->setAssociatedWindow(window);
+    // Show/Hide on activate: left-click toggles the window instead of only
+    // raising it.
+    QObject::connect(
+        item, &KStatusNotifierItem::activateRequested, window,
+        [window](bool /*active*/, const QPoint & /*pos*/) {
+            window->setVisible(!window->isVisible());
+        });
+    // Context menu: Show/Hide toggle + Quit. Quitting happens only here (or
+    // the in-app menu): closing the window hides to the tray while active
+    // (Main.qml onClosing). The menu lives for the process lifetime, like the
+    // tray item itself.
+    auto *menu = new QMenu();
+    s_toggle = menu->addAction(QString());
+    QObject::connect(s_toggle, &QAction::triggered, window, [window]() {
+        window->setVisible(!window->isVisible());
+    });
+    QObject::connect(menu, &QMenu::aboutToShow, window, [window]() {
+        if (s_toggle) {
+            s_toggle->setText(window->isVisible()
+                ? i18nc("@action:tray", "Hide WhatsApp-Plasma")
+                : i18nc("@action:tray", "Show WhatsApp-Plasma"));
+        }
+    });
+    menu->addSeparator();
+    QAction *quit = menu->addAction(i18nc("@action:tray", "Quit"));
+    QObject::connect(quit, &QAction::triggered, qApp, &QCoreApplication::quit);
+    item->setContextMenu(menu);
     QGuiApplication::setQuitOnLastWindowClosed(false);
+    s_item = item;
+    s_appId = appId;
+    refresh_icon();
     window->setProperty("trayActive", true);
     return true;
+}
+
+extern "C" void wap_tray_set_unread_c(int count)
+{
+    s_unread = count < 0 ? 0 : count;
+    refresh_icon();
 }
 
 extern "C" bool wap_install_tray_c(void *engine, const char *appId, size_t appIdLen, const char *title, size_t titleLen)

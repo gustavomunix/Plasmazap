@@ -31,6 +31,7 @@ install(PROGRAMS ${CMAKE_BINARY_DIR}/whatsapp-plasma DESTINATION ${KDE_INSTALL_B
 install(FILES data/io.github.whatsapp_plasma.WhatsAppPlasma.desktop DESTINATION ${KDE_INSTALL_APPDIR})
 install(FILES data/io.github.whatsapp_plasma.WhatsAppPlasma.metainfo.xml DESTINATION ${KDE_INSTALL_METAINFODIR})
 install(FILES data/io.github.whatsapp_plasma.WhatsAppPlasma.svg DESTINATION ${KDE_INSTALL_ICONDIR}/hicolor/scalable/apps)
+install(FILES data/io.github.whatsapp_plasma.WhatsAppPlasma.notifyrc DESTINATION ${KDE_INSTALL_KNOTIFYRCDIR})
 
 # Packaging: tarball + .deb + .rpm via CPack (spec §5.6; Flatpak stays experimental
 # under packaging/flatpak and is not built here).
