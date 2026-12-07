@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 pub mod backend;
 pub mod bridge;
 pub mod desktop;
+#[path = "bridge/kde_shim.rs"]
 pub mod kde_shim;
 pub mod store;
 
