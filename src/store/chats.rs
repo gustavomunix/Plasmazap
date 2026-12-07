@@ -65,7 +65,10 @@ fn record_alias(conn: &Connection, alias: &str, canonical: &str) -> Result<(), r
 }
 
 /// Insert or replace the chat row for `chat.jid` (after canonicalisation).
-/// Storage errors are logged and swallowed so callers never lose traffic.
+/// `last_ts`/`unread` only advance monotonically so an out-of-order replay
+/// of an older snapshot can never regress them; every other column stays
+/// last-writer-wins. Storage errors are logged and swallowed so callers
+/// never lose traffic.
 pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
     let jid = resolve_canonical(conn, &chat.jid);
     let r = conn.execute(
@@ -75,8 +78,10 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
          ON CONFLICT(jid) DO UPDATE SET
            kind = excluded.kind, name = excluded.name, avatar_id = excluded.avatar_id,
-           last_msg_key = excluded.last_msg_key, last_ts = excluded.last_ts,
-           unread = excluded.unread, unread_mention = excluded.unread_mention,
+           last_msg_key = excluded.last_msg_key,
+           last_ts = max(last_ts, excluded.last_ts),
+           unread = max(unread, excluded.unread),
+           unread_mention = excluded.unread_mention,
            pinned_ts = excluded.pinned_ts, muted_until = excluded.muted_until,
            archived = excluded.archived, locked = excluded.locked,
            favorite = excluded.favorite, ephemeral_secs = excluded.ephemeral_secs,
@@ -321,6 +326,35 @@ mod tests {
             .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
             .unwrap();
         assert_eq!(chats, 4);
+    }
+
+    #[test]
+    fn out_of_order_replay_does_not_regress_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let row = |last_ts, unread| ChatRow {
+            jid: "c@s.whatsapp.net".to_string(),
+            last_ts,
+            unread,
+            ..ChatRow::default()
+        };
+        upsert_chat(&conn, &row(100, 5));
+        // Stale replay of an older snapshot must not move the counters back.
+        upsert_chat(&conn, &row(50, 2));
+        let (last_ts, unread): (i64, i64) = conn
+            .query_row("SELECT last_ts, unread FROM chats", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((last_ts, unread), (100, 5));
+        // A newer snapshot still advances.
+        upsert_chat(&conn, &row(120, 6));
+        let (last_ts, unread): (i64, i64) = conn
+            .query_row("SELECT last_ts, unread FROM chats", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((last_ts, unread), (120, 6));
     }
 
     #[test]
