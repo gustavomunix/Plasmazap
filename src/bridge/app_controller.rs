@@ -1,1 +1,306 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+//! `AppController` QML singleton: pairing state machine fed by backend `DomainEvent`s.
+
+use std::pin::Pin;
+use std::sync::Arc;
+
+use cxx_qt::{CxxQtThread, CxxQtType, Threading};
+use cxx_qt_lib::QString;
+
+use crate::backend::messages::{Command, DomainEvent, EventSink, PairMode, hub};
+use crate::bridge::qr_image::qr_matrix;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControllerState {
+    pub state: &'static str,
+    pub qr: Option<(u32, String)>,
+    pub qr_timeout_secs: u64,
+    pub qr_exhausted: bool,
+    pub pair_code: String,
+    pub phone: String,
+    pub error: String,
+    pub banned: bool,
+}
+
+impl Default for ControllerState {
+    fn default() -> Self {
+        Self {
+            state: "onboarding",
+            qr: None,
+            qr_timeout_secs: 0,
+            qr_exhausted: false,
+            pair_code: String::new(),
+            phone: String::new(),
+            error: String::new(),
+            banned: false,
+        }
+    }
+}
+
+pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
+    match ev {
+        DomainEvent::NeedsOnboarding | DomainEvent::LoggedOut { .. } => {
+            s.state = "onboarding";
+            s.qr = None;
+            s.qr_timeout_secs = 0;
+            s.qr_exhausted = false;
+            s.pair_code.clear();
+            s.phone.clear();
+        }
+        DomainEvent::QrCode { code, timeout_secs } => {
+            s.state = "pairing";
+            s.qr = qr_matrix(code);
+            s.qr_timeout_secs = *timeout_secs;
+            s.qr_exhausted = false;
+        }
+        DomainEvent::QrExhausted => s.qr_exhausted = true,
+        DomainEvent::PairCode { code, .. } => {
+            s.state = "pairing";
+            s.pair_code = format_pair_code(code);
+        }
+        DomainEvent::PairCodeError { message }
+        | DomainEvent::Error { message, .. } => s.error = message.clone(),
+        DomainEvent::Paired { pn, .. } => {
+            s.state = "syncing";
+            s.phone = pn.clone().unwrap_or_default();
+        }
+        DomainEvent::Connecting => {
+            if s.state != "ready" {
+                s.state = "syncing";
+            }
+        }
+        DomainEvent::Connected => s.state = "ready",
+        DomainEvent::TemporaryBan { message } => {
+            s.banned = true;
+            s.error = message.clone();
+        }
+        DomainEvent::Disconnected => {}
+    }
+}
+
+/// Digits only with country code; accepts `+`, `00` prefix, spaces, `()`, `-`, `.`. 7–15 digits.
+pub fn normalize_phone(input: &str) -> Option<String> {
+    let mut digits = String::new();
+    for c in input.trim().chars() {
+        match c {
+            '0'..='9' => digits.push(c),
+            ' ' | '(' | ')' | '-' | '.' => {}
+            '+' if digits.is_empty() => {}
+            _ => return None,
+        }
+    }
+    let digits = digits.strip_prefix("00").map(str::to_owned).unwrap_or(digits);
+    (7..=15).contains(&digits.len()).then_some(digits)
+}
+
+pub fn format_pair_code(code: &str) -> String {
+    let code: String = code.chars().filter(|c| *c != '-').collect();
+    if code.chars().count() == 8 {
+        let (a, b) = code.split_at(4);
+        format!("{a}-{b}")
+    } else {
+        code
+    }
+}
+
+// notes §E (QML singleton, auto_cxx_name on the block) and §A (Threading).
+#[cxx_qt::bridge]
+pub mod qobject {
+    unsafe extern "C++" {
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+    }
+
+    #[auto_cxx_name]
+    extern "RustQt" {
+        #[qobject]
+        #[qml_element]
+        #[qml_singleton]
+        #[qproperty(QString, state)]
+        #[qproperty(i32, qr_side)]
+        #[qproperty(QString, qr_modules)]
+        #[qproperty(i32, qr_timeout_secs)]
+        #[qproperty(bool, qr_exhausted)]
+        #[qproperty(QString, pair_code)]
+        #[qproperty(QString, phone_number)]
+        #[qproperty(QString, error_text)]
+        #[qproperty(bool, banned)]
+        type AppController = super::AppControllerRust;
+
+        #[qinvokable]
+        fn start_qr_pairing(self: Pin<&mut AppController>);
+        #[qinvokable]
+        fn start_code_pairing(self: Pin<&mut AppController>, phone: &QString) -> bool;
+        #[qinvokable]
+        fn logout(self: Pin<&mut AppController>);
+        #[qinvokable]
+        fn clear_error(self: Pin<&mut AppController>);
+    }
+
+    impl cxx_qt::Threading for AppController {}
+    impl cxx_qt::Initialize for AppController {}
+}
+
+pub struct AppControllerRust {
+    state: QString,
+    qr_side: i32,
+    qr_modules: QString,
+    qr_timeout_secs: i32,
+    qr_exhausted: bool,
+    pair_code: QString,
+    phone_number: QString,
+    error_text: QString,
+    banned: bool,
+    ctl: ControllerState,
+}
+
+impl Default for AppControllerRust {
+    fn default() -> Self {
+        let ctl = ControllerState::default();
+        Self {
+            state: QString::from(ctl.state),
+            qr_side: 0,
+            qr_modules: QString::default(),
+            qr_timeout_secs: 0,
+            qr_exhausted: false,
+            pair_code: QString::default(),
+            phone_number: QString::default(),
+            error_text: QString::default(),
+            banned: false,
+            ctl,
+        }
+    }
+}
+
+impl qobject::AppController {
+    fn sync(mut self: Pin<&mut Self>) {
+        let c = self.ctl.clone();
+        let (side, modules) = c.qr.clone().unwrap_or_default();
+        self.as_mut().set_state(QString::from(c.state));
+        self.as_mut().set_qr_side(i32::try_from(side).unwrap_or(0));
+        self.as_mut().set_qr_modules(QString::from(&modules));
+        self.as_mut().set_qr_timeout_secs(i32::try_from(c.qr_timeout_secs).unwrap_or(i32::MAX));
+        self.as_mut().set_qr_exhausted(c.qr_exhausted);
+        self.as_mut().set_pair_code(QString::from(&c.pair_code));
+        self.as_mut().set_phone_number(QString::from(&c.phone));
+        self.as_mut().set_error_text(QString::from(&c.error));
+        self.as_mut().set_banned(c.banned);
+    }
+
+    fn apply(mut self: Pin<&mut Self>, ev: &DomainEvent) {
+        reduce(&mut self.as_mut().rust_mut().ctl, ev);
+        self.sync();
+    }
+
+    fn set_error(mut self: Pin<&mut Self>, message: String) {
+        self.as_mut().rust_mut().ctl.error = message;
+        self.sync();
+    }
+
+    fn start_qr_pairing(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().ctl.qr_exhausted = false;
+        self.as_mut().set_error(String::new());
+        hub().send(Command::StartPairing(PairMode::Qr));
+    }
+
+    fn start_code_pairing(mut self: Pin<&mut Self>, phone: &QString) -> bool {
+        let Some(phone) = normalize_phone(&phone.to_string()) else {
+            let msg = crate::kde_shim::ffi::kde_i18nc(
+                "@info",
+                "Enter the full phone number with country code (7 to 15 digits).",
+            );
+            self.set_error(msg.to_string());
+            return false;
+        };
+        self.as_mut().rust_mut().ctl.pair_code.clear();
+        self.as_mut().set_error(String::new());
+        hub().send(Command::StartPairing(PairMode::Code { phone }));
+        true
+    }
+
+    fn logout(self: Pin<&mut Self>) {
+        hub().send(Command::Logout);
+    }
+
+    fn clear_error(self: Pin<&mut Self>) {
+        self.set_error(String::new());
+    }
+}
+
+struct QtSink(CxxQtThread<qobject::AppController>);
+
+impl EventSink for QtSink {
+    fn emit(&self, ev: DomainEvent) -> bool {
+        self.0.queue(move |o| o.apply(&ev)).is_ok()
+    }
+}
+
+impl cxx_qt::Initialize for qobject::AppController {
+    fn initialize(self: Pin<&mut Self>) {
+        hub().subscribe(Arc::new(QtSink(self.qt_thread())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_phone_cases() {
+        assert_eq!(normalize_phone("+55 (11) 98765-4321").as_deref(), Some("5511987654321"));
+        assert_eq!(normalize_phone("0055 11 98765 4321").as_deref(), Some("5511987654321"));
+        assert_eq!(normalize_phone("123456"), None);
+        assert_eq!(normalize_phone("1234567890123456"), None);
+        assert_eq!(normalize_phone("55abc11"), None);
+    }
+
+    #[test]
+    fn format_pair_code_inserts_dash() {
+        assert_eq!(format_pair_code("ABCDEFGH"), "ABCD-EFGH");
+    }
+
+    #[test]
+    fn reduce_full_qr_flow() {
+        let mut s = ControllerState::default();
+        reduce(&mut s, &DomainEvent::NeedsOnboarding);
+        assert_eq!(s.state, "onboarding");
+        reduce(&mut s, &DomainEvent::QrCode { code: "2@abc,def,ghi,jkl".into(), timeout_secs: 60 });
+        assert_eq!(s.state, "pairing");
+        assert!(s.qr.is_some());
+        assert_eq!(s.qr_timeout_secs, 60);
+        reduce(&mut s, &DomainEvent::Paired { account_id: "a".into(), pn: Some("5511987654321".into()) });
+        assert_eq!(s.state, "syncing");
+        reduce(&mut s, &DomainEvent::Connected);
+        assert_eq!(s.state, "ready");
+        assert_eq!(s.phone, "5511987654321");
+    }
+
+    #[test]
+    fn reduce_logout_clears() {
+        let mut s = ControllerState::default();
+        reduce(&mut s, &DomainEvent::QrCode { code: "x".into(), timeout_secs: 20 });
+        reduce(&mut s, &DomainEvent::PairCode { code: "ABCDEFGH".into(), timeout_secs: 60 });
+        reduce(&mut s, &DomainEvent::Paired { account_id: "a".into(), pn: Some("551199".into()) });
+        reduce(&mut s, &DomainEvent::LoggedOut { account_id: "a".into() });
+        assert_eq!(s.state, "onboarding");
+        assert!(s.qr.is_none());
+        assert!(s.pair_code.is_empty());
+        assert!(s.phone.is_empty());
+    }
+
+    #[test]
+    fn reduce_connecting_does_not_downgrade_ready() {
+        let mut s = ControllerState::default();
+        reduce(&mut s, &DomainEvent::Connected);
+        reduce(&mut s, &DomainEvent::Connecting);
+        assert_eq!(s.state, "ready");
+    }
+
+    #[test]
+    fn reduce_ban_sets_flag() {
+        let mut s = ControllerState::default();
+        reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
+        assert!(s.banned);
+        assert_eq!(s.error, "banned");
+    }
+}
