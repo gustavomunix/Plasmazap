@@ -73,6 +73,99 @@ pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
     }
 }
 
+/// `messages` columns in row-mapping order.
+pub const MESSAGE_COLS: &str = "chat, id, sender, from_me, ts, server_ts, kind, body,
+    content_blob, quoted_chat, quoted_id, edited_ts, revoked, status,
+    starred, view_once, expires_at, media_id";
+
+/// Same columns qualified for the `m` alias in FTS joins.
+pub const MESSAGE_COLS_M: &str = "m.chat, m.id, m.sender, m.from_me, m.ts, m.server_ts,
+    m.kind, m.body, m.content_blob, m.quoted_chat, m.quoted_id, m.edited_ts,
+    m.revoked, m.status, m.starred, m.view_once, m.expires_at, m.media_id";
+
+fn row_to_message(r: &rusqlite::Row<'_>) -> Result<MessageRow, rusqlite::Error> {
+    Ok(MessageRow {
+        chat: r.get(0)?,
+        id: r.get(1)?,
+        sender: r.get(2)?,
+        from_me: r.get(3)?,
+        ts: r.get(4)?,
+        server_ts: r.get(5)?,
+        kind: r.get(6)?,
+        body: r.get(7)?,
+        content_blob: r.get(8)?,
+        quoted_chat: r.get(9)?,
+        quoted_id: r.get(10)?,
+        edited_ts: r.get(11)?,
+        revoked: r.get(12)?,
+        status: r.get(13)?,
+        starred: r.get(14)?,
+        view_once: r.get(15)?,
+        expires_at: r.get(16)?,
+        media_id: r.get(17)?,
+    })
+}
+
+/// Newest-first message window ending before `before_ts` (exclusive).
+/// Storage errors yield an empty window and a warning.
+pub fn page_messages(conn: &Connection, chat: &str, before_ts: i64, limit: i64) -> Vec<MessageRow> {
+    let sql = format!(
+        "SELECT {MESSAGE_COLS} FROM messages WHERE chat = ?1 AND ts < ?2
+         ORDER BY ts DESC, rowid DESC LIMIT ?3"
+    );
+    match conn.prepare(&sql).and_then(|mut q| {
+        q.query_map((chat, before_ts, limit), row_to_message)?
+            .collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("page_messages failed for {chat}: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Record a delivery/read receipt; later writes for the same
+/// `(chat, msg_id, participant)` overwrite earlier ones.
+pub fn set_receipt(
+    conn: &Connection,
+    chat: &str,
+    msg_id: &str,
+    participant: &str,
+    kind: &str,
+    ts: i64,
+) {
+    if let Err(e) = conn.execute(
+        "INSERT INTO receipts(chat, msg_id, participant, kind, ts)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(chat, msg_id, participant) DO UPDATE SET
+           kind = excluded.kind, ts = excluded.ts",
+        (chat, msg_id, participant, kind, ts),
+    ) {
+        log::warn!("set_receipt failed for {chat}:{msg_id}: {e}");
+    }
+}
+
+/// Full-text search over message bodies (FTS5), newest first, capped at 50.
+/// `query` is passed to FTS5 `MATCH` verbatim (plain tokens from the UI).
+pub fn search_messages(conn: &Connection, query: &str) -> Vec<MessageRow> {
+    let sql = format!(
+        "SELECT {MESSAGE_COLS_M} FROM messages_fts
+         JOIN messages m ON m.rowid = messages_fts.rowid
+         WHERE messages_fts MATCH ?1 ORDER BY rank LIMIT 50"
+    );
+    match conn.prepare(&sql).and_then(|mut q| {
+        q.query_map([query], row_to_message)?
+            .collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("search_messages failed: {e}");
+            Vec::new()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +192,61 @@ mod tests {
             .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn page_messages_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for ts in 1..=30 {
+            let mut m = msg("m");
+            m.id = format!("m{ts}");
+            m.ts = ts;
+            assert!(upsert_message(&conn, &m));
+        }
+        let first = page_messages(&conn, "chat1@s.whatsapp.net", i64::MAX, 20);
+        assert_eq!(first.len(), 20);
+        assert_eq!(first[0].ts, 30);
+        assert_eq!(first[19].ts, 11);
+        let second = page_messages(&conn, "chat1@s.whatsapp.net", 11, 20);
+        assert_eq!(second.len(), 10);
+        assert_eq!(second[0].ts, 10);
+        assert_eq!(second[9].ts, 1);
+        let ids: std::collections::HashSet<&str> =
+            first.iter().chain(&second).map(|m| m.id.as_str()).collect();
+        assert_eq!(ids.len(), 30);
+    }
+
+    #[test]
+    fn fts_finds_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for (id, body) in [("m1", "see you at noon"), ("m2", "pineapple pizza debate"), ("m3", "noon meeting moved")] {
+            let mut m = msg(id);
+            m.body = body.to_string();
+            m.ts = 1;
+            assert!(upsert_message(&conn, &m));
+        }
+        let mut got = search_messages(&conn, "noon");
+        got.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), ["m1", "m3"]);
+        assert!(search_messages(&conn, "pineapple").iter().any(|m| m.id == "m2"));
+        assert!(search_messages(&conn, "zebra").is_empty());
+    }
+
+    #[test]
+    fn receipt_upsert_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert!(upsert_message(&conn, &msg("m1")));
+        set_receipt(&conn, "chat1@s.whatsapp.net", "m1", "peer", "delivered", 10);
+        set_receipt(&conn, "chat1@s.whatsapp.net", "m1", "peer", "read", 20);
+        let (n, kind, ts): (i64, String, i64) = conn
+            .query_row("SELECT count(*), kind, ts FROM receipts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((n, kind.as_str(), ts), (1, "read", 20));
     }
 
     #[test]

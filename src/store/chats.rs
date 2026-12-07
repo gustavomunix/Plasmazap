@@ -139,10 +139,75 @@ pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
     }
 }
 
+/// Chat-list filter chips (§7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFilter {
+    All,
+    Unread,
+    Favorites,
+    Groups,
+    Archived,
+}
+
+/// `chats` columns in row-mapping order.
+pub const CHAT_COLS: &str = "jid, kind, name, avatar_id, last_msg_key, last_ts,
+    unread, unread_mention, pinned_ts, muted_until, archived, locked,
+    favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts";
+
+fn row_to_chat(r: &rusqlite::Row<'_>) -> Result<ChatRow, rusqlite::Error> {
+    Ok(ChatRow {
+        jid: r.get(0)?,
+        kind: r.get(1)?,
+        name: r.get(2)?,
+        avatar_id: r.get(3)?,
+        last_msg_key: r.get(4)?,
+        last_ts: r.get(5)?,
+        unread: r.get(6)?,
+        unread_mention: r.get(7)?,
+        pinned_ts: r.get(8)?,
+        muted_until: r.get(9)?,
+        archived: r.get(10)?,
+        locked: r.get(11)?,
+        favorite: r.get(12)?,
+        ephemeral_secs: r.get(13)?,
+        draft: r.get(14)?,
+        parent_community: r.get(15)?,
+        read_only: r.get(16)?,
+        cleared_ts: r.get(17)?,
+    })
+}
+
+/// Newest-relevant-first chat window for the list model (pinned first,
+/// then by recency). Storage errors yield an empty window and a warning.
+pub fn list_chats(conn: &Connection, filter: ChatFilter, limit: i64, offset: i64) -> Vec<ChatRow> {
+    let predicate = match filter {
+        ChatFilter::All => "1 = 1",
+        ChatFilter::Unread => "unread > 0",
+        ChatFilter::Favorites => "favorite = 1",
+        ChatFilter::Groups => "kind IN ('group', 'community')",
+        ChatFilter::Archived => "archived = 1",
+    };
+    let sql = format!(
+        "SELECT {CHAT_COLS} FROM chats WHERE {predicate}
+         ORDER BY (pinned_ts > 0) DESC, pinned_ts DESC, last_ts DESC
+         LIMIT ?1 OFFSET ?2"
+    );
+    match conn.prepare(&sql).and_then(|mut q| {
+        q.query_map([limit, offset], row_to_chat)?
+            .collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("list_chats failed: {e}");
+            Vec::new()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::messages::{upsert_message, MessageRow};
+    use crate::store::messages::{MessageRow, upsert_message};
 
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
@@ -186,6 +251,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(under_canonical, 2);
+    }
+
+    #[test]
+    fn list_chats_filter_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for (jid, unread) in [("a@x", 5), ("b@x", 0), ("c@x", 0)] {
+            upsert_chat(
+                &conn,
+                &ChatRow { jid: jid.to_string(), unread, ..ChatRow::default() },
+            );
+        }
+        let got = list_chats(&conn, ChatFilter::Unread, 10, 0);
+        assert_eq!(got.iter().map(|c| c.jid.clone()).collect::<Vec<_>>(), ["a@x"]);
+        assert_eq!(list_chats(&conn, ChatFilter::All, 10, 0).len(), 3);
+        assert!(list_chats(&conn, ChatFilter::Favorites, 10, 0).is_empty());
     }
 
     #[test]
