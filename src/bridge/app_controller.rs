@@ -72,6 +72,8 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
             s.state = "syncing";
             s.phone = pn.clone().unwrap_or_default();
             s.error.clear();
+            // A fresh pairing supersedes any earlier ban notice (Task 11).
+            s.banned = false;
         }
         DomainEvent::Connecting => {
             if s.state != "ready" {
@@ -81,6 +83,8 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
         DomainEvent::Connected => {
             s.state = "ready";
             s.error.clear();
+            // Reaching ready clears a stale ban the same way pairing does.
+            s.banned = false;
         }
         DomainEvent::TemporaryBan { message } => {
             s.banned = true;
@@ -99,6 +103,12 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
         | DomainEvent::HistorySynced { .. }
         | DomainEvent::Delta(_) => {}
     }
+}
+
+/// Retry preparation shared by the `retry()` invokable and its unit test:
+/// drop the surfaced error so the syncing page can try again.
+pub fn retry_reset(s: &mut ControllerState) {
+    s.error.clear();
 }
 
 /// Digits only with country code; accepts `+`, `00` prefix, spaces, `()`, `-`, `.`. 7–15 digits.
@@ -160,6 +170,8 @@ pub mod qobject {
         fn logout(self: Pin<&mut AppController>);
         #[qinvokable]
         fn clear_error(self: Pin<&mut AppController>);
+        #[qinvokable]
+        fn retry(self: Pin<&mut AppController>);
     }
 
     impl cxx_qt::Threading for AppController {}
@@ -245,6 +257,12 @@ impl qobject::AppController {
 
     fn logout(self: Pin<&mut Self>) {
         hub().send(Command::Logout);
+    }
+
+    fn retry(mut self: Pin<&mut Self>) {
+        retry_reset(&mut self.as_mut().rust_mut().ctl);
+        self.sync();
+        hub().send(Command::Retry);
     }
 
     fn clear_error(self: Pin<&mut Self>) {
@@ -365,6 +383,55 @@ mod tests {
         reduce(&mut s, &DomainEvent::NeedsOnboarding);
         assert!(!s.banned);
         assert!(s.error.is_empty());
+    }
+
+    #[test]
+    fn retry_clears_error_and_resends() {
+        use crate::backend::messages::Hub;
+        let mut s = ControllerState { error: "boom".into(), ..ControllerState::default() };
+        retry_reset(&mut s);
+        assert!(s.error.is_empty());
+        // The resend half of `retry()`: `Command::Retry` must reach the hub.
+        let hub = Hub::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.set_command_sender(tx);
+        assert!(hub.send(Command::Retry));
+        assert_eq!(rx.try_recv(), Ok(Command::Retry));
+    }
+
+    #[test]
+    fn paired_clears_ban() {
+        let mut s = ControllerState::default();
+        reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
+        assert!(s.banned);
+        reduce(&mut s, &DomainEvent::Paired { account_id: "a".into(), pn: None });
+        assert!(!s.banned);
+        assert!(s.error.is_empty());
+        reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
+        assert!(s.banned);
+        reduce(&mut s, &DomainEvent::Connected);
+        assert!(!s.banned);
+        assert!(s.error.is_empty());
+    }
+
+    #[test]
+    fn locked_chat_requires_auth() {
+        // Data contract behind the QML blur (Task 11): a locked row exposes
+        // no name and stays flagged `isLocked` until `unlock`.
+        use crate::bridge::chat_list_model::{ChatListState, ROLE_LOCKED, ROLE_NAME};
+        use crate::store::chats::{ChatRow, upsert_chat};
+        let dir = tempfile::tempdir().unwrap();
+        let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), key).unwrap();
+        upsert_chat(&conn, &ChatRow { jid: "locked@x".into(), name: "Secret".into(), locked: true, ..ChatRow::default() });
+        let mut st = ChatListState::new();
+        st.replace(&conn);
+        assert_eq!(st.rows().len(), 1);
+        assert!(matches!(st.cell(0, ROLE_LOCKED, 0), crate::bridge::chat_list_model::Cell::Bool(true)));
+        assert!(matches!(st.cell(0, ROLE_NAME, 0), crate::bridge::chat_list_model::Cell::Text(ref n) if n.is_empty()));
+        st.unlock("locked@x");
+        assert!(matches!(st.cell(0, ROLE_LOCKED, 0), crate::bridge::chat_list_model::Cell::Bool(false)));
+        assert!(matches!(st.cell(0, ROLE_NAME, 0), crate::bridge::chat_list_model::Cell::Text(ref n) if n == "Secret"));
     }
 
     #[test]

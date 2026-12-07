@@ -77,11 +77,8 @@ Kirigami.ApplicationWindow {
     function showReady() {
         if (currentKind === "ready")
             return;
-        const page = createPage("ReadyPage.qml");
-        if (!page)
-            return;
         currentKind = "ready";
-        pageStack.replace(page);
+        pageStack.replace(readyShell);
     }
 
     function applyState() {
@@ -104,6 +101,129 @@ Kirigami.ApplicationWindow {
             console.warn("applyState: unknown state '" + AppController.state + "', falling back to WelcomePage");
             showWelcome();
             break;
+        }
+    }
+
+    // Ready state: adaptive 3-column layout (plan Task 11). Wide shells show
+    // a labelled rail plus list and conversation; medium shells collapse the
+    // rail to icons and show list or conversation; narrow shells show one
+    // column with a back affordance. Non-chat sections are placeholders
+    // until their lots land.
+    readonly property bool wideShell: root.width >= Kirigami.Units.gridUnit * 65
+    readonly property bool mediumShell: root.width >= Kirigami.Units.gridUnit * 40
+
+    Component {
+        id: readyShell
+        Kirigami.Page {
+            id: readyPage
+            title: i18nc("@title", "WhatsApp-Plasma")
+
+            property string selectedChat: ""
+            property string selectedName: ""
+            property string currentSection: "chats"
+
+            ColumnLayout {
+                anchors.fill: parent
+                spacing: 0
+
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    type: Kirigami.MessageType.Error
+                    visible: AppController.banned
+                    text: AppController.errorText !== "" ? AppController.errorText : i18nc("@info", "This account is temporarily banned by WhatsApp.")
+                }
+
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    type: Kirigami.MessageType.Error
+                    visible: AppController.errorText !== "" && !AppController.banned
+                    text: AppController.errorText
+                    actions: [
+                        Kirigami.Action {
+                            text: i18nc("@action:button", "Try again")
+                            icon.name: "view-refresh"
+                            visible: typeof AppController.retry === "function"
+                            onTriggered: AppController.retry()
+                        }
+                    ]
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 0
+
+                    Loader {
+                        id: railLoader
+                        Layout.fillHeight: true
+                        Layout.preferredWidth: item ? item.implicitWidth : 0
+                        visible: root.mediumShell
+                        source: Qt.resolvedUrl("nav/NavRail.qml")
+                        onLoaded: {
+                            item.labelled = Qt.binding(() => root.wideShell);
+                            item.unreadCount = Qt.binding(() => listLoader.item ? listLoader.item.unreadTotal : 0);
+                            item.currentSection = Qt.binding(() => readyPage.currentSection);
+                            item.profileName = Qt.binding(() => AppController.phoneNumber);
+                            item.sectionSelected.connect((section) => readyPage.currentSection = section);
+                        }
+                    }
+
+                    Kirigami.Separator {
+                        Layout.fillHeight: true
+                        visible: railLoader.visible
+                    }
+
+                    Loader {
+                        id: listLoader
+                        Layout.fillHeight: true
+                        Layout.preferredWidth: Kirigami.Units.gridUnit * 18
+                        Layout.fillWidth: !root.wideShell
+                        visible: readyPage.currentSection === "chats" && (root.wideShell || readyPage.selectedChat === "")
+                        source: Qt.resolvedUrl("chats/ChatListPage.qml")
+                        onLoaded: {
+                            item.chatSelected.connect((jid, name) => {
+                                readyPage.selectedChat = jid;
+                                readyPage.selectedName = name;
+                                convoLoader.setSource(Qt.resolvedUrl("chat/ChatPage.qml"), {
+                                    "chatJid": jid,
+                                    "chatName": name,
+                                    "showBack": !root.mediumShell
+                                });
+                            });
+                        }
+                    }
+
+                    Kirigami.Separator {
+                        Layout.fillHeight: true
+                        visible: listLoader.visible && convoLoader.visible
+                    }
+
+                    Loader {
+                        id: convoLoader
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        visible: readyPage.currentSection === "chats" && (root.wideShell || readyPage.selectedChat !== "")
+                        source: Qt.resolvedUrl("chat/EmptyChatPage.qml")
+                        onLoaded: {
+                            if (item && typeof item.navigateBack === "function") {
+                                item.navigateBack.connect(() => {
+                                    readyPage.selectedChat = "";
+                                    readyPage.selectedName = "";
+                                });
+                            }
+                        }
+                    }
+
+                    Kirigami.PlaceholderMessage {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        visible: readyPage.currentSection !== "chats"
+                        icon.name: "package"
+                        text: i18nc("@info", "Coming in a later version")
+                        explanation: i18nc("@info", "This section arrives with its own update.")
+                    }
+                }
+            }
         }
     }
 
