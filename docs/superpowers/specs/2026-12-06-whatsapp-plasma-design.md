@@ -49,7 +49,8 @@ Anti-goals (must never happen)
 - Language and stack (user): Rust (edition 2024 and toolchain 1.100.0, the upstream pin). The docs' `kirigami/setup-rust` uses edition
   2024, cxx 1.0.194 and cxx-qt/cxx-qt-lib (`qt_full`)/cxx-qt-lib-extras/cxx-qt-build (`link_qt_object_files`) **0.8.1**, with the
   `CxxQtBuilder::new_qml_module(QmlModule::new(uri).qml_files(..)).files(..)` API; do not mix it with the 0.7 API. Also Kirigami,
-  KirigamiAddons, and cxx-kde-frameworks (git, pinned with `rev =`) for KCrash, KAboutData and KI18n.
+  KirigamiAddons, and a small C++ shim (`src/cpp/kde_shim.{h,cpp}`, compiled by build.rs like `tray.cpp`) for KCrash,
+  KAboutData and KI18n (user's decision: cxx-kde-frameworks dropped, §11).
 - Backend (user): `whatsapp-rust` as a path dependency (`../labs/whatsapp-rust`) or a git dependency pinned to a tag or rev.
   Never vendor or copy it. Features: `default + voip + tracing`.
 - Accounts (user's decision): ONE account in the UI, but all per-account data lives under
@@ -58,11 +59,20 @@ Anti-goals (must never happen)
   could be added later. Multi-account UI is not phased.
 - Encryption at rest (user's decision): everything is encrypted. `app.db` uses SQLCipher (rusqlite `bundled-sqlcipher` or
   equivalent); the media cache is encrypted per file (AEAD). The key is generated on first run and stored in the Secret
-  Service / KWallet (via the Secret portal under Flatpak). The crate's `whatsapp.db` is encrypted too if its `SqliteStore`
-  can take a key/cipher; otherwise this is flagged as a risk with an open question for the builder (§9, §12). Locked chats
+  Service / KWallet (via the Secret portal under Flatpak). The crate's `whatsapp.db` is encrypted via
+  `SqliteDatabaseConfig::with_connection_init` (PRAGMA key; §9, §12). Locked chats
   additionally require user auth to view. Encryption ships in P0/P1, not P3.
 - Target (user's decision): desktop Linux x86_64 only. Narrow layout exists only for small windows; no aarch64, no
   touch-first, no Plasma Mobile (a non-goal, §2).
+- Minimum supported platform (user's decision): KDE Plasma **6.6 LTS**. The app must not use APIs newer than what Plasma 6.6
+  requires: Qt ≥ **6.10.0**, KF6 ≥ **6.22.0**, KirigamiAddons ≥ **0.10.0** (per `plasma-workspace` v6.6.0 `CMakeLists.txt`:
+  `QT_MIN_VERSION`, `KF6_MIN_VERSION`, `KF6KirigamiAddons 0.10.0`; source:
+  `https://invent.kde.org/plasma/plasma-workspace/-/raw/v6.6.0/CMakeLists.txt`). As a whole the LTS stack is Plasma 6.6 +
+  KDE Frameworks 6.24 + KDE Gear 25.12 (KDE "Bullet-Proof" LTS initiative, supported to ~2029). CMake `find_package` calls
+  pin these floors (`Qt6 6.10`, `KF6 6.22`, `KF6KirigamiAddons 0.10.0`).
+- Packaging (user's decision): MVP packaging = Nix package (`nix/package.nix`, `flake.nix` `packages.default`) plus
+  tarball/`.deb`/`.rpm` via CPack. Flatpak is NOT in the MVP: it lives under `packaging/flatpak/` as experimental,
+  unbuilt, and out of all gates.
 - Local env: NixOS 26.11, system Qt 6.12.0, KF6 6.32.0. cmake, pkg-config, ECM, KNotifications/KStatusNotifierItem/KI18n/KCrash dev
   files and kirigami-addons QML are missing from the profile, so everything builds inside the dev shell (§5.6).
 - Repo layout (user): code in `source-code/` (its own git repo), scratch and research in `labs/` (outside git).
@@ -80,7 +90,7 @@ Anti-goals (must never happen)
 - **A. Single process (chosen by user).** One binary. Qt runs on the main thread. A multi-threaded tokio runtime owns its own
   `std::thread`. A tray icon keeps the process alive when the window closes, and an optional autostart `.desktop` entry starts it at
   login (minimised to tray).
-  - Pros: one codebase, one language, no IPC schema, and the simplest packaging (one Flatpak).
+  - Pros: one codebase, one language, no IPC schema, and the simplest packaging (one Nix package + CPack).
   - Cons: a UI crash also kills the connection (mitigated by KCrash restart), and the process stays resident.
 - **B. Daemon + frontend over D-Bus (rejected by user).** This gives a cleaner lifecycle, but every feature has to be specified twice
   (D-Bus API and UI), which doubles the surface for the "everything" scope. The Flatpak would also need a D-Bus service.
@@ -190,21 +200,24 @@ Revised after reading the KDE docs (`notifications/index.md`, §14). They docume
 - Closing the window hides it when the tray is enabled. Quit is only possible from the tray/menu. Session restore is in
   `labs/develop-kde-org/content/docs/features/additional-features/session-management` (KMainWindow-centric; for a QML app only the "start minimised" flag applies).
 
-### 5.6 Nix dev shell (orchestrator's call)
+### 5.6 Nix dev shell and packaging (orchestrator's call)
 
 `flake.nix` with `devShells.default`, pinned to the same nixpkgs rev as the system (26.11, ddb397f) so that Qt 6.12.0/KF6 6.32.0
 match the running Plasma, and Qt is not mixed in one process. Packages: rust toolchain from `rust-toolchain.toml` (fenix or
 rust-overlay, pinned to a release tag), cmake, pkg-config, qt6.{qtbase,qtdeclarative,qtwayland,qtmultimedia}, kdePackages.{extra-cmake-modules,
 kirigami, kirigami-addons, ki18n, kcoreaddons, kcrash, knotifications, kstatusnotifieritem, qqc2-desktop-style, breeze, breeze-icons}, corrosion,
 libopus, pipewire, openh264/ffmpeg (P6+), sqlite, sqlcipher. The shell exports `QMAKE`, `QML_IMPORT_PATH`, `QT_PLUGIN_PATH`
-and `XDG_DATA_DIRS`. A `packages.default` built with `wrapQtAppsHook` is added in P8.
-Minimum Qt/KF6 API level = the Flatpak KDE runtime's (Qt 6.9): no API newer than what the runtime ships, even though the Nix
-shell runs Qt 6.12. The phase gate builds and smoke-launches in both (§8). The Flatpak manifest itself ships in P0, not P8.
+and `XDG_DATA_DIRS`. A Nix package (`nix/package.nix`, `packages.default`, built with `wrapQtAppsHook`) plus CPack
+TGZ/DEB/RPM ships from P0.
+Minimum Qt/KF6/KirigamiAddons API level = the Plasma 6.6 floor (Qt 6.10, KF6 6.22, KirigamiAddons 0.10.0; §3): no API newer
+than what the floor ships, even though the Nix shell runs Qt 6.12/KF6 6.32. The shell being newer is a known risk with a
+mitigation (§9). The Flatpak manifest is experimental only (`packaging/flatpak/`, unbuilt, out of all gates).
 
 ## 6. Data store (orchestrator's call)
 
-Data root (user's decision): `$XDG_DATA_HOME/whatsapp-plasma/` on the host. Under Flatpak it is `$XDG_DATA_HOME/io.github.whatsapp_plasma.WhatsAppPlasma/`
-(orchestrator's call: the app id, so the path matches the plan; the sandbox data dir is already per-app).
+Data root (user's decision): `$XDG_DATA_HOME/whatsapp-plasma/` on the host. Under the experimental Flatpak build only
+(`packaging/flatpak/`) it is `$XDG_DATA_HOME/io.github.whatsapp_plasma.WhatsAppPlasma/` (orchestrator's call: the app id, so
+the path matches the plan; the sandbox data dir is already per-app).
 
 Per-account layout (user's decision) under the data root, `accounts/<account-id>/`, from day one:
 `whatsapp.db` (the crate's `SqliteStore`: crypto and protocol state only), `app.db` (the app's own store: rusqlite, WAL,
@@ -213,8 +226,8 @@ registry lives at the top level of the data root (§6). Downloaded files the use
 
 Encryption at rest (user's decision): everything is encrypted. `app.db` uses SQLCipher (rusqlite `bundled-sqlcipher` or
 equivalent); each media file is encrypted (per-file AEAD). The key is generated on first run and kept in the Secret Service /
-KWallet (via the Secret portal under Flatpak). The crate's `whatsapp.db` is encrypted too if its `SqliteStore` can take a
-key/cipher — open question for the builder to check (§12); if it cannot, that is a flagged risk (§9). Locked chats
+KWallet (via the Secret portal under Flatpak). The crate's `whatsapp.db` is encrypted via
+`SqliteDatabaseConfig::with_connection_init` (PRAGMA key; resolved by the L0v spike, §12). Locked chats
 additionally require user auth to view (enforced in P1; lock/unlock actions land in P3).
 
 High-level schema (each JID is stored in canonical form. LID↔PN is resolved through the crate's mapping, and `jid_alias` dedupes chats.)
@@ -274,9 +287,9 @@ Launcher name (user's decision; Settings > General, P1):
 - Choosing `WhatsApp` writes a user-level override `io.github.whatsapp_plasma.WhatsAppPlasma.desktop` (same basename as the installed file) into
   `$XDG_DATA_HOME/applications/` with `Name=WhatsApp`; GenericName, Comment, Exec and Icon are unchanged. Switching back deletes the override.
   The installed desktop file is never edited.
-- Under Flatpak `$XDG_DATA_HOME` is the sandbox's own directory, so the override goes to the host's `~/.local/share/applications/`. That needs
-  `--filesystem=xdg-data/applications:create` in the manifest finish-args (P0, §8 L0e). Trade-off: the app gets write access to that host directory,
-  limited in use to this one override file. The P8 finish-args review (L8a) re-checks it.
+- Under the experimental Flatpak build (`packaging/flatpak/`) `$XDG_DATA_HOME` is the sandbox's own directory, so the override
+  would go to the host's `~/.local/share/applications/`, needing `--filesystem=xdg-data/applications:create` in that manifest's
+  finish-args. Out of all gates while Flatpak stays experimental.
 
 Colours:
 - Own bubble: `Qt.tint(background, highlight@0.1)`.
@@ -297,17 +310,17 @@ Common acceptance gate for every phase (orchestrator's call: most stable and AI-
    the `onVisibleChanged`/`frameSwapped` hook, and exit 0. Compiling is not enough. A missing QML import counts as a failure.
 5. `--smoke` uses a temp XDG dir and does not connect. Phases that add pages also smoke-load each new page with
    `--smoke-page=<name>` against a fixture store (`tests/fixtures/app.db` seeded by a Rust test helper).
-6. Steps 1–4 also run inside the Flatpak KDE runtime (Qt 6.9) from the P0 manifest, not only in the Nix dev shell
-   (Qt 6.12): `flatpak-builder` build plus a `flatpak run` offscreen smoke launch. Minimum Qt/KF6 API level = what the
-   Flatpak runtime ships.
-Alpha ships after P1; every later phase ships an installable build (Flatpak + Nix package smoke).
+6. `nix build .#default` succeeds; `./result/bin/whatsapp-plasma --smoke` passes with the same `SMOKE:`/stderr contract
+   as step 4; and `cpack -G TGZ` (from the CMake/CPack build dir) succeeds. Flatpak (`packaging/flatpak/`) is experimental:
+   unbuilt and out of all gates.
+Alpha ships after P1; every later phase ships an installable build (Nix package + TGZ smoke).
 
 Lots inside a phase run in parallel worktrees. File ownership is exclusive per lot. Shared files (`build.rs`, `Cargo.toml`, `bridge/mod.rs`,
 `Main.qml`) are touched only by the phase's "integration" lot, which merges last.
 
 ### P0 — dev shell, skeleton, login, packaging
 - L0a shell: `flake.nix`, `flake.lock`, `rust-toolchain.toml`, `.envrc`. Gate: `nix develop -c qmake6 -query QT_VERSION` = 6.12.0.
-- L0b skeleton: `Cargo.toml`, `build.rs`, `main.rs` (KCrash/KAboutData/KI18n), `qml/Main.qml`, `tests/smoke.sh`, `--smoke`.
+- L0b skeleton: `Cargo.toml`, `build.rs`, `main.rs` (KCrash/KAboutData/KI18n via `src/cpp/kde_shim`), `qml/Main.qml`, `tests/smoke.sh`, `--smoke`.
 - L0v cxx-qt verification (first, before L0c/L0d code against it): spike each **Unverified** item of §14.2 against the
   cxx-qt 0.8 book/examples (threading/`queue`, list-model subclass, C++ build hooks, cxx-kde-frameworks coverage) and record
   confirmed syntax or the fallback in §14.2.
@@ -316,11 +329,10 @@ Lots inside a phase run in parallel worktrees. File ownership is exclusive per l
   Flatpak), SQLCipher open of `app.db`, pairing events, connect/logout (that account only), and `Command`/`DomainEvent`
   types with unit tests on a mock sink.
 - L0d bridge+UI pairing: `bridge/{app_controller,qr_image}.rs`, `qml/onboarding/*` (warning page, QR with refresh, pair code).
-- L0e packaging (orchestrator's call): Flatpak manifest (`io.github.whatsapp_plasma.WhatsAppPlasma.json`, KDE runtime; cargo-sources,
-  finish-args: network, ipc, wayland, fallback-x11, dri, pulseaudio/pipewire, StatusNotifierWatcher and Notifications
-  talk-names, xdg-download, `xdg-data/applications:create` (for the §7 launcher name), camera/screencast portals) + `flatpak-builder` build; `.desktop` file, icon placeholder (own art,
-  no WhatsApp logo), and autostart (XDG autostart file, or the Background portal inside Flatpak). Gate: step 6 of the common
-  gate passes on the P0 skeleton.
+- L0e packaging (user's decision): `.desktop` file, icon placeholder (own art, no WhatsApp logo), XDG autostart entry
+  (or the Background portal under Flatpak), `nix/package.nix` + `packages.default`, and CPack TGZ/DEB/RPM. Gate: step 6 of
+  the common gate (`nix build` + offscreen smoke of `./result/bin/whatsapp-plasma`, `cpack -G TGZ`) passes on the P0 skeleton.
+  Flatpak is experimental only (`packaging/flatpak/`, unbuilt).
 - Integration: wires L0b to L0e. Gate also includes a manual pair against a real phone (orchestrator checks once).
 
 ### P1 — chats, text, receipts, history, notifications (alpha ships after this phase)
@@ -336,10 +348,10 @@ Lots inside a phase run in parallel worktrees. File ownership is exclusive per l
 - L1d UI: `qml/nav/*`, `qml/chats/*`, `qml/chat/{ChatPage,EmptyChatPage,MessageDelegate,Composer}.qml` (text only), adaptive
   desktop layout, and the Settings > General page with the launcher name setting (§7). Locked chats require user auth to view (mechanism per §12; lock/unlock actions stay P3).
 - L1e notify/tray: `qml/system/Notifier.qml`, `data/io.github.whatsapp_plasma.WhatsAppPlasma.notifyrc` (+ CMake install rule), `src/cpp/tray.*`, `bridge/notifier.rs`,
-  close-to-tray, inline reply, unread badge. (Manifest, `.desktop`, icon and autostart already shipped in P0.)
+  close-to-tray, inline reply, unread badge. (`.desktop`, icon, autostart, Nix package and CPack already shipped in P0.)
 - L1f send/receipts/presence: `backend/send.rs`, mark-read on view, typing in/out, presence subscribe for the open chat.
   Encrypted media cache (per-file AEAD) lands here with the text path.
-- Gate: common gate (including Flatpak step 6) plus a smoke-page for chat list/chat on the fixture, plus a store test proving
+- Gate: common gate (including step 6) plus a smoke-page for chat list/chat on the fixture, plus a store test proving
   that replaying the same history twice leaves the row counts unchanged, plus a kill -9 test: receive a message, `kill -9`
   between receive and persist, restart, and the message is present (receipt was withheld by the hook).
 
@@ -406,23 +418,24 @@ Lots inside a phase run in parallel worktrees. File ownership is exclusive per l
 - L7d UI: video tiles, self preview, upgrade audio→video (`accept_video`), and keyframe requests.
 - L7e group video: multi-stream decode, a speaker/grid layout, and screen share in group calls and call-link calls.
 
-### P8 — install polish (manifest, `.desktop`, icon, autostart already shipped in P0; each earlier phase ships an installable build)
-- L8a Flatpak polish: Flathub metadata, finish-args review against the P0 manifest (KDE runtime ≥ 6.9), cargo-sources refresh.
+### P8 — install polish (Nix package, `.desktop`, icon, autostart, CPack already shipped in P0; each earlier phase ships an installable build)
+- L8a Flatpak (experimental, unbuilt): files under `packaging/flatpak/` only; no gate.
 - L8b desktop integration remainder: metainfo, `x-scheme-handler` for `whatsapp:`/call links (P6), remaining install rules —
   `.notifyrc` and the tray already exist from P1.
 - L8c i18n polish: `Messages.sh`/extraction, po layout, and ki18n domain.
-- L8d Nix package: `packages.default` with `wrapQtAppsHook`, CMake install via Corrosion.
-- Gate: `flatpak-builder` build plus `flatpak run` smoke test with offscreen, and the Nix package smoke test (same as every phase's step 6).
+- L8d packaging polish: `nix/package.nix` upkeep, CPack DEB/RPM metadata, install-path review.
+- Gate: `nix build` + offscreen smoke of `./result/bin/whatsapp-plasma` and `cpack -G TGZ`, same as every phase's step 6.
 
 ## 9. Known risks
 
 - **cxx-qt details not covered by the KDE docs** (see §14 for the confirmed/unverified split). Threading, list models, C++ hooks and
   extra Qt modules are checked by the P0 lot L0v (§8) before any lot codes against them.
-- **Qt version mismatch.** The dev-shell Qt must be exactly the system's 6.12.0, otherwise loading system Kirigami crashes. The Flatpak
-  runtime's Qt (6.9) is older: minimum Qt/KF6 API level = the runtime's, and the phase gate builds and smoke-launches in both (step 6).
-- **Encryption gaps (user's decision has an open question).** If the crate's `SqliteStore` cannot take a key/cipher, `whatsapp.db`
-  (crypto and protocol state) sits unencrypted while everything else is — flagged until the builder checks (§12). Secret-portal
-  behaviour for the key under Flatpak vs KWallet on the host must be tested in P0, not assumed.
+- **Dev shell newer than the supported floor.** The dev-shell Qt must be exactly the system's 6.12.0, otherwise loading system
+  Kirigami crashes — but the app must not use APIs newer than the Plasma 6.6 floor (Qt 6.10, KF6 6.22, KirigamiAddons 0.10.0).
+  Mitigation: CMake `find_package` floors (§3) plus a later CI/gate job on a distro shipping Plasma 6.6 (user's decision).
+- **Encryption gaps (user's decision; `whatsapp.db` resolved by the L0v spike).** `whatsapp.db` is encrypted via
+  `SqliteDatabaseConfig::with_connection_init` (PRAGMA key) with rusqlite 0.43 + a single libsqlite3-sys 0.40 (SQLCipher).
+  Secret-portal behaviour for the key under Flatpak vs KWallet on the host must be tested in P0, not assumed.
 - **At-least-once duplicates.** The durability hook redelivers; every handler, model and notification path must be idempotent or the
   user sees double messages. `EventDeliveryStats.dropped_full` must be monitored: a full Bot mailbox drops events the receipt already
   covered, which is loss by another name.
@@ -434,7 +447,8 @@ Lots inside a phase run in parallel worktrees. File ownership is exclusive per l
 - **LID/PN duplication.** Two chats can appear for the same person if aliasing is not applied at the store boundary.
 - **Calls stack weight.** libopus, rtc-*, H.264 licensing (openh264 binary from Cisco vs a source build) and portal availability. Video
   is the most likely phase to slip.
-- **cxx-kde-frameworks is unversioned.** Pin a rev, and expect binding churn ("subject to changes" pending Qt Bridges).
+- **cxx-kde-frameworks dropped (user's decision).** KCrash/KAboutData/KI18n go through our own `src/cpp/kde_shim` (~100 lines
+  of C++ to maintain); revisit when moving to cxx-qt 0.10.
 - **Upstream crate churn** (v0.8, edition 2024, toolchain 1.100). Pin a tag or rev, and update deliberately.
 
 ## 10. Testing strategy
@@ -464,26 +478,30 @@ Lots inside a phase run in parallel worktrees. File ownership is exclusive per l
 | Event flow store-first then queue; command flow invokable → mpsc → actor | orchestrator's call |
 | Product name "WhatsApp-Plasma" (display name, window title, About page, tray tooltip, `.desktop` Name) | user's decision |
 | App id `io.github.whatsapp_plasma.WhatsAppPlasma` (reverse-DNS; no dashes in the last component), binary `whatsapp-plasma`, data root `$XDG_DATA_HOME/whatsapp-plasma/` (app id under Flatpak) | orchestrator's call |
-| Launcher name setting (`WhatsApp-Plasma` default or `WhatsApp` via a user-level `.desktop` override); Flatpak `xdg-data/applications:create` | user's decision |
+| Launcher name setting (`WhatsApp-Plasma` default or `WhatsApp` via a user-level `.desktop` override; `xdg-data/applications:create` only matters for the experimental Flatpak build) | user's decision |
 | No WA logo, ban warning | orchestrator's call |
 | License GPL-3.0-or-later | orchestrator's call |
 | Single account in UI; per-account dirs + registry from day one; second-instance-ready controller; no multi-account UI phase | user's decision |
 | Encryption at rest (SQLCipher app.db, AEAD media, Secret Service/KWallet key, locked chats need auth; P0/P1) | user's decision |
 | Desktop-only x86_64; narrow layout for small windows only; no aarch64/touch-first/Plasma Mobile | user's decision |
-| Flatpak manifest/.desktop/icon/autostart in P0; dual Qt 6.9/6.12 gate; alpha after P1, installable build each phase | orchestrator's call |
+| Nix package + .desktop/icon/autostart/CPack in P0; nix-build + TGZ smoke gate; Flatpak experimental under `packaging/flatpak/`; alpha after P1, installable build each phase | user's decision (supersedes the earlier Flatpak/dual-Qt gate) |
+| Minimum supported platform = Plasma 6.6 LTS (Qt ≥ 6.10.0, KF6 ≥ 6.22.0, KirigamiAddons ≥ 0.10.0); dev-shell-newer risk + CI-on-a-6.6-distro mitigation | user's decision |
+| cxx-kde-frameworks dropped; KCrash/KAboutData/KI18n via `src/cpp/kde_shim` (revisit at cxx-qt 0.10) | user's decision |
+| All cxx-qt bridges live in `src/bridge/`; Desktop singleton invokable is `requestAutostart` | user's decision |
+| `whatsapp.db` encrypted via `SqliteDatabaseConfig::with_connection_init` (PRAGMA key) | user's decision |
 | No message loss via inbound/group/history-sync durability hooks; idempotent handlers; kill -9 P1 gate | orchestrator's call |
 
 ## 12. Left to the builder
 
 - Confirming the GitHub namespace `whatsapp_plasma` in the app id before publishing (ask the user before publishing). The product name is decided (§11).
 - The exact cxx-qt 0.8 syntax for the items still unverified in §14.2 (verified in P0 by L0v), and whether the KNotifications QML module covers reply
-  actions and pixmaps in KF6 6.32.
+  actions and pixmaps at the Plasma 6.6 floor (KF6 6.22).
 - Paging sizes, the coalescing interval, the DB index set, and FTS tokenizer choice.
 - The Locked-chats auth mechanism (polkit vs app passcode): auth itself is required to view locked chats from P1 (§6); only the
   mechanism is the builder's choice. Also the map tile provider for location, and the H.264 encoder/decoder choice.
 - The privacy-settings IQ shapes (from the crate source or upstream oxidezap/client).
-- OPEN: check whether the crate's `SqliteStore` accepts a key/cipher for `whatsapp.db` encryption. If yes, wire the P0 keystore
-  key through; if no, flag it as a known gap (§9) and propose the fallback (decided by the user on review).
+- RESOLVED (L0v spike): the crate's `whatsapp.db` is encrypted via `SqliteDatabaseConfig::with_connection_init` (PRAGMA key)
+  with rusqlite 0.43 + a single libsqlite3-sys 0.40 (SQLCipher). Wire the P0 keystore key through (§9).
 - Multi-account UI is decided: not phased (user's decision). The builder only keeps `AppController`/`BackendActor` per-account
   instance state so a second instance can attach later — no second-account UI work.
 
@@ -556,8 +574,8 @@ upstream checkout). Where this spec and the docs disagree, the documented scheme
 | cxx-qt 0.8.x versions, `qt_full`, `link_qt_object_files`, `new_qml_module`/`QmlModule::new(..).qml_file(s)`, `.files([...])` | **Confirmed** (rust-app, setup-rust). setup-rust uses 0.8.1 and edition 2024, so use those. |
 | qrc load path `qrc:/qt/qml/<uri as path>/src/qml/Main.qml`, `QQuickStyle` org.kde.desktop fallback, `QApplication` from -extras | **Confirmed** (rust-app main.rs) |
 | `#[auto_cxx_name]`, `#[qproperty]`, `#[qinvokable]` on a QObject | **Confirmed** (rust-app mdconverter.rs) |
-| KCrash/KAboutData/KI18n via cxx-kde-frameworks, `setup_localized_context` | **Confirmed** (rust-bindings). The repo is unversioned, so pin a rev. |
-| Corrosion v0.6.1 CMake install, Flatpak runtime 6.9, cargo-sources generator | **Confirmed** (rust-app, rust-flatpak) |
+| KCrash/KAboutData/KI18n via our own `src/cpp/kde_shim.{h,cpp}` (user's decision: cxx-kde-frameworks dropped as unversioned) | **Confirmed** (rust-bindings API shape; shim compiled by build.rs like `tray.cpp`) |
+| Corrosion v0.6.1 CMake install | **Confirmed** (rust-app). Flatpak references (runtime, cargo-sources generator) are experimental only (`packaging/flatpak/`, unbuilt) |
 | KNotifications usable from QML; `.notifyrc` install via `KDE_INSTALL_KNOTIFYRCDIR` | **Confirmed** (knotification). This changes §5.5. |
 | KStatusNotifierItem from Rust | **Confirmed absent**: no Rust/QML binding is documented. It stays a C++ shim, with SystemTrayIcon as the documented alternative. |
 | `cxx_qt::Threading`, `qt_thread()`, `CxxQtThread::queue` and its error type | **Unverified** (not in the KDE docs). Check the cxx-qt 0.8 book. |
@@ -568,5 +586,5 @@ upstream checkout). Where this spec and the docs disagree, the documented scheme
 Consequences:
 - The project layout follows rust-app exactly: cargo builds and runs, and `CMakeLists.txt` with Corrosion does the install of the binary,
   `.desktop`, metainfo, icon and `.notifyrc`.
-- The Flatpak manifest is modelled on `org.kde.simplemdviewer.json`.
+- The experimental Flatpak manifest under `packaging/flatpak/` is modelled on `org.kde.simplemdviewer.json`; it is unbuilt and out of all gates.
 - The tray shim uses the cxx-qt-build hooks if they are verified, otherwise the rust-mixed CMake layout.
