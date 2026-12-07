@@ -18,6 +18,8 @@
         overlays = [ rust-overlay.overlays.default ];
       };
       inherit (pkgs) lib qt6 kdePackages;
+      # notes "Build environment prerequisites" 1: merged prefix so qmake -query finds qmlcachegen
+      qtEnv = qt6.env "qt6-merged" [ qt6.qtdeclarative qt6.qtsvg ];
       toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       qmlPkgs = [
         qt6.qtdeclarative
@@ -50,6 +52,7 @@
           toolchain
           pkgs.cmake
           pkgs.pkg-config
+          pkgs.lld
           pkgs.corrosion
           pkgs.openssl
           pkgs.sqlite
@@ -78,7 +81,6 @@
           (pkgs.python3.withPackages (p: [ p.aiohttp p.pyyaml p.tomlkit ]))
         ];
 
-        QMAKE = "${qt6.qtbase}/bin/qmake";
         QML_IMPORT_PATH = lib.makeSearchPath qt6.qtbase.qtQmlPrefix qmlPkgs;
         QML2_IMPORT_PATH = lib.makeSearchPath qt6.qtbase.qtQmlPrefix qmlPkgs;
         QT_PLUGIN_PATH = lib.makeSearchPath qt6.qtbase.qtPluginPrefix pluginPkgs;
@@ -89,6 +91,7 @@
         CMAKE_PREFIX_PATH = lib.concatMapStringsSep ":" (p: "${p.dev}") kf6Libs;
 
         shellHook = ''
+          export QMAKE=${qtEnv}/bin/qmake
           export XDG_DATA_DIRS="${kdePackages.breeze-icons}/share:${pkgs.shared-mime-info}/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
         '';
       };
