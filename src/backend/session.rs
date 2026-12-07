@@ -6,10 +6,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use diesel::RunQueryDsl;
 use tokio::sync::{Mutex, mpsc};
+use whatsapp_rust::PresencePolicy;
 use whatsapp_rust::bot::{Bot, BotHandle};
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::store::{SqliteDatabase, SqliteDatabaseConfig};
 use whatsapp_rust::types::events::Event;
+use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::waproto::whatsapp::device_props::{AppVersion, PlatformType};
 
 use super::accounts::AccountPaths;
 use super::actor::LinkDriver;
@@ -30,6 +33,42 @@ fn db_config(key: &DbKey) -> SqliteDatabaseConfig {
         diesel::sql_query("SELECT count(*) FROM sqlite_master;").execute(conn)?;
         Ok(())
     })
+}
+
+/// OS label shown in the phone's "Linked devices" list.
+fn device_os_name(hostname: &str) -> String {
+    let hostname = hostname.trim();
+    if hostname.is_empty() {
+        "WhatsApp-Plasma".to_string()
+    } else {
+        format!("WhatsApp-Plasma ({hostname})")
+    }
+}
+
+/// Parses `CARGO_PKG_VERSION`-style `major.minor.patch` into device-props `AppVersion`.
+fn app_version_from_str(version: &str) -> AppVersion {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let mut app_version = AppVersion::default();
+    app_version.primary = Some(parts.next().unwrap_or(0));
+    app_version.secondary = Some(parts.next().unwrap_or(0));
+    app_version.tertiary = Some(parts.next().unwrap_or(0));
+    app_version
+}
+
+fn current_app_version() -> AppVersion {
+    app_version_from_str(env!("CARGO_PKG_VERSION"))
+}
+
+fn read_hostname() -> String {
+    let mut buf = [0 as libc::c_char; 256];
+    // SAFETY: `buf` is a valid writable 256-byte buffer.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) };
+    if rc != 0 {
+        return String::new();
+    }
+    // SAFETY: `gethostname` NUL-terminates `buf` on success when its length is non-zero.
+    let hostname = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    hostname.to_string_lossy().trim().to_string()
 }
 
 /// Maps a crate event to a domain event; `None` for events P0 ignores.
@@ -74,16 +113,34 @@ impl LinkDriver for WaLink {
         let db = SqliteDatabase::open(&whatsapp_db_url(paths, key), db_config(key))
             .await
             .map_err(|e| format!("opening whatsapp.db: {e}"))?;
-        let mut builder = Bot::builder().with_backend(db.store(1)).with_push_name("WhatsApp-Plasma");
+        let mut builder = Bot::builder()
+            .with_backend(db.store(1))
+            .with_push_name("WhatsApp-Plasma")
+            .with_device_props(
+                DevicePropsOverride::new()
+                    .with_os(device_os_name(&read_hostname()))
+                    .with_version(current_app_version())
+                    .with_platform_type(PlatformType::DESKTOP),
+            )
+            .with_presence_policy(PresencePolicy::Manual);
         if let Some(PairMode::Code { phone }) = mode {
             builder = builder.with_pair_code(PairCodeOptions { phone_number: phone, ..Default::default() });
         }
         let bot = builder
-            .on_event(move |event: Arc<Event>, _client| {
+            .on_event(move |event: Arc<Event>, client| {
                 if let Some(ev) = map_event(&event) {
                     let _ = events.send(ev);
                 }
-                async {}
+                let connected = matches!(*event, Event::Connected(_));
+                async move {
+                    if connected {
+                        // Manual policy: stay offline so the tray app does not steal notifications.
+                        if let Err(e) = client.presence().set_unavailable().await {
+                            log::warn!("Failed to send unavailable presence after connect: {e}");
+                        }
+                        // TODO(P1): send available presence when the window gains focus.
+                    }
+                }
             })
             .build()
             .await
@@ -116,6 +173,33 @@ mod tests {
     use super::*;
     use crate::backend::accounts::account_paths;
     use std::path::Path;
+
+    #[test]
+    fn device_os_name_includes_hostname() {
+        assert_eq!(device_os_name("plasma-laptop"), "WhatsApp-Plasma (plasma-laptop)");
+    }
+
+    #[test]
+    fn device_os_name_falls_back_without_hostname() {
+        assert_eq!(device_os_name(""), "WhatsApp-Plasma");
+        assert_eq!(device_os_name("   "), "WhatsApp-Plasma");
+    }
+
+    #[test]
+    fn app_version_parses_cargo_pkg_version() {
+        let version = app_version_from_str("0.1.0");
+        assert_eq!(version.primary, Some(0));
+        assert_eq!(version.secondary, Some(1));
+        assert_eq!(version.tertiary, Some(0));
+    }
+
+    #[test]
+    fn app_version_parses_multi_digit_parts() {
+        let version = app_version_from_str("2.3000.101234432");
+        assert_eq!(version.primary, Some(2));
+        assert_eq!(version.secondary, Some(3000));
+        assert_eq!(version.tertiary, Some(101234432));
+    }
 
     #[test]
     fn whatsapp_db_url_points_into_account_dir() {
