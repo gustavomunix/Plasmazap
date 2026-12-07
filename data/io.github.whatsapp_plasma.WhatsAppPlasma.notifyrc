@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# KNotifications event configuration for WhatsApp-Plasma (plan Task 14).
+# Installed to ${KDE_INSTALL_KNOTIFYRCDIR}; event ids are referenced by
+# src/qml/system/Notifier.qml (KNotification.eventId).
+[Global]
+Name=WhatsApp-Plasma
+Comment=Unofficial WhatsApp client for Plasma
+IconName=io.github.whatsapp_plasma.WhatsAppPlasma
+
+[newMessage]
+Name=New chat message
+Comment=Inbound chat message with inline reply and mark-as-read actions
+Sound=message-new-instant
+Action=Sound|Popup
+
+[missedCall]
+Name=Missed call
+Comment=Incoming call that was not answered (calls land in P6)
+Sound=phone-incoming-call
+Action=Sound|Popup
+
+[groupEvent]
+Name=Group event
+Comment=Group membership or info change
+Sound=message-new-instant
+Action=Sound|Popup
+
+[incomingCall]
+Name=Incoming call
+Comment=Persistent incoming-call prompt (Accept/Decline UI only; calls land in P6)
+Sound=phone-incoming-call
+Action=Sound|Popup
