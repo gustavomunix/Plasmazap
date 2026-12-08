@@ -316,11 +316,20 @@ Kirigami.ScrollablePage {
         timeline.positionViewAtIndex(0, ListView.End);
     }
 
+    // Jid this page instance already opened: onChatJidChanged and
+    // Component.onCompleted both call openNewest for the same chat, so the
+    // second call is a no-op (each open replays a full synchronous model
+    // load on the GUI thread).
+    property string _openedJid: ""
+
     // Newest-first model (index 0 = newest) shown Kaidan-style: index 0
     // at the visual bottom, so the chat opens at the newest message; with
     // unread messages it opens at the first unread instead (Kaidan :717-721
     // intent: the unread rows sit below the viewport, badged on the button).
     function openNewest() {
+        if (page._openedJid === page.chatJid)
+            return;
+        page._openedJid = page.chatJid;
         page._readBaseline = 0;
         if (page.chatJid !== "")
             timelineModel.openChat(page.chatJid);
@@ -556,6 +565,7 @@ Kirigami.ScrollablePage {
     footer: Composer {
         id: composer
         width: parent.width
+        height: implicitHeight
         enabled: !timelineModel.locked
         // sendRequested stays for outside observers (ReadyPage owns no
         // timeline, so ChatPage drives MessageModel.sendText directly).

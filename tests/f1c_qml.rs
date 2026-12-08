@@ -77,6 +77,54 @@ fn ready_page_rail_threshold_and_no_wide_mode_loop() {
 }
 
 #[test]
+fn composer_pane_sizes_from_single_row_child() {
+    let qml = include_str!("../src/qml/chat/Composer.qml");
+    assert!(
+        qml.contains("objectName: \"composerField\""),
+        "Composer field must carry objectName composerField for tests"
+    );
+    // The Pane must derive its height from the input row: the RowLayout is
+    // the only content child (no anchors.fill on it) and the Pane pins its
+    // implicitHeight to the row.
+    assert!(
+        qml.contains("implicitHeight: row.implicitHeight"),
+        "Composer Pane must pin implicitHeight to the input row"
+    );
+    let pane_at = qml.find("QQC2.Pane").expect("Composer must keep its QQC2.Pane");
+    let row_at = qml[pane_at..]
+        .find("RowLayout")
+        .expect("Pane must contain the input RowLayout");
+    let row_block = &qml[pane_at + row_at..std::cmp::min(pane_at + row_at + 400, qml.len())];
+    assert!(
+        !row_block.contains("anchors.fill: parent"),
+        "input RowLayout must not be anchored (anchored fill collapses Pane implicit size)"
+    );
+    // The DropArea must live in the Pane background (or outside the Pane),
+    // never as a second content child.
+    let drop_at = qml.find("DropArea {").expect("Composer keeps its DropArea");
+    let bg_at = qml.find("background: Rectangle").expect("Pane keeps its background");
+    assert!(
+        bg_at < drop_at,
+        "DropArea must sit inside the Pane background, not beside the RowLayout"
+    );
+    let page = include_str!("../src/qml/chat/ChatPage.qml");
+    let footer = block_after(page, "footer: Composer", 600);
+    assert!(
+        footer.contains("height: implicitHeight"),
+        "ChatPage footer must follow the Composer implicitHeight"
+    );
+}
+
+#[test]
+fn chat_page_guards_double_open_newest() {
+    let qml = include_str!("../src/qml/chat/ChatPage.qml");
+    assert!(
+        qml.contains("_openedJid"),
+        "ChatPage must guard the onChatJidChanged/onCompleted double openNewest with _openedJid"
+    );
+}
+
+#[test]
 fn ready_page_unread_badge_uses_unread_chats() {
     let list = include_str!("../src/qml/chats/ChatListPage.qml");
     assert!(
