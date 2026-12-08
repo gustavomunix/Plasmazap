@@ -38,6 +38,9 @@ Kirigami.ScrollablePage {
     signal starRequested(string chatJid, string msgId)
     signal deleteRequested(string chatJid, string msgId)
     signal e2eeInfoRequested(string chatJid)
+    // TODO(info-drawers): open the contact/group info drawer once its lot
+    // lands; unwired like forward/star/delete above.
+    signal infoRequested(string chatJid)
 
     // Marker for the ready shell's narrow/wide adaptation (Kaidan
     // showProperPageForNarrorWindow idiom): true while this page is on top.
@@ -121,30 +124,60 @@ Kirigami.ScrollablePage {
         Layout.topMargin: Kirigami.Units.smallSpacing
         Layout.bottomMargin: Kirigami.Units.smallSpacing
 
-        Components.Avatar {
-            Layout.preferredWidth: Kirigami.Units.gridUnit * 2
-            Layout.preferredHeight: Kirigami.Units.gridUnit * 2
-            name: page.chatName
-        }
-
-        ColumnLayout {
+        // Kaidan avatarActionButton idiom: avatar + name are ONE hoverable
+        // button opening the chat details, with opacity feedback, an
+        // ElideMiddle heading and the tightening negative top margin.
+        QQC2.AbstractButton {
+            id: avatarActionButton
             Layout.fillWidth: true
-            spacing: 0
+            Layout.fillHeight: true
+            Layout.topMargin: -Kirigami.Units.mediumSpacing
+            Layout.leftMargin: -Kirigami.Units.smallSpacing
+            hoverEnabled: true
+            Accessible.name: page.chatName !== "" ? i18nc("@info:accessibility", "Open details for %1", page.chatName) : i18nc("@info:accessibility", "Open chat details")
+            onClicked: page.infoRequested(page.chatJid)
 
-            QQC2.Label {
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-                font.bold: true
-                text: page.chatName !== "" ? page.chatName : i18nc("@info", "Chat")
-            }
+            contentItem: RowLayout {
+                spacing: Kirigami.Units.smallSpacing
 
-            QQC2.Label {
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-                font: Kirigami.Theme.smallFont
-                color: (page.peerTyping || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
-                text: page.subtitleText
-                visible: page.subtitleText !== ""
+                Components.Avatar {
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 2
+                    Layout.preferredHeight: Kirigami.Units.gridUnit * 2
+                    name: page.chatName
+                    opacity: avatarActionButton.hovered ? 0.7 : 1
+
+                    Behavior on opacity {
+                        NumberAnimation {
+                        }
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    Kirigami.Heading {
+                        Layout.fillWidth: true
+                        level: 2
+                        elide: Text.ElideMiddle
+                        text: page.chatName !== "" ? page.chatName : i18nc("@info", "Chat")
+                        opacity: avatarActionButton.hovered ? 0.7 : 1
+
+                        Behavior on opacity {
+                            NumberAnimation {
+                            }
+                        }
+                    }
+
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        font: Kirigami.Theme.smallFont
+                        color: (page.peerTyping || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
+                        text: page.subtitleText
+                        visible: page.subtitleText !== ""
+                    }
+                }
             }
         }
 
@@ -218,15 +251,27 @@ Kirigami.ScrollablePage {
         id: timelineModel
     }
 
-    onChatJidChanged: {
-        page.resetDays();
+    // Newest-first model (index 0 = newest) shown Kaidan-style: index 0
+    // at the visual bottom, so the chat opens at the newest message.
+    function openNewest() {
+        page._newBelow = 0;
+        page._readBaseline = 0;
         if (page.chatJid !== "")
             timelineModel.openChat(page.chatJid);
+        // The model reset returns the view to the beginning (index 0);
+        // re-assert after layout so a kept position can never strand us
+        // mid-history (Kaidan positionViewAtLatestMessage idiom).
+        Qt.callLater(() => timeline.positionViewAtBeginning());
+    }
+
+    onChatJidChanged: {
+        page.resetDays();
+        page.openNewest();
     }
 
     Component.onCompleted: {
         if (page.chatJid !== "")
-            timelineModel.openChat(page.chatJid);
+            page.openNewest();
     }
 
     ListView {
@@ -234,8 +279,12 @@ Kirigami.ScrollablePage {
         model: timelineModel
         // Tight inside sender runs; MessageDelegate adds air on groupBegin.
         spacing: Kirigami.Units.smallSpacing / 2
+        verticalLayoutDirection: ListView.BottomToTop
 
-        header: Elements.SystemNotice {
+        // End-to-end notice scrolls with the oldest messages (footer lands
+        // at the top end under BottomToTop; a header would sit below the
+        // newest message).
+        footer: Elements.SystemNotice {
             width: timeline.width
             iconName: "object-locked"
             highlighted: true
@@ -243,7 +292,7 @@ Kirigami.ScrollablePage {
             onLinkActivated: (link) => page.e2eeInfoRequested(page.chatJid)
         }
 
-        headerPositioning: ListView.InlineHeader
+        footerPositioning: ListView.InlineFooter
 
         delegate: MessageDelegate {
             width: timeline.width
@@ -251,13 +300,19 @@ Kirigami.ScrollablePage {
             showDateHeader: page.isDayBreak(index, ts)
             dateLabel: page.dayLabel(ts)
             groupBegin: page.isGroupBegin(index, sender, fromMe, ts)
-            onReplyRequested: (msgId) => composer.replyToBody = msgId
+            onReplyRequested: (msgId, senderName) => {
+                composer.replyToBody = msgId;
+                composer.replyToSender = senderName;
+            }
             onEditRequested: (msgId, body) => composer.editingBody = body
             onForwardRequested: (msgId) => page.forwardRequested(page.chatJid, msgId)
             onStarRequested: (msgId) => page.starRequested(page.chatJid, msgId)
             onDeleteRequested: (msgId) => page.deleteRequested(page.chatJid, msgId)
         }
 
+        // Under BottomToTop the newest message sits at the visual bottom,
+        // which is the view's end: atYEnd means "at newest" (verified with
+        // a 200-row probe), so the pill bookkeeping below is unchanged.
         onAtYEndChanged: {
             if (atYEnd) {
                 page._newBelow = 0;
@@ -267,9 +322,21 @@ Kirigami.ScrollablePage {
             }
         }
 
+        // Scrolling up reaches the oldest held row (the view's beginning):
+        // page in the next window. Appending at the end keeps the viewport
+        // stable, so the reading position is preserved.
+        onAtYBeginningChanged: {
+            if (atYBeginning && timelineModel.hasMore && timeline.contentHeight > timeline.height)
+                timelineModel.loadOlder();
+        }
+
         onCountChanged: {
             if (!timeline.atYEnd && timeline.count > page._readBaseline)
                 page._newBelow = timeline.count - page._readBaseline;
+            // A short window that cannot fill the viewport would strand
+            // hasMore with nothing to scroll: keep paging until it fills.
+            if (timeline.atYBeginning && timelineModel.hasMore && timeline.contentHeight <= timeline.height)
+                timelineModel.loadOlder();
         }
 
         // Jump-to-bottom pill, centred (Kaidan ChatInfo + MessageCounter
@@ -282,7 +349,7 @@ Kirigami.ScrollablePage {
             text: page._newBelow > 0 ? i18nc("@info", "%1 new messages", page._newBelow) : i18nc("@action:button", "Jump to latest")
             Accessible.name: i18nc("@action:button", "Jump to latest messages")
             visible: !timeline.atYEnd && timeline.count > 0
-            onClicked: timeline.positionViewAtEnd()
+            onClicked: timeline.positionViewAtBeginning()
         }
     }
 

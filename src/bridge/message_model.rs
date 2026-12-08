@@ -821,6 +821,27 @@ mod tests {
         assert_eq!(s.commit_head(Vec::new()), None);
     }
 
+    /// The QML timeline renders BottomToTop over this model and opens at
+    /// index 0, so the head window must be newest-first: rows()[0] is the
+    /// newest message and load_older extends the old (tail) end.
+    #[test]
+    fn open_loads_newest_first_head_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut s = open_with(&conn, 25);
+        assert_eq!(s.rows().len(), 20);
+        assert_eq!(s.rows()[0].ts, 25);
+        assert_eq!(s.rows()[19].ts, 6);
+        assert!(s.rows().windows(2).all(|w| w[0].ts > w[1].ts));
+        assert!(s.has_more());
+        let plan = s.plan_older(&conn);
+        assert_eq!(plan.len(), 5);
+        assert_eq!(s.commit_older(plan), Some(ModelOp::BeginInsertRows { first: 20, last: 24 }));
+        assert_eq!(s.rows().len(), 25);
+        assert_eq!(s.rows()[0].ts, 25);
+        assert_eq!(s.rows()[24].ts, 1);
+    }
+
     #[test]
     fn load_older_appends_without_duplicates() {
         let dir = tempfile::tempdir().unwrap();
