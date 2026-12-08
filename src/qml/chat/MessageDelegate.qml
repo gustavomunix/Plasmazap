@@ -12,6 +12,7 @@ import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 
 import "../elements" as Elements
+import "media" as Media
 
 Item {
     id: message
@@ -27,6 +28,10 @@ Item {
     signal forwardRequested(string msgId)
     signal starRequested(string msgId)
     signal deleteRequested(string msgId)
+    // Task 11 transfers run behind these: tap the download affordance to
+    // fetch, tap cached media to open the viewer / external app.
+    signal mediaOpenRequested(string msgId, string kind, string mediaId, string mediaUrl)
+    signal mediaDownloadRequested(string mediaId)
 
     required property string msgId
     required property string sender
@@ -51,6 +56,15 @@ Item {
     // Cached picture of the sender (`file://` URL, "") from the Task 5
     // message `avatarUrl` role; "" until the backend provides it.
     readonly property string senderAvatarUrl: message.model.avatarUrl ?? ""
+    // Media attachments from the Task 11 roles; "" / -1 / 0 until the
+    // backend provides them.
+    readonly property string mediaUrl: message.model.mediaUrl ?? ""
+    readonly property string mediaThumbnail: message.model.thumbnail ?? ""
+    readonly property int mediaProgress: message.model.mediaProgress ?? -1
+    readonly property int mediaSize: message.model.mediaSize ?? 0
+    readonly property int mediaDuration: message.model.mediaDuration ?? 0
+    // Kinds with a media branch below (Task 11 translate kinds).
+    readonly property bool hasMedia: ["image", "video", "audio", "document", "sticker"].indexOf(message.kind) !== -1
 
     property bool showDateHeader: false
     property string dateLabel: ""
@@ -187,9 +201,74 @@ Item {
                         visible: message.quotedId !== "" && !message.locked
                     }
 
+                    // Media branch (P2-4): one Kaidan-style bubble per
+                    // kind; the body doubles as caption / file name.
+                    Media.ImageContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && message.kind === "image"
+                        mediaUrl: message.mediaUrl
+                        thumbnail: message.mediaThumbnail
+                        mediaProgress: message.mediaProgress
+                        caption: message.body
+                        onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
+                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl)
+                    }
+
+                    Media.VideoContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && message.kind === "video"
+                        mediaUrl: message.mediaUrl
+                        thumbnail: message.mediaThumbnail
+                        mediaProgress: message.mediaProgress
+                        mediaDuration: message.mediaDuration
+                        caption: message.body
+                        onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
+                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl)
+                    }
+
+                    Media.AudioContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && message.kind === "audio"
+                        mediaUrl: message.mediaUrl
+                        mediaProgress: message.mediaProgress
+                        mediaDuration: message.mediaDuration
+                        onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
+                    }
+
+                    Media.FileContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && message.kind === "document"
+                        fileName: message.body
+                        mediaSize: message.mediaSize
+                        mediaProgress: message.mediaProgress
+                        cached: message.mediaUrl !== ""
+                        onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
+                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl)
+                    }
+
+                    Media.StickerContent {
+                        visible: !message.locked && message.kind === "sticker"
+                        mediaUrl: message.mediaUrl
+                        thumbnail: message.mediaThumbnail
+                        mediaProgress: message.mediaProgress
+                        onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
+                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl)
+                    }
+
                     QQC2.Label {
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
+                        visible: {
+                            if (message.locked || message.kind === "revoked")
+                                return true;
+                            // Image/video/document/sticker branches render
+                            // the body themselves (caption / file name).
+                            if (message.hasMedia && message.kind !== "audio")
+                                return false;
+                            if (message.kind === "audio")
+                                return message.body !== "";
+                            return true;
+                        }
                         text: {
                             if (message.locked)
                                 return i18nc("@info", "Unlock to view this message");
