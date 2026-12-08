@@ -302,6 +302,12 @@ pub enum DomainEvent {
     ChatCleared {
         jid: String,
     },
+    /// Verified business name (`BusinessStatusUpdate.verified_name`): the
+    /// actor records it through the ranked name chain and re-emits.
+    BusinessNameChanged {
+        jid: String,
+        verified_name: String,
+    },
     /// History-sync intake progress (Task 5).
     SyncProgress {
         done: u64,

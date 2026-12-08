@@ -132,6 +132,7 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
         | DomainEvent::PresenceChanged { .. }
         | DomainEvent::ChatPresenceChanged { .. }
         | DomainEvent::ContactChanged { .. }
+        | DomainEvent::BusinessNameChanged { .. }
         | DomainEvent::GroupChanged { .. }
         // Task 13 chat-action traffic: the chat list models consume it;
         // the pairing state machine does not move on it.

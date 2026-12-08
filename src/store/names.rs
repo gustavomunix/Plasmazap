@@ -3,9 +3,10 @@
 //! names and the new model roles.
 //!
 //! Priority, best to worst: group subject (50), contact full/first name (40),
-//! push name (30), formatted phone number (20). A stored chat name is only
-//! ever overwritten by a candidate of equal-or-better rank, never by a worse
-//! one, so a contact rename applies but a stale push name cannot clobber it.
+//! push name (30), verified business name (25), formatted phone number (20).
+//! A stored chat name is only ever overwritten by a candidate of
+//! equal-or-better rank, never by a worse one, so a contact rename applies
+//! but a stale push name cannot clobber it.
 //!
 //! [`resolve_display_name`] never returns an empty string: the chain bottoms
 //! out at a formatted phone number for `@s.whatsapp.net` (via the LID∼PN
@@ -19,6 +20,9 @@ pub const NAME_RANK_SUBJECT: i64 = 50;
 pub const NAME_RANK_CONTACT: i64 = 40;
 /// Push name (`MessageInfo.push_name`, history-sync pushnames).
 pub const NAME_RANK_PUSH: i64 = 30;
+/// Verified business name (business `verified_name` notifications): above the
+/// phone fallback, below any push or contact name.
+pub const NAME_RANK_BUSINESS: i64 = 25;
 /// Formatted phone number derived from the JID user.
 pub const NAME_RANK_PHONE: i64 = 20;
 
@@ -90,14 +94,31 @@ fn looks_like_phone(name: &str) -> bool {
 }
 
 /// Inferred rank of an already-stored chat name: empty (0), fallback (20),
-/// else a real name (40). A stored group subject also infers 40 here — the
+/// else the rank of the best current contact source that explains the value
+/// (saved 40 / push 30 / business 25) — so a stored push-name-era row still
+/// yields to a later contact sighting (and a stored business row to a later
+/// push name), exactly as a fresh resolution would order them. A real name
+/// no current source explains (e.g. a history-sync display name) keeps
+/// contact rank (40): only a subject (50) or a contact rename (40, ties
+/// rewrite) moves it. A stored group subject also infers 40 here — the
 /// subject candidate (50) still beats it.
-pub fn infer_stored_rank(jid: &str, stored: &str) -> i64 {
+pub fn infer_stored_rank(conn: &Connection, jid: &str, stored: &str) -> i64 {
     if stored.trim().is_empty() {
         return 0;
     }
     if is_fallback_name(jid, stored) {
         return NAME_RANK_PHONE;
+    }
+    let stored = stored.trim();
+    let (saved, push, business) = contact_names(conn, jid);
+    if !saved.trim().is_empty() && stored == saved.trim() {
+        return NAME_RANK_CONTACT;
+    }
+    if !push.trim().is_empty() && stored == push.trim() {
+        return NAME_RANK_PUSH;
+    }
+    if !business.trim().is_empty() && stored == business.trim() {
+        return NAME_RANK_BUSINESS;
     }
     NAME_RANK_CONTACT
 }
@@ -130,30 +151,30 @@ fn stored_chat_name(conn: &Connection, jid: &str) -> String {
     name
 }
 
-/// `(saved_name, push_name)` for `jid`, checking the canonical contact row
-/// and then the counterpart alias side.
-fn contact_names(conn: &Connection, jid: &str) -> (String, String) {
+/// `(saved_name, push_name, business_name)` for `jid`, checking the
+/// canonical contact row and then the counterpart alias side.
+fn contact_names(conn: &Connection, jid: &str) -> (String, String, String) {
     let canon = super::chats::resolve_canonical(conn, jid);
-    let one = |key: &str| -> (String, String) {
+    let one = |key: &str| -> (String, String, String) {
         conn.query_row(
-            "SELECT saved_name, push_name FROM contacts WHERE jid = ?1",
+            "SELECT saved_name, push_name, business_name FROM contacts WHERE jid = ?1",
             [key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap_or_default()
     };
-    let (mut saved, mut push) = one(&canon);
-    if saved.trim().is_empty() && push.trim().is_empty() {
+    let (mut saved, mut push, mut business) = one(&canon);
+    if saved.trim().is_empty() && push.trim().is_empty() && business.trim().is_empty() {
         let counterpart = match domain_part(&canon) {
             "lid" => super::chats::pn_for_lid(conn, &canon),
             "s.whatsapp.net" => super::chats::lid_for_pn(conn, &canon),
             _ => None,
         };
         if let Some(other) = counterpart {
-            (saved, push) = one(&other);
+            (saved, push, business) = one(&other);
         }
     }
-    (saved, push)
+    (saved, push, business)
 }
 
 /// Best display name for `jid` from every local source, never empty.
@@ -181,12 +202,15 @@ pub fn resolve_display_name(conn: &Connection, jid: &str) -> String {
     if !stored.trim().is_empty() && !is_fallback_name(&canon, &stored) {
         return stored;
     }
-    let (saved, push) = contact_names(conn, &canon);
+    let (saved, push, business) = contact_names(conn, &canon);
     if !saved.trim().is_empty() {
         return saved;
     }
     if !push.trim().is_empty() {
         return push;
+    }
+    if !business.trim().is_empty() {
+        return business;
     }
     if !stored.trim().is_empty() {
         return stored;
@@ -204,12 +228,15 @@ pub fn resolve_display_name(conn: &Connection, jid: &str) -> String {
 /// Same chain as [`resolve_display_name`] minus the chat row itself.
 pub fn resolve_sender_name(conn: &Connection, sender_jid: &str) -> String {
     let canon = super::chats::resolve_canonical(conn, sender_jid);
-    let (saved, push) = contact_names(conn, &canon);
+    let (saved, push, business) = contact_names(conn, &canon);
     if !saved.trim().is_empty() {
         return saved;
     }
     if !push.trim().is_empty() {
         return push;
+    }
+    if !business.trim().is_empty() {
+        return business;
     }
     match domain_part(&canon) {
         "lid" => super::chats::pn_for_lid(conn, &canon)
@@ -409,6 +436,27 @@ pub fn note_contact_name(
     }
 }
 
+/// Record a verified business name (business `verified_name` notification):
+/// the latest non-empty sighting wins in `contacts`, other columns
+/// untouched. Chat-name update at rank [`NAME_RANK_BUSINESS`]: above the
+/// phone fallback, below any push or contact name, so it fills nameless rows
+/// without ever clobbering a better name.
+pub fn note_business_name(conn: &Connection, jid: &str, verified_name: &str) {
+    let name = verified_name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let canon = super::chats::resolve_canonical(conn, jid);
+    if let Err(e) = conn.execute(
+        "INSERT INTO contacts(jid, business_name) VALUES (?1, ?2)
+         ON CONFLICT(jid) DO UPDATE SET business_name = excluded.business_name",
+        rusqlite::params![canon, name],
+    ) {
+        log::warn!("note_business_name contact failed for {canon}: {e}");
+    }
+    set_chat_name(conn, &canon, name, NAME_RANK_BUSINESS);
+}
+
 /// Ranked chat-name write: stores `candidate` when it is non-empty and its
 /// rank beats (or ties) the stored name's inferred rank. Group chats only
 /// accept subjects; DM chats accept anything ranked.
@@ -426,7 +474,7 @@ pub fn set_chat_name(conn: &Connection, jid: &str, candidate: &str, rank: i64) {
             r.get(0)
         })
         .unwrap_or_default();
-    if rank < infer_stored_rank(&canon, &stored) {
+    if rank < infer_stored_rank(conn, &canon, &stored) {
         return;
     }
     if let Err(e) = conn.execute(
@@ -756,6 +804,51 @@ mod tests {
         assert_eq!(name, "Ann Doe");
         // Second run is a no-op once nothing improves.
         assert!(backfill_chat_names(&conn).is_empty());
+    }
+
+    #[test]
+    fn name_chain_contact_beats_push_beats_business_beats_phone() {
+        let (_d, conn) = db();
+        let chat = "5511917765309@s.whatsapp.net";
+        upsert_chat(&conn, &dm(chat));
+        // Phone fallback bottoms out the chain.
+        assert_eq!(resolve_display_name(&conn, chat), "+55 11 91776-5309");
+        // A verified business name beats the phone fallback.
+        note_business_name(&conn, chat, "Acme Inc");
+        assert_eq!(resolve_display_name(&conn, chat), "Acme Inc");
+        // A push name beats the verified business name.
+        note_push_name(&conn, chat, "Annie");
+        assert_eq!(resolve_display_name(&conn, chat), "Annie");
+        // A contact full name beats everything below it…
+        note_contact_name(&conn, chat, Some("Ann Doe"), Some("Ann"), None, None);
+        assert_eq!(resolve_display_name(&conn, chat), "Ann Doe");
+        // …and a later business sighting never clobbers it back.
+        note_business_name(&conn, chat, "Acme Corp");
+        assert_eq!(resolve_display_name(&conn, chat), "Ann Doe");
+        // Sender names follow the same chain.
+        assert_eq!(resolve_sender_name(&conn, chat), "Ann Doe");
+        // The business column kept the latest sighting for the record.
+        let business: String = conn
+            .query_row(
+                "SELECT business_name FROM contacts WHERE jid = ?1",
+                [chat],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(business, "Acme Corp");
+    }
+
+    #[test]
+    fn business_name_empty_never_overwrites() {
+        let (_d, conn) = db();
+        let chat = "a@s.whatsapp.net";
+        upsert_chat(&conn, &dm(chat));
+        note_business_name(&conn, chat, "   ");
+        note_business_name(&conn, chat, "");
+        assert_eq!(resolve_display_name(&conn, chat), "a");
+        note_push_name(&conn, chat, "Annie");
+        note_business_name(&conn, chat, "");
+        assert_eq!(resolve_display_name(&conn, chat), "Annie");
     }
 
     #[test]

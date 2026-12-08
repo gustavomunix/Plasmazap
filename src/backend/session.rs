@@ -27,6 +27,7 @@ use whatsapp_rust::types::events::{EventInterest, Subscription};
 use whatsapp_rust::{CallbackEventHandler, EventDelivery};
 use whatsapp_rust::{
     ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, Server,
+    WAPatchName,
 };
 
 /// Notes §H, ruling 2: `whatsapp.db` is encrypted through `SqliteDatabaseConfig::with_connection_init`,
@@ -462,6 +463,31 @@ impl LinkDriver for WaLink {
             Ok(_) => Ok(None),
             Err(e) => Err(format!("media reupload failed: {e}")),
         }
+    }
+
+    /// Snapshot-replay the contact app-state collection (`critical_unblock_low`,
+    /// home of the `contact` and `lid_contact` verbs per the crate's app-state
+    /// schemas): the replayed `ContactUpdate` events reach the actor through
+    /// the ordinary event path. The summary names collections only — never
+    /// accounts, names or numbers.
+    async fn resync_contact_names(&self) -> Result<String, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        client
+            .resync_app_state_collection(WAPatchName::CriticalUnblockLow)
+            .await
+            .map(|report| {
+                format!(
+                    "synced={:?} retryable={:?} fatal={:?} skipped={:?}",
+                    report.synced, report.retryable, report.fatal, report.skipped
+                )
+            })
+            .map_err(|e| format!("{e:?}"))
     }
 
     async fn stop(&self) {
