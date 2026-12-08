@@ -653,7 +653,10 @@ mod tests {
             jid: "c@s.whatsapp.net".into(),
             read: true,
         };
-        assert!(matches!(intake(&conn, &ev, 500), IncomingResult::Upserted(_)));
+        assert!(matches!(
+            intake(&conn, &ev, 500),
+            IncomingResult::Upserted(_)
+        ));
         let (unread, last_ts): (i64, i64) = conn
             .query_row(
                 "SELECT unread, last_ts FROM chats WHERE jid = 'c@s.whatsapp.net'",
@@ -663,7 +666,10 @@ mod tests {
             .unwrap();
         assert_eq!((unread, last_ts), (0, 500));
         // Re-delivery converges on the same zeroed state.
-        assert!(matches!(intake(&conn, &ev, 500), IncomingResult::Upserted(_)));
+        assert!(matches!(
+            intake(&conn, &ev, 500),
+            IncomingResult::Upserted(_)
+        ));
         // The later history import keeps the cleared counter: the stub
         // watermark (500) is newer than the stale snapshot (100).
         crate::store::chats::upsert_chat(
@@ -688,7 +694,10 @@ mod tests {
             jid: "d@s.whatsapp.net".into(),
             read: false,
         };
-        assert!(matches!(intake(&conn, &ev, 500), IncomingResult::Upserted(_)));
+        assert!(matches!(
+            intake(&conn, &ev, 500),
+            IncomingResult::Upserted(_)
+        ));
         let unread: i64 = conn
             .query_row(
                 "SELECT unread FROM chats WHERE jid = 'd@s.whatsapp.net'",

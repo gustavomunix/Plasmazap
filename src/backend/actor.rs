@@ -1401,9 +1401,7 @@ impl Actor {
             ) {
                 log::warn!("read-self clear unread failed for {canon}: {e}");
             }
-            self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted {
-                jid: canon,
-            }));
+            self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid: canon }));
         }
         for chat in chats {
             self.emit(DomainEvent::Delta(ModelDelta::ReceiptChanged {
@@ -1722,13 +1720,16 @@ mod tests {
         }
     }
 
+    /// One recorded `send_read_receipt` call: chat plus `(sender, id)` pairs.
+    type ReceiptCall = (String, Vec<(String, String)>);
+
     /// Recording [`SendLink`](crate::backend::send::SendLink) behind the
     /// fake driver: the F1a send-path tests observe exactly what the actor
     /// drove over the link. `fail` flips every call to `Link`.
     #[derive(Default)]
     struct RecordingSendLink {
         texts: Mutex<Vec<(String, String, Option<String>)>>,
-        receipts: Mutex<Vec<(String, Vec<(String, String)>)>>,
+        receipts: Mutex<Vec<ReceiptCall>>,
         fail: Mutex<bool>,
     }
 
@@ -1740,11 +1741,10 @@ mod tests {
             body: String,
             quoted_id: Option<String>,
         ) -> Result<String, crate::backend::send::SendError> {
-            self.texts.lock().unwrap().push((
-                chat.to_string(),
-                body,
-                quoted_id,
-            ));
+            self.texts
+                .lock()
+                .unwrap()
+                .push((chat.to_string(), body, quoted_id));
             if *self.fail.lock().unwrap() {
                 return Err(crate::backend::send::SendError::Link("down".to_string()));
             }
@@ -1766,7 +1766,10 @@ mod tests {
             Ok(())
         }
 
-        async fn subscribe_presence(&self, _chat: &str) -> Result<(), crate::backend::send::SendError> {
+        async fn subscribe_presence(
+            &self,
+            _chat: &str,
+        ) -> Result<(), crate::backend::send::SendError> {
             if *self.fail.lock().unwrap() {
                 return Err(crate::backend::send::SendError::Link("down".to_string()));
             }
@@ -2796,14 +2799,13 @@ mod tests {
         let link = Arc::new(RecordingSendLink::default());
         *h.link.send_link.lock().unwrap() = Some(link.clone());
         let req_id = crate::backend::messages::next_req_id();
-        h.tx
-            .send(Command::SendText {
-                req_id,
-                chat: "c@s.whatsapp.net".into(),
-                body: "hello".into(),
-                quoted_id: None,
-            })
-            .unwrap();
+        h.tx.send(Command::SendText {
+            req_id,
+            chat: "c@s.whatsapp.net".into(),
+            body: "hello".into(),
+            quoted_id: None,
+        })
+        .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {
                 matches!(
@@ -2816,11 +2818,7 @@ mod tests {
         .await;
         assert_eq!(
             *link.texts.lock().unwrap(),
-            [(
-                "c@s.whatsapp.net".to_string(),
-                "hello".to_string(),
-                None
-            )]
+            [("c@s.whatsapp.net".to_string(), "hello".to_string(), None)]
         );
         let paths = account_paths(h.root.path(), "a");
         let key = h
@@ -2840,13 +2838,17 @@ mod tests {
             .unwrap();
         assert_eq!(status, crate::backend::send::STATUS_SENT);
         let events = h.sink.events();
-        assert!(events.contains(&DomainEvent::Delta(ModelDelta::MessagesInserted {
-            chat: "c@s.whatsapp.net".into(),
-            rows: 1,
-        })));
-        assert!(events.contains(&DomainEvent::Delta(ModelDelta::ChatUpserted {
-            jid: "c@s.whatsapp.net".into(),
-        })));
+        assert!(
+            events.contains(&DomainEvent::Delta(ModelDelta::MessagesInserted {
+                chat: "c@s.whatsapp.net".into(),
+                rows: 1,
+            }))
+        );
+        assert!(
+            events.contains(&DomainEvent::Delta(ModelDelta::ChatUpserted {
+                jid: "c@s.whatsapp.net".into(),
+            }))
+        );
         h.shutdown().await;
     }
 
@@ -2862,14 +2864,13 @@ mod tests {
         h.wait_events(2).await;
         // No `send_link` installed: the driver reports no live link.
         let req_id = crate::backend::messages::next_req_id();
-        h.tx
-            .send(Command::SendText {
-                req_id,
-                chat: "c@s.whatsapp.net".into(),
-                body: "hello".into(),
-                quoted_id: None,
-            })
-            .unwrap();
+        h.tx.send(Command::SendText {
+            req_id,
+            chat: "c@s.whatsapp.net".into(),
+            body: "hello".into(),
+            quoted_id: None,
+        })
+        .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {
                 matches!(
@@ -2939,12 +2940,11 @@ mod tests {
         }
         let link = Arc::new(RecordingSendLink::default());
         *h.link.send_link.lock().unwrap() = Some(link.clone());
-        h.tx
-            .send(Command::MarkRead {
-                chat: "c@s.whatsapp.net".into(),
-                up_to_ts: 1_700_000_002,
-            })
-            .unwrap();
+        h.tx.send(Command::MarkRead {
+            chat: "c@s.whatsapp.net".into(),
+            up_to_ts: 1_700_000_002,
+        })
+        .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {
                 matches!(
@@ -2974,11 +2974,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unread, 0);
-        assert!(h.sink.events().contains(&DomainEvent::Delta(
-            ModelDelta::ReceiptChanged {
-                chat: "c@s.whatsapp.net".into(),
-            }
-        )));
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::ReceiptChanged {
+                    chat: "c@s.whatsapp.net".into(),
+                }))
+        );
         h.shutdown().await;
     }
 

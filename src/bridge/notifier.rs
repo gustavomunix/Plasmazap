@@ -159,11 +159,8 @@ pub struct NotifierBridgeRust;
 
 impl qobject::NotifierBridge {
     fn reply(self: Pin<&mut Self>, chat_jid: &QString, text: &QString) {
-        let Some(cmd) = reply_command(
-            &chat_jid.to_string(),
-            &text.to_string(),
-            next_req_id(),
-        ) else {
+        let Some(cmd) = reply_command(&chat_jid.to_string(), &text.to_string(), next_req_id())
+        else {
             return;
         };
         hub().send(cmd);
