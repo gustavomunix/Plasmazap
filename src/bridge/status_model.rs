@@ -195,14 +195,16 @@ impl StatusListState {
             .filter_map(|jid| {
                 let mut rows = by_sender.remove(jid)?.clone();
                 rows.sort_by_key(|v| v.ts_ms);
-                let first = rows.first()?;
-                let latest = rows.iter().map(|v| v.ts_ms).max().unwrap_or(first.ts_ms);
+                // Sender-level fields come from the newest row (the
+                // freshest snapshot if per-row values ever diverge).
+                let newest = rows.last()?;
+                let latest = rows.iter().map(|v| v.ts_ms).max().unwrap_or(newest.ts_ms);
                 Some(serde_json::json!({
-                    "senderJid": first.sender_jid,
-                    "senderName": first.sender_name,
-                    "avatarUrl": first.avatar_url,
-                    "isOwn": first.is_own,
-                    "muted": first.muted,
+                    "senderJid": newest.sender_jid,
+                    "senderName": newest.sender_name,
+                    "avatarUrl": newest.avatar_url,
+                    "isOwn": newest.is_own,
+                    "muted": newest.muted,
                     "latestTsMs": latest,
                     "unseenCount": rows.iter().filter(|v| !v.seen).count(),
                     "statuses": rows.iter().map(|v| serde_json::json!({
@@ -220,24 +222,48 @@ impl StatusListState {
     }
 }
 
-/// Settle a pending status-media upload from a drained event batch:
-/// `Some(Ok(media_id))` on the upload's `MediaReady`, `Some(Err(()))`
-/// on its failed `SendResult`, `None` while still in flight (or when
-/// no upload is pending). The actor emits `MediaReady` before the
-/// correlated `SendResult`, so the first matching event wins.
-fn upload_outcome(events: &[DomainEvent], pending_req: u64) -> Option<Result<String, ()>> {
+/// How long a status-media upload may stay pending before it is
+/// abandoned as failed (the actor early-returns without any delta
+/// when no account/db is ready, which would otherwise hang forever).
+const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn upload_expired(elapsed: std::time::Duration) -> bool {
+    elapsed >= UPLOAD_TIMEOUT
+}
+
+/// Settle a pending status-media upload from a drained event batch.
+/// `MediaReady` carries no req_id, so correlation runs through the
+/// actor's ordering: `upload_new` emits `MediaReady` and the actor
+/// then emits the correlated success `SendResult` for our
+/// `UploadMedia` req_id. Scanning sequentially, the MediaReady
+/// immediately preceding our success SendResult settles the upload
+/// (foreign MediaReadys earlier in the stream only replace the
+/// candidate); our failed SendResult settles as `Err` regardless.
+/// `candidate` persists across batches. A success SendResult with no
+/// preceding MediaReady stays unsettled — the timeout clears it
+/// rather than posting a guessed media id.
+fn upload_outcome(
+    events: &[DomainEvent],
+    pending_req: u64,
+    candidate: &mut Option<String>,
+) -> Option<Result<String, ()>> {
     if pending_req == 0 {
         return None;
     }
     for ev in events {
         match ev {
             DomainEvent::Delta(crate::backend::messages::ModelDelta::MediaReady { media_id }) => {
-                return Some(Ok(media_id.clone()));
+                *candidate = Some(media_id.clone());
             }
             DomainEvent::Delta(crate::backend::messages::ModelDelta::SendResult {
                 req_id,
-                error: Some(_),
-            }) if *req_id == pending_req => return Some(Err(())),
+                error,
+            }) if *req_id == pending_req => {
+                return match error {
+                    Some(_) => Some(Err(())),
+                    None => candidate.clone().map(Ok),
+                };
+            }
             _ => {}
         }
     }
@@ -348,6 +374,12 @@ pub mod qobject {
             kind: &QString,
             mime: &QString,
         );
+        /// Task 24 review: abandon a pending status upload (composer
+        /// timeout or dialog close) so a late MediaReady cannot settle
+        /// a later, unrelated post.
+        #[qinvokable]
+        #[cxx_name = "cancelStatusUpload"]
+        fn cancel_status_upload(self: Pin<&mut StatusModel>);
     }
 
     impl cxx_qt::Threading for StatusModel {}
@@ -359,6 +391,12 @@ pub struct StatusModelRust {
     upload_pending: bool,
     /// `req_id` of the in-flight status-media upload (0 = none).
     pending_upload_req: u64,
+    /// Latest `MediaReady` id seen while an upload is pending
+    /// (correlated against our success `SendResult`; see
+    /// [`upload_outcome`]).
+    pending_candidate: Option<String>,
+    /// Start of the pending upload (timeout guard).
+    pending_since: Option<Instant>,
     state: StatusListState,
     db: CachedConn,
     gate: Arc<Mutex<SinkGate>>,
@@ -371,6 +409,8 @@ impl Default for StatusModelRust {
             uploaded_media_id: QString::default(),
             upload_pending: false,
             pending_upload_req: 0,
+            pending_candidate: None,
+            pending_since: None,
             state: StatusListState::new(),
             db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
@@ -422,6 +462,8 @@ impl qobject::StatusModel {
 
     fn forget_db(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().pending_upload_req = 0;
+        self.as_mut().rust_mut().pending_candidate = None;
+        self.as_mut().rust_mut().pending_since = None;
         self.as_mut().set_upload_pending(false);
         self.as_mut().rust_mut().db.clear();
         if self.as_mut().rust_mut().state.rows().is_empty() {
@@ -448,14 +490,32 @@ impl qobject::StatusModel {
             .collect::<Vec<_>>();
         // Settle a pending status-media upload first: its `MediaReady`
         // batch carries no status delta, so the relevance gate below
-        // would otherwise drop it.
+        // would otherwise drop it. An expired pending upload (actor
+        // early-returned without any delta) is abandoned as failed.
         let pending = self.as_mut().rust_mut().pending_upload_req;
-        if let Some(outcome) = upload_outcome(&events, pending) {
+        let expired = self
+            .as_mut()
+            .rust_mut()
+            .pending_since
+            .is_some_and(|since| upload_expired(since.elapsed()));
+        if pending != 0 && expired {
             self.as_mut().rust_mut().pending_upload_req = 0;
+            self.as_mut().rust_mut().pending_candidate = None;
+            self.as_mut().rust_mut().pending_since = None;
             self.as_mut().set_upload_pending(false);
-            if let Ok(media_id) = outcome {
-                self.as_mut()
-                    .set_uploaded_media_id(QString::from(media_id.as_str()));
+        } else if pending != 0 {
+            let mut candidate = self.as_mut().rust_mut().pending_candidate.take();
+            let outcome = upload_outcome(&events, pending, &mut candidate);
+            self.as_mut().rust_mut().pending_candidate = candidate;
+            if let Some(outcome) = outcome {
+                self.as_mut().rust_mut().pending_upload_req = 0;
+                self.as_mut().rust_mut().pending_candidate = None;
+                self.as_mut().rust_mut().pending_since = None;
+                self.as_mut().set_upload_pending(false);
+                if let Ok(media_id) = outcome {
+                    self.as_mut()
+                        .set_uploaded_media_id(QString::from(media_id.as_str()));
+                }
             }
         }
         if events.is_empty() {
@@ -605,6 +665,8 @@ impl qobject::StatusModel {
     ) {
         let req_id = next_req_id();
         self.as_mut().rust_mut().pending_upload_req = req_id;
+        self.as_mut().rust_mut().pending_candidate = None;
+        self.as_mut().rust_mut().pending_since = Some(Instant::now());
         self.as_mut().set_uploaded_media_id(QString::default());
         self.as_mut().set_upload_pending(true);
         hub().send(Command::UploadMedia {
@@ -614,6 +676,13 @@ impl qobject::StatusModel {
             mime: mime.to_string(),
         });
         self.as_mut().flush_backlog();
+    }
+
+    fn cancel_status_upload(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().pending_upload_req = 0;
+        self.as_mut().rust_mut().pending_candidate = None;
+        self.as_mut().rust_mut().pending_since = None;
+        self.as_mut().set_upload_pending(false);
     }
 
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
@@ -857,25 +926,57 @@ mod tests {
     #[test]
     fn upload_completion_matches_pending_request() {
         use crate::backend::messages::{ErrorCode, ModelDelta};
-        let ready = vec![DomainEvent::Delta(ModelDelta::MediaReady {
-            media_id: "abc123".into(),
-        })];
+        fn ready(id: &str) -> DomainEvent {
+            DomainEvent::Delta(ModelDelta::MediaReady {
+                media_id: id.into(),
+            })
+        }
+        fn result(req_id: u64, error: Option<ErrorCode>) -> DomainEvent {
+            DomainEvent::Delta(ModelDelta::SendResult { req_id, error })
+        }
+        // Our MediaReady alone does not settle: the correlated success
+        // SendResult must arrive (the actor emits MediaReady from
+        // upload_new, then SendResult for the UploadMedia command).
+        let mut candidate = None;
+        assert!(upload_outcome(&[ready("abc123")], 7, &mut candidate).is_none());
+        assert_eq!(candidate.as_deref(), Some("abc123"));
         assert!(matches!(
-            upload_outcome(&ready, 7),
+            upload_outcome(&[result(7, None)], 7, &mut candidate),
             Some(Ok(id)) if id == "abc123"
         ));
-        // No pending upload: a stray MediaReady is not ours.
-        assert!(upload_outcome(&ready, 0).is_none());
-        let failed = vec![DomainEvent::Delta(ModelDelta::SendResult {
-            req_id: 7,
-            error: Some(ErrorCode::Storage),
-        })];
-        assert!(matches!(upload_outcome(&failed, 7), Some(Err(()))));
+        // Interleaved foreign MediaReady: the one immediately preceding
+        // our success SendResult wins, not the first in the batch.
+        let mut candidate = None;
+        let batch = [ready("foreign"), ready("ours"), result(7, None)];
+        assert!(matches!(
+            upload_outcome(&batch, 7, &mut candidate),
+            Some(Ok(id)) if id == "ours"
+        ));
+        // No pending upload: nothing settles, candidate untouched.
+        let mut candidate = None;
+        assert!(upload_outcome(&[ready("abc123")], 0, &mut candidate).is_none());
+        assert!(candidate.is_none());
+        // Our failed SendResult settles as Err even with a candidate.
+        let mut candidate = Some("abc123".to_string());
+        assert!(matches!(
+            upload_outcome(&[result(7, Some(ErrorCode::Storage))], 7, &mut candidate),
+            Some(Err(()))
+        ));
         // A SendResult for another request does not settle ours.
-        let other = vec![DomainEvent::Delta(ModelDelta::SendResult {
-            req_id: 8,
-            error: Some(ErrorCode::Storage),
-        })];
-        assert!(upload_outcome(&other, 7).is_none());
+        let mut candidate = Some("abc123".to_string());
+        assert!(
+            upload_outcome(&[result(8, Some(ErrorCode::Storage))], 7, &mut candidate).is_none()
+        );
+        // Success without any preceding MediaReady stays unsettled
+        // (the upload timeout clears it instead of posting blind).
+        let mut candidate = None;
+        assert!(upload_outcome(&[result(7, None)], 7, &mut candidate).is_none());
+    }
+
+    #[test]
+    fn upload_timeout_expires_pending() {
+        assert!(!upload_expired(std::time::Duration::from_secs(179)));
+        assert!(upload_expired(std::time::Duration::from_secs(180)));
+        assert!(upload_expired(std::time::Duration::from_secs(600)));
     }
 }

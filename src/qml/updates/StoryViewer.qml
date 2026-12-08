@@ -176,6 +176,18 @@ Kirigami.Page {
                     videoOutput: output
                     autoPlay: true
                 }
+                // Press-and-hold pauses playback too, not only the
+                // segment clock (MediaPlayer has no paused property in
+                // Qt 6; drive play()/pause()).
+                Connections {
+                    target: viewer
+                    function onHeldChanged() {
+                        if (viewer.held)
+                            videoPlayer.pause();
+                        else
+                            videoPlayer.play();
+                    }
+                }
                 Multimedia.VideoOutput {
                     id: output
 

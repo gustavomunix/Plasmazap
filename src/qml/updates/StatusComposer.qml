@@ -5,9 +5,10 @@
 // StatusModel.postText / postImage / postVideo; a picked file first
 // rides uploadMediaForStatus into the media cache and the resulting
 // media id lands in uploadedMediaId, which the poll below turns into
-// the post. Privacy maps onto the persisted audience strings:
-// "contacts" (all contacts), "denylist" (contacts except the saved
-// list), "allowlist" (only the saved list).
+// the post. Privacy is gated to "contacts" for now: the restricted
+// audience modes (denylist/allowlist) resolve against the persisted
+// audience list, which no UI can edit yet — offering them would post
+// to an empty or stale audience silently (Task 24 review).
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -27,6 +28,10 @@ Kirigami.Dialog {
     property string mediaKind: ""
     property string mediaMime: ""
     property bool awaitingUpload: false
+    // Wall-clock start of the pending upload (timeout guard; mirrors
+    // the Rust UPLOAD_TIMEOUT in StatusModel).
+    property double awaitingSinceMs: 0
+    readonly property int uploadTimeoutMs: 180000
     property string uploadError: ""
     property int selectedBackground: 0
 
@@ -51,11 +56,12 @@ Kirigami.Dialog {
     ]
     // Preview-only generic families (the phone renders the real fonts).
     readonly property var fontFamilies: ["Sans Serif", "Sans Serif", "Cursive", "Sans Serif", "Serif", "Serif", "Sans Serif", "Monospace"]
-    readonly property var privacyValues: ["contacts", "denylist", "allowlist"]
+    // Gated to "contacts" until an audience picker can edit the
+    // persisted list (see header comment): denylist/allowlist stay
+    // unselectable rather than posting to nobody.
+    readonly property var privacyValues: ["contacts"]
     readonly property var privacyLabels: [
-        i18nc("@option", "My contacts"),
-        i18nc("@option", "My contacts except…"),
-        i18nc("@option", "Only share with…")
+        i18nc("@option", "My contacts")
     ]
 
     readonly property bool canPost: composer.mode === "text" ? bodyField.text.trim() !== "" : composer.mediaPath !== "" && !composer.awaitingUpload
@@ -65,7 +71,13 @@ Kirigami.Dialog {
     preferredWidth: Kirigami.Units.gridUnit * 26
     maximumWidth: preferredWidth
     closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
-    onClosed: composer.awaitingUpload = false
+    onClosed: {
+        // Abandon a still-pending upload on both sides so a late
+        // completion cannot settle a later, unrelated post.
+        if (composer.awaitingUpload)
+            composer.cancelUpload();
+        composer.awaitingUpload = false;
+    }
 
     function argbColor(argb) {
         const hex = (argb >>> 0).toString(16).padStart(8, "0");
@@ -108,20 +120,37 @@ Kirigami.Dialog {
             return;
         }
         composer.awaitingUpload = true;
+        composer.awaitingSinceMs = Date.now();
         composer.statusModel.uploadMediaForStatus(composer.mediaPath, composer.mediaKind, composer.mediaMime);
         composer.checkUpload();
+    }
+
+    function cancelUpload() {
+        if (composer.statusModel && typeof composer.statusModel.cancelStatusUpload === "function")
+            composer.statusModel.cancelStatusUpload();
+    }
+
+    function failUpload(message) {
+        composer.awaitingUpload = false;
+        composer.uploadError = message;
+        composer.cancelUpload();
     }
 
     function checkUpload() {
         if (!composer.awaitingUpload || !composer.statusModel)
             return;
+        // The actor can early-return without emitting any delta (no
+        // account ready): without this bound the poll spins forever.
+        if (composer.awaitingSinceMs > 0 && Date.now() - composer.awaitingSinceMs > composer.uploadTimeoutMs) {
+            composer.failUpload(i18nc("@info", "Upload timed out. Try again."));
+            return;
+        }
         const mediaId = composer.statusModel.uploadedMediaId ?? "";
         if (mediaId !== "") {
             composer.awaitingUpload = false;
             composer.postMedia(mediaId);
         } else if (composer.statusModel.uploadPending === false) {
-            composer.awaitingUpload = false;
-            composer.uploadError = i18nc("@info", "Could not upload the selected file.");
+            composer.failUpload(i18nc("@info", "Could not upload the selected file."));
         }
     }
 
@@ -156,6 +185,7 @@ Kirigami.Dialog {
         composer.mediaKind = "";
         composer.mediaMime = "";
         composer.awaitingUpload = false;
+        composer.awaitingSinceMs = 0;
         composer.uploadError = "";
         composer.selectedBackground = 0;
         fontCombo.currentIndex = 0;
@@ -167,7 +197,13 @@ Kirigami.Dialog {
         interval: 200
         repeat: true
         running: composer.awaitingUpload && composer.visible
-        onTriggered: composer.checkUpload()
+        onTriggered: {
+            // Drive the model's flush (settles completion and the
+            // Rust-side timeout) even when no new delta arrived.
+            if (composer.statusModel && typeof composer.statusModel.refreshNow === "function")
+                composer.statusModel.refreshNow();
+            composer.checkUpload();
+        }
     }
 
     FileDialog {
@@ -370,6 +406,14 @@ Kirigami.Dialog {
                 model: composer.privacyLabels
                 Accessible.name: i18nc("@info:accessibility", "Status privacy")
             }
+        }
+
+        QQC2.Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            font: Kirigami.Theme.smallFont
+            color: Kirigami.Theme.disabledTextColor
+            text: i18nc("@info", "Restricted audiences are not available yet: new statuses are visible to your contacts.")
         }
 
         Kirigami.Separator {
