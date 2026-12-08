@@ -18,6 +18,24 @@ pub mod store;
 pub const APP_ID: &str = "io.github.whatsapp_plasma.WhatsAppPlasma";
 pub const BIN_NAME: &str = "whatsapp-plasma";
 
+/// User-visible application display name (F2a item 1): the KAboutData
+/// display name behind the window title, plus the tray strings. Pairing
+/// and device names in `backend::session` and the keystore labels
+/// intentionally keep their own values and never use this.
+pub const DISPLAY_NAME: &str = "Plasmazap";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// F2a item 1: the user-visible display name is Plasmazap, not the
+    /// repository/binary name.
+    #[test]
+    fn display_name_is_plasmazap() {
+        assert_eq!(DISPLAY_NAME, "Plasmazap");
+    }
+}
+
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {

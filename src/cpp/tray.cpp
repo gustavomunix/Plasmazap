@@ -18,20 +18,35 @@ QString s_appId;
 int s_unread = 0;
 QAction *s_toggle = nullptr;
 
+QIcon base_app_icon()
+{
+    // F2a item 2: same preference as the window icon — the bundled qrc
+    // icon wins, the theme icon is only a fallback.
+    QIcon icon(QStringLiteral(":/io/github/whatsapp_plasma/WhatsAppPlasma/icons/app-icon.svg"));
+    if (icon.isNull()) {
+        icon = QIcon::fromTheme(s_appId);
+    }
+    return icon;
+}
+
 void refresh_icon()
 {
     if (!s_item) {
         return;
     }
     if (s_unread <= 0) {
-        s_item->setIconByName(s_appId);
+        if (QIcon::hasThemeIcon(s_appId)) {
+            s_item->setIconByName(s_appId);
+        } else {
+            s_item->setIconByPixmap(base_app_icon().pixmap(64, 64));
+        }
         s_item->setToolTipSubTitle(QString());
         return;
     }
     // Badge: app icon with a count pill bottom-right. The QML Notification
     // API exposes no pixmap (docs check, Task 14: iconName only), so the
     // badge is composed here onto the icon pixmap instead.
-    QPixmap pm = QIcon::fromTheme(s_appId).pixmap(64, 64);
+    QPixmap pm = base_app_icon().pixmap(64, 64);
     if (pm.isNull()) {
         pm = QPixmap(64, 64);
         pm.fill(Qt::transparent);
@@ -77,7 +92,11 @@ bool wap_install_tray(QQmlApplicationEngine &engine, const QString &appId, const
         return true;
     }
     auto *item = new KStatusNotifierItem(appId, qApp);
-    item->setIconByName(appId);
+    if (QIcon::hasThemeIcon(appId)) {
+        item->setIconByName(appId);
+    } else {
+        item->setIconByPixmap(base_app_icon().pixmap(64, 64));
+    }
     item->setTitle(title);
     item->setToolTipTitle(title);
     item->setCategory(KStatusNotifierItem::Communications);
@@ -102,8 +121,8 @@ bool wap_install_tray(QQmlApplicationEngine &engine, const QString &appId, const
     QObject::connect(menu, &QMenu::aboutToShow, window, [window]() {
         if (s_toggle) {
             s_toggle->setText(window->isVisible()
-                ? i18nc("@action:tray", "Hide WhatsApp-Plasma")
-                : i18nc("@action:tray", "Show WhatsApp-Plasma"));
+                ? i18nc("@action:tray", "Hide Plasmazap")
+                : i18nc("@action:tray", "Show Plasmazap"));
         }
     });
     menu->addSeparator();
