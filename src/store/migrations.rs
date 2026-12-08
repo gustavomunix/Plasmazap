@@ -4,10 +4,10 @@
 use rusqlite::Connection;
 
 use super::StoreError;
-use super::schema::{V2_SCHEMA, V3_DELTA};
+use super::schema::{V2_SCHEMA, V3_DELTA, V4_DELTA};
 
 /// Current schema version stamped in `PRAGMA user_version`.
-pub const CURRENT_VERSION: i64 = 3;
+pub const CURRENT_VERSION: i64 = 4;
 
 /// Bring `conn` from any older version up to [`CURRENT_VERSION`], idempotently.
 pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
@@ -30,7 +30,12 @@ pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
     }
     if version <= 2 {
         conn.execute_batch(&format!(
-            "BEGIN;\n{V3_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
+            "BEGIN;\n{V3_DELTA}\nPRAGMA user_version = 3;\nCOMMIT;"
+        ))?;
+    }
+    if version <= 3 {
+        conn.execute_batch(&format!(
+            "BEGIN;\n{V4_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
         ))?;
     }
     Ok(())
@@ -44,12 +49,13 @@ mod tests {
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
     #[test]
-    fn fresh_db_is_v3_with_avatar_columns() {
+    fn fresh_db_is_v4_with_avatar_columns() {
         let dir = tempfile::tempdir().unwrap();
         let conn = open_p1(&dir.path().join("app.db"), KEY).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
+        assert_eq!(version, 4);
         assert_eq!(version, CURRENT_VERSION);
         for table in ["chats", "contacts"] {
             let n: i64 = conn
@@ -93,5 +99,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(chats, 1);
+    }
+
+    /// F2a item 4: the V4 delta adds the starred partial index and the
+    /// `jid_alias(canonical)` index; the runner is idempotent.
+    #[test]
+    fn v4_adds_perf_indexes_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = open_p1(&path, KEY).unwrap();
+        for idx in ["idx_messages_starred", "idx_jid_alias_canonical"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "{idx} missing after migration");
+        }
+        // Re-running the migrations on a v4 database is a no-op.
+        apply_migrations(&conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_VERSION);
+    }
+
+    /// F2a item 4: the timeline page query must use `idx_messages_chat_ts`
+    /// (not a scan) and the starred list must use `idx_messages_starred`.
+    #[test]
+    fn explain_open_and_starred_use_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT chat FROM messages
+                 WHERE chat = ?1 AND ts < ?2 ORDER BY ts DESC, rowid DESC LIMIT ?3",
+            )
+            .unwrap()
+            .query_map(rusqlite::params!["c", 100i64, 20i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|l| l.contains("idx_messages_chat_ts")),
+            "page plan lost the chat/ts index: {plan:?}"
+        );
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT chat FROM messages
+                 WHERE starred = 1 ORDER BY ts DESC, rowid DESC LIMIT ?1",
+            )
+            .unwrap()
+            .query_map([200i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|l| l.contains("idx_messages_starred")),
+            "starred plan scans messages: {plan:?}"
+        );
     }
 }

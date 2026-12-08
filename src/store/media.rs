@@ -168,34 +168,64 @@ pub fn make_thumbnail_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     (!buf.is_empty()).then_some(buf)
 }
 
+fn row_to_media(r: &rusqlite::Row<'_>) -> Result<MediaRow, rusqlite::Error> {
+    Ok(MediaRow {
+        id: r.get(0)?,
+        mime: r.get(1)?,
+        size: r.get(2)?,
+        sha256: r.get(3)?,
+        enc_sha256: r.get(4)?,
+        direct_path: r.get(5)?,
+        media_key: r.get(6)?,
+        local_path: r.get(7)?,
+        thumb_blob: r.get(8)?,
+        duration: r.get(9)?,
+        width: r.get(10)?,
+        height: r.get(11)?,
+        waveform: r.get(12)?,
+        state: r.get(13)?,
+    })
+}
+
 /// Read one media index row by id; `None` when never indexed. Used by the
 /// P2-1 transfer path to build CDN params from the stored columns.
 pub fn get_media(conn: &rusqlite::Connection, id: &str) -> Option<MediaRow> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT id, mime, size, sha256, enc_sha256, direct_path, media_key,
             local_path, thumb_blob, duration, width, height, waveform, state
          FROM media WHERE id = ?1",
-        [id],
-        |r| {
-            Ok(MediaRow {
-                id: r.get(0)?,
-                mime: r.get(1)?,
-                size: r.get(2)?,
-                sha256: r.get(3)?,
-                enc_sha256: r.get(4)?,
-                direct_path: r.get(5)?,
-                media_key: r.get(6)?,
-                local_path: r.get(7)?,
-                thumb_blob: r.get(8)?,
-                duration: r.get(9)?,
-                width: r.get(10)?,
-                height: r.get(11)?,
-                waveform: r.get(12)?,
-                state: r.get(13)?,
-            })
-        },
     )
+    .and_then(|mut q| q.query_row([id], row_to_media))
     .ok()
+}
+
+/// Media index rows for a whole window in one query (F2a item 4), keyed by
+/// media id. Unknown ids are simply absent.
+pub fn get_media_many(
+    conn: &rusqlite::Connection,
+    ids: &[String],
+) -> std::collections::HashMap<String, MediaRow> {
+    use std::collections::HashMap;
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return out;
+    }
+    let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT id, mime, size, sha256, enc_sha256, direct_path, media_key,
+            local_path, thumb_blob, duration, width, height, waveform, state
+         FROM media WHERE id IN ({marks})"
+    );
+    let params: Vec<&dyn rusqlite::ToSql> =
+        ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+    if let Ok(mut q) = conn.prepare(&sql)
+        && let Ok(rows) = q.query_map(params.as_slice(), row_to_media)
+    {
+        for row in rows.flatten() {
+            out.insert(row.id.clone(), row);
+        }
+    }
+    out
 }
 
 /// Move `media.id` to `state` (`pending` → `downloading` → `cached`, or
@@ -440,6 +470,30 @@ mod tests {
             .unwrap();
         assert_eq!((n, mime.as_str(), size), (1, "image/jpeg", 42));
         let _ = MediaRow::default();
+    }
+
+    /// F2a item 4: the window fetches all its media rows in one query.
+    #[test]
+    fn get_media_many_batches_one_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for id in ["a", "b"] {
+            insert_media(
+                &conn,
+                &MediaRow {
+                    id: id.into(),
+                    mime: "image/jpeg".into(),
+                    size: 42,
+                    state: "cached".into(),
+                    ..MediaRow::default()
+                },
+            );
+        }
+        let many = get_media_many(&conn, &["a".into(), "b".into(), "zz".into()]);
+        assert_eq!(many.len(), 2);
+        assert_eq!(many["a"].size, 42);
+        assert_eq!(get_media(&conn, "a").map(|r| r.size), Some(42));
+        assert!(get_media_many(&conn, &[]).is_empty());
     }
 
     #[test]

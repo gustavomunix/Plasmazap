@@ -73,6 +73,11 @@ pub fn open_app_db(path: &Path, key_hex: &str) -> Result<Connection, StoreError>
     }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // F2a item 4: set once per connection (SQLCipher ignores `mmap_size`,
+    // so failures here must never break the open).
+    conn.pragma_update(None, "cache_size", "-16384").ok();
+    conn.pragma_update(None, "temp_store", "MEMORY").ok();
+    conn.pragma_update(None, "mmap_size", "268435456").ok();
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version == 0 {
         conn.execute_batch(
@@ -85,12 +90,57 @@ pub fn open_app_db(path: &Path, key_hex: &str) -> Result<Connection, StoreError>
     Ok(conn)
 }
 
+/// Process-wide shared handle for the GUI thread (F2a item 4): every chat
+/// open used to pay a full `open_app_db` (key KDF, `PRAGMA`s, migration
+/// probe) plus a cold page cache, because each model owned its own
+/// `CachedConn`. All models live on the Qt thread, so one handle per
+/// `(path, key)` shared through this `thread_local` makes the second open
+/// reuse a warm connection with cached statements. Models on other threads
+/// get their own `thread_local` slot, so the GUI-thread-only contract of
+/// `CachedConn::ptr` is unchanged.
+thread_local! {
+    static SHARED_CONN: std::cell::RefCell<Option<(String, String, Connection)>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Borrow the shared GUI-thread handle for `(path, key)`, opening it on
+/// first use. Returns a raw pointer into the `thread_local` slot: valid
+/// until the next `set`/`clear` (or a different database) on this thread —
+/// the same contract as [`CachedConn::ptr`]. `None` when unconfigured or
+/// the key fails.
+fn shared_ptr(path: &str, key_hex: &str) -> Option<*const Connection> {
+    if path.is_empty() {
+        return None;
+    }
+    SHARED_CONN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let matches = slot
+            .as_ref()
+            .is_some_and(|(p, k, _)| p == path && k == key_hex);
+        if !matches {
+            match open_p1(Path::new(path), key_hex) {
+                Ok(conn) => *slot = Some((path.to_string(), key_hex.to_string(), conn)),
+                Err(_) => {
+                    *slot = None;
+                    return None;
+                }
+            }
+        }
+        slot.as_ref().map(|(_, _, conn)| conn as *const Connection)
+    })
+}
+
 /// One lazily-opened, reused SQLCipher handle per model (F1b perf item
 /// 7.1: `open_p1` runs the key KDF plus `PRAGMA`s plus migrations, so
 /// every GUI-thread call reusing this handle removes one full open per
 /// flush/open/load/filter switch). The handle lives on the GUI thread
 /// only (Qt wrappers take a raw pointer while emitting signals; see the
 /// `ptr` audit notes at each use).
+///
+/// Since F2a item 4 the handles are process-wide shared per `(path, key)`
+/// through the GUI-thread `SHARED_CONN` slot: the per-model `conn` is only
+/// a fallback that is dropped as soon as the shared slot serves the same
+/// database.
 #[derive(Default)]
 pub struct CachedConn {
     path: String,
@@ -105,17 +155,31 @@ impl CachedConn {
 
     /// Point at a new database, dropping any open handle (the next `ptr`
     /// reopens lazily, so `openDatabase`/re-key never serves a stale file).
+    /// A shared slot holding a *different* database is dropped too, so a
+    /// re-point never keeps two databases open; a matching slot is kept and
+    /// shared.
     pub fn set(&mut self, path: &str, key_hex: &str) {
         self.conn = None;
         self.path = path.to_string();
         self.key_hex = key_hex.to_string();
+        SHARED_CONN.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some((p, k, _)) = slot.as_ref()
+                && (p != path || k != key_hex)
+            {
+                *slot = None;
+            }
+        });
     }
 
     /// Forget everything (logout/account wipe): the next `ptr` is `None`.
+    /// The shared slot is dropped as well so no model keeps serving the
+    /// wiped database.
     pub fn clear(&mut self) {
         self.conn = None;
         self.path.clear();
         self.key_hex.clear();
+        SHARED_CONN.with(|slot| *slot.borrow_mut() = None);
     }
 
     pub fn is_configured(&self) -> bool {
@@ -123,32 +187,32 @@ impl CachedConn {
     }
 
     /// Lazily open (the first use runs `open_p1`); `false` when
-    /// unconfigured or the key fails. An open handle is never reopened.
+    /// unconfigured or the key fails. The handle comes from the shared
+    /// GUI-thread slot, so the second model opening the same database pays
+    /// no second KDF and shares the warm page cache.
     pub fn ensure(&mut self) -> bool {
-        if self.conn.is_some() {
-            return true;
-        }
         if !self.is_configured() {
             return false;
         }
-        match open_p1(Path::new(&self.path), &self.key_hex) {
-            Ok(conn) => {
-                self.conn = Some(conn);
-                true
-            }
-            Err(_) => false,
+        if shared_ptr(&self.path, &self.key_hex).is_none() {
+            return false;
         }
+        // Served from the shared slot: drop any per-model duplicate.
+        self.conn = None;
+        true
     }
 
     /// Raw handle for Qt wrappers that must emit signals while reading.
     /// SAFETY at each use: valid until the next `set`/`clear` on this same
-    /// object; no wrapper drops or replaces the handle while derived
-    /// references are live (audited per call site).
+    /// object (or another model's `set` to a different database / `clear`);
+    /// no wrapper drops or replaces the handle while derived references are
+    /// live (audited per call site). All GUI-thread uses are sequential, so
+    /// a pointer taken in one call never outlives that call.
     pub fn ptr(&mut self) -> Option<*const Connection> {
         if !self.ensure() {
             return None;
         }
-        self.conn.as_ref().map(|c| c as *const Connection)
+        shared_ptr(&self.path, &self.key_hex)
     }
 }
 
@@ -223,19 +287,14 @@ mod tests {
         // (key KDF + migrations) never runs.
         assert!(db.ensure());
         let first = db.ptr().unwrap() as usize;
-        db.conn
-            .as_ref()
-            .unwrap()
+        unsafe { &*db.ptr().unwrap() }
             .execute("INSERT INTO settings VALUES ('k', 'v')", [])
             .unwrap();
         assert!(db.ensure());
         let second = db.ptr().unwrap() as usize;
         assert_eq!(first, second, "ptr() twice must reuse one handle");
         // ...and the write through the first handle is visible: same conn.
-        let v: String = db
-            .conn
-            .as_ref()
-            .unwrap()
+        let v: String = unsafe { &*db.ptr().unwrap() }
             .query_row("SELECT value FROM settings WHERE key = 'k'", [], |r| {
                 r.get(0)
             })
@@ -247,6 +306,36 @@ mod tests {
         db.clear();
         assert!(!db.is_configured());
         assert_eq!(db.ptr(), None);
+    }
+
+    /// F2a item 4: two models on the same thread opening the same database
+    /// share one handle (one KDF, one warm page cache).
+    #[test]
+    fn shared_slot_serves_two_models_with_one_handle() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("app.db").to_string_lossy().into_owned();
+        let mut a = CachedConn::new();
+        let mut b = CachedConn::new();
+        a.set(&path, KEY);
+        b.set(&path, KEY);
+        assert!(a.ensure());
+        assert!(b.ensure());
+        assert_eq!(
+            a.ptr().unwrap() as usize,
+            b.ptr().unwrap() as usize,
+            "same (path, key) must share one handle"
+        );
+        // A re-point to another database drops the shared slot entry.
+        let other = d.path().join("other.db").to_string_lossy().into_owned();
+        b.set(&other, KEY);
+        assert!(b.ensure());
+        assert_ne!(
+            a.ptr().unwrap() as usize,
+            b.ptr().unwrap() as usize,
+            "different databases must not share a handle"
+        );
+        a.clear();
+        b.clear();
     }
 
     #[test]

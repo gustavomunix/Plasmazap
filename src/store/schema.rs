@@ -206,6 +206,15 @@ ALTER TABLE chats ADD COLUMN avatar_path TEXT;
 ALTER TABLE contacts ADD COLUMN avatar_path TEXT;
 ";
 
+/// v4 delta (F2a item 4, open-chat performance): the Starred page's
+/// `starred = 1` filter gets a partial index (it used to full-scan
+/// `messages`), and `jid_alias(canonical)` gets an index for the
+/// LID∼PN reverse lookups. `IF NOT EXISTS` keeps re-runs idempotent.
+pub const V4_DELTA: &str = "
+CREATE INDEX IF NOT EXISTS idx_messages_starred ON messages(ts DESC) WHERE starred = 1;
+CREATE INDEX IF NOT EXISTS idx_jid_alias_canonical ON jid_alias(canonical);
+";
+
 /// Every table `V2_SCHEMA` must create (checked by `schema_v1_creates_all_tables`).
 pub const V2_TABLES: &[&str] = &[
     "account",
