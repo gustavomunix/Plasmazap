@@ -46,6 +46,38 @@ TestCase {
         return null;
     }
 
+    // F4: at width 600 the field must fill the row (Kaidan
+    // ChatPageSendingPane messageArea Layout.fillWidth inside a
+    // pane-filling layout), not shrink to its placeholder width.
+    function test_composer_field_fills_width_600() {
+        const c = composerComponent.createObject(null, {
+            width: 600
+        });
+        verify(c !== null, "Composer failed to instantiate");
+        wait(30);
+        const field = findByName(c, "composerField");
+        verify(field !== null, "composerField must exist");
+        // Pane ancestor (owns leftPadding/rightPadding).
+        let pane = field.parent;
+        while (pane && pane.leftPadding === undefined)
+            pane = pane.parent;
+        verify(pane !== null, "composer Pane must exist");
+        const row = field.parent;
+        let others = 0;
+        let visibleCount = 0;
+        const kids = row.children || [];
+        for (let i = 0; i < kids.length; i++) {
+            if (!kids[i].visible)
+                continue;
+            visibleCount++;
+            if (kids[i] !== field)
+                others += kids[i].width;
+        }
+        const expected = 600 - pane.leftPadding - pane.rightPadding - others - row.spacing * (visibleCount - 1) - 1;
+        verify(field.width >= expected, "composerField must fill the 600px row: width " + field.width + " < expected " + expected + " (row width " + row.width + ", pane width " + pane.width + ")");
+        c.destroy();
+    }
+
     // The text field must exist, be visible and take vertical space.
     function test_composer_field_visible() {
         const c = makeComposer();
