@@ -1,3 +1,8 @@
+// SPDX-FileCopyrightText: 2019 Jonah Brüchert <jbb@kaidan.im>
+// SPDX-FileCopyrightText: 2021 Melvin Keskin <melvo@kaidan.im>
+// SPDX-FileCopyrightText: 2021 Linus Jahn <lnj@kaidan.im>
+// SPDX-FileCopyrightText: WhatsApp-Plasma contributors
+//
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Round profile picture (Kaidan elements/Avatar.qml idiom over
 // kirigamiaddons Components.Avatar): the cached picture via `source` when
