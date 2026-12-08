@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One message bubble (Kaidan ChatMessage structure): tail-side alignment
-// by `fromMe` with a sharp outer corner on the group's first bubble,
-// quoted strip, status ticks, date pill (Kaidan ChatInfo) and an overlaid
-// reactions pill. Colours come from Theme roles only: own bubbles are the
-// theme background tinted with `positiveTextColor`, others use
-// `alternateBaseColor`. Right-click / press-and-hold opens the bubble menu.
+// by `fromMe` with a real tail on the group's first bubble
+// (`MessageBackground`, Kaidan tailBase/tailMask mask port), quoted strip,
+// status ticks, date pill (Kaidan ChatInfo) and an overlaid reactions pill.
+// Colours come from Theme roles only: own bubbles are the theme background
+// tinted with `positiveTextColor`, others use `alternateBackgroundColor`.
+// Right-click / press-and-hold opens the bubble menu.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -15,7 +16,10 @@ import "../elements" as Elements
 Item {
     id: message
 
-    signal replyRequested(string msgId)
+    // Carries the resolved sender name so the composer reply strip can
+    // show "Replying to <sender>" (P1-5); the quoted id stays the caption
+    // until the snippet lookup lands with its own lot.
+    signal replyRequested(string msgId, string senderName)
     signal editRequested(string msgId, string body)
     // TODO(backend): forward/star/delete have no facade yet; ChatPage
     // redelivers these for the lot that wires forward_message/star_message/
@@ -73,7 +77,7 @@ Item {
         msgId: message.msgId
         body: message.body
         fromMe: message.fromMe
-        onReplyRequested: (id) => message.replyRequested(id)
+        onReplyRequested: (id) => message.replyRequested(id, message.senderDisplay)
         onEditRequested: (id, text) => message.editRequested(id, text)
         onForwardRequested: (id) => message.forwardRequested(id)
         onStarRequested: (id) => message.starRequested(id)
@@ -110,17 +114,21 @@ Item {
                 visible: message.fromMe
             }
 
-            Rectangle {
+            Item {
                 id: bubble
-                Layout.preferredWidth: Math.min(bubbleContent.implicitWidth + Kirigami.Units.largeSpacing * 2, message.width * 0.7)
+                Layout.preferredWidth: Math.min(bubbleContent.implicitWidth + Kirigami.Units.largeSpacing * 2 + tailBackground.tailSize, message.width * 0.7)
                 Layout.preferredHeight: bubbleContent.implicitHeight + Kirigami.Units.largeSpacing
-                radius: Kirigami.Units.largeSpacing
-                // Kaidan tail equivalent: the first bubble of a sender run
-                // keeps a sharp outer corner on its side.
-                topRightRadius: message.fromMe && message.groupBegin ? 0 : Kirigami.Units.largeSpacing
-                topLeftRadius: !message.fromMe && message.groupBegin ? 0 : Kirigami.Units.largeSpacing
-                color: message.fromMe ? Qt.tint(Kirigami.Theme.backgroundColor, Qt.rgba(Kirigami.Theme.positiveTextColor.r, Kirigami.Theme.positiveTextColor.g, Kirigami.Theme.positiveTextColor.b, 0.2)) : Kirigami.Theme.alternateBaseColor
                 opacity: message.locked ? 0.6 : 1.0
+
+                // Real Kaidan tail: the main rect stays inset by `tailSize`
+                // on the sender side and the mask cuts the tail there on the
+                // group's first bubble (`showTail`).
+                Elements.MessageBackground {
+                    id: tailBackground
+                    anchors.fill: parent
+                    isOwn: message.fromMe
+                    showTail: message.groupBegin
+                }
 
                 MouseArea {
                     anchors.fill: parent
@@ -135,7 +143,10 @@ Item {
                 ColumnLayout {
                     id: bubbleContent
                     anchors.fill: parent
-                    anchors.margins: Kirigami.Units.largeSpacing
+                    anchors.leftMargin: Kirigami.Units.largeSpacing + (message.fromMe ? 0 : tailBackground.tailSize)
+                    anchors.rightMargin: Kirigami.Units.largeSpacing + (message.fromMe ? tailBackground.tailSize : 0)
+                    anchors.topMargin: Kirigami.Units.largeSpacing
+                    anchors.bottomMargin: Kirigami.Units.largeSpacing
                     spacing: Kirigami.Units.smallSpacing
 
                     QQC2.Label {
