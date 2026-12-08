@@ -116,6 +116,37 @@ fn composer_pane_sizes_from_single_row_child() {
 }
 
 #[test]
+fn ready_page_show_starred_keeps_list_alive() {
+    let qml = include_str!("../src/qml/ReadyPage.qml");
+    // Starred must pop the right pane back to the list (depth 1), never
+    // pop the list itself, then push the starred page beside it.
+    let body = block_after(qml, "function showStarred()", 800);
+    assert!(
+        body.contains("depth > 1"),
+        "showStarred must pop to depth 1, keeping the list page alive"
+    );
+    assert!(
+        body.contains("pushContent(starredComp)"),
+        "showStarred must push the starred page"
+    );
+    assert!(
+        qml.contains("onShowStarredRequested: ready.showStarred()"),
+        "list header star button must route through showStarred"
+    );
+    // The rail "starred" section must keep the list, not pop everything.
+    let select = block_after(qml, "function selectSection(section)", 1500);
+    assert!(
+        select.contains("showStarred()"),
+        "selectSection starred must keep the list via showStarred"
+    );
+    let starred = include_str!("../src/qml/starred/StarredPage.qml");
+    assert!(
+        starred.contains("ColumnView.fillWidth: true"),
+        "StarredPage must fill the right pane column"
+    );
+}
+
+#[test]
 fn chat_page_guards_double_open_newest() {
     let qml = include_str!("../src/qml/chat/ChatPage.qml");
     assert!(

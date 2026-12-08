@@ -12,6 +12,9 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 Kirigami.ScrollablePage {
     id: starred
 
+    // Right-pane view next to the live list: take the remaining width.
+    Kirigami.ColumnView.fillWidth: true
+
     title: i18nc("@title", "Starred")
 
     MessageModel {

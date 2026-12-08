@@ -95,7 +95,32 @@ Kirigami.Page {
     // 3 grid units wide, with tooltips and the More expander.
     readonly property bool compactRail: ready.width < Kirigami.Units.gridUnit * 60
 
+    // Starred keeps the list column alive (Kaidan openChatView idiom):
+    // pop the right pane back to the list, then push Starred beside it.
+    // Wide shells show list + starred side by side; narrow shells show
+    // Starred with back going to the list. The list model is never touched.
+    function showStarred() {
+        if (ready.listSections.indexOf(ready.currentSection) === -1) {
+            ready.currentSection = "chats";
+            while (contentRow.depth > 0)
+                contentRow.pop();
+            ready.listPage = pushContent(chatListComp, {});
+        }
+        while (contentRow.depth > 1)
+            contentRow.pop();
+        pushContent(starredComp);
+    }
+
     function selectSection(section) {
+        // Starred is a right-pane view over the live list, not a section
+        // that replaces it (the star button must never empty the chats).
+        // Set the section after: showStarred falls back to "chats" when it
+        // has to rebuild the list, and the rail must highlight Starred.
+        if (section === "starred") {
+            ready.showStarred();
+            ready.currentSection = "starred";
+            return;
+        }
         ready.currentSection = section;
         ready.listPage = null;
         while (contentRow.depth > 0)
@@ -174,7 +199,7 @@ Kirigami.Page {
         id: chatListComp
         Chats.ChatListPage {
             onChatSelected: (jid, name, avatarUrl, isGroup, unread) => ready.openChat(jid, name, avatarUrl, isGroup, unread)
-            onShowStarredRequested: ready.pushContent(starredComp)
+            onShowStarredRequested: ready.showStarred()
         }
     }
 
