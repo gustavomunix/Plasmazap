@@ -19,5 +19,11 @@ Rectangle {
         fillMode: Image.Tile
         horizontalAlignment: Image.AlignLeft
         verticalAlignment: Image.AlignTop
+        // Decode off the GUI thread and cache the tile: without this every
+        // resize re-rasterises the SVG on the GUI thread.
+        asynchronous: true
+        cache: true
+        sourceSize.width: 412
+        sourceSize.height: 412
     }
 }

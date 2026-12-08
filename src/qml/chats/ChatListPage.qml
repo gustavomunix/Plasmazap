@@ -64,6 +64,11 @@ Kirigami.ScrollablePage {
     property string listMode: "all"
     property string searchText: ""
     property int unreadTotal: chatModel.total_unread
+    // Number of unread chats (ChatListModel.unread_chats, F1b): the rail
+    // badge and the tray count follow this, not the message sum above. The
+    // undefined guard keeps page-only smoke warning-free until that
+    // qproperty lands; it is a no-op afterwards (an int is never undefined).
+    property int unreadChats: chatModel.unread_chats === undefined ? 0 : chatModel.unread_chats
     // History-sync progress (0-100); -1 while idle so the empty state falls
     // back to the static string. Fed by the backend SyncProgress delta path.
     property int syncProgress: -1
@@ -269,6 +274,11 @@ Kirigami.ScrollablePage {
         objectName: "roster"
         model: chatModel
         currentIndex: -1
+        // The row keeps its state in required properties, so delegates can
+        // be pooled; buffer a screenful each way to avoid re-creating rows
+        // while scrolling.
+        reuseItems: true
+        cacheBuffer: Kirigami.Units.gridUnit * 20
 
         Kirigami.PlaceholderMessage {
             anchors.centerIn: parent
