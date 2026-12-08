@@ -72,6 +72,13 @@ Kirigami.ScrollablePage {
     // their own inner margins.
     padding: 0
 
+    // Breeze overlay scrollbar (auto-hide floating handle, Kaidan
+    // RosterPage has no custom styling either): the default interactive
+    // groove permanently reserves ~14px and shrinks the rows, while the
+    // overlay handle leaves the flickable at full width. Wheel/touch
+    // scrolling is unaffected; only dragging the scrollbar itself goes away.
+    verticalScrollBarInteractive: false
+
     title: page.listMode === "archived" ? i18nc("@title", "Archived") : page.listMode === "locked" ? i18nc("@action:button", "Locked") : i18nc("@title", "Chats")
 
     // Filter labels mirror the model's ChatFilter ordinals

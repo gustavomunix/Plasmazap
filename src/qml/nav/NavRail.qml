@@ -134,6 +134,7 @@ Kirigami.Page {
         // Same height as the section entries above, so the rail reads as one
         // evenly spaced stack (NeoChat SpaceDrawer idiom).
         QQC2.ToolButton {
+            id: moreButton
             Layout.fillWidth: true
             Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             icon.name: rail.moreExpanded ? "arrow-down" : "arrow-right"
@@ -145,6 +146,28 @@ Kirigami.Page {
             Accessible.checkable: true
             Accessible.checked: rail.moreExpanded
             onClicked: rail.moreExpanded = !rail.moreExpanded
+
+            // Same left-aligned icon column + label as RailEntry above
+            // (same spacing, icon size, height): the default ToolButton
+            // contentItem centres its content, which pushed this row right
+            // of the Chats/Updates rows.
+            contentItem: RowLayout {
+                spacing: Kirigami.Units.smallSpacing
+                Kirigami.Icon {
+                    source: moreButton.icon.name
+                    Layout.fillWidth: !rail.labelled
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
+                    color: Kirigami.Theme.textColor
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    visible: rail.labelled
+                    elide: Text.ElideRight
+                    color: Kirigami.Theme.textColor
+                    text: moreButton.text
+                }
+            }
         }
 
         ColumnLayout {
