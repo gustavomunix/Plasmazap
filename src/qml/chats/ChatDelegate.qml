@@ -27,7 +27,7 @@ QQC2.ItemDelegate {
 
     signal chatOpened(string jid, string name)
     signal unlockRequested(string jid)
-    signal contextRequested(string jid, bool locked)
+    signal contextRequested(string jid, bool locked, bool pinned, bool muted, bool archived, bool favorite, bool hasUnread)
 
     required property string jid
     required property string name
@@ -81,14 +81,14 @@ QQC2.ItemDelegate {
         spacing: Kirigami.Units.largeSpacing
 
         Components.Avatar {
-            Layout.preferredWidth: Kirigami.Units.gridUnit * 2
-            Layout.preferredHeight: Kirigami.Units.gridUnit * 2
+            Layout.preferredWidth: Kirigami.Units.iconSizes.large
+            Layout.preferredHeight: Kirigami.Units.iconSizes.large
             name: delegate.displayTitle
             visible: !delegate.isLocked
         }
         Kirigami.Icon {
-            Layout.preferredWidth: Kirigami.Units.gridUnit * 2
-            Layout.preferredHeight: Kirigami.Units.gridUnit * 2
+            Layout.preferredWidth: Kirigami.Units.iconSizes.large
+            Layout.preferredHeight: Kirigami.Units.iconSizes.large
             source: "object-locked"
             visible: delegate.isLocked
         }
@@ -120,8 +120,8 @@ QQC2.ItemDelegate {
                 }
 
                 QQC2.Label {
-                    color: Kirigami.Theme.disabledTextColor
-                    font.weight: Font.Light
+                    color: delegate.unreadCount > 0 ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
+                    font.weight: delegate.unreadCount > 0 ? Font.Medium : Font.Light
                     font.pixelSize: Kirigami.Theme.defaultFont.pixelSize * 0.95
                     text: delegate.lastTs > 0 ? Qt.formatDateTime(new Date(delegate.lastTs * 1000), Qt.SystemLocaleShortDate) : ""
                 }
@@ -131,12 +131,25 @@ QQC2.ItemDelegate {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
 
+                // Own-message ticks before the preview (C-spec §7). The model
+                // exposes no delivery/read state yet, so a sent tick is
+                // shown dimmed; TODO: tint read ticks with highlightColor
+                // once a message-status role lands.
+                QQC2.Label {
+                    visible: delegate.lastIsOwn && delegate.lastPreview !== ""
+                    textFormat: Text.PlainText
+                    color: Kirigami.Theme.disabledTextColor
+                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                    text: "✓✓"
+                    Accessible.name: i18nc("@info:accessibility", "Sent")
+                }
+
                 // Preview prefix (Kaidan RosterItemDelegate idiom: "You:" for
                 // own messages, "<sender>:" for group peers).
                 QQC2.Label {
                     visible: text !== ""
                     textFormat: Text.PlainText
-                    elide: Text.ElideMiddle
+                    elide: Text.ElideRight
                     Layout.maximumWidth: Kirigami.Units.gridUnit * 6
                     color: Kirigami.Theme.disabledTextColor
                     text: {
@@ -182,10 +195,11 @@ QQC2.ItemDelegate {
                 }
 
                 // Unread counter pill (Kaidan MessageCounter: accent fill,
-                // muted chats dimmed).
+                // muted chats dimmed), capped at 99+ like the macOS app.
                 Elements.MessageCounter {
                     count: Math.round(delegate.unreadCount)
                     muted: delegate.isMuted
+                    maxCount: 99
                     Accessible.name: i18nc("@info:accessibility", "%1 unread messages", Math.round(delegate.unreadCount))
                 }
             }
@@ -201,8 +215,8 @@ QQC2.ItemDelegate {
     }
     Kirigami.Icon {
         anchors.centerIn: parent
-        width: Kirigami.Units.gridUnit * 2
-        height: Kirigami.Units.gridUnit * 2
+        width: Kirigami.Units.iconSizes.large
+        height: Kirigami.Units.iconSizes.large
         source: "object-locked"
         visible: delegate.isLocked
         Accessible.name: i18nc("@info:accessibility", "Locked. Activate to unlock.")
@@ -214,10 +228,14 @@ QQC2.ItemDelegate {
         else
             delegate.chatOpened(delegate.jid, delegate.displayTitle);
     }
-    onPressAndHold: delegate.contextRequested(delegate.jid, delegate.isLocked)
+    function requestContext() {
+        delegate.contextRequested(delegate.jid, delegate.isLocked, delegate.pinned, delegate.isMuted, delegate.archived, delegate.favorite, delegate.unreadCount > 0);
+    }
+
+    onPressAndHold: delegate.requestContext()
 
     TapHandler {
         acceptedButtons: Qt.RightButton
-        onTapped: delegate.contextRequested(delegate.jid, delegate.isLocked)
+        onTapped: delegate.requestContext()
     }
 }

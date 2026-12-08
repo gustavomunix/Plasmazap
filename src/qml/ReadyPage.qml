@@ -14,6 +14,10 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 import "nav" as Nav
 import "chats" as Chats
 import "chat" as Chat
+import "calls" as Calls
+import "updates" as Updates
+import "communities" as Communities
+import "media" as Media
 
 Kirigami.Page {
     id: ready
@@ -21,6 +25,10 @@ Kirigami.Page {
     property string currentSection: "chats"
     // The pushed list page, so the rail badge can follow its unread total.
     property var listPage: null
+
+    // Sections that show the chat list (possibly filtered) instead of a
+    // dedicated page. Locked/Archived come from the sidebar More group.
+    readonly property var listSections: ["chats", "locked", "archived"]
 
     function sectionTitle(section) {
         switch (section) {
@@ -36,6 +44,8 @@ Kirigami.Page {
             return i18nc("@action:button", "Locked");
         case "archived":
             return i18nc("@action:button", "Archived");
+        case "starred":
+            return i18nc("@action:button", "Starred");
         case "profile":
             return i18nc("@info", "Profile");
         default:
@@ -62,11 +72,24 @@ Kirigami.Page {
         ready.listPage = null;
         while (contentRow.depth > 0)
             contentRow.pop();
-        if (section === "chats") {
-            ready.listPage = pushContent(chatListComp);
+        if (ready.listSections.indexOf(section) !== -1) {
+            const props = section === "chats" ? {} : {
+                "listMode": section
+            };
+            ready.listPage = pushContent(chatListComp, props);
             if (contentRow.wideMode)
                 pushContent(emptyChatComp);
+        } else if (section === "updates") {
+            pushContent(updatesComp);
+        } else if (section === "communities") {
+            pushContent(communitiesComp);
+        } else if (section === "calls") {
+            pushContent(callsComp);
+        } else if (section === "media") {
+            pushContent(mediaComp);
         } else {
+            // Starred messages and profile editing have no backend support
+            // yet; placeholders until their lots land.
             pushContent(sectionPageComp, {
                 "title": ready.sectionTitle(section)
             });
@@ -74,7 +97,7 @@ Kirigami.Page {
     }
 
     function openChat(jid, name) {
-        if (ready.currentSection !== "chats")
+        if (ready.listSections.indexOf(ready.currentSection) === -1)
             ready.currentSection = "chats";
         while (contentRow.depth > 1)
             contentRow.pop();
@@ -87,7 +110,7 @@ Kirigami.Page {
     // Kaidan showProperPageForNarrorWindow idiom: in narrow shells the empty
     // pane steps aside for the list; widening restores it behind the list.
     function adaptToWidth() {
-        if (ready.currentSection !== "chats" || contentRow.depth === 0)
+        if (ready.listSections.indexOf(ready.currentSection) === -1 || contentRow.depth === 0)
             return;
         const top = contentRow.currentItem;
         if (!contentRow.wideMode) {
@@ -102,6 +125,7 @@ Kirigami.Page {
         id: chatListComp
         Chats.ChatListPage {
             onChatSelected: (jid, name) => ready.openChat(jid, name)
+            onShowStarredRequested: ready.pushContent(starredComp)
         }
     }
 
@@ -114,6 +138,45 @@ Kirigami.Page {
     Component {
         id: chatPageComp
         Chat.ChatPage {
+        }
+    }
+
+    Component {
+        id: callsComp
+        Calls.CallsPage {
+        }
+    }
+
+    Component {
+        id: updatesComp
+        Updates.UpdatesPage {
+        }
+    }
+
+    Component {
+        id: communitiesComp
+        Communities.CommunitiesPage {
+        }
+    }
+
+    Component {
+        id: mediaComp
+        Media.MediaPage {
+        }
+    }
+
+    Component {
+        id: starredComp
+        Kirigami.ScrollablePage {
+            title: ready.sectionTitle("starred")
+            Kirigami.PlaceholderMessage {
+                anchors.centerIn: parent
+                width: parent.width - Kirigami.Units.gridUnit * 2
+                icon.name: "rating"
+                text: i18nc("@info", "No starred messages yet")
+                // TODO: starred messages have no backend support.
+                explanation: i18nc("@info", "Starred messages arrive in a later version.")
+            }
         }
     }
 
@@ -144,7 +207,7 @@ Kirigami.Page {
     Shortcut {
         sequences: ["Escape", "Alt+Left"]
         context: Qt.WindowShortcut
-        enabled: ready.currentSection === "chats" && contentRow.depth > 1 && !contentRow.wideMode
+        enabled: ready.listSections.indexOf(ready.currentSection) !== -1 && contentRow.depth > 1 && !contentRow.wideMode
         onActivated: contentRow.pop()
     }
 
