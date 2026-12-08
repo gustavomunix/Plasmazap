@@ -211,7 +211,9 @@ pub fn is_valid_ephemeral_secs(secs: i64) -> bool {
 
 /// Encode poll options for the `poll` row's `content_blob`.
 pub fn poll_blob(options: &[String]) -> Vec<u8> {
-    serde_json::json!({ "options": options }).to_string().into_bytes()
+    serde_json::json!({ "options": options })
+        .to_string()
+        .into_bytes()
 }
 
 /// Decode poll options back; `[]` when the blob is missing or corrupt (the
@@ -316,7 +318,9 @@ pub fn parse_location_blob(blob: Option<&[u8]>) -> Option<LocationBlob> {
 
 /// Encode a contact card for the `contact` row's `content_blob`.
 pub fn contact_blob(vcard: Option<&str>, count: usize) -> Vec<u8> {
-    serde_json::json!({ "vcard": vcard, "count": count }).to_string().into_bytes()
+    serde_json::json!({ "vcard": vcard, "count": count })
+        .to_string()
+        .into_bytes()
 }
 
 /// Decode `(vcard, contact_count)` back; `(None, 0)` on corrupt blobs.
@@ -350,7 +354,10 @@ pub fn option_hash_hex(name: &str) -> String {
 /// details plus RSVP counts, location coords, vCard phones, and the
 /// view-once open state merged onto any kind. `"{}"` for plain kinds and
 /// `"type"` always carries the row kind.
-pub fn rich_data_json(conn: &rusqlite::Connection, row: &crate::store::messages::MessageRow) -> String {
+pub fn rich_data_json(
+    conn: &rusqlite::Connection,
+    row: &crate::store::messages::MessageRow,
+) -> String {
     use crate::store::messages as store;
     let mut v = serde_json::json!({ "type": row.kind });
     match row.kind.as_str() {
@@ -496,19 +503,39 @@ mod tests {
 
         let creator = "chef@s.whatsapp.net";
         // Two voters seal their ballots under the creation secret.
-        let (payload_a, iv_a) = seal_poll_vote(&SECRET, "POLL1", creator, "a@s.whatsapp.net", &["Pizza"])
-            .expect("seal a");
-        let (payload_b, iv_b) =
-            seal_poll_vote(&SECRET, "POLL1", creator, "b@s.whatsapp.net", &["Sushi", "Pasta"])
-                .expect("seal b");
+        let (payload_a, iv_a) =
+            seal_poll_vote(&SECRET, "POLL1", creator, "a@s.whatsapp.net", &["Pizza"])
+                .expect("seal a");
+        let (payload_b, iv_b) = seal_poll_vote(
+            &SECRET,
+            "POLL1",
+            creator,
+            "b@s.whatsapp.net",
+            &["Sushi", "Pasta"],
+        )
+        .expect("seal b");
 
         // The tally side opens both votes and maps hashes back to options.
         let hash_of = |name: &str| poll_crypto::compute_option_hash(name).to_vec();
-        let opened_a = open_poll_vote(&payload_a, &iv_a, &SECRET, "POLL1", creator, "a@s.whatsapp.net")
-            .expect("open a");
+        let opened_a = open_poll_vote(
+            &payload_a,
+            &iv_a,
+            &SECRET,
+            "POLL1",
+            creator,
+            "a@s.whatsapp.net",
+        )
+        .expect("open a");
         assert_eq!(opened_a, vec![hash_of("Pizza")]);
-        let opened_b = open_poll_vote(&payload_b, &iv_b, &SECRET, "POLL1", creator, "b@s.whatsapp.net")
-            .expect("open b");
+        let opened_b = open_poll_vote(
+            &payload_b,
+            &iv_b,
+            &SECRET,
+            "POLL1",
+            creator,
+            "b@s.whatsapp.net",
+        )
+        .expect("open b");
         assert_eq!(opened_b, vec![hash_of("Sushi"), hash_of("Pasta")]);
 
         let to_indices = |hashes: Vec<Vec<u8>>| {
@@ -544,12 +571,24 @@ mod tests {
 
     #[test]
     fn vote_with_wrong_secret_fails() {
-        let (payload, iv) =
-            seal_poll_vote(&SECRET, "POLL1", "c@s.whatsapp.net", "a@s.whatsapp.net", &["X"])
-                .expect("seal");
+        let (payload, iv) = seal_poll_vote(
+            &SECRET,
+            "POLL1",
+            "c@s.whatsapp.net",
+            "a@s.whatsapp.net",
+            &["X"],
+        )
+        .expect("seal");
         assert!(
-            open_poll_vote(&payload, &iv, &[9u8; 32], "POLL1", "c@s.whatsapp.net", "a@s.whatsapp.net")
-                .is_err()
+            open_poll_vote(
+                &payload,
+                &iv,
+                &[9u8; 32],
+                "POLL1",
+                "c@s.whatsapp.net",
+                "a@s.whatsapp.net"
+            )
+            .is_err()
         );
     }
 
@@ -589,7 +628,10 @@ mod tests {
         assert_eq!(vcard_display_name(card), Some("Ada Lovelace".to_string()));
         assert_eq!(
             vcard_phones(card),
-            vec!["+55 11 90000-0000".to_string(), "+55 11 3000-0000".to_string()]
+            vec![
+                "+55 11 90000-0000".to_string(),
+                "+55 11 3000-0000".to_string()
+            ]
         );
         assert_eq!(vcard_display_name("BEGIN:VCARD\r\nEND:VCARD"), None);
         assert!(vcard_phones("BEGIN:VCARD\r\nEND:VCARD").is_empty());
@@ -678,7 +720,14 @@ mod tests {
             "Q?",
             Some(poll_blob(&["A".to_string(), "B".to_string()])),
         );
-        crate::store::messages::record_poll_vote(&conn, "c@s.whatsapp.net", "p1", "v1", &option_hash_hex("A"), 1);
+        crate::store::messages::record_poll_vote(
+            &conn,
+            "c@s.whatsapp.net",
+            "p1",
+            "v1",
+            &option_hash_hex("A"),
+            1,
+        );
         crate::store::messages::record_poll_vote(&conn, "c@s.whatsapp.net", "p1", "v2", "", 2);
         let v: serde_json::Value =
             serde_json::from_str(&rich_data_json(&conn, &row)).expect("valid json");
@@ -704,7 +753,12 @@ mod tests {
             })),
         );
         crate::store::messages::record_event_response(
-            &conn, "c@s.whatsapp.net", "e1", "a", "going", 1,
+            &conn,
+            "c@s.whatsapp.net",
+            "e1",
+            "a",
+            "going",
+            1,
         );
         let v: serde_json::Value =
             serde_json::from_str(&rich_data_json(&conn, &event)).expect("valid json");
@@ -735,7 +789,10 @@ mod tests {
             "contact",
             "c1",
             "Ada",
-            Some(contact_blob(Some("BEGIN:VCARD\nFN:Ada\nTEL:+1\nEND:VCARD"), 1)),
+            Some(contact_blob(
+                Some("BEGIN:VCARD\nFN:Ada\nTEL:+1\nEND:VCARD"),
+                1,
+            )),
         );
         let v: serde_json::Value =
             serde_json::from_str(&rich_data_json(&conn, &card)).expect("valid json");

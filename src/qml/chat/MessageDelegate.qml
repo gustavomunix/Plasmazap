@@ -24,16 +24,16 @@ Item {
     signal replyRequested(string msgId, string senderName)
     signal editRequested(string msgId, string body)
     // Task 20 rich actions: the vote/respond/open send lots run behind
-    // these, like forward/star/delete above (unwired until their lot lands).
+    // these; forward/star/delete/revoke are wired by message ops
+    // (ChatPage drives them through the bridge invokables).
     signal pollVoteRequested(string msgId, int index)
     signal eventRespondRequested(string msgId, string response)
     signal viewOnceOpenRequested(string msgId)
-    // TODO(backend): forward/star/delete have no facade yet; ChatPage
-    // redelivers these for the lot that wires forward_message/star_message/
-    // revoke_message (backend-api.md §93-98).
     signal forwardRequested(string msgId)
     signal starRequested(string msgId)
     signal deleteRequested(string msgId)
+    signal reactRequested(string msgId, string emoji)
+    signal revokeRequested(string msgId)
     // Task 11 transfers run behind these: tap the download affordance to
     // fetch, tap cached media to open the viewer / external app.
     // `caption` is the message body (empty for stickers/voice notes).
@@ -63,6 +63,15 @@ Item {
     // Cached picture of the sender (`file://` URL, "") from the Task 5
     // message `avatarUrl` role; "" until the backend provides it.
     readonly property string senderAvatarUrl: message.model.avatarUrl ?? ""
+    // Message-ops roles (Task 19): edited/revoked/starred markers, the
+    // aggregated reaction pills, and the quoted sender/snippet; "" / false
+    // / [] until the backend provides them.
+    readonly property bool edited: message.model.edited ?? false
+    readonly property bool revoked: message.model.revoked ?? false
+    readonly property bool starred: message.model.starred ?? false
+    readonly property var reactions: message.model.reactions ?? []
+    readonly property string quotedSender: message.model.quotedSender ?? ""
+    readonly property string quotedBody: message.model.quotedBody ?? message.quotedId
     // Media attachments from the Task 11 roles; "" / -1 / 0 until the
     // backend provides them.
     readonly property string mediaUrl: message.model.mediaUrl ?? ""
@@ -96,7 +105,6 @@ Item {
     // First bubble of a sender run (Kaidan ChatMessage.isGroupBegin, set by
     // ChatPage from the neighbouring row); sharpens the tail-side corner.
     property bool groupBegin: true
-    property var reactions: []
     property bool locked: false
 
     // Per-sender tint from theme roles only (Kaidan Utils.userColor idiom:
@@ -122,10 +130,13 @@ Item {
         msgId: message.msgId
         body: message.body
         fromMe: message.fromMe
+        starred: message.starred
         onReplyRequested: (id) => message.replyRequested(id, message.senderDisplay)
         onEditRequested: (id, text) => message.editRequested(id, text)
+        onReactRequested: (id, emoji) => message.reactRequested(id, emoji)
         onForwardRequested: (id) => message.forwardRequested(id)
         onStarRequested: (id) => message.starRequested(id)
+        onRevokeRequested: (id) => message.revokeRequested(id)
         onDeleteRequested: (id) => message.deleteRequested(id)
     }
 
@@ -223,6 +234,8 @@ Item {
                     ReferencedMessage {
                         Layout.fillWidth: true
                         quotedId: message.quotedId
+                        quotedSender: message.quotedSender
+                        quotedBody: message.quotedBody
                         visible: message.quotedId !== "" && !message.locked
                     }
 
@@ -362,8 +375,8 @@ Item {
                         text: {
                             if (message.locked)
                                 return i18nc("@info", "Unlock to view this message");
-                            if (message.kind === "revoked")
-                                return i18nc("@info", "Message deleted");
+                            if (message.kind === "revoked" || message.revoked)
+                                return i18nc("@info", "This message was deleted");
                             if (message.kind === "text" || message.body !== "")
                                 return message.body;
                             return i18nc("@info", "(unsupported message — update to view)");
@@ -374,10 +387,28 @@ Item {
                         Layout.alignment: Qt.AlignRight
                         spacing: Kirigami.Units.smallSpacing
 
+                        // Starred marker (Breeze `rating` emblem, verified in
+                        // emblems/22) before the time.
+                        Kirigami.Icon {
+                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                            source: "rating"
+                            visible: message.starred && !message.locked
+                            Accessible.name: i18nc("@info:accessibility", "Starred message")
+                        }
+
                         QQC2.Label {
                             color: Kirigami.Theme.disabledTextColor
                             font: Kirigami.Theme.smallFont
                             text: Qt.formatTime(new Date(message.ts * 1000), Qt.SystemLocaleShortDate)
+                        }
+
+                        // Edited marker (Kaidan MetaInfo edited idiom).
+                        QQC2.Label {
+                            visible: message.edited && !message.locked
+                            color: Kirigami.Theme.disabledTextColor
+                            font: Kirigami.Theme.smallFont
+                            text: i18nc("@info", "(edited)")
                         }
 
                         // WA double-tick read model on Kaidan's delivery icon:

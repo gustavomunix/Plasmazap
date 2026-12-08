@@ -14,6 +14,8 @@ pub mod chat_actions;
 pub mod groups;
 #[path = "history.rs"]
 pub mod history;
+#[path = "message_ops.rs"]
+pub mod message_ops;
 #[path = "translate.rs"]
 pub mod translate;
 
@@ -117,6 +119,46 @@ pub enum Command {
     ClearChat {
         chat: String,
     },
+    /// Task 19: edit our own message `target_id` in `chat` to `body`.
+    EditMessage {
+        req_id: u64,
+        chat: String,
+        target_id: String,
+        body: String,
+    },
+    /// Task 19: revoke (delete for everyone) `target_id` in `chat`. Own
+    /// messages use a sender revoke; others need group admin rights.
+    RevokeMessage {
+        chat: String,
+        target_id: String,
+    },
+    /// Task 19: delete `target_id` in `chat` for me only (app-state echo
+    /// converges linked devices).
+    DeleteMessageForMe {
+        chat: String,
+        target_id: String,
+    },
+    /// Task 19: react to `target_id` in `chat` with `emoji` (empty removes
+    /// our reaction).
+    ReactToMessage {
+        chat: String,
+        target_id: String,
+        emoji: String,
+    },
+    /// Task 19: forward `target_id` from `from_chat` to `to_chat` as a new
+    /// text message carrying its body (media blobs are not re-uploaded).
+    ForwardMessage {
+        req_id: u64,
+        to_chat: String,
+        from_chat: String,
+        target_id: String,
+    },
+    /// Task 19: star (`starred: true`) or unstar `target_id` in `chat`.
+    StarMessage {
+        chat: String,
+        target_id: String,
+        starred: bool,
+    },
     /// Task 21: create a group with `subject` and `participants` (JIDs).
     CreateGroup {
         subject: String,
@@ -157,6 +199,18 @@ pub enum ErrorCode {
     Internal,
 }
 
+/// What the intake must do with one inbound payload (Task 19): fresh
+/// traffic inserts; edits/revokes/reactions apply to the named target;
+/// `Drop` names nothing (a target-less edit/reaction) and skips the store.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReceivedOp {
+    Insert,
+    Edit { target_id: String },
+    Revoke { target_id: String },
+    React { target_id: String, emoji: String },
+    Drop,
+}
+
 /// One inbound chat message, translated to plain data (Task 4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReceivedMessage {
@@ -168,9 +222,22 @@ pub struct ReceivedMessage {
     pub kind: String,
     pub body: String,
     pub media_id: Option<String>,
+    /// Quoted (replied-to) stanza id from `ContextInfo`, if the message is a
+    /// reply (Task 19). The chat is implied: quotes always target the same chat.
+    pub quoted_id: Option<String>,
     /// The sender's `notify` display name (`MessageInfo.push_name`); used to
     /// fill an empty DM chat name. Empty when the stanza carried none.
     pub push_name: String,
+    /// View-once marker (Task 20): the row renders the open-once
+    /// placeholder. Carried so the actor backstop persists the same row the
+    /// hook would have committed.
+    pub view_once: bool,
+    /// Structured rich payload (Task 20 poll/event/location/contact blob).
+    /// Carried so the actor backstop persists the same row the hook would
+    /// have committed.
+    pub content_blob: Option<Vec<u8>>,
+    /// Task 19: insert or in-place application (see [`ReceivedOp`]).
+    pub op: ReceivedOp,
 }
 
 /// One system timeline row, translated to plain data (Task 21): the stable
@@ -250,6 +317,13 @@ pub enum ModelDelta {
     /// `mediaUrl`/thumbnail) exactly like a chat upsert.
     MediaReady {
         media_id: String,
+    },
+    /// Task 19: one message row in `chat` mutated in place (edit, revoke,
+    /// reaction, star, delete-for-me); models re-read that row (or drop it
+    /// when the store no longer holds it) instead of planning a head window.
+    MessageChanged {
+        chat: String,
+        msg_id: String,
     },
     /// Task 21: invite link fetched for `chat` (transient: shown for
     /// copy/share, never stored).
@@ -369,6 +443,21 @@ pub enum DomainEvent {
     BusinessNameChanged {
         jid: String,
         verified_name: String,
+    },
+    /// Task 19: the phone starred (`starred: true`) or unstarred `msg_id`
+    /// in `chat` (`StarUpdate`). The actor applies it to the store and
+    /// refreshes the row off a `Delta::MessageChanged`.
+    MessageStarred {
+        chat: String,
+        msg_id: String,
+        starred: bool,
+    },
+    /// Task 19: `msg_id` in `chat` was deleted for me on a linked device
+    /// (`DeleteMessageForMeUpdate`). The actor drops the local row and the
+    /// model removes it off a `Delta::MessageChanged`.
+    MessageDeleted {
+        chat: String,
+        msg_id: String,
     },
     /// History-sync intake progress (Task 5).
     SyncProgress {

@@ -345,7 +345,11 @@ mod tests {
             kind: "text".into(),
             body: body.into(),
             media_id: None,
+            quoted_id: None,
             push_name: String::new(),
+            view_once: false,
+            content_blob: None,
+            op: crate::backend::messages::ReceivedOp::Insert,
         }
     }
 

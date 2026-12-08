@@ -16,12 +16,13 @@ use super::accounts::{
 use super::keystore::{DbKey, SecretStore, get_or_create_key};
 use super::media::UploadedMedia;
 use super::messages::chat_actions::ChatAction;
-use super::messages::history::{SharedDb, persist_receipts, received_to_row};
+use super::messages::history::{SharedDb, persist_receipts};
+use super::messages::message_ops::MsgOp;
 use super::messages::{
     Command, DomainEvent, ErrorCode, EventSink, ModelDelta, PairMode, ReceiptMark, ReceivedMessage,
 };
 use crate::store::active_db::{clear_active_db, set_active_db};
-use crate::store::messages::{ensure_chat_name, upsert_message};
+use crate::store::messages::ensure_chat_name;
 use crate::store::open_p1;
 
 /// Outcome of one `LinkDriver::fetch_avatar` call (Task 5). The variants
@@ -87,6 +88,16 @@ pub trait LinkDriver: Send + Sync {
     /// task, never on the UI thread.
     async fn fetch_avatar(&self, _jid: String, _known_id: Option<String>) -> AvatarFetch {
         AvatarFetch::Failed
+    }
+    /// One outgoing message operation (Task 19): edit/revoke/react/forward/
+    /// star/delete-for-me. The default keeps fakes offline-capable; `WaLink`
+    /// drives the crate messaging/reaction/chat-actions facades. Returns the
+    /// forward's server id for `Forward`, `None` for the other ops.
+    async fn msg_op(
+        &self,
+        _call: super::messages::message_ops::MsgOpCall,
+    ) -> Result<Option<String>, String> {
+        Err("message ops need a live link".to_string())
     }
     /// Download and decrypt one CDN object (P2-1). The default keeps fakes
     /// offline-capable; the live link implements it over
@@ -286,6 +297,50 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 }
                 Some(Command::ClearChat { chat }) => {
                     actor.run_chat_action(chat, ChatAction::Clear).await;
+                }
+                Some(Command::EditMessage {
+                    chat,
+                    target_id,
+                    body,
+                    ..
+                }) => {
+                    actor
+                        .run_msg_op(chat, target_id, MsgOp::Edit { body })
+                        .await;
+                }
+                Some(Command::RevokeMessage { chat, target_id }) => {
+                    actor.run_msg_op(chat, target_id, MsgOp::Revoke).await;
+                }
+                Some(Command::DeleteMessageForMe { chat, target_id }) => {
+                    actor.run_msg_op(chat, target_id, MsgOp::DeleteForMe).await;
+                }
+                Some(Command::ReactToMessage {
+                    chat,
+                    target_id,
+                    emoji,
+                }) => {
+                    actor
+                        .run_msg_op(chat, target_id, MsgOp::React { emoji })
+                        .await;
+                }
+                Some(Command::ForwardMessage {
+                    to_chat,
+                    from_chat,
+                    target_id,
+                    ..
+                }) => {
+                    actor
+                        .run_msg_op(from_chat, target_id, MsgOp::Forward { to_chat })
+                        .await;
+                }
+                Some(Command::StarMessage {
+                    chat,
+                    target_id,
+                    starred,
+                }) => {
+                    actor
+                        .run_msg_op(chat, target_id, MsgOp::Star { starred })
+                        .await;
                 }
                 Some(Command::CreateGroup { subject, participants }) => {
                     actor.run_create_group(subject, participants).await;
@@ -567,6 +622,9 @@ impl Actor {
             | DomainEvent::ChatReadChanged { .. }
             | DomainEvent::ChatDeleted { .. }
             | DomainEvent::ChatCleared { .. }) => self.intake_chat_action(ev).await,
+            ev @ (DomainEvent::MessageStarred { .. } | DomainEvent::MessageDeleted { .. }) => {
+                self.intake_msg_op(ev).await;
+            }
             other => self.emit(other),
         }
     }
@@ -602,12 +660,21 @@ impl Actor {
         {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
             let mut received: HashMap<&str, usize> = HashMap::new();
+            let mut changed: Vec<(String, String)> = Vec::new();
             for m in &messages {
                 // Backstop for paths where the hook did not run (e.g. direct
                 // event injection): idempotent, and a no-op when the hook
                 // already committed the row. Chat metadata (`last_ts`/`unread`)
                 // only moves on actual inserts inside `upsert_message`.
-                upsert_message(&conn, &received_to_row(m));
+                // Task 19: edits/revokes/reactions apply in place and refresh
+                // off `MessageChanged`; only fresh traffic counts as inserted.
+                match super::messages::message_ops::intake_received(&conn, m) {
+                    None if m.op == super::messages::ReceivedOp::Insert => {
+                        *received.entry(m.chat.as_str()).or_default() += 1;
+                    }
+                    None => {}
+                    Some((chat, msg_id)) => changed.push((chat, msg_id)),
+                }
                 // Inbound senders only (own messages carry our own push
                 // name): ranked chain fills an empty or fallback DM chat
                 // name, never a better one, and the push name lands on the
@@ -625,12 +692,17 @@ impl Actor {
                         lids.push(canon);
                     }
                 }
-                *received.entry(m.chat.as_str()).or_default() += 1;
             }
             for (chat, rows) in received {
                 self.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
                     chat: chat.to_string(),
                     rows,
+                }));
+            }
+            for (chat, msg_id) in changed {
+                self.emit(DomainEvent::Delta(ModelDelta::MessageChanged {
+                    chat,
+                    msg_id,
                 }));
             }
         }
@@ -1089,6 +1161,32 @@ impl Actor {
         }
     }
 
+    /// Run one outgoing message operation (Task 19): the link accepts the
+    /// mutation first, then the store moves (`message_ops::execute`);
+    /// failures surface as explicit `Link` errors, never silently.
+    /// `own_id` is our JID for locally-recorded reactions/forwards (empty
+    /// when the account has no phone number yet).
+    async fn run_msg_op(&self, chat: String, target_id: String, op: MsgOp) {
+        let Some(db) = self.db.clone() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let own_id = self
+            .active_entry()
+            .and_then(|a| a.pn.clone())
+            .map(|pn| format!("{pn}@s.whatsapp.net"))
+            .unwrap_or_default();
+        let deps = super::messages::message_ops::OpDeps {
+            db,
+            link: self.deps.link.clone(),
+            sink: self.deps.sink.clone(),
+            own_id,
+        };
+        if let Err(e) = super::messages::message_ops::execute(&deps, &chat, &target_id, op).await {
+            self.error(ErrorCode::Link, e);
+        }
+    }
+
     /// Task 21: run one outgoing group command. Failures surface as explicit
     /// `Link`/`Storage` errors, never silently.
     fn group_deps(&self) -> Option<super::messages::groups::GroupDeps> {
@@ -1107,6 +1205,22 @@ impl Actor {
         };
         if let Err(e) = super::messages::groups::create(&deps, &subject, &participants).await {
             self.error(ErrorCode::Link, e);
+        }
+    }
+
+    /// Apply one incoming message-ops event to the store (Task 19) and
+    /// refresh the timeline row off it.
+    async fn intake_msg_op(&self, ev: DomainEvent) {
+        let Some(db) = self.db.as_ref() else { return };
+        let changed = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            super::messages::message_ops::intake(&conn, &ev)
+        };
+        if let Some((chat, msg_id)) = changed {
+            self.emit(DomainEvent::Delta(ModelDelta::MessageChanged {
+                chat,
+                msg_id,
+            }));
         }
     }
 
@@ -2388,7 +2502,11 @@ mod tests {
             kind: "text".into(),
             body: format!("body-{id}"),
             media_id: None,
+            quoted_id: None,
             push_name: "Ann".into(),
+            view_once: false,
+            content_blob: None,
+            op: crate::backend::messages::ReceivedOp::Insert,
         }
     }
 
@@ -2418,7 +2536,7 @@ mod tests {
                 received("c@s.whatsapp.net", "M1"),
                 received("c@s.whatsapp.net", "M2"),
             ] {
-                assert!(upsert_message(
+                assert!(crate::store::messages::upsert_message(
                     &conn,
                     &crate::backend::messages::history::received_to_row(&m)
                 ));

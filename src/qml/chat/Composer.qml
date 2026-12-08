@@ -14,6 +14,9 @@ ColumnLayout {
     id: composer
 
     signal sendRequested(string body)
+    // Editing an own message confirms here (with the target id) instead of
+    // sending: ChatPage drives it through `editMessage`.
+    signal editConfirmRequested(string msgId, string body)
     // Attach intents: "file"/"photos" open their dialogs inline, "poll",
     // "event", "contact" and "location" emit for the creation dialogs the
     // send lot provides (Task 20).
@@ -30,8 +33,12 @@ ColumnLayout {
     signal previewDismissed()
 
     property string replyToSender: ""
+    // Quoted stanza id (ChatPage sets the delegate's msgId here; the strip
+    // shows it until the snippet lookup lands with its own lot).
     property string replyToBody: ""
     property string editingBody: ""
+    // Target of the edit preview above ("" when not editing).
+    property string editingMsgId: ""
     // Field text (lets hosts prefill/restore per-chat drafts).
     property alias fieldText: field.text
 
@@ -41,10 +48,15 @@ ColumnLayout {
     spacing: Kirigami.Units.smallSpacing
 
     function trySend() {
-        if (field.text !== "") {
+        if (field.text === "")
+            return;
+        // Edit mode confirms against the target instead of sending: the
+        // strip clears with the field, like a send.
+        if (composer.editingMsgId !== "")
+            composer.editConfirmRequested(composer.editingMsgId, field.text);
+        else
             composer.sendRequested(field.text);
-            field.text = "";
-        }
+        field.text = "";
     }
 
     function handleReturn(event) {

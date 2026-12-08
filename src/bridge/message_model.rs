@@ -22,6 +22,8 @@ use crate::store::{chats, messages};
 
 /// Rows per window (matches the plan's 20 + 10 paging shape).
 pub const PAGE_SIZE: i64 = 20;
+/// Starred list cap (Task 19 Starred page): no paging, one window.
+pub const STARRED_LIMIT: i64 = 200;
 
 pub const ROLE_ID: i32 = 256;
 pub const ROLE_SENDER: i32 = 257;
@@ -52,8 +54,26 @@ pub const ROLE_MEDIA_SIZE: i32 = 271;
 /// Media play length in seconds from the index (`duration`, 0 when unknown)
 /// for audio/video rows (P2-4).
 pub const ROLE_MEDIA_DURATION: i32 = 272;
-// NOTE(Task 20): 273-289 are left free for sibling lots (message ops adds
-// edited/revoked/reaction roles there); rich roles start at 290.
+/// Row was edited after sending (`edited_ts` set): the bubble shows an
+/// "edited" marker (Task 19).
+pub const ROLE_EDITED: i32 = 273;
+/// Row was revoked (`revoked` set): the bubble renders the placeholder
+/// "This message was deleted" (Task 19).
+pub const ROLE_REVOKED: i32 = 274;
+/// Row is starred by the user (Task 19 Starred page + star indicator).
+pub const ROLE_STARRED: i32 = 275;
+/// Aggregated reactions (`"👍 2"` per emoji, most-reacted first) for the
+/// bubble pill (Task 19).
+pub const ROLE_REACTIONS: i32 = 276;
+/// Quoted sender display name for the reply strip (Task 19); empty when the
+/// message is no reply or the quoted row is gone.
+pub const ROLE_QUOTED_SENDER: i32 = 277;
+/// Quoted snippet body for the reply strip (Task 19); falls back to the
+/// quoted id when the row is gone.
+pub const ROLE_QUOTED_BODY: i32 = 278;
+/// Chat JID of the row: the open chat in timeline mode, the message's own
+/// chat in Starred mode (Task 19).
+pub const ROLE_CHAT: i32 = 279;
 // Task 20: structured rich payload (`options`/`counts` for polls, event
 // details + RSVP counts, location coords, vCard phones, view-once state)
 // as JSON, computed at row load from `content_blob` plus the vote/response
@@ -64,6 +84,9 @@ pub const ROLE_RICH_DATA: i32 = 290;
 #[derive(Debug, Clone, PartialEq)]
 pub struct MessageView {
     pub id: String,
+    /// Chat JID of the row (the open chat in timeline mode; the message's
+    /// own chat in Starred mode).
+    pub chat: String,
     pub sender: String,
     pub from_me: bool,
     pub ts: i64,
@@ -72,6 +95,18 @@ pub struct MessageView {
     pub status: String,
     pub media_id: Option<String>,
     pub quoted_id: Option<String>,
+    /// Quoted sender display name (empty when no quote or row gone).
+    pub quoted_sender: String,
+    /// Quoted snippet body (quoted id fallback when the row is gone).
+    pub quoted_body: String,
+    /// Row was edited after sending (`edited_ts` set).
+    pub edited: bool,
+    /// Row was revoked for everyone.
+    pub revoked: bool,
+    /// Row is starred by the user.
+    pub starred: bool,
+    /// Aggregated reactions (`"👍 2"` per emoji, most-reacted first).
+    pub reactions: Vec<String>,
     /// Resolved sender display name, never empty (same chain as the chat
     /// list: contact → push → formatted phone → raw user).
     pub sender_name: String,
@@ -96,6 +131,7 @@ impl From<&messages::MessageRow> for MessageView {
     fn from(r: &messages::MessageRow) -> Self {
         Self {
             id: r.id.clone(),
+            chat: r.chat.clone(),
             sender: r.sender.clone(),
             from_me: r.from_me,
             ts: r.ts,
@@ -104,6 +140,12 @@ impl From<&messages::MessageRow> for MessageView {
             status: r.status.clone(),
             media_id: r.media_id.clone(),
             quoted_id: r.quoted_id.clone(),
+            quoted_sender: String::new(),
+            quoted_body: r.quoted_id.clone().unwrap_or_default(),
+            edited: r.edited_ts.is_some(),
+            revoked: r.revoked,
+            starred: r.starred,
+            reactions: Vec::new(),
             sender_name: r.sender.clone(),
             avatar_url: String::new(),
             media_url: String::new(),
@@ -115,8 +157,19 @@ impl From<&messages::MessageRow> for MessageView {
     }
 }
 
+/// One aggregated reaction pill label: the emoji alone, or `"👍 2"` when
+/// more than one reactor chose it.
+fn reaction_label(emoji: &str, count: i64) -> String {
+    if count > 1 {
+        format!("{emoji} {count}")
+    } else {
+        emoji.to_string()
+    }
+}
+
 impl MessageView {
-    /// Fill the resolved sender name, avatar and media URLs from the store.
+    /// Fill the resolved sender name, avatar, media URLs, quoted preview
+    /// and aggregated reactions from the store.
     fn enrich(conn: &Connection, row: &messages::MessageRow) -> Self {
         let mut v = MessageView::from(row);
         v.sender_name = crate::store::names::resolve_sender_name(conn, &row.sender);
@@ -127,6 +180,17 @@ impl MessageView {
             &canon,
         );
         v.refresh_media(conn);
+        if let Some(qid) = row.quoted_id.as_deref().filter(|s| !s.is_empty()) {
+            let chat_canon = chats::resolve_canonical(conn, &row.chat);
+            if let Some(q) = messages::message_by_id(conn, &chat_canon, qid) {
+                v.quoted_sender = crate::store::names::resolve_sender_name(conn, &q.sender);
+                v.quoted_body = q.body.clone();
+            }
+        }
+        v.reactions = messages::reactions_for(conn, &row.chat, &row.id)
+            .iter()
+            .map(|(emoji, count)| reaction_label(emoji, *count))
+            .collect();
         v.rich_data = crate::backend::structured::rich_data_json(conn, row);
         v
     }
@@ -233,6 +297,9 @@ pub struct MessageState {
     has_more: bool,
     peer_typing: bool,
     authed: HashSet<String>,
+    /// Starred mode (Starred page): rows span chats, loaded once off
+    /// `starred_messages` instead of a chat window (Task 19).
+    starred_only: bool,
     ops: Vec<ModelOp>,
     /// Latest `(received, total)` per in-flight media id (P2-1).
     media_progress: std::collections::HashMap<String, (u64, u64)>,
@@ -256,6 +323,7 @@ impl MessageState {
             has_more: false,
             peer_typing: false,
             authed: HashSet::new(),
+            starred_only: false,
             ops: Vec::new(),
             media_progress: std::collections::HashMap::new(),
             requested_older_for: None,
@@ -269,9 +337,15 @@ impl MessageState {
         self.has_more = false;
         self.peer_typing = false;
         self.authed.clear();
+        self.starred_only = false;
         self.ops.clear();
         self.media_progress.clear();
         self.requested_older_for = None;
+    }
+
+    /// Whether the model currently shows the starred list (Starred page).
+    pub fn is_starred_only(&self) -> bool {
+        self.starred_only
     }
 
     pub fn chat(&self) -> &str {
@@ -323,6 +397,7 @@ impl MessageState {
     pub fn open(&mut self, conn: &Connection, jid: &str) {
         let canon = chats::resolve_canonical(conn, jid);
         self.chat = canon.clone();
+        self.starred_only = false;
         self.rows.clear();
         self.peer_typing = false;
         self.media_progress.clear();
@@ -334,6 +409,52 @@ impl MessageState {
         let rows = messages::page_messages(conn, &canon, i64::MAX, PAGE_SIZE);
         self.has_more = rows.len() as i64 == PAGE_SIZE;
         self.rows = rows.iter().map(|r| MessageView::enrich(conn, r)).collect();
+    }
+
+    /// Open the starred list (Task 19 Starred page): all starred messages,
+    /// newest first. No paging (capped at `STARRED_LIMIT`); refresh deltas
+    /// re-read held rows in place.
+    pub fn open_starred(&mut self, conn: &Connection) {
+        self.chat.clear();
+        self.starred_only = true;
+        self.rows.clear();
+        self.peer_typing = false;
+        self.media_progress.clear();
+        self.requested_older_for = None;
+        self.has_more = false;
+        let rows = messages::starred_messages(conn, STARRED_LIMIT);
+        self.rows = rows.iter().map(|r| MessageView::enrich(conn, r)).collect();
+    }
+
+    /// Re-read one held row from the store (Task 19 edits, revokes,
+    /// reactions, stars): the row keeps its position, so exactly one
+    /// `dataChanged` range covers it. Returns `None` when the id is not
+    /// held or the store no longer holds it (the caller then drops the row
+    /// via [`remove_row`]). Starred mode drops unstarred rows the same way.
+    pub fn refresh_row(&mut self, conn: &Connection, msg_id: &str) -> Option<ModelOp> {
+        let idx = self.rows.iter().position(|r| r.id == msg_id)? as i32;
+        let chat = self.rows[idx as usize].chat.clone();
+        let canon = chats::resolve_canonical(conn, &chat);
+        let row = messages::message_by_id(conn, &canon, msg_id)?;
+        let view = MessageView::enrich(conn, &row);
+        if self.starred_only && !view.starred {
+            return None;
+        }
+        self.rows[idx as usize] = view;
+        let op = ModelOp::DataChanged {
+            first: idx,
+            last: idx,
+        };
+        self.ops.push(op);
+        Some(op)
+    }
+
+    /// Drop one held row (Task 19 delete-for-me): exactly one remove range.
+    /// Returns `None` when the id is not held.
+    pub fn remove_row(&mut self, msg_id: &str) -> Option<(i32, i32)> {
+        let idx = self.rows.iter().position(|r| r.id == msg_id)? as i32;
+        self.rows.remove(idx as usize);
+        Some((idx, idx))
     }
 
     pub fn is_open_locked(&self, conn: &Connection) -> bool {
@@ -559,6 +680,13 @@ impl MessageState {
             ROLE_MEDIA_PROGRESS => Cell::Int(self.media_percent(r.media_id.as_deref())),
             ROLE_MEDIA_SIZE => Cell::Int(r.media_size),
             ROLE_MEDIA_DURATION => Cell::Int(r.media_duration),
+            ROLE_EDITED => Cell::Bool(r.edited),
+            ROLE_REVOKED => Cell::Bool(r.revoked),
+            ROLE_STARRED => Cell::Bool(r.starred),
+            ROLE_REACTIONS => Cell::List(r.reactions.clone()),
+            ROLE_QUOTED_SENDER => Cell::Text(r.quoted_sender.clone()),
+            ROLE_QUOTED_BODY => Cell::Text(r.quoted_body.clone()),
+            ROLE_CHAT => Cell::Text(r.chat.clone()),
             ROLE_RICH_DATA => Cell::Text(r.rich_data.clone()),
             _ => Cell::Text(String::new()),
         }
@@ -602,6 +730,17 @@ pub mod qobject {
         #[inherit]
         #[cxx_name = "endInsertRows"]
         unsafe fn end_insert_rows(self: Pin<&mut MessageModel>);
+        #[inherit]
+        #[cxx_name = "beginRemoveRows"]
+        unsafe fn begin_remove_rows(
+            self: Pin<&mut MessageModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        #[inherit]
+        #[cxx_name = "endRemoveRows"]
+        unsafe fn end_remove_rows(self: Pin<&mut MessageModel>);
         #[inherit]
         #[cxx_name = "beginResetModel"]
         unsafe fn begin_reset_model(self: Pin<&mut MessageModel>);
@@ -651,6 +790,51 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "refreshNow"]
         fn refresh_now(self: Pin<&mut MessageModel>);
+        /// Task 19: load all starred messages (newest first) for the
+        /// Starred page. Refresh deltas re-read held rows in place.
+        #[qinvokable]
+        #[cxx_name = "openStarred"]
+        fn open_starred(self: Pin<&mut MessageModel>);
+        /// Task 19 outgoing ops: each sends one `Command` to the backend
+        /// (the store moves only after the phone accepts it).
+        #[qinvokable]
+        #[cxx_name = "editMessage"]
+        fn edit_message(
+            self: &MessageModel,
+            chat_jid: &QString,
+            target_id: &QString,
+            body: &QString,
+        );
+        #[qinvokable]
+        #[cxx_name = "revokeMessage"]
+        fn revoke_message(self: &MessageModel, chat_jid: &QString, target_id: &QString);
+        #[qinvokable]
+        #[cxx_name = "deleteMessageForMe"]
+        fn delete_message_for_me(self: &MessageModel, chat_jid: &QString, target_id: &QString);
+        #[qinvokable]
+        #[cxx_name = "reactToMessage"]
+        fn react_to_message(
+            self: &MessageModel,
+            chat_jid: &QString,
+            target_id: &QString,
+            emoji: &QString,
+        );
+        #[qinvokable]
+        #[cxx_name = "starMessage"]
+        fn star_message(
+            self: &MessageModel,
+            chat_jid: &QString,
+            target_id: &QString,
+            starred: bool,
+        );
+        #[qinvokable]
+        #[cxx_name = "forwardMessage"]
+        fn forward_message(
+            self: &MessageModel,
+            to_chat_jid: &QString,
+            from_chat_jid: &QString,
+            target_id: &QString,
+        );
     }
 
     impl cxx_qt::Threading for MessageModel {}
@@ -717,13 +901,52 @@ impl qobject::MessageModel {
         }
     }
 
+    /// Apply one Task 19 row mutation: re-read the held row in place, or
+    /// drop it when the store no longer holds it (delete-for-me) or it left
+    /// the starred list. Exactly one Qt primitive (or none).
+    fn apply_message_changed(mut self: Pin<&mut Self>, conn: &Connection, msg_id: &str) {
+        let op = self.as_mut().rust_mut().state.refresh_row(conn, msg_id);
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        if let Some(ModelOp::DataChanged { first, last }) = op {
+            self.as_mut().emit_data_changed(first, last);
+            return;
+        }
+        let Some((first, last)) = self.as_mut().rust_mut().state.remove_row(msg_id) else {
+            return;
+        };
+        let invalid = QModelIndex::default();
+        unsafe {
+            self.as_mut().begin_remove_rows(&invalid, first, last);
+        }
+        unsafe {
+            self.as_mut().end_remove_rows();
+        }
+    }
+
     /// Apply one backlog event (plan → begin → commit → end for inserts).
     fn apply_one(mut self: Pin<&mut Self>, conn: &Connection, ev: &DomainEvent) {
-        let open = self.as_mut().rust_mut().state.chat().to_string();
-        if open.is_empty() {
+        let (open, starred_only) = {
+            let st = &self.as_mut().rust_mut().state;
+            (st.chat().to_string(), st.is_starred_only())
+        };
+        // Starred mode spans chats (its state chat is empty); timeline mode
+        // needs an open chat.
+        if open.is_empty() && !starred_only {
             return;
         }
         match ev {
+            // Task 19: in-place row mutation — re-read the row (or drop it
+            // when the store no longer holds it, e.g. delete-for-me, or when
+            // it left the starred list). Starred mode refreshes any chat.
+            DomainEvent::Delta(ModelDelta::MessageChanged { chat, msg_id })
+                if starred_only || *chat == open =>
+            {
+                self.as_mut().apply_message_changed(conn, msg_id);
+            }
+            DomainEvent::MessageStarred { msg_id, .. }
+            | DomainEvent::MessageDeleted { msg_id, .. } => {
+                self.as_mut().apply_message_changed(conn, msg_id);
+            }
             DomainEvent::Delta(ModelDelta::MessagesInserted { chat, rows }) => {
                 if *chat != open {
                     return;
@@ -966,6 +1189,78 @@ impl qobject::MessageModel {
         self.as_mut().flush_backlog();
     }
 
+    /// Monotonic id source for `EditMessage`/`ForwardMessage` `req_id`s
+    /// (mirrors the notifier's `SendText` id source: one counter per model).
+    fn next_req_id() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn open_starred(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_backlog();
+        let Some(conn) = self.as_mut().db() else {
+            return;
+        };
+        unsafe {
+            self.as_mut().begin_reset_model();
+        }
+        self.as_mut().rust_mut().state.open_starred(&conn);
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        unsafe {
+            self.as_mut().end_reset_model();
+        }
+        self.as_mut().sync_props();
+    }
+
+    fn edit_message(&self, chat_jid: &QString, target_id: &QString, body: &QString) {
+        hub().send(Command::EditMessage {
+            req_id: Self::next_req_id(),
+            chat: chat_jid.to_string(),
+            target_id: target_id.to_string(),
+            body: body.to_string(),
+        });
+    }
+
+    fn revoke_message(&self, chat_jid: &QString, target_id: &QString) {
+        hub().send(Command::RevokeMessage {
+            chat: chat_jid.to_string(),
+            target_id: target_id.to_string(),
+        });
+    }
+
+    fn delete_message_for_me(&self, chat_jid: &QString, target_id: &QString) {
+        hub().send(Command::DeleteMessageForMe {
+            chat: chat_jid.to_string(),
+            target_id: target_id.to_string(),
+        });
+    }
+
+    fn react_to_message(&self, chat_jid: &QString, target_id: &QString, emoji: &QString) {
+        hub().send(Command::ReactToMessage {
+            chat: chat_jid.to_string(),
+            target_id: target_id.to_string(),
+            emoji: emoji.to_string(),
+        });
+    }
+
+    fn star_message(&self, chat_jid: &QString, target_id: &QString, starred: bool) {
+        hub().send(Command::StarMessage {
+            chat: chat_jid.to_string(),
+            target_id: target_id.to_string(),
+            starred,
+        });
+    }
+
+    fn forward_message(&self, to_chat_jid: &QString, from_chat_jid: &QString, target_id: &QString) {
+        hub().send(Command::ForwardMessage {
+            req_id: Self::next_req_id(),
+            to_chat: to_chat_jid.to_string(),
+            from_chat: from_chat_jid.to_string(),
+            target_id: target_id.to_string(),
+        });
+    }
+
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
         i32::try_from(self.rust().state.rows().len()).unwrap_or(i32::MAX)
     }
@@ -993,6 +1288,13 @@ impl qobject::MessageModel {
         h.insert(ROLE_MEDIA_PROGRESS, QByteArray::from("mediaProgress"));
         h.insert(ROLE_MEDIA_SIZE, QByteArray::from("mediaSize"));
         h.insert(ROLE_MEDIA_DURATION, QByteArray::from("mediaDuration"));
+        h.insert(ROLE_EDITED, QByteArray::from("edited"));
+        h.insert(ROLE_REVOKED, QByteArray::from("revoked"));
+        h.insert(ROLE_STARRED, QByteArray::from("starred"));
+        h.insert(ROLE_REACTIONS, QByteArray::from("reactions"));
+        h.insert(ROLE_QUOTED_SENDER, QByteArray::from("quotedSender"));
+        h.insert(ROLE_QUOTED_BODY, QByteArray::from("quotedBody"));
+        h.insert(ROLE_CHAT, QByteArray::from("chat"));
         h.insert(ROLE_RICH_DATA, QByteArray::from("richData"));
         h
     }
@@ -1415,6 +1717,122 @@ mod tests {
         assert_eq!(s.rows().len(), 1);
         assert_eq!(s.cell(0, ROLE_MEDIA_SIZE), Cell::Int(1_048_576));
         assert_eq!(s.cell(0, ROLE_MEDIA_DURATION), Cell::Int(65));
+    }
+
+    // Task 19: edit/revoke/star/reaction/quote roles refresh in place.
+    #[test]
+    fn refresh_row_rereads_ops_markers_reactions_and_quote() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut m1 = msg("m1", 1);
+        m1.body = "original".into();
+        assert!(messages::upsert_message(&conn, &m1));
+        let mut m2 = msg("m2", 2);
+        m2.body = "reply".into();
+        m2.quoted_id = Some("m1".into());
+        assert!(messages::upsert_message(&conn, &m2));
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        let idx = s.rows().iter().position(|r| r.id == "m2").unwrap();
+        // Quote resolves to the target's body before any op lands.
+        assert_eq!(s.cell(idx, ROLE_QUOTED_BODY), Cell::Text("original".into()));
+        assert_eq!(s.cell(idx, ROLE_EDITED), Cell::Bool(false));
+        assert_eq!(s.cell(idx, ROLE_REVOKED), Cell::Bool(false));
+        assert_eq!(s.cell(idx, ROLE_STARRED), Cell::Bool(false));
+        assert_eq!(s.cell(idx, ROLE_REACTIONS), Cell::List(Vec::new()));
+        // Ops land in the store; the refresh re-reads them in place.
+        assert!(messages::apply_edit(
+            &conn,
+            CHAT,
+            "m2",
+            "edited body",
+            "text",
+            3
+        ));
+        messages::set_reaction(&conn, CHAT, "m2", "peer@s.whatsapp.net", "👍", 4);
+        messages::set_reaction(&conn, CHAT, "m2", "other@s.whatsapp.net", "👍", 5);
+        assert!(messages::set_starred(&conn, CHAT, "m2", true));
+        let op = s.refresh_row(&conn, "m2");
+        assert!(
+            matches!(op, Some(ModelOp::DataChanged { first, last }) if first == last),
+            "single-row dataChanged, got {op:?}"
+        );
+        let idx = s.rows().iter().position(|r| r.id == "m2").unwrap();
+        assert_eq!(s.cell(idx, ROLE_BODY), Cell::Text("edited body".into()));
+        assert_eq!(s.cell(idx, ROLE_EDITED), Cell::Bool(true));
+        assert_eq!(
+            s.cell(idx, ROLE_REACTIONS),
+            Cell::List(vec!["👍 2".to_string()])
+        );
+        assert_eq!(s.cell(idx, ROLE_STARRED), Cell::Bool(true));
+        // Revoke flips the marker role.
+        assert!(messages::apply_revoke(&conn, CHAT, "m2"));
+        assert!(s.refresh_row(&conn, "m2").is_some());
+        let idx = s.rows().iter().position(|r| r.id == "m2").unwrap();
+        assert_eq!(s.cell(idx, ROLE_REVOKED), Cell::Bool(true));
+        // Unknown ids refresh nothing.
+        assert_eq!(s.refresh_row(&conn, "ghost"), None);
+    }
+
+    #[test]
+    fn remove_row_drops_delete_for_me() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut s = open_with(&conn, 3);
+        assert_eq!(s.rows().len(), 3);
+        assert_eq!(s.remove_row("m2"), Some((1, 1)));
+        assert_eq!(
+            s.rows().iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            ["m3", "m1"]
+        );
+        assert_eq!(s.remove_row("m2"), None);
+        assert_eq!(s.remove_row("ghost"), None);
+    }
+
+    #[test]
+    fn open_starred_lists_across_chats_and_unstar_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut s = open_with(&conn, 2);
+        // Second chat's starred row joins the list.
+        let mut other = msg("x1", 5);
+        other.chat = "other@s.whatsapp.net".into();
+        other.sender = "other@s.whatsapp.net".into();
+        other.body = "other keep".into();
+        assert!(messages::upsert_message(&conn, &other));
+        assert!(messages::set_starred(&conn, CHAT, "m1", true));
+        assert!(messages::set_starred(
+            &conn,
+            "other@s.whatsapp.net",
+            "x1",
+            true
+        ));
+        s.open_starred(&conn);
+        assert!(s.is_starred_only());
+        assert!(!s.has_more());
+        assert_eq!(
+            s.rows().iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            ["x1", "m1"]
+        );
+        assert_eq!(
+            s.cell(0, ROLE_CHAT),
+            Cell::Text("other@s.whatsapp.net".into())
+        );
+        assert_eq!(s.cell(1, ROLE_CHAT), Cell::Text(CHAT.into()));
+        assert_eq!(s.cell(0, ROLE_STARRED), Cell::Bool(true));
+        // Unstarring drops the row on refresh (no in-place update).
+        assert!(messages::set_starred(
+            &conn,
+            "other@s.whatsapp.net",
+            "x1",
+            false
+        ));
+        assert_eq!(s.refresh_row(&conn, "x1"), None);
+        assert_eq!(s.remove_row("x1"), Some((0, 0)));
+        assert_eq!(
+            s.rows().iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            ["m1"]
+        );
     }
 
     #[test]
