@@ -151,6 +151,38 @@ pub struct ReceivedMessage {
     pub push_name: String,
 }
 
+/// One system timeline row, translated to plain data (Task 21): the stable
+/// id plus the rendered body for one group notification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupSystemRow {
+    pub id: String,
+    pub sender: String,
+    pub ts: i64,
+    pub body: String,
+}
+
+/// Translated group notification payload (Task 21, P4-1): the metadata,
+/// membership and timeline artifacts of one `GroupUpdate`, all plain data.
+/// Computed purely in `translate`; applied idempotently by `history` intake.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GroupUpdateParts {
+    pub subject: Option<String>,
+    /// `Some(Some)` = set, `Some(None)` = deleted, `None` = no change.
+    pub description: Option<Option<String>>,
+    pub announce: Option<bool>,
+    pub locked: Option<bool>,
+    /// Membership-approval mode (`"on"`/`"off"`), when changed.
+    pub approval: Option<String>,
+    /// Member-add mode (`"admin_add"`/`"all_member_add"`), when changed.
+    pub add_mode: Option<String>,
+    /// Members to insert or refresh: `(member JID, role)`.
+    pub upsert_members: Vec<(String, String)>,
+    /// Members to drop.
+    pub remove_members: Vec<String>,
+    /// Timeline row for this notification, when it renders one.
+    pub system: Option<GroupSystemRow>,
+}
+
 /// One receipt mark, translated to plain data (Task 4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReceiptMark {
@@ -260,10 +292,12 @@ pub enum DomainEvent {
     },
     /// Group notification: `subject` is `Some` only for subject-change
     /// actions; otherwise the actor falls back to the stored subject or a
-    /// one-time group-info fetch.
+    /// one-time group-info fetch. `parts` carries the membership, metadata
+    /// and timeline artifacts the intake path persists.
     GroupChanged {
         jid: String,
         subject: Option<String>,
+        parts: GroupUpdateParts,
     },
     /// Task 13: the phone (un)pinned `jid` (`PinUpdate`). `ts` is the event
     /// time (epoch seconds) so re-delivery converges on one `pinned_ts`.

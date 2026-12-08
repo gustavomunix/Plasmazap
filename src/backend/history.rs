@@ -229,6 +229,74 @@ pub fn received_to_row(m: &ReceivedMessage) -> MessageRow {
     }
 }
 
+/// Outcome of one group-notification intake.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupIntakeOutcome {
+    /// A metadata or membership write landed for the group.
+    pub applied: bool,
+    /// The system timeline row is newly inserted (`false` = duplicate).
+    pub system_inserted: bool,
+}
+
+/// Idempotent group-notification intake (Task 21, P4-1): apply the translated
+/// `parts` to `store::groups` (creating a default row for a group the
+/// history sync never listed), upsert the system timeline row when the
+/// notification renders one, and report what moved. Re-delivery converges:
+/// metadata writes land on the same values, membership upserts refresh the
+/// same rows, and the system row upserts on its idempotent id.
+pub fn intake_group_update(
+    conn: &Connection,
+    chat: &str,
+    parts: &super::GroupUpdateParts,
+) -> GroupIntakeOutcome {
+    use crate::store::groups;
+    let mut out = GroupIntakeOutcome {
+        applied: false,
+        system_inserted: false,
+    };
+    groups::ensure_group(conn, chat);
+    if let Some(subject) = &parts.subject {
+        out.applied |= groups::set_subject(conn, chat, subject);
+    }
+    if let Some(description) = &parts.description {
+        out.applied |= groups::set_description(conn, chat, description.as_deref().unwrap_or(""));
+    }
+    if parts.announce.is_some() || parts.locked.is_some() {
+        out.applied |= groups::set_flags(conn, chat, parts.announce, parts.locked);
+    }
+    if let Some(approval) = &parts.approval {
+        out.applied |= groups::set_approval(conn, chat, approval);
+    }
+    if let Some(add_mode) = &parts.add_mode {
+        out.applied |= groups::set_add_mode(conn, chat, add_mode);
+    }
+    for (member, role) in &parts.upsert_members {
+        out.applied |= groups::upsert_participant(conn, chat, member, role);
+    }
+    for member in &parts.remove_members {
+        out.applied |= groups::remove_participant(conn, chat, member);
+    }
+    if let Some(sys) = &parts.system {
+        out.system_inserted = upsert_message(
+            conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: sys.id.clone(),
+                sender: sys.sender.clone(),
+                from_me: false,
+                ts: sys.ts,
+                server_ts: sys.ts,
+                kind: "system".to_string(),
+                body: sys.body.clone(),
+                status: "delivered".to_string(),
+                ..MessageRow::default()
+            },
+        );
+        out.applied |= out.system_inserted;
+    }
+    out
+}
+
 /// Idempotent receipt intake.
 pub fn persist_receipts(conn: &Connection, marks: &[ReceiptMark]) {
     for m in marks {
@@ -955,5 +1023,51 @@ mod tests {
         );
         // Undecodable bytes admit without rows: redelivery could never fix them.
         assert_eq!(hooks.import_history_chunk(b"garbage").await, Ok(0));
+    }
+
+    #[test]
+    fn group_update_intake_is_idempotent() {
+        use crate::backend::messages::translate::group_update_parts;
+        use whatsapp_rust::wacore::stanza::groups::{
+            GroupNotificationAction, GroupParticipantInfo,
+        };
+        let (_dir, conn) = test_db();
+        let chat = "123@g.us";
+        let update = whatsapp_rust::types::events::GroupUpdate::builder()
+            .group_jid(chat.parse().unwrap())
+            .timestamp(Timestamp::from_secs(TS).unwrap())
+            .is_lid_addressing_mode(false)
+            .notification_id("notif-9".to_string())
+            .participant("111@s.whatsapp.net".parse().unwrap())
+            .action(Box::new(
+                GroupNotificationAction::add()
+                    .participants(vec![
+                        GroupParticipantInfo::builder()
+                            .jid("222@s.whatsapp.net".parse().unwrap())
+                            .build(),
+                    ])
+                    .maybe_reason(None)
+                    .build(),
+            ))
+            .build();
+        let parts = group_update_parts(&update);
+        let first = intake_group_update(&conn, chat, &parts);
+        assert!(first.applied);
+        assert!(first.system_inserted);
+        // Redelivery converges: same state, no second timeline row.
+        let second = intake_group_update(&conn, chat, &parts);
+        assert!(second.applied);
+        assert!(!second.system_inserted);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE chat = ?1 AND kind = 'system'",
+                [chat],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let members = crate::store::groups::list_participants(&conn, chat);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].member, "222@s.whatsapp.net");
     }
 }

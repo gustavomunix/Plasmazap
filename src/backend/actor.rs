@@ -470,7 +470,9 @@ impl Actor {
             DomainEvent::BusinessNameChanged { jid, verified_name } => {
                 self.intake_business_name(jid, verified_name).await;
             }
-            DomainEvent::GroupChanged { jid, subject } => self.intake_group(jid, subject).await,
+            DomainEvent::GroupChanged { jid, subject, parts } => {
+                self.intake_group(jid, subject, parts).await;
+            }
             DomainEvent::Connected => {
                 // The connection is up, so the crate serves a contact
                 // snapshot now: when the mirror shows phone numbers instead
@@ -786,8 +788,15 @@ impl Actor {
 
     /// Group intake: a subject-change notification applies immediately;
     /// otherwise a subject-less group costs the phone one group-info fetch,
-    /// ever. Either way the chat list refreshes off the changed JID.
-    async fn intake_group(&mut self, jid: String, subject: Option<String>) {
+    /// ever. Membership, metadata and timeline artifacts from the translated
+    /// notification persist through the history intake path (idempotent on
+    /// re-delivery). Either way the chat list refreshes off the changed JID.
+    async fn intake_group(
+        &mut self,
+        jid: String,
+        subject: Option<String>,
+        parts: super::messages::GroupUpdateParts,
+    ) {
         let mut applied: Option<String> = None;
         if let Some(db) = self.db.as_ref() {
             let clean = subject
@@ -821,13 +830,31 @@ impl Actor {
                 }
             }
         }
+        // Membership, metadata and timeline artifacts persist through the
+        // shared history intake path (idempotent: redelivered notifications
+        // converge on the same rows).
+        let system_inserted = if let Some(db) = self.db.as_ref() {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome =
+                super::messages::history::intake_group_update(&conn, &jid, &parts);
+            outcome.system_inserted
+        } else {
+            false
+        };
         let subject = applied.or(subject);
         // Group notifications (incl. picture changes) revalidate the avatar.
         self.refresh_avatar_for(&jid);
         self.emit(DomainEvent::GroupChanged {
             jid: jid.clone(),
             subject,
+            parts,
         });
+        if system_inserted {
+            self.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                chat: jid.clone(),
+                rows: 1,
+            }));
+        }
         self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
     }
 
@@ -1908,6 +1935,7 @@ mod tests {
         h.link.inject(DomainEvent::GroupChanged {
             jid: "gone@g.us".into(),
             subject: None,
+            parts: Default::default(),
         });
         until(|| {
             h.sink.events().iter().any(|e| {
@@ -1918,6 +1946,7 @@ mod tests {
         h.link.inject(DomainEvent::GroupChanged {
             jid: "kept@g.us".into(),
             subject: None,
+            parts: Default::default(),
         });
         until(|| {
             h.link
