@@ -76,6 +76,10 @@ pub const ROLE_LOCKED: i32 = 262;
 pub const ROLE_PINNED: i32 = 263;
 pub const ROLE_ARCHIVED: i32 = 264;
 pub const ROLE_FAVORITE: i32 = 265;
+pub const ROLE_DISPLAY_NAME: i32 = 266;
+pub const ROLE_LAST_MESSAGE: i32 = 267;
+pub const ROLE_LAST_MESSAGE_IS_OWN: i32 = 268;
+pub const ROLE_LAST_MESSAGE_SENDER_NAME: i32 = 269;
 
 /// Plain-data chat row for the model (store order: pinned first, then recency).
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +94,14 @@ pub struct ChatRowView {
     pub archived: bool,
     pub locked: bool,
     pub favorite: bool,
+    /// Resolved display name, never empty for unlocked rows (group subject →
+    /// contact → push → formatted phone → raw user).
+    pub display_name: String,
+    /// Latest message preview (body, or `📷 Photo`-style media label).
+    pub last_message: String,
+    pub last_message_is_own: bool,
+    /// Group sender of the latest message (resolved name; empty for DMs).
+    pub last_message_sender_name: String,
 }
 
 impl From<&ChatRow> for ChatRowView {
@@ -105,7 +117,29 @@ impl From<&ChatRow> for ChatRowView {
             archived: r.archived,
             locked: r.locked,
             favorite: r.favorite,
+            display_name: r.name.clone(),
+            last_message: String::new(),
+            last_message_is_own: false,
+            last_message_sender_name: String::new(),
         }
+    }
+}
+
+impl ChatRowView {
+    /// Fill the resolved roles from the store: display name via the ranked
+    /// name chain, latest-message preview plus (for groups) its sender name.
+    fn enrich(conn: &Connection, row: &ChatRow) -> Self {
+        let mut v = ChatRowView::from(row);
+        v.display_name = crate::store::names::resolve_display_name(conn, &row.jid);
+        if let Some(p) = crate::store::names::latest_preview(conn, &row.jid) {
+            v.last_message = p.text;
+            v.last_message_is_own = p.from_me;
+            if row.kind == "group" || row.kind == "community" {
+                v.last_message_sender_name =
+                    crate::store::names::resolve_sender_name(conn, &p.sender);
+            }
+        }
+        v
     }
 }
 
@@ -230,6 +264,12 @@ impl ChatListState {
             ROLE_PINNED => Cell::Bool(r.pinned_ts > 0),
             ROLE_ARCHIVED => Cell::Bool(r.archived),
             ROLE_FAVORITE => Cell::Bool(r.favorite),
+            ROLE_DISPLAY_NAME => Cell::Text(if hidden { String::new() } else { r.display_name.clone() }),
+            ROLE_LAST_MESSAGE => Cell::Text(if hidden { String::new() } else { r.last_message.clone() }),
+            ROLE_LAST_MESSAGE_IS_OWN => Cell::Bool(!hidden && r.last_message_is_own),
+            ROLE_LAST_MESSAGE_SENDER_NAME => {
+                Cell::Text(if hidden { String::new() } else { r.last_message_sender_name.clone() })
+            }
             _ => Cell::Text(String::new()),
         }
     }
@@ -238,7 +278,7 @@ impl ChatListState {
     pub fn replace(&mut self, conn: &Connection) {
         self.rows = chats::list_chats(conn, self.filter, 1000, 0)
             .iter()
-            .map(ChatRowView::from)
+            .map(|r| ChatRowView::enrich(conn, r))
             .collect();
     }
 
@@ -270,7 +310,7 @@ impl ChatListState {
                 })
             })
             .ok()
-            .map(|r| ChatRowView::from(&r))
+            .map(|r| ChatRowView::enrich(conn, &r))
     }
 
     /// Plan a single-row upsert without mutating, so the Qt wrapper can emit
@@ -316,7 +356,7 @@ impl ChatListState {
     pub fn jids_for_event(ev: &DomainEvent) -> Vec<String> {
         match ev {
             DomainEvent::Delta(ModelDelta::ChatUpserted { jid }) => vec![jid.clone()],
-            DomainEvent::GroupChanged { jid } => vec![jid.clone()],
+            DomainEvent::GroupChanged { jid, .. } => vec![jid.clone()],
             DomainEvent::Delta(ModelDelta::MessagesInserted { chat, .. }) => vec![chat.clone()],
             DomainEvent::Delta(ModelDelta::ReceiptChanged { chat }) => vec![chat.clone()],
             DomainEvent::MessageReceived { messages } => {
@@ -635,6 +675,10 @@ impl qobject::ChatListModel {
         h.insert(ROLE_PINNED, QByteArray::from("pinned"));
         h.insert(ROLE_ARCHIVED, QByteArray::from("archived"));
         h.insert(ROLE_FAVORITE, QByteArray::from("favorite"));
+        h.insert(ROLE_DISPLAY_NAME, QByteArray::from("displayName"));
+        h.insert(ROLE_LAST_MESSAGE, QByteArray::from("lastMessage"));
+        h.insert(ROLE_LAST_MESSAGE_IS_OWN, QByteArray::from("lastMessageIsOwn"));
+        h.insert(ROLE_LAST_MESSAGE_SENDER_NAME, QByteArray::from("lastMessageSenderName"));
         h
     }
 }
@@ -767,6 +811,126 @@ mod tests {
         assert!(ChatListState::is_muted_at(9_999_999_999, 100));
         assert!(!ChatListState::is_muted_at(0, 100));
         assert!(!ChatListState::is_muted_at(50, 100));
+    }
+
+    fn preview_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // DM with a contact name and one inbound text.
+        chats::upsert_chat(
+            &conn,
+            &ChatRow { jid: "a@s.whatsapp.net".into(), kind: "dm".into(), ..ChatRow::default() },
+        );
+        crate::store::contacts::upsert_contact(
+            &conn,
+            &crate::store::contacts::ContactRow {
+                jid: "a@s.whatsapp.net".into(),
+                saved_name: "Alice".into(),
+                ..Default::default()
+            },
+        );
+        crate::store::messages::upsert_message(
+            &conn,
+            &crate::store::messages::MessageRow {
+                chat: "a@s.whatsapp.net".into(),
+                id: "m1".into(),
+                sender: "a@s.whatsapp.net".into(),
+                kind: "text".into(),
+                body: "hello".into(),
+                ts: 10,
+                ..Default::default()
+            },
+        );
+        // Group with a subject and one member text.
+        conn.execute("INSERT INTO groups(jid, subject) VALUES ('g@g.us', 'Family')", [])
+            .unwrap();
+        chats::upsert_chat(
+            &conn,
+            &ChatRow { jid: "g@g.us".into(), kind: "group".into(), ..ChatRow::default() },
+        );
+        crate::store::contacts::upsert_contact(
+            &conn,
+            &crate::store::contacts::ContactRow {
+                jid: "m@s.whatsapp.net".into(),
+                saved_name: "Bob".into(),
+                ..Default::default()
+            },
+        );
+        crate::store::messages::upsert_message(
+            &conn,
+            &crate::store::messages::MessageRow {
+                chat: "g@g.us".into(),
+                id: "m1".into(),
+                sender: "m@s.whatsapp.net".into(),
+                kind: "text".into(),
+                body: "hi all".into(),
+                ts: 20,
+                ..Default::default()
+            },
+        );
+        (dir, conn)
+    }
+
+    #[test]
+    fn new_roles_resolve_display_last_and_group_sender() {
+        let (_d, conn) = preview_db();
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 2);
+        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        assert_eq!(s.cell(dm, ROLE_DISPLAY_NAME, 0), Cell::Text("Alice".into()));
+        assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text("hello".into()));
+        assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE_IS_OWN, 0), Cell::Bool(false));
+        // DMs carry no sender prefix: the peer is the display name already.
+        assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE_SENDER_NAME, 0), Cell::Text(String::new()));
+        let g = s.rows().iter().position(|r| r.jid == "g@g.us").unwrap();
+        assert_eq!(s.cell(g, ROLE_DISPLAY_NAME, 0), Cell::Text("Family".into()));
+        assert_eq!(s.cell(g, ROLE_LAST_MESSAGE, 0), Cell::Text("hi all".into()));
+        assert_eq!(s.cell(g, ROLE_LAST_MESSAGE_SENDER_NAME, 0), Cell::Text("Bob".into()));
+    }
+
+    #[test]
+    fn locked_row_hides_preview_roles_until_authed() {
+        let (_d, conn) = preview_db();
+        conn.execute("UPDATE chats SET locked = 1 WHERE jid = 'a@s.whatsapp.net'", []).unwrap();
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        assert_eq!(s.cell(dm, ROLE_DISPLAY_NAME, 0), Cell::Text(String::new()));
+        assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text(String::new()));
+        assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE_IS_OWN, 0), Cell::Bool(false));
+        s.unlock("a@s.whatsapp.net");
+        assert_eq!(s.cell(dm, ROLE_DISPLAY_NAME, 0), Cell::Text("Alice".into()));
+        assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text("hello".into()));
+    }
+
+    #[test]
+    fn messages_inserted_delta_refreshes_preview() {
+        let (_d, conn) = preview_db();
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text("hello".into()));
+        crate::store::messages::upsert_message(
+            &conn,
+            &crate::store::messages::MessageRow {
+                chat: "a@s.whatsapp.net".into(),
+                id: "m2".into(),
+                sender: "a@s.whatsapp.net".into(),
+                kind: "image".into(),
+                body: String::new(),
+                ts: 30,
+                ..Default::default()
+            },
+        );
+        let plan = s.plan_upsert(
+            &conn,
+            &ChatRow { jid: "a@s.whatsapp.net".into(), ..ChatRow::default() }.jid,
+        );
+        s.commit_upsert(plan);
+        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text("📷 Photo".into()));
+        assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: dm as i32, last: dm as i32 }]);
     }
 }
 

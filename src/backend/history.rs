@@ -140,6 +140,9 @@ pub fn import_history_sync(
     for chat in &chats {
         upsert_chat(conn, chat);
     }
+    // Ranked names land after the raw conversation rows so the chain (never
+    // worse-over-better) refines what history sync provided.
+    import_history_names(conn, sync);
     let total = messages.len() as u64;
     let mut by_chat: HashMap<String, Vec<MessageRow>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -200,6 +203,48 @@ pub fn received_to_row(m: &ReceivedMessage) -> MessageRow {
 pub fn persist_receipts(conn: &Connection, marks: &[ReceiptMark]) {
     for m in marks {
         set_receipt(conn, &m.chat, &m.msg_id, &m.participant, &m.kind, m.ts);
+    }
+}
+
+/// Name intake for one history-sync chunk: LID∼PN pairs, push names, inline
+/// contacts and group subjects flow through the ranked name chain
+/// (`store::names`), so already-imported chats gain names without re-pairing.
+/// Mappings land first so the later writes canonicalise against them.
+fn import_history_names(conn: &Connection, sync: &wa::HistorySync) {
+    use crate::store::names;
+    for m in &sync.phone_number_to_lid_mappings {
+        if let (Some(pn), Some(lid)) = (m.pn_jid.as_ref(), m.lid_jid.as_ref()) {
+            crate::store::chats::link_alias(conn, lid, pn);
+        }
+    }
+    for conv in &sync.conversations {
+        if let (Some(lid), Some(pn)) = (conv.lid_jid.as_ref(), conv.pn_jid.as_ref()) {
+            crate::store::chats::link_alias(conn, lid, pn);
+        }
+    }
+    for p in &sync.pushnames {
+        if let (Some(id), Some(name)) = (p.id.as_ref(), p.pushname.as_ref()) {
+            names::note_push_name(conn, id, name);
+        }
+    }
+    for c in &sync.inline_contacts {
+        if let Some(jid) = c.pn_jid.as_ref().or(c.lid_jid.as_ref()) {
+            names::note_contact_name(
+                conn,
+                jid,
+                c.full_name.as_deref(),
+                c.first_name.as_deref(),
+                c.lid_jid.as_deref(),
+                c.pn_jid.as_deref(),
+            );
+        }
+    }
+    for conv in &sync.conversations {
+        if !names::is_group_jid(&conv.id) {
+            continue;
+        }
+        let Some(subject) = conv.name.as_ref() else { continue };
+        names::note_group_subject(conn, &conv.id, subject);
     }
 }
 

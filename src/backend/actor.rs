@@ -45,6 +45,19 @@ pub trait LinkDriver: Send + Sync {
     ) -> Result<(), String>;
     async fn logout(&self) -> Result<(), String>;
     async fn stop(&self);
+    /// Group subject for `jid` from the phone's group info
+    /// (`Client::groups().fetch_metadata`), or `None` when unknown. Used
+    /// once per group missing a subject; the default (`None`) keeps fakes
+    /// offline-capable.
+    async fn group_subject(&self, _jid: String) -> Option<String> {
+        None
+    }
+    /// Phone-number JID for a `@lid` JID from the crate's LID∼PN cache
+    /// (`Client::get_lid_pn_entry`), or `None` when unmapped. The default
+    /// (`None`) keeps fakes offline-capable.
+    async fn lid_to_pn(&self, _lid: String) -> Option<String> {
+        None
+    }
     /// Event-mailbox drops observed by the link since start (`0` = none or
     /// unknown). The actor surfaces increases as `DomainEvent::Error{Internal}`.
     fn dropped_full(&self) -> u64 {
@@ -67,6 +80,12 @@ struct Actor {
     db: Option<SharedDb>,
     /// Last `dropped_full` count surfaced; increases become `Error{Internal}`.
     last_dropped: u64,
+    /// Groups already covered by the one-time group-info fetch (missing
+    /// subject): each unknown-subject group costs the phone one query, ever.
+    fetched_groups: HashSet<String>,
+    /// LIDs already resolved against the crate's LID∼PN cache (hit or miss):
+    /// each unknown-mapping LID costs one cache lookup, ever.
+    looked_up_lids: HashSet<String>,
 }
 
 pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Command>) {
@@ -77,7 +96,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
             Registry::default()
         }
     };
-    let mut actor = Actor { deps, reg, link_rx: None, db: None, last_dropped: 0 };
+    let mut actor =
+        Actor { deps, reg, link_rx: None, db: None, last_dropped: 0, fetched_groups: HashSet::new(), looked_up_lids: HashSet::new() };
     actor.startup().await;
     loop {
         tokio::select! {
@@ -169,7 +189,8 @@ impl Actor {
 
     /// Key, then `app.db` at schema v1 (migrations applied). Never opens a
     /// database without a key. Returns the key plus the shared handle the
-    /// Task 5 intake persists through.
+    /// Task 5 intake persists through. Already-imported chats with empty
+    /// names are backfilled once here, so they gain names without re-pairing.
     async fn prepare(&self, paths: &AccountPaths, id: &str) -> Option<(DbKey, SharedDb)> {
         let key = match get_or_create_key(self.deps.keys.as_ref(), id).await {
             Ok(k) => k,
@@ -179,7 +200,13 @@ impl Actor {
             }
         };
         match open_p1(&paths.app_db, &key.to_hex()) {
-            Ok(conn) => Some((key, Arc::new(std::sync::Mutex::new(conn)))),
+            Ok(conn) => {
+                let filled = crate::store::names::backfill_chat_names(&conn);
+                if filled > 0 {
+                    log::info!("backfilled {filled} chat name(s) at startup");
+                }
+                Some((key, Arc::new(std::sync::Mutex::new(conn))))
+            }
             Err(e) => {
                 self.error(ErrorCode::Storage, e.to_string());
                 None
@@ -259,8 +286,12 @@ impl Actor {
                 self.emit(DomainEvent::Paired { account_id: id, pn });
             }
             DomainEvent::LoggedOut { .. } => self.wipe_active().await,
-            DomainEvent::MessageReceived { messages } => self.intake_messages(messages),
+            DomainEvent::MessageReceived { messages } => self.intake_messages(messages).await,
             DomainEvent::ReceiptChanged { receipts } => self.intake_receipts(receipts),
+            DomainEvent::ContactChanged { jid, full_name, first_name, lid_jid, pn_jid } => {
+                self.intake_contact(jid, full_name, first_name, lid_jid, pn_jid).await;
+            }
+            DomainEvent::GroupChanged { jid, subject } => self.intake_group(jid, subject).await,
             DomainEvent::HistorySynced { sync_type, progress } => {
                 // F4: surface sync progress for the history import (0-100, when
                 // the crate reports it) so the UI can replace the idle
@@ -295,29 +326,140 @@ impl Actor {
     /// Emits one `MessagesInserted` delta per chat that received messages —
     /// counted from the batch, not from `upsert_message`'s return value,
     /// which is `false` for every row the hook already persisted.
-    fn intake_messages(&self, messages: Vec<ReceivedMessage>) {
+    /// Unmapped LID chats/senders get one crate-cache resolution each.
+    async fn intake_messages(&mut self, messages: Vec<ReceivedMessage>) {
         if messages.is_empty() {
             return;
         }
         let Some(db) = self.db.as_ref() else { return };
+        let mut lids: Vec<String> = Vec::new();
+        {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let mut received: HashMap<&str, usize> = HashMap::new();
+            for m in &messages {
+                // Backstop for paths where the hook did not run (e.g. direct
+                // event injection): idempotent, and a no-op when the hook
+                // already committed the row. Chat metadata (`last_ts`/`unread`)
+                // only moves on actual inserts inside `upsert_message`.
+                upsert_message(&conn, &received_to_row(m));
+                // Ranked chain: fills an empty or fallback DM chat name, never
+                // a better one; the push name lands on the contact row too.
+                ensure_chat_name(&conn, &m.chat, &m.push_name);
+                for jid in [&m.chat, &m.sender] {
+                    let canon = crate::store::chats::resolve_canonical(&conn, jid);
+                    if crate::store::names::domain_part(&canon) == "lid"
+                        && crate::store::chats::pn_for_lid(&conn, &canon).is_none()
+                        && !lids.contains(&canon)
+                    {
+                        lids.push(canon);
+                    }
+                }
+                *received.entry(m.chat.as_str()).or_default() += 1;
+            }
+            for (chat, rows) in received {
+                self.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                    chat: chat.to_string(),
+                    rows,
+                }));
+            }
+        }
+        for lid in lids {
+            self.maybe_learn_lid(&lid).await;
+        }
+    }
+
+    /// Ask the crate's LID∼PN cache for `lid` once ever (hit or miss) and
+    /// record a hit in `jid_alias`, so later traffic canonicalises to the
+    /// phone JID and names resolve to a formatted number.
+    async fn maybe_learn_lid(&mut self, lid: &str) {
+        if !self.looked_up_lids.insert(lid.to_string()) {
+            return;
+        }
+        let Some(pn) = self.deps.link.lid_to_pn(lid.to_string()).await else { return };
+        let Some(db) = self.db.as_ref() else { return };
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut received: HashMap<&str, usize> = HashMap::new();
-        for m in &messages {
-            // Backstop for paths where the hook did not run (e.g. direct
-            // event injection): idempotent, and a no-op when the hook
-            // already committed the row. Chat metadata (`last_ts`/`unread`)
-            // only moves on actual inserts inside `upsert_message`.
-            upsert_message(&conn, &received_to_row(m));
-            // Idempotent: only fills still-empty DM chat names.
-            ensure_chat_name(&conn, &m.chat, &m.push_name);
-            *received.entry(m.chat.as_str()).or_default() += 1;
+        crate::store::chats::link_alias(&conn, lid, &pn);
+    }
+
+    /// App-state contact intake: names flow through the ranked chain (contact
+    /// row plus chat name, never worse-over-better; the LID∼PN pair links),
+    /// then both the contact model and the chat list refresh off the changed
+    /// JID.
+    async fn intake_contact(
+        &mut self,
+        jid: String,
+        full_name: Option<String>,
+        first_name: Option<String>,
+        lid_jid: Option<String>,
+        pn_jid: Option<String>,
+    ) {
+        if let Some(db) = self.db.as_ref() {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::store::names::note_contact_name(
+                &conn,
+                &jid,
+                full_name.as_deref(),
+                first_name.as_deref(),
+                lid_jid.as_deref(),
+                pn_jid.as_deref(),
+            );
         }
-        for (chat, rows) in received {
-            self.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
-                chat: chat.to_string(),
-                rows,
-            }));
+        self.maybe_learn_lid_for(&jid).await;
+        self.emit(DomainEvent::ContactChanged { jid: jid.clone(), full_name, first_name, lid_jid, pn_jid });
+        self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
+    }
+
+    /// Resolve `jid` itself when it is an unmapped LID (contact events name
+    /// the contact JID, which may be the LID side of a not-yet-learned pair).
+    async fn maybe_learn_lid_for(&mut self, jid: &str) {
+        let lid = if let Some(db) = self.db.as_ref() {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let canon = crate::store::chats::resolve_canonical(&conn, jid);
+            if crate::store::names::domain_part(&canon) != "lid"
+                || crate::store::chats::pn_for_lid(&conn, &canon).is_some()
+            {
+                return;
+            }
+            canon
+        } else {
+            return;
+        };
+        self.maybe_learn_lid(&lid).await;
+    }
+
+    /// Group intake: a subject-change notification applies immediately;
+    /// otherwise a subject-less group costs the phone one group-info fetch,
+    /// ever. Either way the chat list refreshes off the changed JID.
+    async fn intake_group(&mut self, jid: String, subject: Option<String>) {
+        let mut applied: Option<String> = None;
+        if let Some(db) = self.db.as_ref() {
+            let clean = subject.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            if let Some(s) = clean {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::names::note_group_subject(&conn, &jid, &s);
+                applied = Some(s);
+            } else {
+                let canon = {
+                    let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::store::chats::resolve_canonical(&conn, &jid)
+                };
+                let need = {
+                    let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::store::names::group_subject(&conn, &canon).trim().is_empty()
+                        && self.fetched_groups.insert(canon.clone())
+                };
+                if need && let Some(s) = self.deps.link.group_subject(canon).await
+                    && !s.trim().is_empty()
+                {
+                    let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::store::names::note_group_subject(&conn, &jid, &s);
+                    applied = Some(s);
+                }
+            }
         }
+        let subject = applied.or(subject);
+        self.emit(DomainEvent::GroupChanged { jid: jid.clone(), subject });
+        self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
     }
 
     /// Fire a PDO history-sync on-demand request at the phone. The answer

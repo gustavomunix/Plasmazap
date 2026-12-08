@@ -122,8 +122,21 @@ pub enum DomainEvent {
     ReceiptChanged { receipts: Vec<ReceiptMark> },
     PresenceChanged { jid: String, online: bool },
     ChatPresenceChanged { chat: String, typing: bool },
-    ContactChanged { jid: String },
-    GroupChanged { jid: String },
+    /// App-state contact action: the name fields come from
+    /// `wa::ContactAction` (`fullName`/`firstName` plus the `lidJid`/`pnJid`
+    /// pair); `ContactUpdated` (profile change) carries the JID only. The
+    /// actor records the names through the ranked name chain and re-emits.
+    ContactChanged {
+        jid: String,
+        full_name: Option<String>,
+        first_name: Option<String>,
+        lid_jid: Option<String>,
+        pn_jid: Option<String>,
+    },
+    /// Group notification: `subject` is `Some` only for subject-change
+    /// actions; otherwise the actor falls back to the stored subject or a
+    /// one-time group-info fetch.
+    GroupChanged { jid: String, subject: Option<String> },
     /// History-sync intake progress (Task 5).
     SyncProgress { done: u64, total: u64 },
     /// A history-sync chunk arrived; full decode lands with history import.

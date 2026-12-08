@@ -203,6 +203,35 @@ impl LinkDriver for WaLink {
         }
     }
 
+    /// Group subject from the phone's group metadata
+    /// (`Client::groups().fetch_metadata`), or `None` when the group is
+    /// unknown or carries no subject. Called once per subject-less group.
+    async fn group_subject(&self, jid: String) -> Option<String> {
+        let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
+        let jid: whatsapp_rust::Jid = jid.parse().ok()?;
+        client
+            .groups()
+            .fetch_metadata(&jid)
+            .await
+            .ok()
+            .and_then(|meta| meta.subject)
+            .and_then(|s| (!s.trim().is_empty()).then_some(s))
+    }
+
+    /// Phone-number JID for a `@lid` JID from the crate's LID∼PN cache
+    /// (`Client::get_lid_pn_entry`), or `None` when unmapped. Called once
+    /// per unknown-mapping LID; hits are recorded in the store's `jid_alias`.
+    async fn lid_to_pn(&self, lid: String) -> Option<String> {
+        let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
+        let jid: whatsapp_rust::Jid = lid.parse().ok()?;
+        client
+            .get_lid_pn_entry(&jid)
+            .await
+            .ok()
+            .flatten()
+            .map(|entry| format!("{}@s.whatsapp.net", entry.phone_number))
+    }
+
     async fn stop(&self) {
         if let Some(h) = self.handle.lock().await.take() {
             let report = h.shutdown().await;
