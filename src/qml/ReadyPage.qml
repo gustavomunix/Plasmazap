@@ -419,19 +419,21 @@ Kirigami.Page {
             ]
         }
 
-        RowLayout {
+        // Anchored shell, never a RowLayout: layout size negotiation fed
+        // back into PageRow.wideMode ("Binding loop detected for property
+        // wideMode"). Anchors have no implicit-size feedback, so the loop
+        // is gone; the free width dimension follows each implicitWidth.
+        Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 0
 
             Nav.NavRail {
                 id: rail
-                // Pin the rail to its own width: a Kirigami.Page inside a
-                // RowLayout otherwise stretches and starves the PageRow.
-                Layout.fillHeight: true
-                Layout.fillWidth: false
-                Layout.preferredWidth: rail.implicitWidth
-                Layout.maximumWidth: rail.implicitWidth
+                anchors {
+                    left: parent.left
+                    top: parent.top
+                    bottom: parent.bottom
+                }
                 labelled: !ready.compactRail
                 unreadCount: ready.listPage ? ready.listPage.unreadChats : 0
                 currentSection: ready.currentSection
@@ -441,13 +443,22 @@ Kirigami.Page {
             }
 
             Kirigami.Separator {
-                Layout.fillHeight: true
+                id: railSeparator
+                anchors {
+                    left: rail.right
+                    top: parent.top
+                    bottom: parent.bottom
+                }
             }
 
             Kirigami.PageRow {
                 id: contentRow
-                Layout.fillWidth: true
-                Layout.fillHeight: true
+                anchors {
+                    left: railSeparator.right
+                    right: parent.right
+                    top: parent.top
+                    bottom: parent.bottom
+                }
                 defaultColumnWidth: Kirigami.Units.gridUnit * 18
                 // NeoChat Main.qml idiom: DynamicColumns in wide shells so a
                 // column's interactive ColumnView hints (preferredWidth with

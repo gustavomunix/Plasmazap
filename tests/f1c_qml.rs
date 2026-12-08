@@ -267,6 +267,28 @@ fn avatar_stays_within_its_box() {
 }
 
 #[test]
+fn ready_page_shell_avoids_wide_mode_feedback() {
+    let qml = include_str!("../src/qml/ReadyPage.qml");
+    // The rail/separator/contentRow strip must be anchored, never a
+    // RowLayout: layout size negotiation fed back into PageRow.wideMode
+    // ("Binding loop detected for property wideMode").
+    assert!(
+        !qml.contains("Layout.preferredWidth: rail.implicitWidth"),
+        "rail must not size through the layout (anchors fix the width)"
+    );
+    let row = block_after(qml, "id: contentRow", 800);
+    assert!(
+        row.contains("railSeparator.right"),
+        "contentRow must anchor to the separator, not negotiate via layout"
+    );
+    let rail = block_after(qml, "id: rail", 600);
+    assert!(
+        rail.contains("anchors {") || rail.contains("anchors.left: parent.left"),
+        "rail must anchor to the shell"
+    );
+}
+
+#[test]
 fn chat_page_guards_double_open_newest() {
     let qml = include_str!("../src/qml/chat/ChatPage.qml");
     assert!(
