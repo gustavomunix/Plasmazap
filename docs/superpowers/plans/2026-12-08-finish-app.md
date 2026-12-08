@@ -1,0 +1,52 @@
+# Finish the app — wave plan (2026-12-08)
+
+Spec: docs/superpowers/specs/2026-12-06-whatsapp-plasma-design.md §8; design direction docs/reviews/2026-12-07-design-direction.md (updated: Kaidan look, NeoChat rail, WhatsApp features). Recon: .superpowers/sdd/2026-12-08-finish-app/recon/{ui,phases}.md (IDs U*, P*).
+
+## Wave 1 — what the user sees (UI shell + P1 leftovers)
+
+Lots (disjoint files): L1 list column = Tasks 1-2; L2 conversation = Tasks 3-4; L3 avatars backend = Task 5; L4 shell/system = Task 6.
+
+### Task 1: One-line chat preview and list row fixes (U1, U6c, U6d, P1-4)
+- Files: src/store/names.rs (preview helper), src/bridge/chat_list_model.rs (role value only), src/qml/chats/ChatDelegate.qml.
+- Requirement (user, verbatim): "tem um minimo de caracteres visivel na preview da mensagem... Esse é o comportamento certo que nao ta funcionando" — preview is ONE line, newlines collapsed, elided at the right edge using all available width; constant row height; date column fixed narrow; no emoji glyphs for state (use Breeze icons); locked-row cover per recon P1-4.
+- Interfaces: `pub fn one_line_preview(body: &str) -> String` in names.rs (collapse whitespace/newlines, trim); lastMessage role returns it.
+- Failing tests first: `one_line_preview_collapses_newlines`, `one_line_preview_trims`; QML probe with a 15-line body proves single-line rows.
+- Run: gate commands. Commit: "fix: one-line chat previews".
+
+### Task 2: Kaidan list column (U4a, U6b, P1-5 footer)
+- Files: src/qml/chats/ChatListPage.qml, src/qml/chats/ChatDelegate.qml, src/qml/chats/ChatContextMenu.qml, src/qml/chat/EmptyChatPage.qml (empty-chat pill only).
+- Requirement (user): "o shell do Kaidan é bem mais atraente e polido" — port Kaidan RosterPage header (compact search field + filter + favourite buttons in the header row, no big "Chats" title; WhatsApp filters All/Unread/Favorites/Groups exposed through Kaidan's filter UI), roster row layout and spacing from Kaidan RosterItemDelegate, EmptyChatPage like Kaidan (patterned background + centred pill). Avatar size per recon U4a. Keep new-chat (+) and ⋯ actions in Kaidan style.
+- Interfaces: keep existing signals chatOpened(jid,name), unlockRequested, contextRequested.
+- Tests: smoke --smoke-page=chats/ChatListPage and chat/EmptyChatPage, probe rows.
+- Commit: "ui: Kaidan list column".
+
+### Task 3: Open conversations at the newest message (U3)
+- Files: src/qml/chat/ChatPage.qml (timeline only), src/bridge/message_model.rs if load order needs it.
+- Requirement (user, verbatim): "a conversa abre no começo e nao na mensagem mais recente" — open positioned at the newest message; loading older on scroll-up keeps position (Kaidan ListView BottomToTop pattern).
+- Tests: message_model unit test for ordering/load_older; probe ListView with 200 rows proves initial position at end.
+- Commit: "fix: open chats at the newest message".
+
+### Task 4: Kaidan conversation (U4b)
+- Files: src/qml/chat/ChatPage.qml (header/bubbles wiring), src/qml/chat/MessageDelegate.qml, src/qml/elements/MessageBackground.qml (port Kaidan tail), src/qml/chat/Composer.qml, src/qml/chat/ReferencedMessage.qml.
+- Requirement: port Kaidan ChatPage header, MessageBackground bubbles with real tail, ChatInfo date pills, ChatPageSendingPane look for our composer (keep WhatsApp attach grid items, emoji, mic/send), reply strip shows sender name (P1-5). Theme roles only.
+- Tests: smoke chat/ChatPage, probe with own/other/group/quoted rows.
+- Commit: "ui: Kaidan conversation".
+
+### Task 5: Profile pictures backend (U2 backend part)
+- Files: src/store/avatars.rs (new), src/store/schema.rs/migrations.rs, src/store/mod.rs, src/backend/actor.rs + session.rs (fetch via crate profile-picture API), src/bridge/chat_list_model.rs + message_model.rs + app_controller.rs (roles/properties only).
+- Requirement (user, verbatim): "nao temos imagem de perfil" — download contact/group/self profile pictures with the crate API (verify exact fn in pinned version), cache files under the account media dir keyed by jid+picture id, refresh on picture-change events, expose `avatarUrl` (file:// URL or empty) role on ChatListModel and MessageModel and `selfAvatarUrl` on AppController. Rate-limit fetches; no network on the UI thread.
+- Tests: cache path/key unit tests, actor test with FakeLink returning picture bytes.
+- Commit: "feat: profile picture cache and avatarUrl roles".
+
+### Task 6: Shell and system leftovers (P1-1, P1-2, P1-3, U6a, rail)
+- Files: src/qml/Main.qml, src/qml/ReadyPage.qml, src/qml/nav/NavRail.qml, src/qml/system/Notifier.qml, src/bridge/notifier.rs, src/desktop/tray.rs, placeholder pages under src/qml/{updates,communities,calls,media,settings}.
+- Requirement: notifier instantiated and working (notification with reply), tray unread badge updates, every rail entry routes to a page (stub pages styled like Kaidan empty state), no empty gray toolbar strip, slim NeoChat-style icon rail with tooltips (labels only when wide), footer avatar opens Settings.
+- Tests: unit tests in notifier/tray per recon; smoke each page.
+- Commit per item.
+
+## Later waves (planned after wave 1 lands; IDs from recon/phases.md)
+- Wave 2: U2 QML wiring (avatars in rows/header/rail), P2 media (P2-1..P2-4), P3-1 app-state chat actions.
+- Wave 3: P3-2..P3-5 message ops/rich messages, P4 groups/communities.
+- Wave 4: P5, P5b.
+- Wave 5: P6 audio calls, P7 video/screen share, P8 install polish.
+- Final: Claude Sonnet whole-branch critique → fix waves by Muse.
