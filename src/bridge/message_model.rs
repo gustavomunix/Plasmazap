@@ -52,6 +52,13 @@ pub const ROLE_MEDIA_SIZE: i32 = 271;
 /// Media play length in seconds from the index (`duration`, 0 when unknown)
 /// for audio/video rows (P2-4).
 pub const ROLE_MEDIA_DURATION: i32 = 272;
+// NOTE(Task 20): 273-289 are left free for sibling lots (message ops adds
+// edited/revoked/reaction roles there); rich roles start at 290.
+// Task 20: structured rich payload (`options`/`counts` for polls, event
+// details + RSVP counts, location coords, vCard phones, view-once state)
+// as JSON, computed at row load from `content_blob` plus the vote/response
+// tables (`backend::structured::rich_data_json`).
+pub const ROLE_RICH_DATA: i32 = 290;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +88,8 @@ pub struct MessageView {
     pub media_size: i64,
     /// Media play length in seconds from the index (P2-4).
     pub media_duration: i64,
+    /// Task 20 rich payload JSON (`richData` role; "{}" for plain rows).
+    pub rich_data: String,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -101,6 +110,7 @@ impl From<&messages::MessageRow> for MessageView {
             thumbnail: String::new(),
             media_size: 0,
             media_duration: 0,
+            rich_data: String::new(),
         }
     }
 }
@@ -117,6 +127,7 @@ impl MessageView {
             &canon,
         );
         v.refresh_media(conn);
+        v.rich_data = crate::backend::structured::rich_data_json(conn, row);
         v
     }
 
@@ -548,6 +559,7 @@ impl MessageState {
             ROLE_MEDIA_PROGRESS => Cell::Int(self.media_percent(r.media_id.as_deref())),
             ROLE_MEDIA_SIZE => Cell::Int(r.media_size),
             ROLE_MEDIA_DURATION => Cell::Int(r.media_duration),
+            ROLE_RICH_DATA => Cell::Text(r.rich_data.clone()),
             _ => Cell::Text(String::new()),
         }
     }
@@ -981,6 +993,7 @@ impl qobject::MessageModel {
         h.insert(ROLE_MEDIA_PROGRESS, QByteArray::from("mediaProgress"));
         h.insert(ROLE_MEDIA_SIZE, QByteArray::from("mediaSize"));
         h.insert(ROLE_MEDIA_DURATION, QByteArray::from("mediaDuration"));
+        h.insert(ROLE_RICH_DATA, QByteArray::from("richData"));
         h
     }
 }
@@ -1402,6 +1415,51 @@ mod tests {
         assert_eq!(s.rows().len(), 1);
         assert_eq!(s.cell(0, ROLE_MEDIA_SIZE), Cell::Int(1_048_576));
         assert_eq!(s.cell(0, ROLE_MEDIA_DURATION), Cell::Int(65));
+    }
+
+    #[test]
+    fn rich_data_role_exposes_poll_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let blob = crate::backend::structured::poll_blob(&["A".to_string(), "B".to_string()]);
+        assert!(messages::upsert_message(
+            &conn,
+            &messages::MessageRow {
+                chat: CHAT.into(),
+                id: "poll1".into(),
+                sender: "peer@s.whatsapp.net".into(),
+                ts: 3,
+                kind: "poll".into(),
+                body: "Q?".into(),
+                content_blob: Some(blob),
+                ..Default::default()
+            }
+        ));
+        crate::store::messages::record_poll_vote(
+            &conn,
+            CHAT,
+            "poll1",
+            "peer@s.whatsapp.net",
+            &crate::backend::structured::option_hash_hex("A"),
+            3,
+        );
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert_eq!(s.rows().len(), 1);
+        let Cell::Text(json) = s.cell(0, ROLE_RICH_DATA) else {
+            panic!("richData role must be text");
+        };
+        assert!(json.contains("\"options\":[\"A\",\"B\"]"), "{json}");
+        assert!(json.contains("\"counts\":[1,0]"), "{json}");
+        // Plain rows carry an empty object, never a null or an error.
+        let mut plain = msg("plain", 4);
+        plain.kind = "text".into();
+        assert!(messages::upsert_message(&conn, &plain));
+        s.open(&conn, CHAT);
+        let Cell::Text(json) = s.cell(0, ROLE_RICH_DATA) else {
+            panic!("richData role must be text");
+        };
+        assert_eq!(json, "{\"type\":\"text\"}");
     }
 
     #[test]
