@@ -335,6 +335,19 @@ pub fn read_self_avatar_url() -> String {
     crate::store::avatars::self_avatar_url(&conn)
 }
 
+/// The paired account's own `(push_name, about)` from the published
+/// database (`("","")` when none is published/stored). Read on
+/// database and self-profile events only — never per frame.
+pub fn read_self_profile() -> (String, String) {
+    let Some((path, key)) = crate::store::active_db::active_db() else {
+        return (String::new(), String::new());
+    };
+    let Ok(conn) = crate::store::open_p1(&path, &key) else {
+        return (String::new(), String::new());
+    };
+    crate::store::contacts::get_self_profile(&conn)
+}
+
 impl qobject::AppController {
     fn sync(mut self: Pin<&mut Self>) {
         let c = self.ctl.clone();
@@ -362,13 +375,20 @@ impl qobject::AppController {
         reduce(&mut self.as_mut().rust_mut().ctl, ev);
         // The own picture lands after connect (bulk sweep) and on later
         // picture changes: re-read the store copy on exactly those events.
+        // Task 27: `SelfProfileChanged` likewise re-reads avatar +
+        // name/about from the store (another device's edit, or the ack
+        // of our own, replaces the optimistic mirror with the truth).
         if matches!(
             ev,
             DomainEvent::DatabaseReady
                 | DomainEvent::Connected
                 | DomainEvent::Delta(ModelDelta::AvatarChanged { .. })
+                | DomainEvent::Delta(ModelDelta::SelfProfileChanged)
         ) {
             self.as_mut().rust_mut().ctl.self_avatar_url = read_self_avatar_url();
+            let (name, about) = read_self_profile();
+            self.as_mut().rust_mut().ctl.self_name = name;
+            self.as_mut().rust_mut().ctl.self_about = about;
         }
         self.sync();
     }
@@ -864,6 +884,30 @@ mod tests {
         assert_eq!(read_self_avatar_url(), format!("file://{}", path.display()));
         clear_active_db();
         assert_eq!(read_self_avatar_url(), "");
+    }
+
+    #[test]
+    fn self_profile_reads_published_database() {
+        use crate::store::active_db::{
+            clear_active_db, lock_registry_for_test_blocking, set_active_db,
+        };
+        let _guard = lock_registry_for_test_blocking();
+        clear_active_db();
+        assert_eq!(read_self_profile(), (String::new(), String::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let db_path = dir.path().join("app.db");
+        let conn = crate::store::open_p1(&db_path, key).unwrap();
+        set_active_db(&db_path, key);
+        crate::store::contacts::set_self_name(&conn, "acc1", "Me Myself");
+        crate::store::contacts::set_self_about(&conn, "acc1", "busy");
+        drop(conn);
+        assert_eq!(
+            read_self_profile(),
+            ("Me Myself".to_string(), "busy".to_string())
+        );
+        clear_active_db();
+        assert_eq!(read_self_profile(), (String::new(), String::new()));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString};
 use rusqlite::Connection;
 
-use crate::backend::messages::{DomainEvent, EventSink, hub};
+use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub, next_req_id};
 use crate::bridge::chat_list_model::{COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant};
 use crate::store::{CachedConn, chats};
 
@@ -55,6 +55,10 @@ pub enum ContactPlan {
 pub struct ContactState {
     rows: Vec<ContactView>,
     ops: Vec<ModelOp>,
+    /// New-chat search filter (Task 27): lowercase prefix matched
+    /// against display name, JID and about (plus digit-prefix of the
+    /// JID user part for phone-shaped queries). Empty shows all.
+    filter: String,
 }
 
 impl Default for ContactState {
@@ -68,6 +72,7 @@ impl ContactState {
         Self {
             rows: Vec::new(),
             ops: Vec::new(),
+            filter: String::new(),
         }
     }
 
@@ -101,9 +106,40 @@ impl ContactState {
         rows
     }
 
-    /// Full reload, name-sorted (Qt wraps it in begin/end reset).
+    /// Set the search filter (stored lowercased/trimmed; the next
+    /// `replace` applies it).
+    pub fn set_filter(&mut self, filter: &str) {
+        self.filter = filter.trim().to_lowercase();
+    }
+
+    fn matches_filter(view: &ContactView, filter: &str) -> bool {
+        if filter.is_empty() {
+            return true;
+        }
+        if view.name.to_lowercase().starts_with(filter)
+            || view.jid.to_lowercase().starts_with(filter)
+            || view.about.to_lowercase().starts_with(filter)
+        {
+            return true;
+        }
+        // Phone-shaped filter: digits prefix the JID user part.
+        let digits: String = filter.chars().filter(|c| c.is_ascii_digit()).collect();
+        !digits.is_empty()
+            && view
+                .jid
+                .split('@')
+                .next()
+                .is_some_and(|user| user.starts_with(&digits))
+    }
+
+    /// Full reload, name-sorted and filter-scoped (Qt wraps it in
+    /// begin/end reset).
     pub fn replace(&mut self, conn: &Connection) {
-        self.rows = Self::read_all(conn);
+        let filter = self.filter.clone();
+        self.rows = Self::read_all(conn)
+            .into_iter()
+            .filter(|v| Self::matches_filter(v, &filter))
+            .collect();
     }
 
     /// Drop all rows (logout/account wipe); the next auto-open reloads.
@@ -114,7 +150,9 @@ impl ContactState {
 
     pub fn plan_change(&self, conn: &Connection, jid: &str) -> ContactPlan {
         let canon = chats::resolve_canonical(conn, jid);
-        let row = Self::read_all(conn).into_iter().find(|r| r.jid == canon);
+        let row = Self::read_all(conn)
+            .into_iter()
+            .find(|r| r.jid == canon && Self::matches_filter(r, &self.filter));
         let Some(row) = row else {
             return ContactPlan::Missing;
         };
@@ -186,8 +224,10 @@ pub mod qobject {
         #[qobject]
         #[base = QAbstractListModel]
         #[qml_element]
+        // Task 27: last security code delivered by the backend
+        // (`SecurityCode` delta), grouped digits or empty.
+        #[qproperty(QString, security_code)]
         type ContactModel = super::ContactModelRust;
-        // (no qproperties: the list is the whole interface)
 
         #[inherit]
         #[cxx_name = "beginInsertRows"]
@@ -240,6 +280,19 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "refreshNow"]
         fn refresh_now(self: Pin<&mut ContactModel>);
+
+        // Task 27: new-chat search. Filters the local list at once and
+        // asks the backend for phone/username hits; `searchDone`
+        // fires when the backend's `ContactSearchDone` delta lands
+        // (after the filtered reload), `securityCode` carries the
+        // grouped code for the verification dialog.
+        #[qinvokable]
+        #[cxx_name = "search"]
+        fn search(self: Pin<&mut ContactModel>, query: &QString);
+
+        #[qsignal]
+        #[cxx_name = "searchDone"]
+        fn search_done(self: Pin<&mut ContactModel>);
     }
 
     impl cxx_qt::Threading for ContactModel {}
@@ -247,6 +300,7 @@ pub mod qobject {
 }
 
 pub struct ContactModelRust {
+    security_code: QString,
     state: ContactState,
     /// Lazily-opened, reused handle (F1b item 7.1): one `open_p1` per
     /// model, not one per flush/reload.
@@ -258,6 +312,7 @@ pub struct ContactModelRust {
 impl Default for ContactModelRust {
     fn default() -> Self {
         Self {
+            security_code: QString::default(),
             state: ContactState::new(),
             db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
@@ -394,7 +449,19 @@ impl qobject::ContactModel {
         // already returned above).
         let conn: &Connection = unsafe { &*ptr };
         for ev in &events {
-            self.as_mut().apply_one(conn, ev);
+            match ev {
+                // Task 27: backend search finished — reload the
+                // filtered list (remote hits were upserted there),
+                // then tell QML the search completed.
+                DomainEvent::Delta(ModelDelta::ContactSearchDone { .. }) => {
+                    self.as_mut().reload_reset(conn);
+                    self.as_mut().search_done();
+                }
+                DomainEvent::Delta(ModelDelta::SecurityCode { code, .. }) => {
+                    self.as_mut().set_security_code(QString::from(code));
+                }
+                _ => self.as_mut().apply_one(conn, ev),
+            }
         }
     }
 
@@ -415,6 +482,21 @@ impl qobject::ContactModel {
 
     fn refresh_now(mut self: Pin<&mut Self>) {
         self.as_mut().flush_backlog();
+    }
+
+    fn search(mut self: Pin<&mut Self>, query: &QString) {
+        let query = query.to_string();
+        self.as_mut().rust_mut().state.set_filter(&query);
+        self.as_mut().try_auto_open();
+        if let Some(ptr) = self.as_mut().db_ptr() {
+            // SAFETY: same cached-handle contract as `open_database`.
+            let conn: &Connection = unsafe { &*ptr };
+            self.as_mut().reload_reset(conn);
+        }
+        hub().send(Command::SearchContacts {
+            req_id: next_req_id(),
+            query,
+        });
     }
 
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
@@ -545,6 +627,37 @@ mod tests {
         assert_eq!(s.rows()[2].name, "Beta II");
         assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: 2, last: 2 }]);
         assert_eq!(s.cell(0, ROLE_NAME), Cell::Text("Aaron".into()));
+    }
+
+    #[test]
+    fn search_filter_matches_name_jid_and_phone_digits() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        contacts::upsert_contact(
+            &conn,
+            &contacts::ContactRow {
+                jid: "5511987654321@s.whatsapp.net".to_string(),
+                push_name: "Ann Push".to_string(),
+                saved_name: "Annie".to_string(),
+                about: "busy".to_string(),
+                ..ContactRow::default()
+            },
+        );
+        contacts::upsert_contact(&conn, &contact("beta@x", "Beta", ""));
+        let mut s = ContactState::new();
+        s.set_filter("ann");
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 1);
+        assert_eq!(s.rows()[0].name, "Annie");
+        // Phone-shaped filter matches the JID user part digits.
+        s.set_filter("+55 11");
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 1);
+        assert_eq!(s.rows()[0].jid, "5511987654321@s.whatsapp.net");
+        // Clearing the filter restores the full list.
+        s.set_filter("");
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 2);
     }
 
     #[test]
