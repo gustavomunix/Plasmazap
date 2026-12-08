@@ -40,6 +40,7 @@ Item {
     required property string quotedId
     // Exposes the row object so roles the backend does not provide yet read as undefined.
     required property var model
+    required property int index
 
     // Guarded sender name: the new senderName role lands in parallel and
     // reads as undefined until the backend provides it.

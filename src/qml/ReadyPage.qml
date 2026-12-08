@@ -181,7 +181,12 @@ Kirigami.Page {
 
             Nav.NavRail {
                 id: rail
+                // Pin the rail to its own width: a Kirigami.Page inside a
+                // RowLayout otherwise stretches and starves the PageRow.
                 Layout.fillHeight: true
+                Layout.fillWidth: false
+                Layout.preferredWidth: rail.implicitWidth
+                Layout.maximumWidth: rail.implicitWidth
                 labelled: ready.width >= Kirigami.Units.gridUnit * 65
                 unreadCount: ready.listPage ? ready.listPage.unreadTotal : 0
                 currentSection: ready.currentSection
