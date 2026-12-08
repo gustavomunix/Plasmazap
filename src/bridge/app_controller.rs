@@ -143,6 +143,10 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
         | DomainEvent::ChatReadChanged { .. }
         | DomainEvent::ChatDeleted { .. }
         | DomainEvent::ChatCleared { .. }
+        // Task 19 message-ops traffic: the message model consumes it;
+        // the pairing state machine does not move on it.
+        | DomainEvent::MessageStarred { .. }
+        | DomainEvent::MessageDeleted { .. }
         // The models consume `DatabaseReady` directly; the pairing state
         // machine does not move on it.
         | DomainEvent::DatabaseReady

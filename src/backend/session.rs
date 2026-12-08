@@ -363,6 +363,96 @@ impl LinkDriver for WaLink {
         .map_err(|e| e.to_string())
     }
 
+    /// One outgoing message operation over the crate messaging/reaction/
+    /// chat-actions facades (Task 19). Verified against v0.8.0:
+    /// `Client::edit_message(EditRequest)` (`client/messaging.rs`),
+    /// `Client::revoke_message` (`send/actions.rs`),
+    /// `Client::send_reaction` (`features/reaction.rs`),
+    /// `Client::send_text` (`send/mod.rs`),
+    /// `ChatActions::star/unstar_message` and `delete_message_for_me`
+    /// (`features/chat_actions.rs`). Returns the forward's server id.
+    async fn msg_op(
+        &self,
+        call: crate::backend::messages::message_ops::MsgOpCall,
+    ) -> Result<Option<String>, String> {
+        use crate::backend::messages::message_ops::MsgOp;
+        use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let chat: whatsapp_rust::Jid = call
+            .chat
+            .parse()
+            .map_err(|e| format!("invalid chat JID: {e}"))?;
+        let msg_id = whatsapp_rust::MessageId::new(&call.msg_id)
+            .map_err(|e| format!("invalid message id: {e}"))?;
+        // `None` sender is valid only for own messages outside groups (the
+        // typed add-on paths resolve the group author themselves).
+        let sender: Option<whatsapp_rust::Jid> = if call.sender.trim().is_empty() {
+            None
+        } else {
+            Some(
+                call.sender
+                    .parse()
+                    .map_err(|e| format!("invalid sender JID: {e}"))?,
+            )
+        };
+        let target = whatsapp_rust::MessageRef::new(&chat, msg_id, sender.as_ref(), call.from_me)
+            .map_err(|e| format!("invalid message reference: {e}"))?;
+        match call.op {
+            MsgOp::Edit { body } => {
+                let request = whatsapp_rust::EditRequest::new(
+                    target,
+                    whatsapp_rust::waproto::whatsapp::Message::text(body),
+                );
+                client
+                    .edit_message(request)
+                    .await
+                    .map(|_| None)
+                    .map_err(|e| e.to_string())
+            }
+            MsgOp::Revoke => client
+                .revoke_message(&target)
+                .await
+                .map(|_| None)
+                .map_err(|e| e.to_string()),
+            MsgOp::DeleteForMe => client
+                .chat_actions()
+                .delete_message_for_me(&target, false, None)
+                .await
+                .map(|_| None)
+                .map_err(|e| e.to_string()),
+            MsgOp::React { emoji } => client
+                .send_reaction(&target, &emoji)
+                .await
+                .map(|_| None)
+                .map_err(|e| e.to_string()),
+            MsgOp::Forward { to_chat } => {
+                let to: whatsapp_rust::Jid = to_chat
+                    .parse()
+                    .map_err(|e| format!("invalid dest chat JID: {e}"))?;
+                client
+                    .send_text(&to, call.body)
+                    .await
+                    .map(|r| Some(r.message_id.to_string()))
+                    .map_err(|e| e.to_string())
+            }
+            MsgOp::Star { starred } => {
+                let actions = client.chat_actions();
+                let out = if starred {
+                    actions.star_message(&target).await
+                } else {
+                    actions.unstar_message(&target).await
+                };
+                out.map(|_| None).map_err(|e| e.to_string())
+            }
+        }
+    }
+
     /// Phone-number JID for a `@lid` JID from the crate's LID∼PN cache
     /// (`Client::get_lid_pn_entry`), or `None` when unmapped. Called once
     /// per unknown-mapping LID; hits are recorded in the store's `jid_alias`.
