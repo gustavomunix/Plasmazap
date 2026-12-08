@@ -292,6 +292,19 @@ Kirigami.Page {
         onMarkReadRequested: (chatJid) => NotifierBridge.markRead(chatJid)
     }
 
+    // Inbound firing path (P1-1): the bridge emits one signal per survived
+    // message; `notifyMessage` applies the open-chat/focus suppression it
+    // owns and only then calls `sendEvent()`. The false flags are exact:
+    // emission itself proves muted/locked/mention suppression passed
+    // Rust-side. Reply/mark-read come back through the handlers above,
+    // so the loop is closed in this file.
+    Connections {
+        target: NotifierBridge
+        function onMessageArrived(chatJid, title, body) {
+            notifier.notifyMessage(chatJid, title, body, false, false, false);
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0

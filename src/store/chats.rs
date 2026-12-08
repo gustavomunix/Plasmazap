@@ -617,6 +617,20 @@ pub fn list_chats(conn: &Connection, filter: ChatFilter, limit: i64, offset: i64
     }
 }
 
+/// Mute/lock flags for notification suppression: muted while `muted_until`
+/// lies in the future; unknown chats are neither muted nor locked.
+pub fn notify_flags(conn: &Connection, jid: &str, now_secs: i64) -> (bool, bool) {
+    let row: Option<(i64, bool)> = conn
+        .query_row("SELECT muted_until, locked FROM chats WHERE jid = ?1", [jid], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .ok();
+    match row {
+        Some((until, locked)) => (until > now_secs, locked),
+        None => (false, false),
+    }
+}
+
 /// Global unread sum across every chat row, ignoring list filters: the tray
 /// badge (P1-2) must not drop when the user filters the list.
 pub fn total_unread(conn: &Connection) -> i64 {

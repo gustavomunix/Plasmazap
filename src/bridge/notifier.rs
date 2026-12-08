@@ -6,11 +6,17 @@
 //! mirrors the same suppressions before calling `sendEvent()`.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
+use cxx_qt::{CxxQtThread, Threading};
 use cxx_qt_lib::QString;
+use rusqlite::Connection;
 
-use crate::backend::messages::{Command, hub};
+use crate::backend::messages::{Command, DomainEvent, EventSink, ReceivedMessage, hub};
+use crate::store::{chats, names};
 
 /// First request id for notification replies. The composer send is still
 /// unwired, so this counter is the single `SendText` id source for now.
@@ -40,6 +46,50 @@ pub fn mark_read_command(chat: &str, up_to_ts: i64) -> Command {
     }
 }
 
+/// What the shell needs to fire one message notification. `muted`/`locked`
+/// record the suppression inputs at mapping time (always false on emission);
+/// QML's `notifyMessage` — which additionally knows the open chat and
+/// window focus — re-validates before `sendEvent()`.
+pub struct NotificationPayload {
+    pub chat: String,
+    pub title: String,
+    pub body: String,
+    pub muted: bool,
+    pub locked: bool,
+}
+
+/// Map one inbound message to a notification, or `None` when it must stay
+/// silent: own messages never notify; locked chats never fire (the preview
+/// would leak past the lock); muted chats fire only on mention, and
+/// [`ReceivedMessage`] carries no mention flag, so muted chats stay silent
+/// rather than risk noise.
+pub fn notification_for_message(
+    conn: &Connection,
+    msg: &ReceivedMessage,
+    now_secs: i64,
+) -> Option<NotificationPayload> {
+    if msg.from_me {
+        return None;
+    }
+    let (muted, locked) = chats::notify_flags(conn, &msg.chat, now_secs);
+    if !should_notify(&ChatNotifyState { muted, open_focused: false, locked }, false) {
+        return None;
+    }
+    let title = names::resolve_display_name(conn, &msg.chat);
+    let preview = names::one_line_preview(&msg.body);
+    let mut body = if preview.trim().is_empty() {
+        names::media_label(&msg.kind)
+            .map(str::to_owned)
+            .unwrap_or_else(|| names::UNSUPPORTED_LABEL.to_owned())
+    } else {
+        preview
+    };
+    if names::is_group_jid(&msg.chat) {
+        body = format!("{}: {body}", names::resolve_sender_name(conn, &msg.sender));
+    }
+    Some(NotificationPayload { chat: msg.chat.clone(), title, body, muted, locked })
+}
+
 // notes §E (QML singleton, auto_cxx_name on the block).
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -59,9 +109,41 @@ pub mod qobject {
         fn reply(self: Pin<&mut NotifierBridge>, chat_jid: &QString, text: &QString);
         #[qinvokable]
         fn mark_read(self: Pin<&mut NotifierBridge>, chat_jid: &QString);
+
+        /// Fired for every inbound message that survives Rust-side
+        /// suppression; QML re-validates open-chat/focus before `sendEvent()`.
+        /// Only three args travel: emission itself proves muted/locked/
+        /// mention suppression passed, so QML re-checks with false flags.
+        /// Verified signal-emit shape against cxx-qt 0.8 codegen
+        /// (`cxx-qt-gen/src/generator/rust/signals.rs`: signals are
+        /// callable C++ methods on `Pin<&mut Self>`).
+        #[qsignal]
+        fn message_arrived(
+            self: Pin<&mut NotifierBridge>,
+            chat_jid: QString,
+            title: QString,
+            body: QString,
+        );
     }
 
     impl cxx_qt::Threading for NotifierBridge {}
+}
+
+struct QtSink(CxxQtThread<qobject::NotifierBridge>);
+
+impl EventSink for QtSink {
+    fn emit(&self, ev: DomainEvent) -> bool {
+        if !matches!(ev, DomainEvent::MessageReceived { .. }) {
+            return true;
+        }
+        self.0.queue(move |o| o.announce(&ev)).is_ok()
+    }
+}
+
+impl cxx_qt::Initialize for qobject::NotifierBridge {
+    fn initialize(self: Pin<&mut Self>) {
+        hub().subscribe(Arc::new(QtSink(self.qt_thread())));
+    }
 }
 
 #[derive(Default)]
@@ -84,6 +166,32 @@ impl qobject::NotifierBridge {
             &chat_jid.to_string(),
             crate::bridge::chat_list_model::now_secs(),
         ));
+    }
+
+    /// Fan inbound messages out to QML: resolve each survivor against the
+    /// active database and emit `message_arrived` for the shell's `Notifier`.
+    /// Runs on the Qt thread via the hub subscription above.
+    fn announce(mut self: Pin<&mut Self>, ev: &DomainEvent) {
+        let DomainEvent::MessageReceived { messages } = ev else {
+            return;
+        };
+        let Some((db_path, key_hex)) = crate::store::active_db::active_db() else {
+            return;
+        };
+        let Ok(conn) = crate::store::open_p1(&db_path, &key_hex) else {
+            return;
+        };
+        let now = crate::bridge::chat_list_model::now_secs();
+        for msg in messages {
+            let Some(payload) = notification_for_message(&conn, msg, now) else {
+                continue;
+            };
+            self.as_mut().message_arrived(
+                QString::from(&payload.chat),
+                QString::from(&payload.title),
+                QString::from(&payload.body),
+            );
+        }
     }
 }
 
@@ -175,5 +283,131 @@ mod tests {
                 up_to_ts: 1_700_000_000,
             }
         );
+    }
+
+    const NOTIFY_KEY: &str =
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn notify_db() -> (tempfile::TempDir, rusqlite::Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn =
+            crate::store::open_p1(&dir.path().join("app.db"), NOTIFY_KEY).unwrap();
+        (dir, conn)
+    }
+
+    fn dm_chat(conn: &rusqlite::Connection, jid: &str, peer_name: &str) {
+        use crate::store::{chats::ChatRow, contacts::ContactRow};
+        crate::store::chats::upsert_chat(
+            conn,
+            &ChatRow { jid: jid.into(), kind: "dm".into(), ..ChatRow::default() },
+        );
+        crate::store::contacts::upsert_contact(
+            conn,
+            &ContactRow { jid: jid.into(), saved_name: peer_name.into(), ..ContactRow::default() },
+        );
+    }
+
+    fn inbound(chat: &str, body: &str) -> crate::backend::messages::ReceivedMessage {
+        crate::backend::messages::ReceivedMessage {
+            chat: chat.into(),
+            msg_id: "m1".into(),
+            sender: chat.into(),
+            from_me: false,
+            ts: 1_700_000_000,
+            kind: "text".into(),
+            body: body.into(),
+            media_id: None,
+            push_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn notification_fires_with_display_name_and_preview() {
+        let (_dir, conn) = notify_db();
+        dm_chat(&conn, "peer@s.whatsapp.net", "Alice");
+        let payload =
+            super::notification_for_message(&conn, &inbound("peer@s.whatsapp.net", "hi\nho"), 1_700_000_001)
+                .expect("plain inbound message must notify");
+        assert_eq!(payload.chat, "peer@s.whatsapp.net");
+        assert_eq!(payload.title, "Alice");
+        assert_eq!(payload.body, "hi ho");
+        assert!(!payload.muted && !payload.locked);
+    }
+
+    #[test]
+    fn notification_skips_own_messages() {
+        let (_dir, conn) = notify_db();
+        dm_chat(&conn, "peer@s.whatsapp.net", "Alice");
+        let mut msg = inbound("peer@s.whatsapp.net", "hi");
+        msg.from_me = true;
+        assert!(super::notification_for_message(&conn, &msg, 1_700_000_001).is_none());
+    }
+
+    #[test]
+    fn notification_suppressed_when_muted_or_locked() {
+        use crate::store::chats::ChatRow;
+        let (_dir, conn) = notify_db();
+        dm_chat(&conn, "muted@s.whatsapp.net", "Muted");
+        conn.execute(
+            "UPDATE chats SET muted_until = ?1 WHERE jid = ?2",
+            rusqlite::params![9_999_999_999i64, "muted@s.whatsapp.net"],
+        )
+        .unwrap();
+        assert!(super::notification_for_message(
+            &conn,
+            &inbound("muted@s.whatsapp.net", "hi"),
+            1_700_000_001
+        )
+        .is_none());
+        crate::store::chats::upsert_chat(
+            &conn,
+            &ChatRow { jid: "locked@s.whatsapp.net".into(), locked: true, ..ChatRow::default() },
+        );
+        assert!(super::notification_for_message(
+            &conn,
+            &inbound("locked@s.whatsapp.net", "hi"),
+            1_700_000_001
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn notification_uses_media_label_without_body() {
+        let (_dir, conn) = notify_db();
+        dm_chat(&conn, "peer@s.whatsapp.net", "Alice");
+        let mut msg = inbound("peer@s.whatsapp.net", "");
+        msg.kind = "image".into();
+        let payload =
+            super::notification_for_message(&conn, &msg, 1_700_000_001)
+                .expect("media message must notify");
+        assert_eq!(payload.body, "Photo");
+    }
+
+    #[test]
+    fn notification_prefixes_group_sender() {
+        use crate::store::{chats::ChatRow, contacts::ContactRow};
+        let (_dir, conn) = notify_db();
+        crate::store::chats::upsert_chat(
+            &conn,
+            &ChatRow { jid: "123@g.us".into(), kind: "group".into(), name: "Family".into(), ..ChatRow::default() },
+        );
+        crate::store::contacts::upsert_contact(
+            &conn,
+            &ContactRow { jid: "bob@s.whatsapp.net".into(), saved_name: "Bob".into(), ..ContactRow::default() },
+        );
+        let mut msg = inbound("123@g.us", "dinner?");
+        msg.sender = "bob@s.whatsapp.net".into();
+        let payload =
+            super::notification_for_message(&conn, &msg, 1_700_000_001)
+                .expect("group message must notify");
+        assert_eq!(payload.title, "Family");
+        assert_eq!(payload.body, "Bob: dinner?");
+    }
+
+    #[test]
+    fn ready_page_wires_bridge_signal_to_notifier() {
+        let qml = include_str!("../qml/ReadyPage.qml");
+        assert!(qml.contains("onMessageArrived"), "ReadyPage must handle NotifierBridge.messageArrived");
+        assert!(qml.contains("notifyMessage"), "handler must fire Notifier.notifyMessage");
     }
 }
