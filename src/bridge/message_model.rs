@@ -184,10 +184,14 @@ pub struct RowEnrichCache {
     /// Canonical JID per seen JID: `resolve_canonical` (alias-prefix range)
     /// runs once per distinct JID, not once per row per lookup.
     canon: HashMap<String, String>,
-    /// Window batches, keyed by message/media id (F2a item 4).
-    reactions: HashMap<String, Vec<(String, i64)>>,
+    /// Window batches (F2a item 4; r0 fix: reactions and quoted rows are
+    /// keyed by `(chat, id)` — message ids repeat across chats, so a
+    /// window-wide id key would attach one chat's reactions or quoted
+    /// preview to another chat's row. Media ids are the `media` table PK
+    /// (globally unique), so the media batch stays id-keyed).
+    reactions: HashMap<String, HashMap<String, Vec<(String, i64)>>>,
     media: HashMap<String, crate::store::media::MediaRow>,
-    quoted: HashMap<String, messages::MessageRow>,
+    quoted: HashMap<String, HashMap<String, messages::MessageRow>>,
 }
 
 /// Canonical JID through the window memo (F2a item 4).
@@ -239,9 +243,10 @@ fn enrich_window(
             .filter(|(_, c)| *c == chat_canon)
             .map(|(r, _)| r.id.clone())
             .collect();
-        cache
-            .reactions
-            .extend(messages::reactions_for_many(conn, chat_canon, &ids));
+        cache.reactions.insert(
+            chat_canon.clone(),
+            messages::reactions_for_many(conn, chat_canon, &ids),
+        );
         let media_ids: Vec<String> = rows
             .iter()
             .zip(canons.iter())
@@ -259,9 +264,10 @@ fn enrich_window(
             .filter_map(|(r, _)| r.quoted_id.clone())
             .filter(|id| !id.is_empty())
             .collect();
-        cache
-            .quoted
-            .extend(messages::messages_for_ids(conn, chat_canon, &quoted_ids));
+        cache.quoted.insert(
+            chat_canon.clone(),
+            messages::messages_for_ids(conn, chat_canon, &quoted_ids),
+        );
     }
     rows.iter()
         .zip(canons.iter())
@@ -305,7 +311,8 @@ impl MessageView {
         if let Some(qid) = row.quoted_id.as_deref().filter(|s| !s.is_empty()) {
             let quoted = cache
                 .quoted
-                .get(qid)
+                .get(chat_canon)
+                .and_then(|m| m.get(qid))
                 .cloned()
                 .or_else(|| messages::message_by_id_canon(conn, chat_canon, qid));
             if let Some(q) = quoted {
@@ -316,7 +323,8 @@ impl MessageView {
         }
         let reactions = cache
             .reactions
-            .get(&row.id)
+            .get(chat_canon)
+            .and_then(|m| m.get(&row.id))
             .cloned()
             .unwrap_or_else(|| messages::reactions_for_canon(conn, chat_canon, &row.id));
         v.reactions = reactions
@@ -2440,6 +2448,81 @@ mod tests {
                 .iter()
                 .all(|r| r.rich_data == "{\"type\":\"text\"}")
         );
+    }
+
+    /// Review r0 (Important): window batches must stay `(chat, id)`-scoped.
+    /// The same message id in two chats must not share reactions or quoted
+    /// previews (multi-chat windows like the Starred page).
+    #[test]
+    fn starred_window_scopes_batches_per_chat() {
+        use crate::store::messages::{set_reaction, set_starred};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for chat in ["ca@s.whatsapp.net", "cb@s.whatsapp.net"] {
+            let other = if chat.starts_with("ca@") {
+                "alpha"
+            } else {
+                "beta"
+            };
+            for (id, body, ts) in [("m1", other, 1), ("m2", "filler", 2)] {
+                assert!(messages::upsert_message(
+                    &conn,
+                    &messages::MessageRow {
+                        chat: chat.into(),
+                        id: id.into(),
+                        sender: chat.into(),
+                        body: body.into(),
+                        kind: "text".into(),
+                        ts,
+                        ..Default::default()
+                    }
+                ));
+                assert!(set_starred(&conn, chat, id, true));
+            }
+            let reply = messages::MessageRow {
+                chat: chat.into(),
+                id: "r".into(),
+                sender: chat.into(),
+                body: "reply".into(),
+                kind: "text".into(),
+                quoted_chat: Some(chat.into()),
+                quoted_id: Some("m1".into()),
+                ts: 3,
+                ..Default::default()
+            };
+            assert!(messages::upsert_message(&conn, &reply));
+            assert!(set_starred(&conn, chat, "r", true));
+        }
+        set_reaction(
+            &conn,
+            "ca@s.whatsapp.net",
+            "m1",
+            "x@s.whatsapp.net",
+            "👍",
+            4,
+        );
+        set_reaction(
+            &conn,
+            "cb@s.whatsapp.net",
+            "m1",
+            "y@s.whatsapp.net",
+            "❤️",
+            5,
+        );
+        let mut s = MessageState::new();
+        s.open_starred(&conn);
+        assert_eq!(s.rows().len(), 6);
+        let row = |chat: &str, id: &str| {
+            s.rows()
+                .iter()
+                .find(|r| r.chat == chat && r.id == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row("ca@s.whatsapp.net", "m1").reactions, ["👍"]);
+        assert_eq!(row("cb@s.whatsapp.net", "m1").reactions, ["❤️"]);
+        assert_eq!(row("ca@s.whatsapp.net", "r").quoted_body, "alpha");
+        assert_eq!(row("cb@s.whatsapp.net", "r").quoted_body, "beta");
     }
 
     /// F2a item 4: the thumbnail cap is 48 KB — a 64 KB blob (valid under
