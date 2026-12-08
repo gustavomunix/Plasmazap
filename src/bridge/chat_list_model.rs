@@ -15,7 +15,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use cxx_qt::{CxxQtType, Threading};
@@ -39,11 +42,15 @@ pub enum ModelOp {
 }
 
 /// Window gate for the hub sink: first event per window is admitted (exactly
-/// one `queue`), later events park until the next admission or invokable.
+/// one `queue`), later events park until the next admission, an invokable,
+/// or the trailing flush (F1b item 7.5).
 #[derive(Debug)]
 pub struct SinkGate {
     window: Duration,
     last_admit: Option<Instant>,
+    /// A trailing flush is already scheduled: at most one per burst, so the
+    /// last parked event is never stranded without further traffic.
+    trailing: AtomicBool,
 }
 
 impl SinkGate {
@@ -51,6 +58,7 @@ impl SinkGate {
         Self {
             window: COALESCE_WINDOW,
             last_admit: None,
+            trailing: AtomicBool::new(false),
         }
     }
 
@@ -63,6 +71,18 @@ impl SinkGate {
             self.last_admit = Some(now);
         }
         due
+    }
+
+    /// True when the caller must schedule the burst's trailing flush: the
+    /// first parked event per burst wins; the flush re-arms via
+    /// [`clear_trailing`].
+    pub fn claim_trailing(&self) -> bool {
+        !self.trailing.swap(true, Ordering::SeqCst)
+    }
+
+    /// Re-arm after the trailing flush ran.
+    pub fn clear_trailing(&self) {
+        self.trailing.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1139,6 +1159,24 @@ impl EventSink for QtSink {
             .unwrap_or_else(|e| e.into_inner())
             .push(ev);
         if !admitted {
+            // Parked: schedule one trailing flush per burst (F1b item 7.5)
+            // so the last event is never stranded without further traffic.
+            if self
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claim_trailing()
+            {
+                let thread = self.thread.clone();
+                let gate = self.gate.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(COALESCE_WINDOW);
+                    gate.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_trailing();
+                    let _ = thread.queue(|mut o| o.as_mut().flush_backlog());
+                });
+            }
             return true;
         }
         // The closure carries no data: it flushes the shared backlog, which
@@ -1185,6 +1223,18 @@ mod tests {
         chats::upsert_chat(conn, &chat("a@x", 5, 30));
         chats::upsert_chat(conn, &chat("b@x", 0, 20));
         chats::upsert_chat(conn, &chat("c@x", 0, 10));
+    }
+
+    #[test]
+    fn sink_gate_trailing_flush_scheduled_once() {
+        let g = SinkGate::new();
+        // First parked event of a burst schedules the trailing flush…
+        assert!(g.claim_trailing());
+        // …later events in the same burst do not schedule another…
+        assert!(!g.claim_trailing());
+        // …until the scheduled flush runs and re-arms the guard.
+        g.clear_trailing();
+        assert!(g.claim_trailing());
     }
 
     #[test]

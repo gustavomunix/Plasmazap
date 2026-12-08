@@ -17,7 +17,9 @@ use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QStri
 use rusqlite::Connection;
 
 use crate::backend::messages::{DomainEvent, EventSink, hub};
-use crate::bridge::chat_list_model::{Cell, ModelOp, SinkGate, cell_to_variant};
+use crate::bridge::chat_list_model::{
+    COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant,
+};
 use crate::store::{CachedConn, chats};
 
 pub const ROLE_JID: i32 = 256;
@@ -452,6 +454,24 @@ impl EventSink for QtSink {
             .unwrap_or_else(|e| e.into_inner())
             .push(ev);
         if !admitted {
+            // Parked: schedule one trailing flush per burst (F1b item 7.5)
+            // so the last event is never stranded without further traffic.
+            if self
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claim_trailing()
+            {
+                let thread = self.thread.clone();
+                let gate = self.gate.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(COALESCE_WINDOW);
+                    gate.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_trailing();
+                    let _ = thread.queue(|mut o| o.as_mut().flush_backlog());
+                });
+            }
             return true;
         }
         self.thread
