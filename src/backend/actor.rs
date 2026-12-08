@@ -192,6 +192,39 @@ pub trait LinkDriver: Send + Sync {
     async fn resync_contact_names(&self) -> Result<String, String> {
         Ok("skipped".to_string())
     }
+    /// Block a user on the phone (Task 29): `WaLink` drives
+    /// `client.blocking().block()`. The default keeps fakes
+    /// offline-capable.
+    async fn block_user(&self, _jid: String) -> Result<(), String> {
+        Err("blocking needs a live link".to_string())
+    }
+    /// Unblock a user on the phone (Task 29): `WaLink` drives
+    /// `client.blocking().unblock()`.
+    async fn unblock_user(&self, _jid: String) -> Result<(), String> {
+        Err("blocking needs a live link".to_string())
+    }
+    /// The server blocklist as `(jid, blocked_ts_ms)` pairs (Task 29):
+    /// `WaLink` drives `client.blocking().get_blocklist()` (wire `t`
+    /// seconds converted to milliseconds; `None` when the server sent
+    /// no timestamp).
+    async fn get_blocklist(&self) -> Result<Vec<(String, Option<i64>)>, String> {
+        Err("blocking needs a live link".to_string())
+    }
+    /// Every privacy setting as `(category, value)` wire strings
+    /// (Task 29): `WaLink` drives `client.fetch_privacy_settings()`.
+    async fn fetch_privacy_settings(&self) -> Result<Vec<(String, String)>, String> {
+        Err("privacy settings need a live link".to_string())
+    }
+    /// Set one privacy setting by wire names (Task 29): `WaLink` drives
+    /// `client.set_privacy_setting()`. Callers validate the combination
+    /// with `PrivacyCategory::is_valid_value` before calling.
+    async fn set_privacy_setting(
+        &self,
+        _category: String,
+        _value: String,
+    ) -> Result<(), String> {
+        Err("privacy settings need a live link".to_string())
+    }
 }
 
 pub struct ActorDeps {

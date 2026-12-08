@@ -1,10 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Wave-4 privacy/blocking backend (Task 22 stub): owns the blocklist
-//! and privacy-settings `Command`s. Every entry point answers
-//! `Unsupported` until the privacy lot lands; the actor surfaces that
-//! explicitly, never silently.
+//! Wave-4 privacy/blocking backend (Task 29): owns the blocklist and
+//! privacy-settings `Command`s.
+//!
+//! The actor dispatch for this lot is synchronous (`dispatch_w4`), so
+//! [`handle_command`] validates first (pure, no IQ), then drives the
+//! async core with `block_in_place` + `block_on` on the multi-thread
+//! runtime the actor always runs on. Outside such a runtime it answers
+//! `Internal` explicitly instead of panicking or silently dropping.
+//!
+//! Wire calls go through the pinned crate facade only (no raw
+//! `send_node` IQs): `client.blocking()` (`block`/`unblock`/
+//! `get_blocklist`) and `client.fetch_privacy_settings()` /
+//! `set_privacy_setting()` on `Client`, reached via the `LinkDriver`
+//! privacy methods (`WaLink` live, fakes offline). The phone accepts
+//! first, then the store moves — an offline tap never pretends the
+//! phone knows. Block/unblock also clear any open-chat presence
+//! locally, store-only: `store::privacy` mirrors `contacts.blocked`,
+//! which the open chat re-reads (presence is ephemeral view state).
 
 use std::sync::Arc;
+
+use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
 
 use super::actor::LinkDriver;
 use super::messages::history::SharedDb;
@@ -12,11 +28,386 @@ use super::messages::{Command, ErrorCode, ModelDelta};
 
 /// Handle one privacy command (`BlockUser`, `UnblockUser`,
 /// `RefreshBlocklist`, `SetPrivacy`, `RefreshPrivacy`).
-/// Stub: `Unsupported`.
+///
+/// Validation runs before any IQ and before the runtime/store checks:
+/// a non-user JID or an invalid `(category, value)` privacy combo is
+/// rejected with `Internal` (the `ErrorCode` set has no invalid-input
+/// variant) without touching the link. A missing store is `Storage`.
 pub fn handle_command(
-    _cmd: Command,
-    _link: &Arc<dyn LinkDriver>,
-    _store: &Option<SharedDb>,
+    cmd: Command,
+    link: &Arc<dyn LinkDriver>,
+    store: &Option<SharedDb>,
 ) -> Result<Option<ModelDelta>, ErrorCode> {
-    Err(ErrorCode::Unsupported)
+    let cmd = normalize(cmd)?;
+    let Some(store) = store else {
+        return Err(ErrorCode::Storage);
+    };
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| ErrorCode::Internal)?;
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return Err(ErrorCode::Internal);
+    }
+    tokio::task::block_in_place(|| handle.block_on(run(cmd, link, store)))
+}
+
+/// Normalise and validate the command's inputs (no IQ, no store):
+/// JIDs must parse as PN or LID user JIDs (device suffix stripped);
+/// privacy `(category, value)` wire strings must name a known
+/// category whose `is_valid_value` accepts the value. A few snake_case
+/// aliases (`last_seen`, `read_receipts`, `group_add`) map onto the
+/// wire names the crate uses.
+fn normalize(cmd: Command) -> Result<Command, ErrorCode> {
+    match cmd {
+        Command::BlockUser { req_id, jid } => Ok(Command::BlockUser {
+            req_id,
+            jid: user_jid(&jid)?,
+        }),
+        Command::UnblockUser { jid } => Ok(Command::UnblockUser {
+            jid: user_jid(&jid)?,
+        }),
+        Command::SetPrivacy {
+            req_id,
+            category,
+            value,
+        } => {
+            let (category, value) = privacy_setting(&category, &value)?;
+            Ok(Command::SetPrivacy {
+                req_id,
+                category,
+                value,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+fn user_jid(jid: &str) -> Result<String, ErrorCode> {
+    let parsed: whatsapp_rust::Jid = jid.parse().map_err(|_| ErrorCode::Internal)?;
+    let bare = parsed.to_non_ad();
+    if !(bare.is_pn() || bare.is_lid()) {
+        return Err(ErrorCode::Internal);
+    }
+    Ok(bare.to_string())
+}
+
+fn privacy_setting(category: &str, value: &str) -> Result<(String, String), ErrorCode> {
+    let lowered = category.trim().to_lowercase();
+    let category_wire = match lowered.as_str() {
+        "last_seen" | "lastseen" => "last",
+        "read_receipts" => "readreceipts",
+        "group_add" => "groupadd",
+        other => other,
+    };
+    let category = PrivacyCategory::from(category_wire);
+    if matches!(category, PrivacyCategory::Other(_)) {
+        return Err(ErrorCode::Internal);
+    }
+    let value = PrivacyValue::from(value.trim().to_lowercase().as_str());
+    if !category.is_valid_value(&value) {
+        return Err(ErrorCode::Internal);
+    }
+    Ok((format!("{category}"), format!("{value}")))
+}
+
+/// Async core: phone first, then the store, then the delta. Inputs
+/// arrive already normalised by [`normalize`].
+async fn run(
+    cmd: Command,
+    link: &Arc<dyn LinkDriver>,
+    store: &SharedDb,
+) -> Result<Option<ModelDelta>, ErrorCode> {
+    match cmd {
+        Command::BlockUser { jid, .. } => {
+            link.block_user(jid.clone())
+                .await
+                .map_err(|_| ErrorCode::Link)?;
+            {
+                let conn = store.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::privacy::set_blocked(&conn, &jid, true)
+                    .map_err(|_| ErrorCode::Storage)?;
+            }
+            Ok(Some(ModelDelta::BlocklistChanged))
+        }
+        Command::UnblockUser { jid } => {
+            link.unblock_user(jid.clone())
+                .await
+                .map_err(|_| ErrorCode::Link)?;
+            {
+                let conn = store.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::privacy::set_blocked(&conn, &jid, false)
+                    .map_err(|_| ErrorCode::Storage)?;
+            }
+            Ok(Some(ModelDelta::BlocklistChanged))
+        }
+        Command::RefreshBlocklist { .. } => {
+            let entries = link
+                .get_blocklist()
+                .await
+                .map_err(|_| ErrorCode::Link)?;
+            let jids: Vec<String> = entries.into_iter().map(|(jid, _ts_ms)| jid).collect();
+            {
+                let conn = store.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::privacy::replace_blocklist(&conn, jids)
+                    .map_err(|_| ErrorCode::Storage)?;
+            }
+            Ok(Some(ModelDelta::BlocklistChanged))
+        }
+        Command::RefreshPrivacy { .. } => {
+            let settings = link
+                .fetch_privacy_settings()
+                .await
+                .map_err(|_| ErrorCode::Link)?;
+            {
+                let conn = store.lock().unwrap_or_else(|e| e.into_inner());
+                for (category, value) in &settings {
+                    crate::store::privacy::set_privacy(&conn, category, value)
+                        .map_err(|_| ErrorCode::Storage)?;
+                }
+            }
+            Ok(Some(ModelDelta::PrivacyChanged))
+        }
+        Command::SetPrivacy {
+            category, value, ..
+        } => {
+            link.set_privacy_setting(category.clone(), value.clone())
+                .await
+                .map_err(|_| ErrorCode::Link)?;
+            {
+                let conn = store.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::privacy::set_privacy(&conn, &category, &value)
+                    .map_err(|_| ErrorCode::Storage)?;
+            }
+            Ok(Some(ModelDelta::PrivacyChanged))
+        }
+        _ => Err(ErrorCode::Unsupported),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::messages::history::SharedDb;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const JID: &str = "5511999999999@s.whatsapp.net";
+    const OTHER: &str = "5521888888888@s.whatsapp.net";
+
+    struct MockLink {
+        calls: Mutex<Vec<String>>,
+        blocked: Mutex<Vec<(String, Option<i64>)>>,
+        privacy: Mutex<Vec<(String, String)>>,
+    }
+
+    impl MockLink {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                blocked: Mutex::new(Vec::new()),
+                privacy: Mutex::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LinkDriver for MockLink {
+        async fn start(
+            &self,
+            _paths: &crate::backend::accounts::AccountPaths,
+            _key: &crate::backend::keystore::DbKey,
+            _mode: Option<crate::backend::messages::PairMode>,
+            _events: mpsc::UnboundedSender<crate::backend::messages::DomainEvent>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn fetch_history(
+            &self,
+            _chat: String,
+            _oldest_msg_id: String,
+            _from_me: bool,
+            _ts_ms: i64,
+            _count: i32,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn logout(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn stop(&self) {}
+        async fn block_user(&self, jid: String) -> Result<(), String> {
+            self.calls.lock().unwrap().push("block".to_string());
+            self.blocked.lock().unwrap().push((jid, Some(1_700_000_000_000)));
+            Ok(())
+        }
+        async fn unblock_user(&self, jid: String) -> Result<(), String> {
+            self.calls.lock().unwrap().push("unblock".to_string());
+            self.blocked.lock().unwrap().retain(|(j, _)| j != &jid);
+            Ok(())
+        }
+        async fn get_blocklist(&self) -> Result<Vec<(String, Option<i64>)>, String> {
+            self.calls.lock().unwrap().push("get_blocklist".to_string());
+            Ok(self.blocked.lock().unwrap().clone())
+        }
+        async fn fetch_privacy_settings(&self) -> Result<Vec<(String, String)>, String> {
+            self.calls.lock().unwrap().push("fetch_privacy".to_string());
+            Ok(self.privacy.lock().unwrap().clone())
+        }
+        async fn set_privacy_setting(
+            &self,
+            category: String,
+            value: String,
+        ) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("set_privacy:{category}={value}"));
+            Ok(())
+        }
+    }
+
+    fn temp_store() -> (tempfile::TempDir, Option<SharedDb>) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        (dir, Some(Arc::new(std::sync::Mutex::new(conn))))
+    }
+
+    fn blocked_jids(store: &Option<SharedDb>) -> Vec<String> {
+        let conn = store.as_ref().unwrap().lock().unwrap();
+        crate::store::privacy::blocked_all(&conn)
+            .into_iter()
+            .map(|r| r.jid)
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocklist_block_list_unblock_mock() {
+        let (_dir, store) = temp_store();
+        let link = Arc::new(MockLink::new());
+        let driver: Arc<dyn LinkDriver> = link.clone();
+
+        let delta = handle_command(
+            Command::BlockUser {
+                req_id: 1,
+                jid: JID.to_string(),
+            },
+            &driver,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(delta, Some(ModelDelta::BlocklistChanged));
+        assert_eq!(link.calls(), ["block"]);
+        assert_eq!(blocked_jids(&store), [JID]);
+
+        // A group JID is rejected before any IQ.
+        assert!(handle_command(
+            Command::BlockUser {
+                req_id: 2,
+                jid: "123@g.us".to_string(),
+            },
+            &driver,
+            &store,
+        )
+        .is_err());
+        assert_eq!(link.calls(), ["block"]);
+
+        // Refresh pulls the server list (mock now holds JID, mutated below).
+        link.blocked.lock().unwrap().push((OTHER.to_string(), None));
+        let delta = handle_command(
+            Command::RefreshBlocklist { req_id: 3 },
+            &driver,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(delta, Some(ModelDelta::BlocklistChanged));
+        let mut jids = blocked_jids(&store);
+        jids.sort();
+        assert_eq!(jids, [JID, OTHER]);
+
+        let delta = handle_command(
+            Command::UnblockUser {
+                jid: JID.to_string(),
+            },
+            &driver,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(delta, Some(ModelDelta::BlocklistChanged));
+        assert_eq!(blocked_jids(&store), [OTHER]);
+        assert_eq!(link.calls(), ["block", "get_blocklist", "unblock"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn privacy_fetch_and_set_mock() {
+        let (_dir, store) = temp_store();
+        let link = Arc::new(MockLink::new());
+        *link.privacy.lock().unwrap() =
+            vec![("online".to_string(), "all".to_string())];
+        let driver: Arc<dyn LinkDriver> = link.clone();
+
+        // Valid combo reaches the link and lands in the cache.
+        let delta = handle_command(
+            Command::SetPrivacy {
+                req_id: 1,
+                category: "last".to_string(),
+                value: "contacts".to_string(),
+            },
+            &driver,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(delta, Some(ModelDelta::PrivacyChanged));
+        assert_eq!(link.calls(), ["set_privacy:last=contacts"]);
+        {
+            let conn = store.as_ref().unwrap().lock().unwrap();
+            assert_eq!(
+                crate::store::privacy::privacy_all(&conn),
+                [("last".to_string(), "contacts".to_string())]
+            );
+        }
+
+        // Invalid value for the category: rejected before the IQ (no call).
+        assert!(handle_command(
+            Command::SetPrivacy {
+                req_id: 2,
+                category: "readreceipts".to_string(),
+                value: "contacts".to_string(),
+            },
+            &driver,
+            &store,
+        )
+        .is_err());
+        // Unknown category: also rejected before the IQ.
+        assert!(handle_command(
+            Command::SetPrivacy {
+                req_id: 3,
+                category: "bogus".to_string(),
+                value: "all".to_string(),
+            },
+            &driver,
+            &store,
+        )
+        .is_err());
+        assert_eq!(link.calls(), ["set_privacy:last=contacts"]);
+
+        // Fetch caches the server settings.
+        let delta = handle_command(
+            Command::RefreshPrivacy { req_id: 4 },
+            &driver,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(delta, Some(ModelDelta::PrivacyChanged));
+        let conn = store.as_ref().unwrap().lock().unwrap();
+        assert_eq!(
+            crate::store::privacy::privacy_all(&conn),
+            [
+                ("last".to_string(), "contacts".to_string()),
+                ("online".to_string(), "all".to_string()),
+            ]
+        );
+    }
 }
