@@ -90,6 +90,11 @@ Kirigami.Page {
         return contentRow.width >= contentRow.defaultColumnWidth * 2;
     }
 
+    // Narrow shells drop the rail labels (NeoChat SpaceDrawer idiom):
+    // below ~1080 px (at the default grid unit) the rail is icon-only,
+    // 3 grid units wide, with tooltips and the More expander.
+    readonly property bool compactRail: ready.width < Kirigami.Units.gridUnit * 60
+
     function selectSection(section) {
         ready.currentSection = section;
         ready.listPage = null;
@@ -327,7 +332,7 @@ Kirigami.Page {
         id: notifier
         openChatJid: (contentRow.currentItem && contentRow.currentItem.chatJid !== undefined) ? contentRow.currentItem.chatJid : ""
         windowFocused: Qt.application.state === Qt.ApplicationActive
-        unreadCount: ready.listPage ? ready.listPage.unreadTotal : 0
+        unreadCount: ready.listPage ? ready.listPage.unreadChats : 0
         onReplySent: (chatJid, text) => NotifierBridge.reply(chatJid, text)
         onMarkReadRequested: (chatJid) => NotifierBridge.markRead(chatJid)
     }
@@ -384,10 +389,8 @@ Kirigami.Page {
                 Layout.fillWidth: false
                 Layout.preferredWidth: rail.implicitWidth
                 Layout.maximumWidth: rail.implicitWidth
-                // Labelled rows from gridUnit*45 up (NeoChat sidebar idiom);
-              // icon-only below that, with tooltips and the More expander.
-              labelled: ready.width >= Kirigami.Units.gridUnit * 45
-                unreadCount: ready.listPage ? ready.listPage.unreadTotal : 0
+                labelled: !ready.compactRail
+                unreadCount: ready.listPage ? ready.listPage.unreadChats : 0
                 currentSection: ready.currentSection
                 profileName: AppController.phoneNumber
                 profileAvatarUrl: AppController.selfAvatarUrl
@@ -409,7 +412,10 @@ Kirigami.Page {
                 // FixedColumns sizes every non-last column to
                 // defaultColumnWidth and ignores preferredWidth entirely
                 // (ColumnView childWidth). Narrow shells stay SingleColumn.
-                columnView.columnResizeMode: contentRow.wideMode ? Kirigami.ColumnView.DynamicColumns : Kirigami.ColumnView.SingleColumn
+                // Width-based, not wideMode-based: wideMode feeds back into
+                // the layout and looped ("Binding loop detected for property
+                // wideMode"). Same predicate as isPhysicallyWide() above.
+                columnView.columnResizeMode: contentRow.width >= contentRow.defaultColumnWidth * 2 ? Kirigami.ColumnView.DynamicColumns : Kirigami.ColumnView.SingleColumn
             }
         }
     }
