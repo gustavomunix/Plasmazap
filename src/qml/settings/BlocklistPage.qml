@@ -60,8 +60,6 @@ Kirigami.ScrollablePage {
             required property string name
             required property string avatarUrl
             required property double blockedTsMs
-            required property int index
-            required property var model
 
             width: ListView.view.width
             Accessible.name: i18nc("@info:accessibility", "Unblock %1", name)
@@ -131,6 +129,13 @@ Kirigami.ScrollablePage {
         preferredWidth: Kirigami.Units.gridUnit * 22
         maximumWidth: preferredWidth
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+        // Every close path (cancel, Escape, outside press,
+        // confirm) lands here: drop the pending row so no stale
+        // JID can be unblocked twice.
+        onClosed: {
+            page.pendingJid = "";
+            page.pendingName = "";
+        }
 
         ColumnLayout {
             width: Kirigami.Units.gridUnit * 18

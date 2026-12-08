@@ -51,9 +51,12 @@ FormCard.FormCardPage {
     }
 
     // One privacy row: `wireValue` is the cached wire value for
-    // `category` ("" while unfetched, shown as no selection);
-    // activation writes the picked wire value back, unless it is
-    // the value already shown.
+    // `category` ("" while unfetched, shown as no selection).
+    // Display is driven imperatively by sync() only: activation
+    // sends the picked value but immediately restores the cached
+    // index, so a rejected/failed write (no settingsChanged ever
+    // lands) cannot leave an unaccepted value on screen. The
+    // selection only moves when the delta lands and sync() runs.
     component PrivacyCombo: FormCard.FormComboBoxDelegate {
         id: combo
 
@@ -66,21 +69,25 @@ FormCard.FormCardPage {
 
         function sync() {
             combo.wireValue = combo.backendModel.setting(combo.category);
+            combo.currentIndex = combo.indexOf(combo.wireValue);
         }
 
-        // Kaidan FormComboBoxDelegate.qml: indexOfValue does not
-        // work with an array-based model, so find the entry here.
-        function indexOfValue(value) {
-            return combo.model.findIndex(entry => entry.value === value);
+        // Kaidan FormComboBoxDelegate.qml: its indexOfValue does
+        // not work with an array-based model, so find the entry
+        // here; non-array models keep the inherited lookup.
+        function indexOf(value) {
+            if (Array.isArray(combo.model))
+                return combo.model.findIndex(entry => entry.value === value);
+            return combo.indexOfValue(value);
         }
 
         textRole: "display"
         valueRole: "value"
-        currentIndex: indexOfValue(wireValue)
         Accessible.name: text
         onActivated: {
             if (currentValue !== wireValue)
                 combo.backendModel.setSetting(category, currentValue);
+            currentIndex = indexOf(wireValue);
         }
     }
 
