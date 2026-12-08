@@ -86,7 +86,10 @@ QQC2.ItemDelegate {
     // WhatsApp time column (buckets from ChatTime.dateKind, tested in
     // tests/tst_ChatTime.qml): today HH:mm (locale), Yesterday, SHORT
     // weekday name within 7 days, short locale date otherwise — the full
-    // names stole the name's width. Green only while unread.
+    // names stole the name's width. Green only while unread. NOTE: the
+    // custom format must use the 2-arg Qt.formatDate(day, "ddd") form: the
+    // 3-arg (day, Qt.locale(), "ddd") overload does not exist and silently
+    // falls back to the long date ("domingo, 6 de dezembro de 2026").
     function chatTime(ts) {
         const day = new Date(ts * 1000);
         switch (ChatTime.dateKind(ts, Date.now())) {
@@ -95,7 +98,7 @@ QQC2.ItemDelegate {
         case 2:
             return i18nc("@info", "Yesterday");
         case 3:
-            return Qt.formatDate(day, Qt.locale(), "ddd");
+            return Qt.formatDate(day, "ddd");
         case 4:
             return Qt.formatDate(day, Qt.LocaleShortDate);
         default:
