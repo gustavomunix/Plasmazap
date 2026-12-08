@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `chats` rows, idempotent upserts and LID∼PN alias dedup at the store boundary.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// One row of `chats` (§6). `Default` is the blank slate for tests and stub inserts.
 #[derive(Debug, Clone, Default)]
@@ -77,6 +77,87 @@ fn record_alias(conn: &Connection, alias: &str, canonical: &str) -> Result<(), r
         [alias, canonical],
     )?;
     Ok(())
+}
+
+/// Normalize a typed new-chat target to a chat JID (F3.4): phone numbers
+/// (spaces, dashes, parens and a leading `+` are ignored) become PN JIDs,
+/// bare JIDs (anything with a non-empty domain) pass through. `None` for
+/// empty or undialable input; the dialog shows its error state instead.
+pub fn normalize_chat_jid(input: &str) -> Option<String> {
+    let typed = input.trim();
+    if typed.is_empty() {
+        return None;
+    }
+    if let Some((_, domain)) = typed.split_once('@') {
+        if domain.is_empty() {
+            return None;
+        }
+        return Some(typed.to_string());
+    }
+    let digits: String = typed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Some(format!("{digits}@s.whatsapp.net"))
+}
+
+/// Ensure the dm row for a started chat exists (F3.4: the local half of the
+/// Kaidan `addContact` idiom; the server half lands with contact sync).
+/// Idempotent: an existing row is never touched. A non-empty `saved_name`
+/// fills an empty contact `saved_name` only, preserving every other contact
+/// field. Returns the canonical JID, or `None` for undialable input.
+pub fn ensure_dm_chat(conn: &Connection, input: &str, saved_name: &str) -> Option<String> {
+    let jid = resolve_canonical(conn, normalize_chat_jid(input)?.as_str());
+    if let Err(e) = conn.execute(
+        "INSERT INTO chats(jid, kind) VALUES (?1, 'dm') ON CONFLICT(jid) DO NOTHING",
+        [&jid],
+    ) {
+        log::warn!("ensure_dm_chat stub failed for {jid}: {e}");
+        return None;
+    }
+    let wanted = saved_name.trim();
+    if !wanted.is_empty() {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT saved_name FROM contacts WHERE jid = ?1",
+                [&jid],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if stored.as_deref().unwrap_or("").is_empty() {
+            let mut contact = super::contacts::ContactRow {
+            jid: jid.clone(),
+            ..Default::default()
+        };
+        if let Some(row) = conn
+                .query_row(
+                    "SELECT push_name, business_name, about, avatar_id, blocked, is_on_wa
+                     FROM contacts WHERE jid = ?1",
+                    [&jid],
+                    |r| {
+                        Ok(super::contacts::ContactRow {
+                            jid: jid.clone(),
+                            push_name: r.get(0)?,
+                            saved_name: String::new(),
+                            business_name: r.get(1)?,
+                            about: r.get(2)?,
+                            avatar_id: r.get(3)?,
+                            blocked: r.get(4)?,
+                            is_on_wa: r.get(5)?,
+                        })
+                    },
+                )
+                .optional()
+                .unwrap_or(None)
+            {
+                contact = row;
+            }
+            contact.saved_name = wanted.to_string();
+            super::contacts::upsert_contact(conn, &contact);
+        }
+    }
+    Some(jid)
 }
 
 /// Insert or replace the chat row for `chat.jid` (after canonicalisation).
@@ -1473,5 +1554,64 @@ mod tests {
             .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
             .unwrap();
         assert_eq!(chats, 0);
+    }
+
+    #[test]
+    fn normalize_chat_jid_accepts_phones_and_bare_jids() {
+        // F3.4: typed phone numbers become PN JIDs; bare JIDs pass through.
+        assert_eq!(
+            normalize_chat_jid("+55 11 99999-0000"),
+            Some("5511999990000@s.whatsapp.net".to_string())
+        );
+        assert_eq!(
+            normalize_chat_jid("  (11) 99999-0000 "),
+            Some("11999990000@s.whatsapp.net".to_string())
+        );
+        assert_eq!(normalize_chat_jid("1@lid"), Some("1@lid".to_string()));
+        assert_eq!(normalize_chat_jid(""), None);
+        assert_eq!(normalize_chat_jid("   "), None);
+        assert_eq!(normalize_chat_jid("not a number!!"), None);
+        assert_eq!(normalize_chat_jid("abc@"), None);
+    }
+
+    #[test]
+    fn ensure_dm_chat_creates_stub_and_keeps_saved_name() {
+        // F3.4: starting a new chat creates a dm row (idempotent) and stores
+        // the typed name without clobbering existing contact fields.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        conn.execute(
+            "INSERT INTO contacts(jid, push_name, saved_name) VALUES ('5511999990000@s.whatsapp.net','PhoneName','')",
+            [],
+        )
+        .unwrap();
+        let jid = ensure_dm_chat(&conn, "5511999990000@s.whatsapp.net", "Ann").unwrap();
+        assert_eq!(jid, "5511999990000@s.whatsapp.net");
+        // Idempotent: a second start keeps the single row.
+        assert_eq!(
+            ensure_dm_chat(&conn, "+55 11 99999-0000", ""),
+            Some(jid.clone())
+        );
+        assert_eq!(ensure_dm_chat(&conn, "not a number!!", ""), None);
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chats, 1);
+        let kind: String = conn
+            .query_row(
+                "SELECT kind FROM chats WHERE jid = '5511999990000@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "dm");
+        let (push, saved): (String, String) = conn
+            .query_row(
+                "SELECT push_name, saved_name FROM contacts WHERE jid = '5511999990000@s.whatsapp.net'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((push.as_str(), saved.as_str()), ("PhoneName", "Ann"));
     }
 }

@@ -822,6 +822,13 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "contactInfo"]
         fn contact_info(self: Pin<&mut ChatListModel>, jid: &QString) -> QString;
+        /// F3.4 (contract with the NewChatDialog): ensure the dm row for a
+        /// typed phone number or bare JID exists (local-only, like
+        /// `favoriteChat`) and return its canonical JID, or "" when the
+        /// input is undialable or no database is open.
+        #[qinvokable]
+        #[cxx_name = "startChat"]
+        fn start_chat(self: Pin<&mut ChatListModel>, input: &QString, name: &QString) -> QString;
         #[qinvokable]
         #[cxx_name = "refreshNow"]
         fn refresh_now(self: Pin<&mut ChatListModel>);
@@ -1182,6 +1189,29 @@ impl qobject::ChatListModel {
         }
         self.as_mut().sync_totals(conn);
         tray::set_unread(chats::total_unread(conn));
+    }
+
+    /// F3.4: local-only new-chat start (see [`super::chats::ensure_dm_chat`]):
+    /// the stub row appears through the same refresh path as the backlog.
+    fn start_chat(mut self: Pin<&mut Self>, input: &QString, name: &QString) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("");
+        };
+        // SAFETY: `ptr` is this model's cached handle; neither
+        // `ensure_dm_chat` nor `refresh_jid`/`reload_reset` calls `db.set`.
+        let conn: &Connection = unsafe { &*ptr };
+        let Some(jid) = chats::ensure_dm_chat(conn, &input.to_string(), &name.to_string()) else {
+            return QString::from("");
+        };
+        if self.as_mut().rust_mut().state.filter() != ChatFilter::All {
+            self.as_mut().reload_reset(conn);
+        } else {
+            self.as_mut().refresh_jid(conn, &jid);
+        }
+        self.as_mut().sync_totals(conn);
+        tray::set_unread(chats::total_unread(conn));
+        QString::from(&jid)
     }
 
     /// F2a item 3: contact/group details as JSON (see
