@@ -30,26 +30,44 @@ pub async fn set_self_name(
         .map_err(|_| ErrorCode::Link)?;
     if let Some(db) = store {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        crate::store::contacts::set_self_name(&conn, account_id, name);
+        if !crate::store::contacts::set_self_name(&conn, account_id, name) {
+            return Err(ErrorCode::Storage);
+        }
     }
     Ok(ModelDelta::SelfProfileChanged)
 }
 
-/// Set the own about/status text (empty clears it): link first, then store.
+/// Set the own about/status text (empty clears it): link first, then
+/// store. The value is trimmed once here so the link (which trims to
+/// decide clear-vs-set) and the stored copy always agree.
 pub async fn set_self_about(
     link: &Arc<dyn LinkDriver>,
     store: &Option<SharedDb>,
     account_id: &str,
     about: &str,
 ) -> Result<ModelDelta, ErrorCode> {
+    let about = about.trim();
     link.set_self_about(about.to_string())
         .await
         .map_err(|_| ErrorCode::Link)?;
     if let Some(db) = store {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        crate::store::contacts::set_self_about(&conn, account_id, about);
+        if !crate::store::contacts::set_self_about(&conn, account_id, about) {
+            return Err(ErrorCode::Storage);
+        }
     }
     Ok(ModelDelta::SelfProfileChanged)
+}
+
+/// Largest accepted self-photo payload. The crate forwards the bytes
+/// as the profile picture unchanged, so this backend owns the
+/// contract: JPEG SOI magic and a sane size bound, checked before the
+/// link ever sees the file (a PNG or oversize pick is rejected here,
+/// not as a generic link failure on the phone).
+const MAX_SELF_PHOTO_BYTES: usize = 8 * 1024 * 1024;
+
+fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[..2] == [0xff, 0xd8]
 }
 
 /// Set the own profile picture from a local file: read bytes, link
@@ -63,7 +81,7 @@ pub async fn set_self_photo(
     path: &str,
 ) -> Result<ModelDelta, ErrorCode> {
     let bytes = std::fs::read(path).map_err(|_| ErrorCode::Storage)?;
-    if bytes.is_empty() {
+    if bytes.is_empty() || bytes.len() > MAX_SELF_PHOTO_BYTES || !is_jpeg(&bytes) {
         return Err(ErrorCode::Internal);
     }
     link.set_self_photo(bytes.clone())
@@ -73,7 +91,8 @@ pub async fn set_self_photo(
         .ok_or(ErrorCode::Storage)?;
     if let Some(db) = store {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        crate::store::avatars::record_self_avatar(&conn, account_id, &written);
+        crate::store::avatars::record_self_avatar(&conn, account_id, &written)
+            .ok_or(ErrorCode::Storage)?;
     }
     Ok(ModelDelta::SelfProfileChanged)
 }
@@ -217,6 +236,7 @@ mod tests {
         .expect("photo");
         assert_eq!(delta, ModelDelta::SelfProfileChanged);
         assert_eq!(fake.photos.lock().unwrap().len(), 1);
+        assert_eq!(fake.photos.lock().unwrap()[0], b"\xff\xd8fake-jpeg");
         {
             let conn = db.lock().unwrap();
             let url = crate::store::avatars::self_avatar_url(&conn);
@@ -235,6 +255,37 @@ mod tests {
             let conn = db.lock().unwrap();
             assert_eq!(crate::store::avatars::self_avatar_url(&conn), "");
         }
+
+        // Non-JPEG and oversize picks are rejected before the link.
+        let png = dir.path().join("me.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(
+            set_self_photo(
+                &link,
+                &Some(db.clone()),
+                &media_dir,
+                "acc1",
+                &png.to_string_lossy(),
+            )
+            .await
+            .is_err()
+        );
+        let big = dir.path().join("big.jpg");
+        let mut big_bytes = vec![0xff, 0xd8];
+        big_bytes.resize(MAX_SELF_PHOTO_BYTES + 1, 0);
+        std::fs::write(&big, &big_bytes).unwrap();
+        assert!(
+            set_self_photo(
+                &link,
+                &Some(db.clone()),
+                &media_dir,
+                "acc1",
+                &big.to_string_lossy(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fake.photos.lock().unwrap().len(), 1);
 
         // Empty name is rejected before the link.
         assert!(

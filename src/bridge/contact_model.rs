@@ -143,9 +143,18 @@ impl ContactState {
     }
 
     /// Drop all rows (logout/account wipe); the next auto-open reloads.
+    /// The search filter resets too, so a stale query cannot hide rows
+    /// for the next account/session.
     pub fn clear(&mut self) {
         self.rows.clear();
         self.ops.clear();
+        self.filter.clear();
+    }
+
+    /// Whether the canon JID is currently displayed (used to spot a
+    /// row that renamed out of the active filter).
+    pub fn contains_jid(&self, jid: &str) -> bool {
+        self.rows.iter().any(|r| r.jid == jid)
     }
 
     pub fn plan_change(&self, conn: &Connection, jid: &str) -> ContactPlan {
@@ -346,7 +355,16 @@ impl qobject::ContactModel {
         };
         let plan = self.as_mut().rust_mut().state.plan_change(conn, jid);
         match plan {
-            ContactPlan::Missing => {}
+            ContactPlan::Missing => {
+                // A displayed row that renamed out of the active
+                // filter (plan is filter-scoped) must not stay stale:
+                // full reload, the only removal primitive this model
+                // has (no ModelOp remove variant in the shared enum).
+                let canon = chats::resolve_canonical(conn, jid);
+                if self.as_mut().rust_mut().state.contains_jid(&canon) {
+                    self.as_mut().reload_reset(conn);
+                }
+            }
             ContactPlan::Update { row, idx } => {
                 self.as_mut()
                     .rust_mut()
@@ -441,26 +459,32 @@ impl qobject::ContactModel {
             self.as_mut().forget_db();
             return;
         }
-        let Some(ptr) = self.as_mut().db_ptr() else {
-            return;
-        };
+        // Task 27 deltas that need no DB (security code, search-done
+        // signal) must not be dropped just because no database is open
+        // yet; row traffic still waits for a handle.
         // SAFETY: `ptr` is this model's cached handle; the apply path
         // never calls `db.set`/`db.clear` (only `forget_db` does, and it
         // already returned above).
-        let conn: &Connection = unsafe { &*ptr };
+        let conn: Option<&Connection> = self.as_mut().db_ptr().map(|ptr| unsafe { &*ptr });
         for ev in &events {
             match ev {
                 // Task 27: backend search finished — reload the
                 // filtered list (remote hits were upserted there),
                 // then tell QML the search completed.
                 DomainEvent::Delta(ModelDelta::ContactSearchDone { .. }) => {
-                    self.as_mut().reload_reset(conn);
+                    if let Some(conn) = conn {
+                        self.as_mut().reload_reset(conn);
+                    }
                     self.as_mut().search_done();
                 }
                 DomainEvent::Delta(ModelDelta::SecurityCode { code, .. }) => {
                     self.as_mut().set_security_code(QString::from(code));
                 }
-                _ => self.as_mut().apply_one(conn, ev),
+                _ => {
+                    if let Some(conn) = conn {
+                        self.as_mut().apply_one(conn, ev);
+                    }
+                }
             }
         }
     }
@@ -493,10 +517,15 @@ impl qobject::ContactModel {
             let conn: &Connection = unsafe { &*ptr };
             self.as_mut().reload_reset(conn);
         }
-        hub().send(Command::SearchContacts {
-            req_id: next_req_id(),
-            query,
-        });
+        // Empty query = clear the filter only; the backend would
+        // answer with an empty result anyway, so skip the roundtrip.
+        // (Debouncing phone-shaped keystrokes is the QML caller's job.)
+        if !query.trim().is_empty() {
+            hub().send(Command::SearchContacts {
+                req_id: next_req_id(),
+                query,
+            });
+        }
     }
 
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
@@ -656,6 +685,14 @@ mod tests {
         assert_eq!(s.rows()[0].jid, "5511987654321@s.whatsapp.net");
         // Clearing the filter restores the full list.
         s.set_filter("");
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 2);
+        assert!(s.contains_jid("beta@x"));
+        assert!(!s.contains_jid("ghost@x"));
+        // clear() also resets the filter (logout must not hide rows
+        // for the next session).
+        s.set_filter("ann");
+        s.clear();
         s.replace(&conn);
         assert_eq!(s.rows().len(), 2);
     }

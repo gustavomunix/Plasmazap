@@ -848,12 +848,8 @@ impl LinkDriver for WaLink {
             .await
             .map_err(|e| e.to_string())?;
         Ok(info.values().next().map(|u| super::contacts::UserInfoHit {
-            about: u.status.clone().unwrap_or_default(),
-            business_name: u
-                .verified_name
-                .as_ref()
-                .and_then(|v| v.name.clone())
-                .unwrap_or_default(),
+            about: u.status.clone(),
+            business_name: u.verified_name.as_ref().and_then(|v| v.name.clone()),
             picture_id: u.picture_id.clone(),
         }))
     }
@@ -924,8 +920,9 @@ impl LinkDriver for WaLink {
         .map_err(|e| e.to_string())
     }
 
-    /// Task 27: own picture over `set_profile_picture` (JPEG bytes,
-    /// already sized by the caller per the crate contract).
+    /// Task 27: own picture over `set_profile_picture`. The crate
+    /// forwards bytes unchanged as JPEG; `profile::set_self_photo`
+    /// owns that contract (JPEG magic + size bound) before this call.
     async fn set_self_photo(&self, bytes: Vec<u8>) -> Result<(), String> {
         let client = self
             .handle

@@ -71,62 +71,69 @@ pub fn get_contact(conn: &rusqlite::Connection, jid: &str) -> Option<ContactRow>
 }
 
 /// Prefix search for new-chat lookup (Task 27): display names and JIDs
-/// whose lowercase form starts with the trimmed, lowercased query.
-/// `%`/`_` in the query are escaped so they match literally.
+/// whose unicode-lowercase form starts with the trimmed, lowercased
+/// query. Filtering happens in Rust over the contact rows (phone-scale
+/// table) because SQLite `lower()` folds ASCII only — accented capitals
+/// would otherwise miss. Ordered by JID.
 pub fn search_prefix(conn: &rusqlite::Connection, query: &str) -> Vec<ContactRow> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Vec::new();
     }
-    let pat = format!(
-        "{}%",
-        q.replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    );
-    let sql = format!(
-        "SELECT {CONTACT_COLS} FROM contacts
-         WHERE lower(saved_name) LIKE ?1 ESCAPE '\\'
-            OR lower(push_name) LIKE ?1 ESCAPE '\\'
-            OR lower(business_name) LIKE ?1 ESCAPE '\\'
-            OR lower(jid) LIKE ?1 ESCAPE '\\'
-         ORDER BY lower(jid)"
-    );
-    conn.prepare_cached(&sql)
-        .and_then(|mut stmt| {
-            stmt.query_map([&pat], row_from)?
-                .collect::<Result<Vec<_>, _>>()
+    let sql = format!("SELECT {CONTACT_COLS} FROM contacts ORDER BY lower(jid)");
+    let rows: Vec<ContactRow> = conn
+        .prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.query_map([], row_from)?.collect::<Result<Vec<_>, _>>())
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter(|r| {
+            r.saved_name.to_lowercase().starts_with(&q)
+                || r.push_name.to_lowercase().starts_with(&q)
+                || r.business_name.to_lowercase().starts_with(&q)
+                || r.jid.to_lowercase().starts_with(&q)
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// Own profile (`account` row keyed by the registry account id, the
 /// same key `avatars::record_self_avatar` uses, so every writer lands
 /// on the one paired-account row and `LIMIT 1` reads stay unambiguous).
-fn set_self_field(conn: &rusqlite::Connection, account_id: &str, column: &str, value: &str) {
+fn set_self_field(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    column: &str,
+    value: &str,
+) -> bool {
     let sql = format!(
         "INSERT INTO account(id, {column}) VALUES (?1, ?2)
          ON CONFLICT(id) DO UPDATE SET {column} = excluded.{column}"
     );
-    if let Err(e) = conn.execute(&sql, rusqlite::params![account_id, value]) {
-        log::warn!("set_self_profile failed for {column}: {e}");
+    match conn.execute(&sql, rusqlite::params![account_id, value]) {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("set_self_profile failed for {column}: {e}");
+            false
+        }
     }
 }
 
 /// Persist the own push name locally (after the phone accepted it).
-pub fn set_self_name(conn: &rusqlite::Connection, account_id: &str, name: &str) {
-    set_self_field(conn, account_id, "push_name", name);
+/// Returns `false` when the write failed, so the caller can surface
+/// the failure instead of emitting a success delta.
+pub fn set_self_name(conn: &rusqlite::Connection, account_id: &str, name: &str) -> bool {
+    set_self_field(conn, account_id, "push_name", name)
 }
 
 /// Persist the own about/status text locally (after the phone accepted it).
-pub fn set_self_about(conn: &rusqlite::Connection, account_id: &str, about: &str) {
-    set_self_field(conn, account_id, "about", about);
+/// Returns `false` when the write failed (see `set_self_name`).
+pub fn set_self_about(conn: &rusqlite::Connection, account_id: &str, about: &str) -> bool {
+    set_self_field(conn, account_id, "about", about)
 }
 
 /// Stored own `(push_name, about)`; empty strings when unset.
 pub fn get_self_profile(conn: &rusqlite::Connection) -> (String, String) {
     conn.query_row(
-        "SELECT coalesce(push_name,''), coalesce(about,'') FROM account LIMIT 1",
+        "SELECT coalesce(push_name,''), coalesce(about,'') FROM account ORDER BY id LIMIT 1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
@@ -140,26 +147,21 @@ pub fn get_self_profile(conn: &rusqlite::Connection) -> (String, String) {
 /// hashes of key material — never the keys themselves.
 pub fn record_identity_notice(conn: &rusqlite::Connection, jid: &str, fingerprint: &str) -> bool {
     let key = format!("identity_notice:{jid}");
-    let current: Option<String> = conn
-        .query_row(
-            "SELECT value FROM settings_kv WHERE key = ?1",
-            [&key],
-            |r| r.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
-    if current.as_deref() == Some(fingerprint) {
-        return false;
-    }
-    if let Err(e) = conn.execute(
+    // Atomic: insert, or update only when the fingerprint changed.
+    // Affected-rows is 1 exactly when the notice is new.
+    match conn.execute(
         "INSERT INTO settings_kv(key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE settings_kv.value != excluded.value",
         rusqlite::params![key, fingerprint],
     ) {
-        log::warn!("record_identity_notice failed: {e}");
-        return false;
+        Ok(1) => true,
+        Ok(_) => false,
+        Err(e) => {
+            log::warn!("record_identity_notice failed: {e}");
+            false
+        }
     }
-    true
 }
 
 #[cfg(test)]
@@ -274,6 +276,27 @@ mod tests {
         assert_eq!(hits[0].saved_name, "Annie Saved");
         assert!(search_prefix(&conn, "zzz").is_empty());
         assert!(search_prefix(&conn, "  ").is_empty());
+    }
+
+    #[test]
+    fn search_prefix_matches_accented_capitals() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_contact(
+            &conn,
+            &ContactRow {
+                jid: "emile@x".to_string(),
+                push_name: "Émile".to_string(),
+                ..ContactRow::default()
+            },
+        );
+        // SQLite lower() is ASCII-only; Rust-side filtering must still
+        // match an accented-capital name from a lowercase query.
+        let hits = search_prefix(&conn, "émi");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].push_name, "Émile");
+        let hits = search_prefix(&conn, "ÉMI");
+        assert_eq!(hits.len(), 1);
     }
 
     #[test]

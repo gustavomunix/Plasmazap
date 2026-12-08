@@ -24,8 +24,10 @@ pub struct ContactHit {
 /// business name). Picture ids ride along for future avatar refreshes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UserInfoHit {
-    pub about: String,
-    pub business_name: String,
+    /// `Some` = the server reported a value (possibly cleared, `""`);
+    /// `None` = not reported, keep the stored value.
+    pub about: Option<String>,
+    pub business_name: Option<String>,
     pub picture_id: Option<String>,
 }
 
@@ -98,21 +100,26 @@ fn hit_from_row(
 }
 
 /// Merge a `get_user_info` hit into the stored row (existing names
-/// win; fresh about/business replace) and upsert it as on-WhatsApp.
+/// win; reported about/business — including cleared `""` — replace).
+/// `mark_on_wa` is set for search hits (registration was just proven);
+/// a passive profile refresh must not flip the flag for LID rows.
 fn apply_user_info(
     conn: &rusqlite::Connection,
     jid: &str,
     info: &UserInfoHit,
+    mark_on_wa: bool,
 ) -> crate::store::contacts::ContactRow {
     let mut row = crate::store::contacts::get_contact(conn, jid).unwrap_or_default();
     row.jid = jid.to_string();
-    if !info.about.is_empty() {
-        row.about = info.about.clone();
+    if let Some(about) = &info.about {
+        row.about = about.clone();
     }
-    if !info.business_name.is_empty() {
-        row.business_name = info.business_name.clone();
+    if let Some(business) = &info.business_name {
+        row.business_name = business.clone();
     }
-    row.is_on_wa = true;
+    if mark_on_wa {
+        row.is_on_wa = true;
+    }
     crate::store::contacts::upsert_contact(conn, &row);
     row
 }
@@ -125,7 +132,7 @@ async fn enrich_hit(link: &Arc<dyn LinkDriver>, store: &Option<SharedDb>, jid: &
         Some(db) => {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
             let row = match &info {
-                Some(info) => apply_user_info(&conn, jid, info),
+                Some(info) => apply_user_info(&conn, jid, info, true),
                 None => {
                     let mut row =
                         crate::store::contacts::get_contact(&conn, jid).unwrap_or_default();
@@ -141,9 +148,11 @@ async fn enrich_hit(link: &Arc<dyn LinkDriver>, store: &Option<SharedDb>, jid: &
             jid: jid.to_string(),
             name: info
                 .as_ref()
-                .filter(|i| !i.business_name.is_empty())
-                .map_or_else(|| jid.to_string(), |i| i.business_name.clone()),
-            about: info.map_or_else(String::new, |i| i.about),
+                .and_then(|i| i.business_name.as_ref())
+                .filter(|b| !b.is_empty())
+                .cloned()
+                .unwrap_or_else(|| jid.to_string()),
+            about: info.and_then(|i| i.about).unwrap_or_default(),
             avatar_url: String::new(),
         },
     }
@@ -214,7 +223,7 @@ pub async fn refresh_about(
         .map_err(|_| ErrorCode::Link)?;
     if let Some(info) = info {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        apply_user_info(&conn, jid, &info);
+        apply_user_info(&conn, jid, &info, false);
     }
     Ok(())
 }
@@ -227,15 +236,17 @@ fn identity_fingerprint(ev: &whatsapp_rust::types::events::IdentityChange) -> St
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     };
-    for key in ev
-        .previous_identity_key
-        .iter()
-        .chain(ev.current_identity_key.iter())
-    {
-        for b in key {
-            mix(*b);
+    // Markers per half: `(None, X)` and `(X, None)` must not collide.
+    for key in [&ev.previous_identity_key, &ev.current_identity_key] {
+        match key {
+            Some(bytes) => {
+                mix(0xbb);
+                for b in bytes.iter() {
+                    mix(*b);
+                }
+            }
+            None => mix(0xaa),
         }
-        mix(0xff);
     }
     if ev.lid_user.is_some() {
         mix(0x01);
@@ -293,6 +304,7 @@ mod tests {
         raw_code: Mutex<String>,
         phone_queries: Mutex<Vec<String>>,
         username_queries: Mutex<Vec<String>>,
+        fail_link: Mutex<bool>,
     }
 
     #[async_trait]
@@ -321,6 +333,9 @@ mod tests {
         }
         async fn stop(&self) {}
         async fn contact_search_phone(&self, jid: String) -> Result<bool, String> {
+            if *self.fail_link.lock().unwrap() {
+                return Err("link down".to_string());
+            }
             self.phone_queries.lock().unwrap().push(jid.clone());
             Ok(self
                 .registered
@@ -331,6 +346,9 @@ mod tests {
                 .unwrap_or(false))
         }
         async fn contact_by_username(&self, username: String) -> Result<Option<String>, String> {
+            if *self.fail_link.lock().unwrap() {
+                return Err("link down".to_string());
+            }
             self.username_queries.lock().unwrap().push(username.clone());
             Ok(self.usernames.lock().unwrap().get(&username).cloned())
         }
@@ -356,8 +374,8 @@ mod tests {
         fake.infos.lock().unwrap().insert(
             PN.to_string(),
             UserInfoHit {
-                about: "hey there".to_string(),
-                business_name: "Ann Biz".to_string(),
+                about: Some("hey there".to_string()),
+                business_name: Some("Ann Biz".to_string()),
                 picture_id: None,
             },
         );
@@ -396,7 +414,7 @@ mod tests {
         fake.infos.lock().unwrap().insert(
             PN.to_string(),
             UserInfoHit {
-                about: "online".to_string(),
+                about: Some("online".to_string()),
                 ..UserInfoHit::default()
             },
         );
@@ -471,6 +489,42 @@ mod tests {
         assert_eq!(code.replace(' ', ""), "0123456789".repeat(6));
     }
 
+    #[tokio::test]
+    async fn search_link_error_surfaces_link_code() {
+        let (_dir, db) = open_store();
+        let fake = Arc::new(FakeContacts::default());
+        *fake.fail_link.lock().unwrap() = true;
+        let link: Arc<dyn LinkDriver> = fake;
+        assert_eq!(
+            search_contacts(&link, &Some(db.clone()), "5511987654321").await,
+            Err(ErrorCode::Link)
+        );
+        assert_eq!(
+            search_contacts(&link, &Some(db), "@ann.smith").await,
+            Err(ErrorCode::Link)
+        );
+    }
+
+    #[tokio::test]
+    async fn phone_search_strips_00_prefix() {
+        let (_dir, db) = open_store();
+        let fake = Arc::new(FakeContacts::default());
+        fake.registered
+            .lock()
+            .unwrap()
+            .insert("5511987654321@s.whatsapp.net".to_string(), true);
+        let link: Arc<dyn LinkDriver> = fake.clone();
+        let hits = search_contacts(&link, &Some(db), "0055 11 98765-4321")
+            .await
+            .expect("00-prefixed phone");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].jid, "5511987654321@s.whatsapp.net");
+        assert_eq!(
+            fake.phone_queries.lock().unwrap().as_slice(),
+            ["5511987654321@s.whatsapp.net"]
+        );
+    }
+
     #[test]
     fn identity_change_notice_once() {
         use whatsapp_rust::Jid;
@@ -505,5 +559,27 @@ mod tests {
             })
         );
         assert_eq!(on_identity_change(&ev2, &db), None);
+    }
+
+    #[test]
+    fn identity_fingerprint_distinguishes_missing_halves() {
+        use whatsapp_rust::Jid;
+        use whatsapp_rust::types::events::IdentityChange;
+        let (_dir, db) = open_store();
+        let prev_only = IdentityChange::builder()
+            .user(Jid::pn("5511987654321"))
+            .implicit(false)
+            .previous_identity_key([7u8; 32])
+            .build();
+        let curr_only = IdentityChange::builder()
+            .user(Jid::pn("5511987654321"))
+            .implicit(false)
+            .current_identity_key([7u8; 32])
+            .build();
+        assert!(on_identity_change(&prev_only, &db).is_some());
+        // Same key bytes on the other side: a different change, not a
+        // redelivery of the first.
+        assert!(on_identity_change(&curr_only, &db).is_some());
+        assert!(on_identity_change(&curr_only, &db).is_none());
     }
 }

@@ -1432,8 +1432,13 @@ impl Actor {
         self.maybe_learn_lid_for(&jid).await;
         // Task 27: name-less pings (`ContactUpdated`) carry no profile
         // fields — refetch about/business via `get_user_info` and upsert.
-        if full_name.is_none() && first_name.is_none() {
-            let _ = crate::backend::contacts::refresh_about(&self.deps.link, &self.db, &jid).await;
+        if full_name.is_none()
+            && first_name.is_none()
+            && let Err(e) =
+                crate::backend::contacts::refresh_about(&self.deps.link, &self.db, &jid).await
+        {
+            // No JID/name in the log: profile fields stay private.
+            log::warn!("contact about refresh failed: {e:?}");
         }
         // Profile notifications (incl. picture changes) revalidate the avatar.
         self.refresh_avatar_for(&jid);
@@ -3996,6 +4001,69 @@ mod tests {
                 }))
         })
         .await;
+        h.shutdown().await;
+    }
+
+    /// Task 27 fix-round: contacts arms emit their deltas. The fake
+    /// link uses the trait defaults (contact calls error), so a search
+    /// surfaces an explicit `Error{Link}` AND still completes with
+    /// `ContactSearchDone`; a security-code request surfaces the error
+    /// and no `SecurityCode` delta.
+    #[tokio::test]
+    async fn w4c2_contacts_arms_emit_deltas() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        h.tx.send(Command::SearchContacts {
+            req_id: 7,
+            query: "5511987654321".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::ContactSearchDone {
+                    req_id: 7,
+                }))
+        })
+        .await;
+        assert!(h.sink.events().iter().any(|e| matches!(
+            e,
+            DomainEvent::Error {
+                code: ErrorCode::Link,
+                ..
+            }
+        )));
+        h.tx.send(Command::SecurityCode {
+            jid: "5511987654321@s.whatsapp.net".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink
+                .events()
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        DomainEvent::Error {
+                            code: ErrorCode::Link,
+                            ..
+                        }
+                    )
+                })
+                .count()
+                >= 2
+        })
+        .await;
+        assert!(
+            !h.sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, DomainEvent::Delta(ModelDelta::SecurityCode { .. }))),
+            "failed security-code lookup must not emit a code delta"
+        );
         h.shutdown().await;
     }
 }

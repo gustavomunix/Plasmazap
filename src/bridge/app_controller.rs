@@ -335,17 +335,17 @@ pub fn read_self_avatar_url() -> String {
     crate::store::avatars::self_avatar_url(&conn)
 }
 
-/// The paired account's own `(push_name, about)` from the published
-/// database (`("","")` when none is published/stored). Read on
-/// database and self-profile events only — never per frame.
-pub fn read_self_profile() -> (String, String) {
-    let Some((path, key)) = crate::store::active_db::active_db() else {
-        return (String::new(), String::new());
-    };
-    let Ok(conn) = crate::store::open_p1(&path, &key) else {
-        return (String::new(), String::new());
-    };
-    crate::store::contacts::get_self_profile(&conn)
+/// The paired account's own `(avatar_url, push_name, about)` from
+/// the published database, read through ONE connection (the previous
+/// shape opened the DB separately per field). `None` when no database
+/// is published or it fails to open — callers keep their current
+/// in-memory values instead of being overwritten with empties.
+pub fn read_self_fields() -> Option<(String, String, String)> {
+    let (path, key) = crate::store::active_db::active_db()?;
+    let conn = crate::store::open_p1(&path, &key).ok()?;
+    let avatar = crate::store::avatars::self_avatar_url(&conn);
+    let (name, about) = crate::store::contacts::get_self_profile(&conn);
+    Some((avatar, name, about))
 }
 
 impl qobject::AppController {
@@ -384,10 +384,14 @@ impl qobject::AppController {
                 | DomainEvent::Connected
                 | DomainEvent::Delta(ModelDelta::AvatarChanged { .. })
                 | DomainEvent::Delta(ModelDelta::SelfProfileChanged)
-        ) {
-            self.as_mut().rust_mut().ctl.self_avatar_url = read_self_avatar_url();
-            let (name, about) = read_self_profile();
+        ) && let Some((avatar, name, about)) = read_self_fields()
+        {
+            self.as_mut().rust_mut().ctl.self_avatar_url = avatar;
             self.as_mut().rust_mut().ctl.self_name = name;
+            // `selfStatusText` is the Task-22 declared mirror of
+            // the about/status text: keep it populated from the
+            // same stored value, never dead.
+            self.as_mut().rust_mut().ctl.self_status_text = about.clone();
             self.as_mut().rust_mut().ctl.self_about = about;
         }
         self.sync();
@@ -450,6 +454,7 @@ impl qobject::AppController {
     fn set_self_about(mut self: Pin<&mut Self>, about: &QString) {
         let about = about.to_string();
         self.as_mut().rust_mut().ctl.self_about = about.clone();
+        self.as_mut().rust_mut().ctl.self_status_text = about.clone();
         self.sync();
         hub().send(Command::SetSelfAbout {
             req_id: next_req_id(),
@@ -893,7 +898,7 @@ mod tests {
         };
         let _guard = lock_registry_for_test_blocking();
         clear_active_db();
-        assert_eq!(read_self_profile(), (String::new(), String::new()));
+        assert_eq!(read_self_fields(), None);
         let dir = tempfile::tempdir().unwrap();
         let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
         let db_path = dir.path().join("app.db");
@@ -902,12 +907,12 @@ mod tests {
         crate::store::contacts::set_self_name(&conn, "acc1", "Me Myself");
         crate::store::contacts::set_self_about(&conn, "acc1", "busy");
         drop(conn);
-        assert_eq!(
-            read_self_profile(),
-            ("Me Myself".to_string(), "busy".to_string())
-        );
+        let (avatar, name, about) = read_self_fields().expect("fields");
+        assert_eq!(avatar, "");
+        assert_eq!(name, "Me Myself");
+        assert_eq!(about, "busy");
         clear_active_db();
-        assert_eq!(read_self_profile(), (String::new(), String::new()));
+        assert_eq!(read_self_fields(), None);
     }
 
     #[test]
