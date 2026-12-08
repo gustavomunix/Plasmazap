@@ -98,33 +98,27 @@ pub fn search_prefix(conn: &rusqlite::Connection, query: &str) -> Vec<ContactRow
         .unwrap_or_default()
 }
 
-/// Own profile (`account` singleton row): push name and about. Writers
-/// update the existing row when one exists (the paired account row),
-/// else insert the singleton, so reads via `LIMIT 1` stay unambiguous.
-fn set_self_field(conn: &rusqlite::Connection, column: &str, value: &str) {
-    let sql = format!("UPDATE account SET {column} = ?1");
-    if let Ok(n) = conn.execute(&sql, [value]) {
-        if n > 0 {
-            return;
-        }
-    } else {
-        log::warn!("set_self_field failed for {column}");
-        return;
-    }
-    let sql = format!("INSERT INTO account(id, {column}) VALUES ('self', ?1)");
-    if let Err(e) = conn.execute(&sql, [value]) {
-        log::warn!("set_self_profile insert failed for {column}: {e}");
+/// Own profile (`account` row keyed by the registry account id, the
+/// same key `avatars::record_self_avatar` uses, so every writer lands
+/// on the one paired-account row and `LIMIT 1` reads stay unambiguous).
+fn set_self_field(conn: &rusqlite::Connection, account_id: &str, column: &str, value: &str) {
+    let sql = format!(
+        "INSERT INTO account(id, {column}) VALUES (?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET {column} = excluded.{column}"
+    );
+    if let Err(e) = conn.execute(&sql, rusqlite::params![account_id, value]) {
+        log::warn!("set_self_profile failed for {column}: {e}");
     }
 }
 
 /// Persist the own push name locally (after the phone accepted it).
-pub fn set_self_name(conn: &rusqlite::Connection, name: &str) {
-    set_self_field(conn, "push_name", name);
+pub fn set_self_name(conn: &rusqlite::Connection, account_id: &str, name: &str) {
+    set_self_field(conn, account_id, "push_name", name);
 }
 
 /// Persist the own about/status text locally (after the phone accepted it).
-pub fn set_self_about(conn: &rusqlite::Connection, about: &str) {
-    set_self_field(conn, "about", about);
+pub fn set_self_about(conn: &rusqlite::Connection, account_id: &str, about: &str) {
+    set_self_field(conn, account_id, "about", about);
 }
 
 /// Stored own `(push_name, about)`; empty strings when unset.
@@ -308,13 +302,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         assert_eq!(get_self_profile(&conn), (String::new(), String::new()));
-        set_self_name(&conn, "Me Myself");
-        set_self_about(&conn, "busy");
+        set_self_name(&conn, "acc1", "Me Myself");
+        set_self_about(&conn, "acc1", "busy");
         assert_eq!(
             get_self_profile(&conn),
             ("Me Myself".to_string(), "busy".to_string())
         );
-        set_self_name(&conn, "Renamed");
+        set_self_name(&conn, "acc1", "Renamed");
         assert_eq!(
             get_self_profile(&conn),
             ("Renamed".to_string(), "busy".to_string())
