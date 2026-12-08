@@ -90,7 +90,9 @@ fn composer_pane_sizes_from_single_row_child() {
         qml.contains("implicitHeight: row.implicitHeight"),
         "Composer Pane must pin implicitHeight to the input row"
     );
-    let pane_at = qml.find("QQC2.Pane").expect("Composer must keep its QQC2.Pane");
+    let pane_at = qml
+        .find("QQC2.Pane")
+        .expect("Composer must keep its QQC2.Pane");
     let row_at = qml[pane_at..]
         .find("RowLayout")
         .expect("Pane must contain the input RowLayout");
@@ -102,7 +104,9 @@ fn composer_pane_sizes_from_single_row_child() {
     // The DropArea must live in the Pane background (or outside the Pane),
     // never as a second content child.
     let drop_at = qml.find("DropArea {").expect("Composer keeps its DropArea");
-    let bg_at = qml.find("background: Rectangle").expect("Pane keeps its background");
+    let bg_at = qml
+        .find("background: Rectangle")
+        .expect("Pane keeps its background");
     assert!(
         bg_at < drop_at,
         "DropArea must sit inside the Pane background, not beside the RowLayout"
@@ -193,8 +197,7 @@ fn contact_info_page_reads_backend_json_when_present() {
     let qml = include_str!("../src/qml/info/ContactInfoDrawer.qml");
     // Until F2a lands ChatListModel.contactInfo, the page must still load.
     assert!(
-        qml.contains("typeof chatModel.contactInfo")
-            && qml.contains("\"function\""),
+        qml.contains("typeof chatModel.contactInfo") && qml.contains("\"function\""),
         "contact info page must typeof-guard the F2a contactInfo invokable"
     );
     for key in [
