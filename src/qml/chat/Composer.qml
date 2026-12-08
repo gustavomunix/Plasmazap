@@ -7,6 +7,7 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
+import QtQuick.Dialogs
 import org.kde.kirigami as Kirigami
 
 ColumnLayout {
@@ -16,6 +17,11 @@ ColumnLayout {
     // TODO(backend): media upload, polls, events and contacts land in a
     // later lot; kinds are "file", "photos", "poll", "event", "contact".
     signal attachPicked(string kind)
+    // Chosen local file for the Task 11 `UploadMedia` command (kind is
+    // "file" or "photos", fileUrl is the picked `file://` URL).
+    signal fileChosen(string kind, string fileUrl)
+    // Clipboard paste: the backend lot reads the image off the clipboard.
+    signal pasteRequested()
     // TODO(ui): no emoji picker yet.
     signal emojiRequested()
     // TODO(backend): push-to-talk recording (P2).
@@ -137,13 +143,15 @@ ColumnLayout {
                         rowSpacing: Kirigami.Units.smallSpacing
                         columnSpacing: Kirigami.Units.largeSpacing
 
+                        // Media kinds open a file dialog straight away (P2-4);
+                        // polls, events and contacts stay disabled until P3.
                         Repeater {
                             model: [
-                                { kind: "file", label: i18nc("@action:button", "File"), icon: "document-new" },
-                                { kind: "photos", label: i18nc("@action:button", "Photos and videos"), icon: "image-x-generic" },
-                                { kind: "poll", label: i18nc("@action:button", "Poll"), icon: "view-statistics" },
-                                { kind: "event", label: i18nc("@action:button", "Event"), icon: "appointment-new" },
-                                { kind: "contact", label: i18nc("@action:button", "Contact"), icon: "contact-new" }
+                                { kind: "file", label: i18nc("@action:button", "File"), icon: "document-new", ready: true },
+                                { kind: "photos", label: i18nc("@action:button", "Photos and videos"), icon: "image-x-generic", ready: true },
+                                { kind: "poll", label: i18nc("@action:button", "Poll"), icon: "view-statistics", ready: false },
+                                { kind: "event", label: i18nc("@action:button", "Event"), icon: "appointment-new", ready: false },
+                                { kind: "contact", label: i18nc("@action:button", "Contact"), icon: "contact-new", ready: false }
                             ]
                             delegate: ColumnLayout {
                                 required property var modelData
@@ -159,6 +167,7 @@ ColumnLayout {
                                     text: modelData.label
                                     display: QQC2.AbstractButton.IconOnly
                                     Accessible.name: modelData.label
+                                    enabled: modelData.ready
                                     background: Rectangle {
                                         radius: width / 2
                                         color: Kirigami.Theme.alternateBackgroundColor
@@ -166,6 +175,10 @@ ColumnLayout {
                                     onClicked: {
                                         attachPopup.close();
                                         composer.attachPicked(modelData.kind);
+                                        if (modelData.kind === "file")
+                                            fileDialog.open();
+                                        else if (modelData.kind === "photos")
+                                            photosDialog.open();
                                     }
                                 }
 
@@ -227,5 +240,58 @@ ColumnLayout {
                 onClicked: composer.trySend()
             }
         }
+
+        // Dragged files land here (Kaidan drop idiom): images and clips
+        // send as "photos", everything else as "file". Locked chats take
+        // no attachments: the drop is refused outright.
+        DropArea {
+            anchors.fill: parent
+            onDropped: (drop) => {
+                if (!composer.enabled) {
+                    drop.accepted = false;
+                    return;
+                }
+                for (const url of drop.urls)
+                    composer.fileChosen(composer.kindForUrl(url.toString()), url.toString());
+            }
+        }
+    }
+
+    // Pasted images cannot ride the text field: hand them to the backend
+    // lot, which reads the clipboard itself and ignores non-image
+    // content (the field still pastes text as usual). Gated on the
+    // composer's enabled state so locked chats cannot paste-send:
+    // shortcuts do not inherit the parent's disabled state.
+    Shortcut {
+        sequences: [StandardKey.Paste]
+        enabled: composer.enabled
+        onActivated: composer.pasteRequested()
+    }
+
+    FileDialog {
+        id: fileDialog
+        title: i18nc("@title", "Attach a file")
+        fileMode: FileDialog.OpenFile
+        onAccepted: composer.fileChosen("file", selectedFile.toString())
+    }
+
+    FileDialog {
+        id: photosDialog
+        title: i18nc("@title", "Attach photos and videos")
+        fileMode: FileDialog.OpenFiles
+        nameFilters: [i18nc("@info", "Media files") + " (*.jpg *.jpeg *.png *.webp *.gif *.mp4 *.mov *.webm)"]
+        onAccepted: {
+            for (const file of selectedFiles)
+                composer.fileChosen("photos", file.toString());
+        }
+    }
+
+    function kindForUrl(url) {
+        const lower = url.toLowerCase();
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
+            || lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".mp4")
+            || lower.endsWith(".mov") || lower.endsWith(".webm"))
+            return "photos";
+        return "file";
     }
 }

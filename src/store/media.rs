@@ -68,16 +68,16 @@ fn cipher(key: &[u8; 32]) -> Aes256Gcm {
     Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key))
 }
 
-/// Encrypt `plaintext` into `dir/media_id` (atomic tmp+rename) and index it
-/// as `state = "cached"`. Returns the indexed row.
-pub fn cache_media(
-    conn: &rusqlite::Connection,
+/// Encrypt `plaintext` into `dir/media_id` (atomic tmp+rename) without
+/// touching the index. The transfer path pairs this with
+/// [`mark_media_cached`] so existing CDN columns survive; [`cache_media`]
+/// keeps the one-shot behaviour for fresh rows.
+pub fn write_media_file(
     dir: &Path,
     key: &[u8; 32],
     media_id: &str,
-    mime: &str,
     plaintext: &[u8],
-) -> Result<MediaRow, MediaCacheError> {
+) -> Result<PathBuf, MediaCacheError> {
     let path = media_path(dir, media_id)?;
     std::fs::create_dir_all(dir).map_err(|e| MediaCacheError::Io(e.to_string()))?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
@@ -92,6 +92,39 @@ pub fn cache_media(
     let tmp = dir.join(format!(".{media_id}.tmp"));
     std::fs::write(&tmp, &out).map_err(|e| MediaCacheError::Io(e.to_string()))?;
     std::fs::rename(&tmp, &path).map_err(|e| MediaCacheError::Io(e.to_string()))?;
+    Ok(path)
+}
+
+/// Mark `id` cached after [`write_media_file`]: records the file path, the
+/// decrypted size and the thumbnail without touching the CDN columns.
+/// Unknown ids are a no-op; errors are logged and swallowed.
+pub fn mark_media_cached(
+    conn: &rusqlite::Connection,
+    id: &str,
+    local_path: &str,
+    size: i64,
+    thumb: Option<Vec<u8>>,
+) {
+    if let Err(e) = conn.execute(
+        "UPDATE media SET local_path = ?1, size = ?2, thumb_blob = ?3, state = 'cached'
+         WHERE id = ?4",
+        rusqlite::params![local_path, size, thumb, id],
+    ) {
+        log::warn!("mark_media_cached failed for {id}: {e}");
+    }
+}
+
+/// Encrypt `plaintext` into `dir/media_id` (atomic tmp+rename) and index it
+/// as `state = "cached"`. Returns the indexed row.
+pub fn cache_media(
+    conn: &rusqlite::Connection,
+    dir: &Path,
+    key: &[u8; 32],
+    media_id: &str,
+    mime: &str,
+    plaintext: &[u8],
+) -> Result<MediaRow, MediaCacheError> {
+    let path = write_media_file(dir, key, media_id, plaintext)?;
     let row = MediaRow {
         id: media_id.to_string(),
         mime: mime.to_string(),
@@ -133,6 +166,70 @@ pub fn make_thumbnail_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
         .encode_image(&thumb)
         .ok()?;
     (!buf.is_empty()).then_some(buf)
+}
+
+/// Read one media index row by id; `None` when never indexed. Used by the
+/// P2-1 transfer path to build CDN params from the stored columns.
+pub fn get_media(conn: &rusqlite::Connection, id: &str) -> Option<MediaRow> {
+    conn.query_row(
+        "SELECT id, mime, size, sha256, enc_sha256, direct_path, media_key,
+            local_path, thumb_blob, duration, width, height, waveform, state
+         FROM media WHERE id = ?1",
+        [id],
+        |r| {
+            Ok(MediaRow {
+                id: r.get(0)?,
+                mime: r.get(1)?,
+                size: r.get(2)?,
+                sha256: r.get(3)?,
+                enc_sha256: r.get(4)?,
+                direct_path: r.get(5)?,
+                media_key: r.get(6)?,
+                local_path: r.get(7)?,
+                thumb_blob: r.get(8)?,
+                duration: r.get(9)?,
+                width: r.get(10)?,
+                height: r.get(11)?,
+                waveform: r.get(12)?,
+                state: r.get(13)?,
+            })
+        },
+    )
+    .ok()
+}
+
+/// Move `media.id` to `state` (`pending` → `downloading` → `cached`, or
+/// `expired`/`failed`). Unknown ids are a no-op; storage errors are logged
+/// and swallowed like [`insert_media`] so transfers never lose traffic.
+pub fn update_media_state(conn: &rusqlite::Connection, id: &str, state: &str) {
+    if let Err(e) = conn.execute(
+        "UPDATE media SET state = ?1 WHERE id = ?2",
+        rusqlite::params![state, id],
+    ) {
+        log::warn!("update_media_state failed for {id}: {e}");
+    }
+}
+
+/// Refresh the CDN columns after a phone reupload (`direct_path` rotated by
+/// the retry notification). Keeps `local_path`/`thumb_blob` (stale bytes are
+/// overwritten by the fresh download that follows).
+#[allow(clippy::too_many_arguments)]
+pub fn update_media_cdn(
+    conn: &rusqlite::Connection,
+    id: &str,
+    direct_path: &str,
+    media_key: &[u8],
+    sha256: &[u8],
+    enc_sha256: &[u8],
+    size: i64,
+) {
+    if let Err(e) = conn.execute(
+        "UPDATE media SET direct_path = ?1, media_key = ?2, sha256 = ?3,
+            enc_sha256 = ?4, size = ?5 WHERE id = ?6",
+        rusqlite::params![direct_path, media_key, sha256, enc_sha256, size, id,],
+    ) {
+        log::warn!("update_media_cdn failed for {id}: {e}");
+    }
 }
 
 /// Insert or replace the media index row for `media.id`.
@@ -245,6 +342,79 @@ mod tests {
             media_path(dir.path(), "mid-1").unwrap(),
             dir.path().join("mid-1")
         );
+    }
+
+    #[test]
+    fn get_media_returns_indexed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert!(get_media(&conn, "missing").is_none());
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid-get".to_string(),
+                mime: "image/jpeg".to_string(),
+                size: 7,
+                direct_path: Some("/enc/file".to_string()),
+                media_key: Some(vec![9u8; 32]),
+                state: "pending".to_string(),
+                ..MediaRow::default()
+            },
+        );
+        let row = get_media(&conn, "mid-get").expect("indexed row reads back");
+        assert_eq!(row.mime, "image/jpeg");
+        assert_eq!(row.size, 7);
+        assert_eq!(row.direct_path.as_deref(), Some("/enc/file"));
+        assert_eq!(row.media_key, Some(vec![9u8; 32]));
+        assert_eq!(row.state, "pending");
+    }
+
+    #[test]
+    fn update_media_state_moves_pending_to_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid-state".to_string(),
+                mime: "video/mp4".to_string(),
+                size: 9,
+                state: "pending".to_string(),
+                ..MediaRow::default()
+            },
+        );
+        update_media_state(&conn, "mid-state", "downloading");
+        assert_eq!(get_media(&conn, "mid-state").unwrap().state, "downloading");
+        update_media_state(&conn, "mid-state", "cached");
+        assert_eq!(get_media(&conn, "mid-state").unwrap().state, "cached");
+        // Unknown ids are a no-op, never an error.
+        update_media_state(&conn, "mid-nope", "cached");
+    }
+
+    #[test]
+    fn update_media_cdn_refreshes_direct_path_after_reupload() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid-cdn".to_string(),
+                mime: "image/jpeg".to_string(),
+                size: 3,
+                direct_path: Some("/enc/old".to_string()),
+                state: "expired".to_string(),
+                ..MediaRow::default()
+            },
+        );
+        update_media_cdn(
+            &conn, "mid-cdn", "/enc/new", &[4u8; 32], &[5u8; 32], &[6u8; 32], 11,
+        );
+        let row = get_media(&conn, "mid-cdn").unwrap();
+        assert_eq!(row.direct_path.as_deref(), Some("/enc/new"));
+        assert_eq!(row.media_key, Some(vec![4u8; 32]));
+        assert_eq!(row.sha256, Some(vec![5u8; 32]));
+        assert_eq!(row.enc_sha256, Some(vec![6u8; 32]));
+        assert_eq!(row.size, 11);
     }
 
     #[test]

@@ -37,6 +37,21 @@ pub const ROLE_SENDER_NAME: i32 = 266;
 /// Cached profile picture (`file://` URL, empty when unknown) of the sender
 /// (Task 5).
 pub const ROLE_AVATAR_URL: i32 = 267;
+/// Decrypted local copy (`file://` URL, empty until `MediaReady`) of this
+/// row's media (P2-1).
+pub const ROLE_MEDIA_URL: i32 = 268;
+/// Bubble thumbnail as a `data:image/jpeg;base64,…` URL from `thumb_blob`,
+/// empty when the index carries none (P2-1).
+pub const ROLE_THUMBNAIL: i32 = 269;
+/// Integer percent of the in-flight transfer (`received`/`total` from the
+/// latest `MediaProgress`), `-1` when no transfer is tracked (P2-1).
+pub const ROLE_MEDIA_PROGRESS: i32 = 270;
+/// Media byte size from the index (`size`, 0 when unknown) for file chips
+/// (P2-4).
+pub const ROLE_MEDIA_SIZE: i32 = 271;
+/// Media play length in seconds from the index (`duration`, 0 when unknown)
+/// for audio/video rows (P2-4).
+pub const ROLE_MEDIA_DURATION: i32 = 272;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +71,16 @@ pub struct MessageView {
     /// Cached profile picture (`file://` URL or empty) of the sender
     /// (Task 5).
     pub avatar_url: String,
+    /// Decrypted local copy (`file://` URL or empty) of this row's media
+    /// (P2-1; empty until the `MediaReady` delta refreshes the row).
+    pub media_url: String,
+    /// Bubble thumbnail (`data:` URL or empty) from the index `thumb_blob`
+    /// (P2-1).
+    pub thumbnail: String,
+    /// Media byte size from the index for file chips (P2-4).
+    pub media_size: i64,
+    /// Media play length in seconds from the index (P2-4).
+    pub media_duration: i64,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -72,12 +97,16 @@ impl From<&messages::MessageRow> for MessageView {
             quoted_id: r.quoted_id.clone(),
             sender_name: r.sender.clone(),
             avatar_url: String::new(),
+            media_url: String::new(),
+            thumbnail: String::new(),
+            media_size: 0,
+            media_duration: 0,
         }
     }
 }
 
 impl MessageView {
-    /// Fill the resolved sender name and avatar from the store.
+    /// Fill the resolved sender name, avatar and media URLs from the store.
     fn enrich(conn: &Connection, row: &messages::MessageRow) -> Self {
         let mut v = MessageView::from(row);
         v.sender_name = crate::store::names::resolve_sender_name(conn, &row.sender);
@@ -87,8 +116,66 @@ impl MessageView {
             crate::store::avatars::AvatarOwner::Contact,
             &canon,
         );
+        v.refresh_media(conn);
         v
     }
+
+    /// Re-read this row's media URLs from the index (P2-1 `MediaReady`).
+    fn refresh_media(&mut self, conn: &Connection) {
+        let (url, thumb, size, duration) = media_cells(conn, self.media_id.as_deref());
+        self.media_url = url;
+        self.thumbnail = thumb;
+        self.media_size = size;
+        self.media_duration = duration;
+    }
+}
+
+/// (`mediaUrl`, thumbnail, size, duration) for one timeline media id: the
+/// `file://` local copy when indexed, plus the `data:` thumbnail (both
+/// empty pre-cache); size/duration are 0 when unknown (P2-4).
+fn media_cells(conn: &Connection, media_id: Option<&str>) -> (String, String, i64, i64) {
+    let Some(id) = media_id.filter(|s| !s.is_empty()) else {
+        return (String::new(), String::new(), 0, 0);
+    };
+    let Some(row) = crate::store::media::get_media(conn, id) else {
+        return (String::new(), String::new(), 0, 0);
+    };
+    let url = row
+        .local_path
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("file://{p}"))
+        .unwrap_or_default();
+    let thumb = row
+        .thumb_blob
+        .map(|b| format!("data:image/jpeg;base64,{}", base64_encode(&b)))
+        .unwrap_or_default();
+    (url, thumb, row.size, row.duration.unwrap_or(0))
+}
+
+/// Minimal RFC 4648 base-64 encoder (no new dependency: `--locked` gate).
+/// The thumbnail `data:` URL is the only consumer.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// Delivery rank for ticks: pending/failed 0, sent 1, server_ack 2,
@@ -136,6 +223,8 @@ pub struct MessageState {
     peer_typing: bool,
     authed: HashSet<String>,
     ops: Vec<ModelOp>,
+    /// Latest `(received, total)` per in-flight media id (P2-1).
+    media_progress: std::collections::HashMap<String, (u64, u64)>,
     /// Oldest message id already asked from the phone (PDO history-sync
     /// on-demand). `loadOlder` fires at most one request per oldest row, so a
     /// phone with nothing older does not get spammed.
@@ -157,6 +246,7 @@ impl MessageState {
             peer_typing: false,
             authed: HashSet::new(),
             ops: Vec::new(),
+            media_progress: std::collections::HashMap::new(),
             requested_older_for: None,
         }
     }
@@ -169,6 +259,7 @@ impl MessageState {
         self.peer_typing = false;
         self.authed.clear();
         self.ops.clear();
+        self.media_progress.clear();
         self.requested_older_for = None;
     }
 
@@ -223,6 +314,7 @@ impl MessageState {
         self.chat = canon.clone();
         self.rows.clear();
         self.peer_typing = false;
+        self.media_progress.clear();
         self.requested_older_for = None;
         if Self::is_locked(conn, &canon) && !self.authed.contains(&canon) {
             self.has_more = false;
@@ -364,6 +456,71 @@ impl MessageState {
         std::mem::take(&mut self.ops)
     }
 
+    /// Record one `MediaProgress` delta: rows carrying `media_id` tick.
+    /// Completed transfers clear their entry on `MediaReady` (the row then
+    /// exposes the cached `file://` URL instead of a stale 100%).
+    pub fn apply_media_progress(
+        &mut self,
+        media_id: &str,
+        received: u64,
+        total: u64,
+    ) -> Option<ModelOp> {
+        self.media_progress
+            .insert(media_id.to_string(), (received, total));
+        self.media_rows(media_id)
+    }
+
+    /// Re-read cached URLs for every row carrying `media_id` (P2-1
+    /// `MediaReady`) and drop its progress entry; one `dataChanged` range.
+    pub fn apply_media_ready(&mut self, conn: &Connection, media_id: &str) -> Option<ModelOp> {
+        self.media_progress.remove(media_id);
+        let mut changed: Option<(i32, i32)> = None;
+        for (idx, row) in self.rows.iter_mut().enumerate() {
+            if row.media_id.as_deref() != Some(media_id) {
+                continue;
+            }
+            row.refresh_media(conn);
+            let i = idx as i32;
+            changed = Some(match changed {
+                Some((a, b)) => (a.min(i), b.max(i)),
+                None => (i, i),
+            });
+        }
+        changed.map(|(first, last)| {
+            let op = ModelOp::DataChanged { first, last };
+            self.ops.push(op);
+            op
+        })
+    }
+
+    /// Qt row range carrying `media_id` (one insert pair for progress ticks).
+    fn media_rows(&mut self, media_id: &str) -> Option<ModelOp> {
+        let mut changed: Option<(i32, i32)> = None;
+        for (idx, row) in self.rows.iter().enumerate() {
+            if row.media_id.as_deref() != Some(media_id) {
+                continue;
+            }
+            let i = idx as i32;
+            changed = Some(match changed {
+                Some((a, b)) => (a.min(i), b.max(i)),
+                None => (i, i),
+            });
+        }
+        changed.map(|(first, last)| {
+            let op = ModelOp::DataChanged { first, last };
+            self.ops.push(op);
+            op
+        })
+    }
+
+    /// Integer percent for `cell(ROLE_MEDIA_PROGRESS)`, `-1` when untracked.
+    fn media_percent(&self, media_id: Option<&str>) -> i64 {
+        match media_id.and_then(|id| self.media_progress.get(id)) {
+            Some((received, total)) => crate::backend::media::progress_percent(*received, *total),
+            None => -1,
+        }
+    }
+
     pub fn cell(&self, idx: usize, role: i32) -> Cell {
         let Some(r) = self.rows.get(idx) else {
             return Cell::Text(String::new());
@@ -381,6 +538,11 @@ impl MessageState {
             ROLE_QUOTED_ID => Cell::Text(r.quoted_id.clone().unwrap_or_default()),
             ROLE_SENDER_NAME => Cell::Text(r.sender_name.clone()),
             ROLE_AVATAR_URL => Cell::Text(r.avatar_url.clone()),
+            ROLE_MEDIA_URL => Cell::Text(r.media_url.clone()),
+            ROLE_THUMBNAIL => Cell::Text(r.thumbnail.clone()),
+            ROLE_MEDIA_PROGRESS => Cell::Int(self.media_percent(r.media_id.as_deref())),
+            ROLE_MEDIA_SIZE => Cell::Int(r.media_size),
+            ROLE_MEDIA_DURATION => Cell::Int(r.media_duration),
             _ => Cell::Text(String::new()),
         }
     }
@@ -592,6 +754,25 @@ impl qobject::MessageModel {
                     self.as_mut().emit_data_changed(first, last);
                 }
             }
+            DomainEvent::Delta(ModelDelta::MediaProgress { media_id, received, total }) => {
+                let op =
+                    self.as_mut().rust_mut().state.apply_media_progress(media_id, *received, *total);
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                if let Some(ModelOp::DataChanged { first, last }) = op {
+                    self.as_mut().emit_data_changed(first, last);
+                }
+            }
+            DomainEvent::Delta(ModelDelta::MediaReady { media_id }) => {
+                let op = self
+                    .as_mut()
+                    .rust_mut()
+                    .state
+                    .apply_media_ready(conn, media_id);
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                if let Some(ModelOp::DataChanged { first, last }) = op {
+                    self.as_mut().emit_data_changed(first, last);
+                }
+            }
             DomainEvent::Delta(ModelDelta::ReceiptChanged { .. })
             | DomainEvent::ReceiptChanged { .. }
                 if chat_or_first(ev) == open =>
@@ -772,6 +953,11 @@ impl qobject::MessageModel {
         h.insert(ROLE_QUOTED_ID, QByteArray::from("quotedId"));
         h.insert(ROLE_SENDER_NAME, QByteArray::from("senderName"));
         h.insert(ROLE_AVATAR_URL, QByteArray::from("avatarUrl"));
+        h.insert(ROLE_MEDIA_URL, QByteArray::from("mediaUrl"));
+        h.insert(ROLE_THUMBNAIL, QByteArray::from("thumbnail"));
+        h.insert(ROLE_MEDIA_PROGRESS, QByteArray::from("mediaProgress"));
+        h.insert(ROLE_MEDIA_SIZE, QByteArray::from("mediaSize"));
+        h.insert(ROLE_MEDIA_DURATION, QByteArray::from("mediaDuration"));
         h
     }
 }
@@ -1051,6 +1237,112 @@ mod tests {
         crate::store::names::note_push_name(&conn, "peer@s.whatsapp.net", "Annie");
         s.open(&conn, CHAT);
         assert_eq!(s.cell(0, ROLE_SENDER_NAME), Cell::Text("Annie".into()));
+    }
+
+    fn media_msg(id: &str, ts: i64, media_id: &str) -> messages::MessageRow {
+        let mut m = msg(id, ts);
+        m.kind = "image".into();
+        m.media_id = Some(media_id.into());
+        m
+    }
+
+    #[test]
+    fn media_roles_start_empty_then_progress_ticks_and_ready_fills_urls() {
+        use crate::store::media::{MediaRow, insert_media};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // The `media_id` FK requires the index row before the message row.
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid-mm".into(),
+                mime: "image/jpeg".into(),
+                size: 20,
+                state: "pending".into(),
+                ..MediaRow::default()
+            },
+        );
+        assert!(messages::upsert_message(
+            &conn,
+            &media_msg("mm1", 1, "mid-mm")
+        ));
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert_eq!(s.rows().len(), 1);
+        assert_eq!(s.cell(0, ROLE_MEDIA_URL), Cell::Text(String::new()));
+        assert_eq!(s.cell(0, ROLE_THUMBNAIL), Cell::Text(String::new()));
+        assert_eq!(s.cell(0, ROLE_MEDIA_PROGRESS), Cell::Int(-1));
+        // Progress ticks the carrying row only (one op).
+        let op = s.apply_media_progress("mid-mm", 5, 20);
+        assert_eq!(op, Some(ModelOp::DataChanged { first: 0, last: 0 }));
+        assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: 0, last: 0 }]);
+        assert_eq!(s.cell(0, ROLE_MEDIA_PROGRESS), Cell::Int(25));
+        // Unknown ids tick nothing.
+        assert_eq!(s.apply_media_progress("mid-other", 1, 2), None);
+        // The ready delta re-reads the cached URLs and clears progress.
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid-mm".into(),
+                mime: "image/jpeg".into(),
+                size: 20,
+                local_path: Some("/tmp/x/mid-mm".into()),
+                thumb_blob: Some(vec![0xff, 0xd8, 0x01]),
+                state: "cached".into(),
+                ..MediaRow::default()
+            },
+        );
+        let op = s.apply_media_ready(&conn, "mid-mm");
+        assert_eq!(op, Some(ModelOp::DataChanged { first: 0, last: 0 }));
+        assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: 0, last: 0 }]);
+        assert_eq!(
+            s.cell(0, ROLE_MEDIA_URL),
+            Cell::Text("file:///tmp/x/mid-mm".into())
+        );
+        let Cell::Text(thumb) = s.cell(0, ROLE_THUMBNAIL) else {
+            panic!("thumbnail role must be text");
+        };
+        assert!(thumb.starts_with("data:image/jpeg;base64,"), "{thumb}");
+        assert_eq!(s.cell(0, ROLE_MEDIA_PROGRESS), Cell::Int(-1));
+    }
+
+    #[test]
+    fn media_roles_expose_size_and_duration() {
+        use crate::store::media::{MediaRow, insert_media};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid-sz".into(),
+                mime: "video/mp4".into(),
+                size: 1_048_576,
+                duration: Some(65),
+                state: "pending".into(),
+                ..MediaRow::default()
+            },
+        );
+        assert!(messages::upsert_message(
+            &conn,
+            &media_msg("mm2", 2, "mid-sz")
+        ));
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert_eq!(s.rows().len(), 1);
+        assert_eq!(s.cell(0, ROLE_MEDIA_SIZE), Cell::Int(1_048_576));
+        assert_eq!(s.cell(0, ROLE_MEDIA_DURATION), Cell::Int(65));
+    }
+
+    #[test]
+    fn base64_encoder_matches_rfc_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0xff, 0xd8, 0x01]), "/9gB");
     }
 }
 

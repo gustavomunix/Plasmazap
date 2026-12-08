@@ -14,6 +14,7 @@ use super::accounts::{
     remove_account, save_registry,
 };
 use super::keystore::{DbKey, SecretStore, get_or_create_key};
+use super::media::UploadedMedia;
 use super::messages::{
     Command, DomainEvent, ErrorCode, EventSink, ModelDelta, PairMode, ReceiptMark, ReceivedMessage,
 };
@@ -86,6 +87,39 @@ pub trait LinkDriver: Send + Sync {
     async fn fetch_avatar(&self, _jid: String, _known_id: Option<String>) -> AvatarFetch {
         AvatarFetch::Failed
     }
+    /// Download and decrypt one CDN object (P2-1). The default keeps fakes
+    /// offline-capable; the live link implements it over
+    /// `Client::download`. Errors carry no secrets (ids only).
+    async fn download_media(
+        &self,
+        _params: &whatsapp_rust::download::DownloadParams,
+        _limits: whatsapp_rust::download::DownloadLimits,
+    ) -> Result<Vec<u8>, String> {
+        Err("media download unavailable".to_string())
+    }
+    /// Encrypt and upload plaintext bytes (P2-1). The default keeps fakes
+    /// offline-capable; the live link implements it over `Client::upload`.
+    async fn upload_media(
+        &self,
+        _data: Vec<u8>,
+        _media_type: whatsapp_rust::download::MediaType,
+    ) -> Result<UploadedMedia, String> {
+        Err("media upload unavailable".to_string())
+    }
+    /// Ask the phone to re-host an expired object (P2-1): the fresh
+    /// `direct_path`, or `None` when the phone reports it gone. The default
+    /// reports gone so fakes stay offline-capable; the live link implements
+    /// it over `Client::media_reupload().request()`.
+    async fn reupload_media_path(
+        &self,
+        _chat: String,
+        _msg_id: String,
+        _sender: Option<String>,
+        _from_me: bool,
+        _media_key: [u8; 32],
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 pub struct ActorDeps {
@@ -101,6 +135,9 @@ struct Actor {
     link_rx: Option<mpsc::UnboundedReceiver<DomainEvent>>,
     /// `app.db` of the active account, opened after the key check (Task 5).
     db: Option<SharedDb>,
+    /// Account key bytes for the encrypted media cache (P2-1), kept from
+    /// `prepare` so transfer tasks never re-read the keystore.
+    file_key: Option<[u8; 32]>,
     /// Last `dropped_full` count surfaced; increases become `Error{Internal}`.
     last_dropped: u64,
     /// Groups already covered by the one-time group-info fetch (missing
@@ -127,6 +164,7 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
         reg,
         link_rx: None,
         db: None,
+        file_key: None,
         last_dropped: 0,
         fetched_groups: HashSet::new(),
         looked_up_lids: HashSet::new(),
@@ -163,6 +201,10 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 }
                 Some(Command::FetchOlderHistory { chat, oldest_msg_id, from_me, ts_ms, count }) => {
                     actor.fetch_older_history(chat, oldest_msg_id, from_me, ts_ms, count).await;
+                }
+                Some(Command::DownloadMedia { media_id }) => actor.download_media(media_id),
+                Some(Command::UploadMedia { req_id, path, kind, mime }) => {
+                    actor.upload_media(req_id, path, kind, mime);
                 }
                 Some(Command::Logout) => actor.logout().await,
             },
@@ -225,7 +267,8 @@ impl Actor {
     /// database without a key. Returns the key plus the shared handle the
     /// Task 5 intake persists through. Already-imported chats with empty
     /// names are backfilled once here, so they gain names without re-pairing.
-    async fn prepare(&self, paths: &AccountPaths, id: &str) -> Option<(DbKey, SharedDb)> {
+    /// Also retains the key bytes for the P2-1 encrypted media cache.
+    async fn prepare(&mut self, paths: &AccountPaths, id: &str) -> Option<(DbKey, SharedDb)> {
         let key = match get_or_create_key(self.deps.keys.as_ref(), id).await {
             Ok(k) => k,
             Err(e) => {
@@ -233,6 +276,7 @@ impl Actor {
                 return None;
             }
         };
+        self.file_key = Some(key.0);
         match open_p1(&paths.app_db, &key.to_hex()) {
             Ok(conn) => {
                 let filled = crate::store::names::backfill_chat_names(&conn);
@@ -673,6 +717,66 @@ impl Actor {
         self.spawn_avatar_sync(jids);
     }
 
+    /// P2-1: download `media_id` into the encrypted cache on a spawned task
+    /// (never blocks the event loop). Progress and completion arrive as
+    /// `MediaProgress`/`MediaReady` deltas; failures as `Error{Link}` naming
+    /// only the media id. Silently ignored without an active account.
+    fn download_media(&self, media_id: String) {
+        let (Some(db), Some(key), Some(account_id)) = (
+            self.db.clone(),
+            self.file_key,
+            self.active_entry().map(|e| e.id.clone()),
+        ) else {
+            return;
+        };
+        let media_dir = account_paths(&self.deps.root, &account_id).media;
+        let link = super::media::transport_of(self.deps.link.clone());
+        let sink = self.deps.sink.clone();
+        tokio::spawn(async move {
+            let _ =
+                super::media::ensure_cached(&link, &db, &media_dir, &key, &media_id, &sink).await;
+        });
+    }
+
+    /// P2-1: upload a local file for sending on a spawned task. Indexes the
+    /// CDN coordinates plus an encrypted local copy, then correlates the
+    /// outcome by `req_id` as `SendResult`. The message send itself lands
+    /// with the send path.
+    fn upload_media(&self, req_id: u64, path: String, kind: String, mime: String) {
+        let (Some(db), Some(key), Some(account_id)) = (
+            self.db.clone(),
+            self.file_key,
+            self.active_entry().map(|e| e.id.clone()),
+        ) else {
+            return;
+        };
+        let media_dir = account_paths(&self.deps.root, &account_id).media;
+        let link = super::media::transport_of(self.deps.link.clone());
+        let sink = self.deps.sink.clone();
+        tokio::spawn(async move {
+            let data = match tokio::fs::read(&path).await {
+                Ok(d) => d,
+                Err(e) => {
+                    sink.emit(DomainEvent::Error {
+                        code: ErrorCode::Storage,
+                        message: format!("media upload {req_id} cannot read sender file: {e}"),
+                    });
+                    sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: Some(ErrorCode::Storage),
+                    }));
+                    return;
+                }
+            };
+            let error =
+                super::media::upload_new(&link, &db, &media_dir, &key, data, &mime, &kind, &sink)
+                    .await
+                    .err()
+                    .map(|e| e.error_code());
+            sink.emit(DomainEvent::Delta(ModelDelta::SendResult { req_id, error }));
+        });
+    }
+
     /// Fire a PDO history-sync on-demand request at the phone. The answer
     /// arrives later as ordinary `HistorySync` events through the existing
     /// history import path (`import_history_sync`), which emits the deltas.
@@ -871,6 +975,11 @@ mod tests {
         lid_map: Mutex<HashMap<String, String>>,
         group_subjects: Mutex<HashMap<String, String>>,
         avatars: Mutex<HashMap<String, AvatarFetch>>,
+        /// P2-1 fake CDN: bytes served once `media_expired` flips false.
+        media_bytes: Mutex<Vec<u8>>,
+        media_expired: Mutex<bool>,
+        media_reupload_to: Mutex<Option<String>>,
+        media_upload: Mutex<Option<UploadedMedia>>,
     }
 
     #[async_trait]
@@ -918,6 +1027,39 @@ mod tests {
         ) -> AvatarFetch {
             self.avatar_fetches.lock().unwrap().push((jid.clone(), known_id));
             self.avatars.lock().unwrap().get(&jid).cloned().unwrap_or(AvatarFetch::Failed)
+        }
+        async fn download_media(
+            &self,
+            _params: &whatsapp_rust::download::DownloadParams,
+            _limits: whatsapp_rust::download::DownloadLimits,
+        ) -> Result<Vec<u8>, String> {
+            if *self.media_expired.lock().unwrap() {
+                return Err("CDN copy expired".to_string());
+            }
+            Ok(self.media_bytes.lock().unwrap().clone())
+        }
+        async fn upload_media(
+            &self,
+            _data: Vec<u8>,
+            _media_type: whatsapp_rust::download::MediaType,
+        ) -> Result<UploadedMedia, String> {
+            self.media_upload
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("no upload programmed".to_string())
+        }
+        async fn reupload_media_path(
+            &self,
+            _chat: String,
+            _msg_id: String,
+            _sender: Option<String>,
+            _from_me: bool,
+            _media_key: [u8; 32],
+        ) -> Result<Option<String>, String> {
+            // The phone re-hosts: later downloads serve the fresh bytes.
+            *self.media_expired.lock().unwrap() = false;
+            Ok(self.media_reupload_to.lock().unwrap().clone())
         }
     }
 
@@ -1320,6 +1462,91 @@ mod tests {
             .unwrap();
         assert_eq!(kid.as_deref(), Some("oldpic"));
         assert!(kpath.is_some_and(|p| std::path::Path::new(&p).exists()));
+    }
+
+    #[tokio::test]
+    async fn download_media_redownloads_after_expiry_with_fake_link() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        // Account key bytes for the encrypted-cache assertion below.
+        let file_key: [u8; 32] = get_or_create_key(&keys, "a").await.unwrap().0;
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name) VALUES ('c@s.whatsapp.net','dm','C')",
+                [],
+            )
+            .unwrap();
+            // The `media_id` FK requires the index row before the message row.
+            crate::store::media::insert_media(
+                &conn,
+                &crate::store::media::MediaRow {
+                    id: "mid-doc".into(),
+                    mime: "application/pdf".into(),
+                    size: 18,
+                    sha256: Some(vec![1u8; 32]),
+                    enc_sha256: Some(vec![2u8; 32]),
+                    direct_path: Some("/enc/stale".into()),
+                    media_key: Some(vec![0x5au8; 32]),
+                    state: "pending".into(),
+                    ..Default::default()
+                },
+            );
+            conn.execute(
+                "INSERT INTO messages(chat, id, sender, from_me, kind, media_id) VALUES
+                 ('c@s.whatsapp.net','M1','c@s.whatsapp.net',0,'document','mid-doc')",
+                [],
+            )
+            .unwrap();
+        }
+        let h = spawn_with(root, keys);
+        // CDN copy gone; the phone re-hosts at a fresh path.
+        *h.link.media_bytes.lock().unwrap() = b"pdf-plaintext-bytes!".to_vec();
+        *h.link.media_expired.lock().unwrap() = true;
+        *h.link.media_reupload_to.lock().unwrap() = Some("/enc/fresh".into());
+        h.wait_events(2).await;
+        h.tx.send(Command::DownloadMedia {
+            media_id: "mid-doc".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::MediaReady { media_id }) if media_id == "mid-doc")
+            })
+        })
+        .await;
+        // Progress ran 0 → n around the reupload leg.
+        let prog: Vec<(u64, u64)> = h
+            .sink
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                DomainEvent::Delta(ModelDelta::MediaProgress {
+                    media_id,
+                    received,
+                    total,
+                }) if media_id == "mid-doc" => Some((*received, *total)),
+                _ => None,
+            })
+            .collect();
+        assert!(prog.iter().any(|(r, _)| *r == 0), "{prog:?}");
+        let n = b"pdf-plaintext-bytes!".len() as u64;
+        assert_eq!(prog.last(), Some(&(n, n)));
+        let root = h.shutdown().await;
+        // The index rotated to the reuploaded path and cached the bytes.
+        let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+        let row = crate::store::media::get_media(&conn, "mid-doc").unwrap();
+        assert_eq!(row.state, "cached");
+        assert_eq!(row.direct_path.as_deref(), Some("/enc/fresh"));
+        // Decrypt with the account key through the encrypted cache.
+        let media_dir = account_paths(root.path(), "a").media;
+        let back = crate::store::media::load_media_file(&media_dir, &file_key, "mid-doc").unwrap();
+        assert_eq!(back, b"pdf-plaintext-bytes!");
     }
 
     #[tokio::test]

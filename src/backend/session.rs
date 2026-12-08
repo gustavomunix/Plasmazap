@@ -304,6 +304,94 @@ impl LinkDriver for WaLink {
             .map(|entry| format!("{}@s.whatsapp.net", entry.phone_number))
     }
 
+    /// Download and decrypt one CDN object over `Client::download`
+    /// (`src/download.rs:1284`). Errors name no secrets (ids only).
+    async fn download_media(
+        &self,
+        params: &whatsapp_rust::download::DownloadParams,
+        limits: whatsapp_rust::download::DownloadLimits,
+    ) -> Result<Vec<u8>, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        client
+            .download(params, limits)
+            .await
+            .map_err(|e| format!("media download failed: {e}"))
+    }
+
+    /// Encrypt and upload plaintext bytes over `Client::upload`
+    /// (`src/upload.rs:482`); the response Debug redacts secrets upstream.
+    async fn upload_media(
+        &self,
+        data: Vec<u8>,
+        media_type: whatsapp_rust::download::MediaType,
+    ) -> Result<super::media::UploadedMedia, String> {
+        use whatsapp_rust::upload::UploadOptions;
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let up = client
+            .upload(data, media_type, UploadOptions::default())
+            .await
+            .map_err(|e| format!("media upload failed: {e}"))?;
+        Ok(super::media::UploadedMedia {
+            url: up.url,
+            direct_path: up.direct_path,
+            media_key: up.media_key,
+            file_sha256: up.file_sha256,
+            file_enc_sha256: up.file_enc_sha256,
+            file_length: up.file_length,
+        })
+    }
+
+    /// Ask the phone to re-host an expired object over
+    /// `Client::media_reupload().request()` (`src/features/media_reupload.rs`):
+    /// the fresh `direct_path`, or `None` when the phone reports it gone.
+    /// The `MessageRef` needs the sender for inbound group traffic, hence the
+    /// row lookup inputs. Never logs the key or the JIDs.
+    async fn reupload_media_path(
+        &self,
+        chat: String,
+        msg_id: String,
+        sender: Option<String>,
+        from_me: bool,
+        media_key: [u8; 32],
+    ) -> Result<Option<String>, String> {
+        use whatsapp_rust::{Jid, MediaRetryResult, MediaReuploadRequest, MessageId, MessageRef};
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let chat_jid: Jid = chat.parse().map_err(|_| "invalid chat JID".to_string())?;
+        let id = MessageId::new(&msg_id).map_err(|_| "invalid message id".to_string())?;
+        let sender_jid: Option<Jid> = sender
+            .map(|s| s.parse().map_err(|_| "invalid sender JID".to_string()))
+            .transpose()?;
+        let target = MessageRef::new(&chat_jid, id, sender_jid.as_ref(), from_me)
+            .map_err(|e| format!("invalid message reference: {e}"))?;
+        let req = MediaReuploadRequest {
+            target,
+            media_key: &media_key,
+        };
+        match client.media_reupload().request(&req).await {
+            Ok(MediaRetryResult::Success { direct_path, .. }) => Ok(Some(direct_path)),
+            Ok(_) => Ok(None),
+            Err(e) => Err(format!("media reupload failed: {e}")),
+        }
+    }
+
     async fn stop(&self) {
         if let Some(h) = self.handle.lock().await.take() {
             let report = h.shutdown().await;
