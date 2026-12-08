@@ -35,10 +35,13 @@ void refresh_icon()
         return;
     }
     if (s_unread <= 0) {
-        if (QIcon::hasThemeIcon(s_appId)) {
-            s_item->setIconByName(s_appId);
-        } else {
+        // F4: the qrc-first base icon always wins; a theme icon exists
+        // on most systems (stale installed copies included) and must
+        // never shadow the bundled design by name.
+        if (!base_app_icon().isNull()) {
             s_item->setIconByPixmap(base_app_icon().pixmap(64, 64));
+        } else {
+            s_item->setIconByName(s_appId);
         }
         s_item->setToolTipSubTitle(QString());
         return;
@@ -91,11 +94,14 @@ bool wap_install_tray(QQmlApplicationEngine &engine, const QString &appId, const
     if (window->property("trayActive").toBool()) {
         return true;
     }
+    // base_app_icon() reads s_appId for its theme fallback, so publish
+    // it before the first icon is painted (F4).
+    s_appId = appId;
     auto *item = new KStatusNotifierItem(appId, qApp);
-    if (QIcon::hasThemeIcon(appId)) {
-        item->setIconByName(appId);
-    } else {
+    if (!base_app_icon().isNull()) {
         item->setIconByPixmap(base_app_icon().pixmap(64, 64));
+    } else {
+        item->setIconByName(appId);
     }
     item->setTitle(title);
     item->setToolTipTitle(title);
@@ -131,7 +137,6 @@ bool wap_install_tray(QQmlApplicationEngine &engine, const QString &appId, const
     item->setContextMenu(menu);
     QGuiApplication::setQuitOnLastWindowClosed(false);
     s_item = item;
-    s_appId = appId;
     refresh_icon();
     window->setProperty("trayActive", true);
     return true;

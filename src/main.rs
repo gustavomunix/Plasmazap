@@ -161,6 +161,9 @@ fn main() -> ExitCode {
         hub().send(Command::Shutdown);
         return ExitCode::FAILURE;
     }
+    // F4: pin the qrc icon on the QML window that now exists (the
+    // pre-load call above only set the application icon).
+    kde::kde_set_window_icon_fallback(&QString::from(APP_ID));
     if !smoke {
         // Sets the root window's `trayActive` property when a tray is installed;
         // Main.qml honours `--minimized` only when that property is true.
