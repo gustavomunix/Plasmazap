@@ -127,6 +127,38 @@ pub trait LinkDriver: Send + Sync {
     async fn chat_action(&self, _chat: String, _action: ChatAction) -> Result<(), String> {
         Err("chat actions need a live link".to_string())
     }
+    /// Create a group on the phone (Task 21): returns the new group JID.
+    /// The default keeps fakes offline-capable; `WaLink` drives
+    /// `client.groups().create_group()`.
+    async fn create_group(
+        &self,
+        _subject: String,
+        _participants: Vec<String>,
+    ) -> Result<String, String> {
+        Err("groups need a live link".to_string())
+    }
+    /// One group membership/metadata mutation on the phone (Task 21).
+    /// The default keeps fakes offline-capable; `WaLink` drives
+    /// `client.groups()`.
+    async fn group_mutate(
+        &self,
+        _chat: String,
+        _mutation: super::messages::groups::GroupMutation,
+    ) -> Result<(), String> {
+        Err("groups need a live link".to_string())
+    }
+    /// Invite link for `chat` from the phone (Task 21). The default keeps
+    /// fakes offline-capable; `WaLink` drives
+    /// `client.groups().get_invite_link()`.
+    async fn group_invite_link(&self, _chat: String) -> Result<String, String> {
+        Err("groups need a live link".to_string())
+    }
+    /// Join a group by invite code (Task 21): returns the joined group JID.
+    /// The default keeps fakes offline-capable; `WaLink` drives
+    /// `client.groups().join_with_invite_code()`.
+    async fn join_group(&self, _code: String) -> Result<String, String> {
+        Err("groups need a live link".to_string())
+    }
     /// Snapshot-replay the contact app-state collection (`critical_unblock_low`,
     /// home of the `contact` and `lid_contact` verbs): a mirror that missed
     /// the initial bootstrap (restored database, dropped events) learns every
@@ -254,6 +286,18 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 }
                 Some(Command::ClearChat { chat }) => {
                     actor.run_chat_action(chat, ChatAction::Clear).await;
+                }
+                Some(Command::CreateGroup { subject, participants }) => {
+                    actor.run_create_group(subject, participants).await;
+                }
+                Some(Command::GroupMutate { chat, mutation }) => {
+                    actor.run_group_mutate(chat, mutation).await;
+                }
+                Some(Command::FetchInviteLink { chat }) => {
+                    actor.run_fetch_invite_link(chat).await;
+                }
+                Some(Command::JoinGroup { code }) => {
+                    actor.run_join_group(code).await;
                 }
                 Some(Command::Logout) => actor.logout().await,
             },
@@ -1038,6 +1082,64 @@ impl Actor {
             sink: self.deps.sink.clone(),
         };
         if let Err(e) = super::messages::chat_actions::execute(&deps, &chat, action).await {
+            self.error(ErrorCode::Link, e);
+        }
+    }
+
+    /// Task 21: run one outgoing group command. Failures surface as explicit
+    /// `Link`/`Storage` errors, never silently.
+    fn group_deps(&self) -> Option<super::messages::groups::GroupDeps> {
+        let db = self.db.clone()?;
+        Some(super::messages::groups::GroupDeps {
+            db,
+            link: self.deps.link.clone(),
+            sink: self.deps.sink.clone(),
+        })
+    }
+
+    async fn run_create_group(&self, subject: String, participants: Vec<String>) {
+        let Some(deps) = self.group_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        if let Err(e) = super::messages::groups::create(&deps, &subject, &participants).await {
+            self.error(ErrorCode::Link, e);
+        }
+    }
+
+    async fn run_group_mutate(
+        &self,
+        chat: String,
+        mutation: super::messages::groups::GroupMutation,
+    ) {
+        let Some(deps) = self.group_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        if let Err(e) = super::messages::groups::execute(&deps, &chat, mutation).await {
+            self.error(ErrorCode::Link, e);
+        }
+    }
+
+    async fn run_fetch_invite_link(&self, chat: String) {
+        let Some(deps) = self.group_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        match super::messages::groups::invite_link(&deps, &chat).await {
+            Ok(link) => {
+                self.emit(DomainEvent::Delta(ModelDelta::InviteLink { chat, link }));
+            }
+            Err(e) => self.error(ErrorCode::Link, e),
+        }
+    }
+
+    async fn run_join_group(&self, code: String) {
+        let Some(deps) = self.group_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        if let Err(e) = super::messages::groups::join(&deps, &code).await {
             self.error(ErrorCode::Link, e);
         }
     }

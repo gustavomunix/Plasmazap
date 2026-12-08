@@ -12,6 +12,8 @@ use tokio::sync::mpsc;
 pub mod chat_actions;
 #[path = "history.rs"]
 pub mod history;
+#[path = "groups.rs"]
+pub mod groups;
 #[path = "translate.rs"]
 pub mod translate;
 
@@ -114,6 +116,26 @@ pub enum Command {
     /// Task 13: clear `chat` messages (keep the row) via the crate facade.
     ClearChat {
         chat: String,
+    },
+    /// Task 21: create a group with `subject` and `participants` (JIDs).
+    CreateGroup {
+        subject: String,
+        participants: Vec<String>,
+    },
+    /// Task 21: one membership/metadata mutation on a group.
+    GroupMutate {
+        chat: String,
+        mutation: groups::GroupMutation,
+    },
+    /// Task 21: fetch the invite link for `chat` (answer arrives as
+    /// `ModelDelta::InviteLink`).
+    FetchInviteLink {
+        chat: String,
+    },
+    /// Task 21: join a group by invite code (or full link; the code is
+    /// extracted).
+    JoinGroup {
+        code: String,
     },
 }
 
@@ -228,6 +250,12 @@ pub enum ModelDelta {
     /// `mediaUrl`/thumbnail) exactly like a chat upsert.
     MediaReady {
         media_id: String,
+    },
+    /// Task 21: invite link fetched for `chat` (transient: shown for
+    /// copy/share, never stored).
+    InviteLink {
+        chat: String,
+        link: String,
     },
 }
 
