@@ -20,9 +20,7 @@ use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QStri
 use rusqlite::Connection;
 
 use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
-use crate::bridge::chat_list_model::{
-    COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant,
-};
+use crate::bridge::chat_list_model::{COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant};
 use crate::store::{CachedConn, chats, messages};
 
 /// Rows per window (matches the plan's 20 + 10 paging shape).
@@ -232,8 +230,7 @@ impl MessageView {
 
     /// Re-read this row's media URLs from the index (P2-1 `MediaReady`).
     fn refresh_media(&mut self, conn: &Connection) {
-        let (url, thumb, size, duration) =
-            media_cells(conn, self.media_id.as_deref(), &self.kind);
+        let (url, thumb, size, duration) = media_cells(conn, self.media_id.as_deref(), &self.kind);
         self.media_url = url;
         self.thumbnail = thumb;
         self.media_size = size;
@@ -245,7 +242,11 @@ impl MessageView {
 /// `file://` local copy when indexed, plus the `data:` thumbnail for visual
 /// kinds only (both empty pre-cache); size/duration are 0 when unknown
 /// (P2-4). Thumbnails beyond `THUMB_BLOB_CAP` stay empty (F1b item 7.3).
-fn media_cells(conn: &Connection, media_id: Option<&str>, kind: &str) -> (String, String, i64, i64) {
+fn media_cells(
+    conn: &Connection,
+    media_id: Option<&str>,
+    kind: &str,
+) -> (String, String, i64, i64) {
     let Some(id) = media_id.filter(|s| !s.is_empty()) else {
         return (String::new(), String::new(), 0, 0);
     };
@@ -2149,10 +2150,7 @@ mod tests {
                 ..ChatRow::default()
             },
         );
-        assert_eq!(
-            open_mark_read_command(&conn, "locked@s.whatsapp.net"),
-            None
-        );
+        assert_eq!(open_mark_read_command(&conn, "locked@s.whatsapp.net"), None);
         // Unknown chat: nothing to mark.
         assert_eq!(open_mark_read_command(&conn, "ghost@s.whatsapp.net"), None);
     }
@@ -2211,8 +2209,8 @@ mod tests {
         assert!(s.rows().iter().all(|r| r.avatar_url.is_empty()));
         // Cache a picture for A only.
         let media = dir.path().join("media");
-        let path = crate::store::avatars::write_avatar(&media, "a@s.whatsapp.net", "p1", b"x")
-            .unwrap();
+        let path =
+            crate::store::avatars::write_avatar(&media, "a@s.whatsapp.net", "p1", b"x").unwrap();
         record_avatar(&conn, AvatarOwner::Contact, "a@s.whatsapp.net", "p1", &path);
         // The refresh touches A's rows and leaves B's alone.
         let op = s.refresh_avatars_for(&conn, "a@s.whatsapp.net");
@@ -2279,8 +2277,15 @@ mod tests {
             "file:///tmp/x/mid-text".to_string()
         );
         // Images do — but never beyond the blob cap.
-        assert!(by_id("m-mid-img").thumbnail.starts_with("data:image/jpeg;base64,"));
-        assert_eq!(by_id("m-big").media_url, "file:///tmp/x/mid-big".to_string());
+        assert!(
+            by_id("m-mid-img")
+                .thumbnail
+                .starts_with("data:image/jpeg;base64,")
+        );
+        assert_eq!(
+            by_id("m-big").media_url,
+            "file:///tmp/x/mid-big".to_string()
+        );
         assert_eq!(by_id("m-big").thumbnail, String::new());
     }
 

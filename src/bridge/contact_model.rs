@@ -17,9 +17,7 @@ use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QStri
 use rusqlite::Connection;
 
 use crate::backend::messages::{DomainEvent, EventSink, hub};
-use crate::bridge::chat_list_model::{
-    COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant,
-};
+use crate::bridge::chat_list_model::{COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant};
 use crate::store::{CachedConn, chats};
 
 pub const ROLE_JID: i32 = 256;
