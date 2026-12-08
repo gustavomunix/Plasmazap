@@ -906,7 +906,10 @@ mod tests {
                 ..MessageRow::default()
             },
         );
-        assert_eq!(latest_preview(&conn, "b@s.whatsapp.net").unwrap().text, "Reaction");
+        assert_eq!(
+            latest_preview(&conn, "b@s.whatsapp.net").unwrap().text,
+            "Reaction"
+        );
         upsert_chat(&conn, &dm("c@s.whatsapp.net"));
         crate::store::messages::upsert_message(
             &conn,
@@ -919,7 +922,10 @@ mod tests {
                 ..MessageRow::default()
             },
         );
-        assert_eq!(latest_preview(&conn, "c@s.whatsapp.net").unwrap().text, "Poll");
+        assert_eq!(
+            latest_preview(&conn, "c@s.whatsapp.net").unwrap().text,
+            "Poll"
+        );
     }
 
     #[test]
