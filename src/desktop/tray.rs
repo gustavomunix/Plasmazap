@@ -50,10 +50,10 @@ mod tests {
         assert_eq!(saturate_unread(i64::from(i32::MAX) + 1), i32::MAX);
     }
 
-    /// 0 → N → 0 badge walk. Safe headless: before `install_tray` the C++
-    /// side holds no item and the update is a no-op.
+    /// Badge walk is a no-op before `install_tray`: the C++ side holds no
+    /// item, so this pins no-crash headless behavior, not badge pixels.
     #[test]
-    fn unread_counter_transitions() {
+    fn set_unread_is_noop_before_install() {
         set_unread(0);
         set_unread(5);
         set_unread(0);

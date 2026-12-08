@@ -620,10 +620,15 @@ pub fn list_chats(conn: &Connection, filter: ChatFilter, limit: i64, offset: i64
 /// Global unread sum across every chat row, ignoring list filters: the tray
 /// badge (P1-2) must not drop when the user filters the list.
 pub fn total_unread(conn: &Connection) -> i64 {
-    conn.query_row("SELECT COALESCE(SUM(unread), 0) FROM chats", [], |r| {
+    match conn.query_row("SELECT COALESCE(SUM(unread), 0) FROM chats", [], |r| {
         r.get(0)
-    })
-    .unwrap_or(0)
+    }) {
+        Ok(total) => total,
+        Err(e) => {
+            log::warn!("total_unread failed: {e}");
+            0
+        }
+    }
 }
 
 #[cfg(test)]

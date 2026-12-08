@@ -1,3 +1,10 @@
+// SPDX-FileCopyrightText: 2017 Linus Jahn <lnj@kaidan.im>
+// SPDX-FileCopyrightText: 2018 Jonah Brüchert <jbb@kaidan.im>
+// SPDX-FileCopyrightText: 2020 Melvin Keskin <melvo@olomono.de>
+// SPDX-FileCopyrightText: 2023 Bhavy Airi <airiraghav@gmail.com>
+// SPDX-FileCopyrightText: 2026 Filipe Azevedo <pasnox@gmail.com>
+// SPDX-FileCopyrightText: WhatsApp-Plasma contributors
+//
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Settings hub (the rail footer avatar entry): one row per settings page,
 // pushing the existing FormCard pages. Row structure follows Kaidan's
