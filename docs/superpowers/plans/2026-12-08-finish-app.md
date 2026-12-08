@@ -62,6 +62,34 @@ Lots (disjoint files): L1 list column = Tasks 1-2; L2 conversation = Tasks 3-4; 
 - Tests: preview label unit tests per type; smoke + probe rows.
 - Commit per item.
 
+## Wave 2 — names, media, chat actions
+
+Lots: L9 media = Tasks 11-12; L10 chat actions = Task 13; L8 names = Task 10 (after Task 9 lands). Shared enums (Command/ModelDelta in src/backend/messages.rs, actor dispatch): add variants at the END of enums/match arms, in a single contiguous block, to keep merges textual.
+
+### Task 10: Contact and push names via app-state sync (live evidence)
+- Files: src/backend/history.rs, src/backend/translate.rs, src/store/names.rs (name chain only), src/store/chats.rs, src/backend/actor.rs (event intake only).
+- Evidence: after Task 8 the real account shows phone numbers (+55 11 9xxxx-xxxx) for every DM and no contact names; WhatsApp on the phone shows names. Linked devices learn names from app-state sync (contact actions with fullName/firstName in the critical/regular collections), push names (PushName events, history-sync pushnames), and business verified names. Verify in the crate sources which of these the pinned whatsapp-rust exposes (events ContactUpdate / PushNameUpdate / BusinessName..., app-state resync APIs) and make sure app-state sync is actually requested at login (full resync if the store has no app-state version) and its contact/pushname results persisted and shown. Never log names, numbers or contents.
+- Tests: event → store unit tests per source; name-chain priority test (contact full name > push name > verified business name > phone); `--debug-names` counts by source.
+- Commit: "fix: contact names from app-state sync and push names".
+
+### Task 11: Media transfer backend (P2-1)
+- Files: src/backend/media.rs (new), src/backend/messages.rs (Command/ModelDelta block at end), src/backend/actor.rs (dispatch block), src/store/media.rs, src/bridge/message_model.rs (mediaUrl/thumbnail/progress roles only).
+- Requirement: recon P2-1 — auto-download thumbnails and images/stickers (size cap), on-demand download for video/audio/documents, encrypted local cache, reupload on expiry, progress deltas; upload for sending images/videos/documents. Use only the crate APIs cited in recon (download/upload/reupload).
+- Tests: cache round-trip, redownload-after-expiry with FakeLink, progress delta test.
+- Commit per sub-feature.
+
+### Task 12: Media in the timeline and composer (P2-4)
+- Files: src/qml/chat/MessageDelegate.qml (media branch hook only), src/qml/chat/media/*.qml (new: ImageContent, VideoContent, AudioContent, FileContent, StickerContent ported from Kaidan elements), src/qml/chat/MediaViewer.qml (new), src/qml/chat/Composer.qml (attach popup: File, Photos and videos; DropArea; paste image).
+- Requirement: recon P2-4 — Kaidan-style media bubbles with thumbnail, progress, tap to open viewer / external app, file chips with size, audio player; attach + drag&drop + paste send via Task 11 commands.
+- Tests: smoke chat page with probe rows of each media type; zero warnings.
+- Commit per component.
+
+### Task 13: Chat actions both directions (P3-1)
+- Files: src/backend/chat_actions.rs (new), src/backend/messages.rs (Command block at end), src/backend/actor.rs (dispatch/event block), src/store/chats.rs (writers), src/bridge/chat_list_model.rs (invokables), src/qml/chats/ChatContextMenu.qml.
+- Requirement: recon P3-1 — archive/unarchive, pin/unpin, mute (8h/1w/always)/unmute, lock/unlock, mark read/unread, delete, clear via crate chat_actions; apply incoming app-state events (Pin/Mute/Archive/MarkChatAsRead/DeleteChat/ClearChat/LockChat) to the store and list; Archived/Locked sections and Unread/Favorites/Groups filters reflect it; pinned chats first with a pin icon.
+- Tests: mock-link test per action; event→store idempotency tests; smoke.
+- Commit per action group.
+
 ## Later waves (planned after wave 1 lands; IDs from recon/phases.md)
 - Wave 2: U2 QML wiring (avatars in rows/header/rail), P2 media (P2-1..P2-4), P3-1 app-state chat actions.
 - Wave 3: P3-2..P3-5 message ops/rich messages, P4 groups/communities.
