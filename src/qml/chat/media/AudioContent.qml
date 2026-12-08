@@ -138,7 +138,6 @@ Item {
             Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
             Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
             source: "audio-input-microphone"
-            visible: root.mediaDuration === 0 || root.mediaUrl !== ""
         }
     }
 }
