@@ -539,6 +539,10 @@ pub mod qobject {
         #[qml_element]
         #[qproperty(i32, chat_filter)]
         #[qproperty(i32, total_unread)]
+        /// Number of chats with unread messages (archived/locked excluded):
+        /// the roster badge (F1b; `total_unread` stays the message sum for
+        /// the tray).
+        #[qproperty(i32, unread_chats)]
         type ChatListModel = super::ChatListModelRust;
 
         #[inherit]
@@ -631,6 +635,7 @@ pub mod qobject {
 pub struct ChatListModelRust {
     chat_filter: i32,
     total_unread: i32,
+    unread_chats: i32,
     state: ChatListState,
     db_path: String,
     key_hex: String,
@@ -643,6 +648,7 @@ impl Default for ChatListModelRust {
         Self {
             chat_filter: 0,
             total_unread: 0,
+            unread_chats: 0,
             state: ChatListState::new(),
             db_path: String::new(),
             key_hex: String::new(),
@@ -679,6 +685,23 @@ pub(crate) fn cell_to_variant(cell: Cell) -> QVariant {
     }
 }
 
+/// Number of chats with unread messages, ignoring list filters and
+/// excluding archived/locked rows: the roster badge (F1b). `total_unread`
+/// stays the unread-message sum over the filtered window (tray input).
+pub fn unread_chats(conn: &Connection) -> i32 {
+    match conn.query_row(
+        "SELECT COUNT(*) FROM chats WHERE unread > 0 AND archived = 0 AND locked = 0",
+        [],
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(n) => i32::try_from(n).unwrap_or(i32::MAX),
+        Err(e) => {
+            log::warn!("unread_chats failed: {e}");
+            0
+        }
+    }
+}
+
 impl qobject::ChatListModel {
     fn db(&self) -> Option<Connection> {
         if self.db_path.is_empty() {
@@ -687,12 +710,13 @@ impl qobject::ChatListModel {
         crate::store::open_p1(std::path::Path::new(&self.db_path), &self.key_hex).ok()
     }
 
-    fn sync_totals(mut self: Pin<&mut Self>) {
+    fn sync_totals(mut self: Pin<&mut Self>, conn: &Connection) {
         let total = self.as_mut().rust_mut().state.total_unread();
         self.as_mut()
             .set_total_unread(i32::try_from(total).unwrap_or(i32::MAX));
         let filter = self.as_mut().rust_mut().state.filter();
         self.as_mut().set_chat_filter(filter_to_int(filter));
+        self.as_mut().set_unread_chats(unread_chats(conn));
     }
 
     fn reload_reset(mut self: Pin<&mut Self>) {
@@ -707,7 +731,7 @@ impl qobject::ChatListModel {
         unsafe {
             self.as_mut().end_reset_model();
         }
-        self.as_mut().sync_totals();
+        self.as_mut().sync_totals(&conn);
         // Unfiltered sum: the badge must survive list filters (P1-2).
         tray::set_unread(chats::total_unread(&conn));
     }
@@ -788,7 +812,11 @@ impl qobject::ChatListModel {
         unsafe {
             self.as_mut().end_reset_model();
         }
-        self.as_mut().sync_totals();
+        // No database: every count drops to zero (same shape as `sync_totals`).
+        self.as_mut().set_total_unread(0);
+        self.as_mut().set_unread_chats(0);
+        let filter = self.as_mut().rust_mut().state.filter();
+        self.as_mut().set_chat_filter(filter_to_int(filter));
         // Logout/wipe: no chats, no badge.
         tray::set_unread(0);
     }
@@ -832,7 +860,7 @@ impl qobject::ChatListModel {
         for ev in &events {
             self.as_mut().apply_one(&conn, ev);
         }
-        self.as_mut().sync_totals();
+        self.as_mut().sync_totals(&conn);
         tray::set_unread(chats::total_unread(&conn));
     }
 
@@ -1039,6 +1067,25 @@ mod tests {
             ["a@x"]
         );
         assert_eq!(s.total_unread(), 5);
+    }
+
+    #[test]
+    fn unread_chats_counts_chats_not_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Two unread chats (5 + 1 messages): the count is chats, not messages.
+        chats::upsert_chat(&conn, &chat("a@x", 5, 30));
+        chats::upsert_chat(&conn, &chat("b@x", 1, 20));
+        chats::upsert_chat(&conn, &chat("c@x", 0, 10));
+        assert_eq!(unread_chats(&conn), 2);
+        // Archived and locked rows never feed the roster badge.
+        let mut archived = chat("d@x", 2, 40);
+        archived.archived = true;
+        chats::upsert_chat(&conn, &archived);
+        let mut locked = chat("e@x", 4, 50);
+        locked.locked = true;
+        chats::upsert_chat(&conn, &locked);
+        assert_eq!(unread_chats(&conn), 2);
     }
 
     #[test]
