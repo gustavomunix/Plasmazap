@@ -50,6 +50,18 @@ Lots (disjoint files): L1 list column = Tasks 1-2; L2 conversation = Tasks 3-4; 
 - Tests: smoke touched pages; probe rows with and without avatarUrl.
 - Commit: "ui: show profile pictures".
 
+### Task 8: Real contact names, no raw LIDs (U5, live evidence)
+- Files: src/store/names.rs, src/store/chats.rs, src/backend/history.rs, src/backend/translate.rs, src/debug_names.rs (avoid actor.rs/session.rs: another lot edits them; if unavoidable keep the change minimal and isolated).
+- Evidence (real account, 2026-12-08 screenshot): many rows still titled by bare LID user parts (15-digit numbers such as 28153879732388) and phone rows show "+55 11 9xxxx-xxxx" with no contact name, although the WhatsApp phone shows names. Investigate with `--debug-names` counts and the crate sources ($HOME/.local/share/cargo/registry/.../whatsapp-rust*, labs/whatsapp-rust): where the crate exposes LID<->PN mappings (lid-pn mapping store/events, history-sync `phoneNumberToLidMappings`, `pushname` in history conversations, contact app-state `contact` actions with full/first name), persist them and resolve names through them. Never log names/numbers/contents.
+- Tests: unit tests per new mapping source (history-sync mapping row → pn_for_lid; contact action → display name; LID chat with only mapping → phone/name instead of LID digits); `--debug-names` shows unresolved-LID count.
+- Commit: "fix: resolve LID chats and contact names".
+
+### Task 9: List polish from live screenshot (Kaidan density)
+- Files: src/qml/chats/ChatDelegate.qml, src/qml/chats/ChatListPage.qml, src/store/names.rs (preview label only, coordinate with Task 8 by keeping to the preview function).
+- Evidence (real account screenshot): rows far taller than Kaidan RosterItemDelegate (port its exact paddings/spacing, avatar size and no heavy separators); filter chips All/Unread/Favorites/Groups still shown as a chip row — move them into the filter button menu (Kaidan RosterFilteringArea style) with the active filter indicated; date column elided ("domingo, 6 …") — use short relative form (time today, "Ontem"/weekday this week via locale, short date otherwise) and size the label to its content; outgoing status icon renders as a queued-mail glyph — use Breeze tick-like icons verified in labs/breeze-icons (sent/delivered/read, read tinted with Theme.focusColor/linkColor), or Kaidan's message-state icons; "Unsupported message" appears for many previews — map common types (reactions, edits, revokes, protocol/system messages, stickers, albums, polls, view-once, calls) to proper i18n labels or skip non-displayable protocol messages when choosing the last message.
+- Tests: preview label unit tests per type; smoke + probe rows.
+- Commit per item.
+
 ## Later waves (planned after wave 1 lands; IDs from recon/phases.md)
 - Wave 2: U2 QML wiring (avatars in rows/header/rail), P2 media (P2-1..P2-4), P3-1 app-state chat actions.
 - Wave 3: P3-2..P3-5 message ops/rich messages, P4 groups/communities.
