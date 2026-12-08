@@ -22,6 +22,9 @@ pub enum MessageContent {
     Media { media_id: Option<String>, kind: String, caption: Option<String> },
     Reaction { text: String },
     Poll { question: String },
+    /// Deleted message (`ProtocolMessage` revoke): renders a "Message
+    /// deleted" placeholder row (never drops traffic).
+    Revoked,
     /// Unknown type: still renders a placeholder row (never drops traffic).
     Unsupported,
 }
@@ -44,6 +47,11 @@ fn media_id_of(sha256: &Option<Vec<u8>>) -> Option<String> {
 
 /// Classify a decrypted `wa::Message` (field reads only, never copied code).
 pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
+    if let Some(pm) = msg.protocol_message.as_option()
+        && pm.r#type == Some(wa::message::protocol_message::Type::Revoke)
+    {
+        return MessageContent::Revoked;
+    }
     if let Some(body) = msg.conversation.clone() {
         return MessageContent::Text { body };
     }
@@ -107,24 +115,25 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
     MessageContent::Unsupported
 }
 
-/// Row kind/body/media for one classified payload (shared by the live and
-/// history-sync intake paths so both render the same rows).
-fn content_to_row_parts(content: MessageContent) -> (String, String, Option<String>) {
+/// Row kind/body/media/revoked for one classified payload (shared by the
+/// live and history-sync intake paths so both render the same rows).
+fn content_to_row_parts(content: MessageContent) -> (String, String, Option<String>, bool) {
     match content {
-        MessageContent::Text { body } => ("text".to_string(), body, None),
+        MessageContent::Text { body } => ("text".to_string(), body, None, false),
         MessageContent::Media { media_id, kind, caption } => {
-            (kind, caption.unwrap_or_default(), media_id)
+            (kind, caption.unwrap_or_default(), media_id, false)
         }
-        MessageContent::Reaction { text } => ("reaction".to_string(), text, None),
-        MessageContent::Poll { question } => ("poll".to_string(), question, None),
-        MessageContent::Unsupported => ("unsupported".to_string(), String::new(), None),
+        MessageContent::Reaction { text } => ("reaction".to_string(), text, None, false),
+        MessageContent::Poll { question } => ("poll".to_string(), question, None, false),
+        MessageContent::Revoked => ("revoked".to_string(), String::new(), None, true),
+        MessageContent::Unsupported => ("unsupported".to_string(), String::new(), None, false),
     }
 }
 
 /// Whole-row translation of one inbound message for idempotent intake.
 pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
     let info = &m.info;
-    let (kind, body, media_id) = content_to_row_parts(wa_to_content(&m.message));
+    let (kind, body, media_id, revoked) = content_to_row_parts(wa_to_content(&m.message));
     let ts = info.timestamp.as_secs();
     MessageRow {
         chat: info.source.chat.to_string(),
@@ -136,6 +145,7 @@ pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
         kind,
         body,
         media_id,
+        revoked,
         status: if info.source.is_from_me { "sent".to_string() } else { "delivered".to_string() },
         ..MessageRow::default()
     }
@@ -189,9 +199,9 @@ fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<Messag
         .clone()
         .or_else(|| info.participant.clone())
         .unwrap_or_else(|| chat.to_string());
-    let (kind, body, media_id) = match info.message.as_option() {
+    let (kind, body, media_id, revoked) = match info.message.as_option() {
         Some(payload) => content_to_row_parts(wa_to_content(payload)),
-        None => ("unsupported".to_string(), String::new(), None),
+        None => ("unsupported".to_string(), String::new(), None, false),
     };
     let ts = info.message_timestamp.unwrap_or(0) as i64;
     Some(MessageRow {
@@ -204,6 +214,7 @@ fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<Messag
         kind,
         body,
         media_id,
+        revoked,
         status: if from_me { "sent".to_string() } else { "delivered".to_string() },
         ..MessageRow::default()
     })
@@ -430,6 +441,18 @@ mod tests {
                 caption: Some("beach".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn revoke_protocol_message_maps_to_deleted_row() {
+        let mut pm = wa::message::ProtocolMessage::default();
+        pm.r#type = Some(wa::message::protocol_message::Type::Revoke);
+        let mut payload = wa::Message::default();
+        payload.protocol_message = MessageField::some(pm);
+        assert_eq!(wa_to_content(&payload), MessageContent::Revoked);
+        let row = inbound_to_row(&inbound(payload, "a@s.whatsapp.net", "a@s.whatsapp.net", "M1"));
+        assert_eq!(row.kind, "revoked");
+        assert!(row.revoked);
     }
 
     #[test]

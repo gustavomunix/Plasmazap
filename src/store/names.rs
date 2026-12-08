@@ -217,27 +217,46 @@ pub fn resolve_sender_name(conn: &Connection, sender_jid: &str) -> String {
 }
 
 /// The latest message of `chat` for the `lastMessage*` roles: preview text,
-/// `from_me`, sender JID. `None` when the chat has no messages.
+/// `from_me`, sender JID. `None` only when the chat has no messages at all:
+/// any existing message yields a non-empty preview (body, media/caption
+/// label, deletion notice or a generic label), so the list never shows
+/// "No messages yet" for a chat that has messages.
 pub struct LatestPreview {
     pub text: String,
     pub from_me: bool,
     pub sender: String,
 }
 
+/// Collapse every whitespace run (newlines, tabs, multi-spaces) to single
+/// spaces so previews render on one line and chat rows keep a constant
+/// height.
+pub fn one_line_preview(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Short label for a revoked (deleted) message.
+pub const DELETED_LABEL: &str = "Message deleted";
+/// Short label for message kinds with no dedicated preview.
+pub const UNSUPPORTED_LABEL: &str = "Unsupported message";
+
 pub fn latest_preview(conn: &Connection, chat: &str) -> Option<LatestPreview> {
     let canon = super::chats::resolve_canonical(conn, chat);
-    let (text, kind, from_me, sender): (String, String, bool, String) = conn
+    let (text, kind, from_me, sender, revoked): (String, String, bool, String, bool) = conn
         .query_row(
-            "SELECT body, kind, from_me, sender FROM messages WHERE chat = ?1
+            "SELECT body, kind, from_me, sender, revoked FROM messages WHERE chat = ?1
              ORDER BY ts DESC, rowid DESC LIMIT 1",
             [&canon],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .ok()?;
+    if revoked {
+        return Some(LatestPreview { text: DELETED_LABEL.to_string(), from_me, sender });
+    }
+    let body = one_line_preview(&text);
     let preview = match kind.as_str() {
-        "text" | "reaction" | "poll" => text,
-        _ if !text.trim().is_empty() => text,
-        _ => media_preview(&kind).unwrap_or_default(),
+        "text" | "reaction" | "poll" if !body.trim().is_empty() => body,
+        _ if !body.trim().is_empty() => body,
+        _ => media_preview(&kind).unwrap_or_else(|| UNSUPPORTED_LABEL.to_string()),
     };
     Some(LatestPreview { text: preview, from_me, sender })
 }
@@ -385,27 +404,42 @@ pub fn note_group_subject(conn: &Connection, jid: &str, subject: &str) {
     set_chat_name(conn, &canon, subject, NAME_RANK_SUBJECT);
 }
 
-/// One-time startup pass: every chat row with an empty name gets the current
-/// best display name, so already-imported chats gain names without
-/// re-pairing. Returns the number of rows filled.
-pub fn backfill_chat_names(conn: &Connection) -> usize {
-    let empties: Vec<String> = conn
-        .prepare("SELECT jid FROM chats WHERE trim(name) = ''")
-        .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>())
+/// Repair pass over stored chat names: every row with an empty or fallback
+/// (phone-derived) name gets the current best display name, so
+/// already-imported chats gain names without re-pairing. Runs at startup
+/// and again whenever new name sources land (history-sync names, contact
+/// actions, learned LID∼PN mappings): a stored fallback only ever loses to a
+/// fresh resolution that differs, never to an equal-or-worse repeat, so the
+/// pass converges. Returns the JIDs whose names changed, so callers can
+/// refresh exactly those list rows.
+pub fn backfill_chat_names(conn: &Connection) -> Vec<String> {
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT jid, name FROM chats")
+        .and_then(|mut q| {
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()
+        })
         .unwrap_or_default();
-    let mut filled = 0;
-    for jid in empties {
-        let best = resolve_display_name(conn, &jid);
-        if best.trim().is_empty() {
+    let mut changed = Vec::new();
+    for (jid, stored) in rows {
+        let needs = stored.trim().is_empty() || is_fallback_name(&jid, &stored);
+        if !needs {
             continue;
         }
-        match conn.execute("UPDATE chats SET name = ?2 WHERE jid = ?1", rusqlite::params![jid, best]) {
-            Ok(1) => filled += 1,
+        let best = resolve_display_name(conn, &jid);
+        if best.trim().is_empty() || best == stored {
+            continue;
+        }
+        match conn.execute(
+            "UPDATE chats SET name = ?2 WHERE jid = ?1",
+            rusqlite::params![jid, best],
+        ) {
+            Ok(1) => changed.push(jid),
             Ok(_) => {}
             Err(e) => log::warn!("backfill_chat_names failed for {jid}: {e}"),
         }
     }
-    filled
+    changed
 }
 
 #[cfg(test)]
@@ -567,7 +601,8 @@ mod tests {
         let mut named = dm("b@s.whatsapp.net");
         named.name = "Bob".to_string();
         upsert_chat(&conn, &named);
-        assert_eq!(backfill_chat_names(&conn), 3);
+        let changed = backfill_chat_names(&conn);
+        assert_eq!(changed.len(), 3);
         let name = |jid: &str| -> String {
             conn.query_row("SELECT name FROM chats WHERE jid = ?1", [jid], |r| r.get(0)).unwrap()
         };
@@ -576,7 +611,30 @@ mod tests {
         assert_eq!(name("g@g.us"), "Family");
         assert_eq!(name("b@s.whatsapp.net"), "Bob");
         // Second run is a no-op.
-        assert_eq!(backfill_chat_names(&conn), 0);
+        assert!(backfill_chat_names(&conn).is_empty());
+    }
+
+    #[test]
+    fn backfill_refills_fallback_names_and_reports_changed() {
+        let (_d, conn) = db();
+        // Contact known before the chat row exists (history-sync arrival
+        // order): the fresh row stores a phone fallback, and the repair
+        // pass replaces it — reporting the change so the list model can
+        // refresh it.
+        note_contact_name(&conn, "5511917765309@s.whatsapp.net", Some("Ann Doe"), None, None, None);
+        let mut row = dm("5511917765309@s.whatsapp.net");
+        row.name = "+55 11 91776-5309".to_string();
+        upsert_chat(&conn, &row);
+        let changed = backfill_chat_names(&conn);
+        assert_eq!(changed, vec!["5511917765309@s.whatsapp.net".to_string()]);
+        let name: String = conn
+            .query_row("SELECT name FROM chats WHERE jid = '5511917765309@s.whatsapp.net'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "Ann Doe");
+        // Second run is a no-op once nothing improves.
+        assert!(backfill_chat_names(&conn).is_empty());
     }
 
     #[test]
@@ -609,5 +667,55 @@ mod tests {
         assert_eq!(media_label("document"), Some("Document"));
         assert_eq!(media_label("sticker"), Some("Sticker"));
         assert_eq!(media_label("text"), None);
+    }
+
+    #[test]
+    fn latest_preview_never_empty_when_messages_exist() {
+        let (_d, conn) = db();
+        let chat = "a@s.whatsapp.net";
+        upsert_chat(&conn, &dm(chat));
+        // Unsupported payloads (protocol messages, future types) get a
+        // short label instead of an empty preview: the list must not show
+        // "No messages yet" for a chat that has messages.
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m1".to_string(),
+                sender: chat.to_string(),
+                kind: "unsupported".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(latest_preview(&conn, chat).unwrap().text, "Unsupported message");
+        // Revoked (deleted) messages name what happened.
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m2".to_string(),
+                sender: chat.to_string(),
+                kind: "text".to_string(),
+                revoked: true,
+                ts: 20,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(latest_preview(&conn, chat).unwrap().text, "Message deleted");
+        // Multi-line bodies collapse to one line; rows keep constant height.
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m3".to_string(),
+                sender: chat.to_string(),
+                kind: "text".to_string(),
+                body: "line one\nline two\r\nline three".to_string(),
+                ts: 30,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(latest_preview(&conn, chat).unwrap().text, "line one line two line three");
     }
 }

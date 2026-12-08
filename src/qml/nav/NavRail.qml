@@ -173,7 +173,10 @@ Kirigami.Page {
 
         // Footer: avatar + "You" + edit entry (opens the profile section;
         // profile editing itself has no backend support yet — see TODO).
+        // Icon-only shells show just the avatar button (the pencil would
+        // clip); the avatar itself carries the edit action and tooltip.
         RowLayout {
+            visible: rail.labelled
             Layout.fillWidth: true
             spacing: Kirigami.Units.smallSpacing
             Components.Avatar {
@@ -183,7 +186,6 @@ Kirigami.Page {
             }
             QQC2.Label {
                 Layout.fillWidth: true
-                visible: rail.labelled
                 elide: Text.ElideRight
                 text: i18nc("@info", "You")
             }
@@ -196,6 +198,18 @@ Kirigami.Page {
                 // TODO: profile editing has no backend support; the section
                 // is a placeholder until the account/settings lot lands.
                 onClicked: rail.sectionSelected("profile")
+            }
+        }
+        QQC2.ToolButton {
+            visible: !rail.labelled
+            Layout.alignment: Qt.AlignHCenter
+            display: QQC2.AbstractButton.IconOnly
+            QQC2.ToolTip.text: i18nc("@action:button", "Edit profile")
+            QQC2.ToolTip.visible: hovered
+            Accessible.name: i18nc("@info:accessibility", "Edit profile")
+            onClicked: rail.sectionSelected("profile")
+            contentItem: Components.Avatar {
+                name: rail.profileName !== "" ? rail.profileName : i18nc("@info", "You")
             }
         }
     }

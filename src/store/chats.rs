@@ -186,8 +186,10 @@ pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
 /// history-sync mappings): `alias` (usually the `@lid` JID) names the same
 /// person as `canonical` (usually the `@s.whatsapp.net` JID). Explicit pairs
 /// overwrite first-seen guesses so a learned mapping always wins over a
-/// coincidence. Storage errors are logged and swallowed like every other
-/// store-boundary write.
+/// coincidence. Rows already stored under the alias side converge onto the
+/// canonical side ([`migrate_alias_data`]), so late-learned mappings cannot
+/// split one person into two chats. Storage errors are logged and swallowed
+/// like every other store-boundary write.
 pub fn link_alias(conn: &Connection, alias: &str, canonical: &str) {
     if alias.is_empty() || canonical.is_empty() || alias == canonical {
         return;
@@ -198,7 +200,245 @@ pub fn link_alias(conn: &Connection, alias: &str, canonical: &str) {
         [alias, canonical],
     ) {
         log::warn!("link_alias failed for {alias}: {e}");
+        return;
     }
+    migrate_alias_data(conn, alias, canonical);
+}
+
+/// Move one column's alias-side references onto the canonical JID, dropping
+/// rows that collide with an identical canonical row (true duplicates).
+fn move_column(conn: &Connection, table: &str, column: &str, alias: &str, canonical: &str) {
+    // Table/column are internal constants, never user input.
+    let update = format!("UPDATE OR IGNORE {table} SET {column} = ?2 WHERE {column} = ?1");
+    let delete = format!("DELETE FROM {table} WHERE {column} = ?1");
+    if let Err(e) = conn.execute(&update, [alias, canonical]) {
+        log::warn!("migrate {table}.{column} failed for {alias}: {e}");
+        return;
+    }
+    if let Err(e) = conn.execute(&delete, [alias]) {
+        log::warn!("migrate {table}.{column} cleanup failed for {alias}: {e}");
+    }
+}
+
+/// True when `name` is derived from `jid` itself (empty, the JID/user, or a
+/// phone-looking string): not a real name. Local twin of
+/// `names::is_fallback_name` (that module depends on this one).
+fn is_derived_name(jid: &str, name: &str) -> bool {
+    let t = name.trim();
+    t.is_empty() || t == jid || t == user_part(jid) || looks_like_phone_name(t)
+}
+
+/// Move every row stored under `alias` onto `canonical` after an explicit
+/// link: chats merge (real names win, counters take the max, an
+/// alias-derived fallback resets so resolution re-derives from the canonical
+/// side), messages/receipts/reactions and the other per-chat tables move by
+/// key with duplicates dropped, contacts merge field-wise. Plain moves use
+/// `UPDATE` (no unread/counter inflation: no per-message touch runs).
+pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
+    if alias.is_empty() || canonical.is_empty() || alias == canonical {
+        return;
+    }
+    // No alias-side data, nothing to converge (the mapping itself is kept).
+    let alias_used: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM chats WHERE jid = ?1)
+             OR EXISTS(SELECT 1 FROM messages WHERE chat = ?1 OR sender = ?1)
+             OR EXISTS(SELECT 1 FROM contacts WHERE jid = ?1)",
+            [alias],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !alias_used {
+        return;
+    }
+    // A canonical chat row must exist before `messages.chat` moves onto it
+    // (`messages.chat` references `chats(jid)`). Contacts merge without one,
+    // so a contacts-only alias side creates no chat stub: address-book
+    // entries are not chats. The chats merge below overwrites the stub.
+    let need_parent: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM chats WHERE jid = ?1)
+             OR EXISTS(SELECT 1 FROM messages WHERE chat = ?1)",
+            [alias],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if need_parent
+        && let Err(e) = conn.execute(
+            "INSERT INTO chats(jid, kind) VALUES (?1, 'dm') ON CONFLICT(jid) DO NOTHING",
+            [canonical],
+        )
+    {
+        log::warn!("migrate canonical stub failed for {canonical}: {e}");
+        return;
+    }
+    // Side tables move first: the chats merge below deletes the alias row,
+    // and `messages.chat` references it `ON DELETE CASCADE`.
+    move_column(conn, "messages", "chat", alias, canonical);
+    move_column(conn, "messages", "sender", alias, canonical);
+    move_column(conn, "receipts", "chat", alias, canonical);
+    move_column(conn, "receipts", "participant", alias, canonical);
+    move_column(conn, "reactions", "chat", alias, canonical);
+    move_column(conn, "reactions", "reactor", alias, canonical);
+    move_column(conn, "poll_votes", "chat", alias, canonical);
+    move_column(conn, "poll_votes", "voter", alias, canonical);
+    move_column(conn, "event_responses", "chat", alias, canonical);
+    move_column(conn, "message_edits", "chat", alias, canonical);
+    move_column(conn, "message_labels", "chat", alias, canonical);
+    move_column(conn, "chat_labels", "chat", alias, canonical);
+    move_column(conn, "group_participants", "member", alias, canonical);
+    // Contacts: keep every non-empty field from either side.
+    let alias_contact: Option<super::contacts::ContactRow> = conn
+        .query_row(
+            "SELECT jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa
+             FROM contacts WHERE jid = ?1",
+            [alias],
+            |r| {
+                Ok(super::contacts::ContactRow {
+                    jid: r.get(0)?,
+                    push_name: r.get(1)?,
+                    saved_name: r.get(2)?,
+                    business_name: r.get(3)?,
+                    about: r.get(4)?,
+                    avatar_id: r.get(5)?,
+                    blocked: r.get(6)?,
+                    is_on_wa: r.get(7)?,
+                })
+            },
+        )
+        .ok();
+    if let Some(a) = alias_contact {
+        let c: super::contacts::ContactRow = conn
+            .query_row(
+                "SELECT jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa
+                 FROM contacts WHERE jid = ?1",
+                [canonical],
+                |r| {
+                    Ok(super::contacts::ContactRow {
+                        jid: r.get(0)?,
+                        push_name: r.get(1)?,
+                        saved_name: r.get(2)?,
+                        business_name: r.get(3)?,
+                        about: r.get(4)?,
+                        avatar_id: r.get(5)?,
+                        blocked: r.get(6)?,
+                        is_on_wa: r.get(7)?,
+                    })
+                },
+            )
+            .unwrap_or_default();
+        let non_empty = |x: &str, y: &str| {
+            if !x.trim().is_empty() { x.to_string() } else { y.to_string() }
+        };
+        super::contacts::upsert_contact(conn, &super::contacts::ContactRow {
+            jid: canonical.to_string(),
+            push_name: non_empty(&c.push_name, &a.push_name),
+            saved_name: non_empty(&c.saved_name, &a.saved_name),
+            business_name: non_empty(&c.business_name, &a.business_name),
+            about: non_empty(&c.about, &a.about),
+            avatar_id: c.avatar_id.or(a.avatar_id),
+            blocked: c.blocked || a.blocked,
+            is_on_wa: c.is_on_wa || a.is_on_wa,
+        });
+        if let Err(e) = conn.execute("DELETE FROM contacts WHERE jid = ?1", [alias]) {
+            log::warn!("migrate contacts cleanup failed for {alias}: {e}");
+        }
+    }
+    // Chats: merge into one canonical row. Without a canonical row the
+    // alias row is renamed in place (nothing else to merge); with one, the
+    // merged maxima overwrite it and the alias row is deleted.
+    let alias_row: Option<ChatRow> = conn
+        .query_row(&format!("SELECT {CHAT_COLS} FROM chats WHERE jid = ?1"), [alias], row_to_chat)
+        .ok();
+    if let Some(a) = alias_row {
+        let canon_row: Option<ChatRow> = conn
+            .query_row(&format!("SELECT {CHAT_COLS} FROM chats WHERE jid = ?1"), [canonical], row_to_chat)
+            .ok();
+        let name = if let Some(ref c) = canon_row
+            && !is_derived_name(canonical, &c.name)
+        {
+            c.name.clone()
+        } else if !is_derived_name(alias, &a.name) {
+            a.name.clone()
+        } else {
+            String::new()
+        };
+        let merged = ChatRow {
+            jid: canonical.to_string(),
+            kind: canon_row.as_ref().map(|c| c.kind.clone()).filter(|k| !k.is_empty()).unwrap_or(a.kind.clone()),
+            name,
+            avatar_id: canon_row.as_ref().and_then(|c| c.avatar_id.clone()).or(a.avatar_id.clone()),
+            last_msg_key: canon_row.as_ref().and_then(|c| c.last_msg_key.clone()).or(a.last_msg_key.clone()),
+            last_ts: canon_row.as_ref().map(|c| c.last_ts).unwrap_or(0).max(a.last_ts),
+            unread: canon_row.as_ref().map(|c| c.unread).unwrap_or(0).max(a.unread),
+            unread_mention: canon_row.as_ref().map(|c| c.unread_mention).unwrap_or(0).max(a.unread_mention),
+            pinned_ts: canon_row.as_ref().map(|c| c.pinned_ts).unwrap_or(0).max(a.pinned_ts),
+            muted_until: canon_row.as_ref().map(|c| c.muted_until).unwrap_or(0).max(a.muted_until),
+            archived: canon_row.as_ref().is_some_and(|c| c.archived) || a.archived,
+            locked: canon_row.as_ref().is_some_and(|c| c.locked) || a.locked,
+            favorite: canon_row.as_ref().is_some_and(|c| c.favorite) || a.favorite,
+            ephemeral_secs: canon_row.as_ref().and_then(|c| c.ephemeral_secs).or(a.ephemeral_secs),
+            draft: {
+                let d = canon_row.as_ref().map(|c| c.draft.clone()).unwrap_or_default();
+                if d.is_empty() { a.draft.clone() } else { d }
+            },
+            parent_community: canon_row.as_ref().and_then(|c| c.parent_community.clone()).or(a.parent_community.clone()),
+            read_only: canon_row.as_ref().is_some_and(|c| c.read_only) || a.read_only,
+            cleared_ts: canon_row.as_ref().map(|c| c.cleared_ts).unwrap_or(0).max(a.cleared_ts),
+        };
+        // The merge wrote through: drop the alias row (its messages moved
+        // first, so no `ON DELETE CASCADE` loss).
+        if upsert_merged_chat(conn, &merged).is_ok()
+            && let Err(e) = conn.execute("DELETE FROM chats WHERE jid = ?1", [alias])
+        {
+            log::warn!("migrate chats cleanup failed for {alias}: {e}");
+        }
+    }
+}
+
+/// Write the merged chat row directly (bypassing the replay guards in
+/// [`upsert_chat`]: the inputs are already merged maxima, and the name was
+/// ranked by [`migrate_alias_data`]).
+fn upsert_merged_chat(conn: &Connection, chat: &ChatRow) -> Result<(), rusqlite::Error> {
+    let r = conn.execute(
+        "INSERT INTO chats(jid, kind, name, avatar_id, last_msg_key, last_ts,
+            unread, unread_mention, pinned_ts, muted_until, archived, locked,
+            favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+         ON CONFLICT(jid) DO UPDATE SET
+           kind = excluded.kind, name = excluded.name, avatar_id = excluded.avatar_id,
+           last_msg_key = excluded.last_msg_key, last_ts = excluded.last_ts,
+           unread = excluded.unread, unread_mention = excluded.unread_mention,
+           pinned_ts = excluded.pinned_ts, muted_until = excluded.muted_until,
+           archived = excluded.archived, locked = excluded.locked,
+           favorite = excluded.favorite, ephemeral_secs = excluded.ephemeral_secs,
+           draft = excluded.draft, parent_community = excluded.parent_community,
+           read_only = excluded.read_only, cleared_ts = excluded.cleared_ts",
+        rusqlite::params![
+            chat.jid,
+            chat.kind,
+            chat.name,
+            chat.avatar_id,
+            chat.last_msg_key,
+            chat.last_ts,
+            chat.unread,
+            chat.unread_mention,
+            chat.pinned_ts,
+            chat.muted_until,
+            chat.archived,
+            chat.locked,
+            chat.favorite,
+            chat.ephemeral_secs,
+            chat.draft,
+            chat.parent_community,
+            chat.read_only,
+            chat.cleared_ts,
+        ],
+    );
+    if let Err(e) = &r {
+        log::warn!("upsert_merged_chat failed for {}: {e}", chat.jid);
+    }
+    r.map(|_| ())
 }
 
 /// Phone-number JID for a `@lid` JID via the learned LID∼PN mapping: exact
@@ -494,6 +734,107 @@ mod tests {
             })
             .unwrap();
         assert_eq!((last_ts, unread), (120, 6));
+    }
+
+    #[test]
+    fn migrate_alias_merges_rows_without_unread_inflation() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Same person split across LID (history era) and PN (new traffic):
+        // the LID side holds the name and one inbound message, the PN side
+        // a newer message already read.
+        conn.execute(
+            "INSERT INTO chats(jid, kind, name, last_ts, unread) VALUES ('1@lid','dm','Ann',100,1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chats(jid, kind, last_ts, unread) VALUES ('5511999999999@s.whatsapp.net','dm',200,0)",
+            [],
+        )
+        .unwrap();
+        for (chat, id, sender, ts) in [
+            ("1@lid", "m1", "1@lid", 100),
+            ("5511999999999@s.whatsapp.net", "m2", "5511999999999@s.whatsapp.net", 200),
+        ] {
+            let ts = ts.to_string();
+            conn.execute(
+                "INSERT INTO messages(chat, id, sender, ts, server_ts, kind, body, status)
+                 VALUES (?1,?2,?3,?4,?4,'text','hi','delivered')",
+                [chat, id, sender, ts.as_str()],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO contacts(jid, push_name) VALUES ('1@lid','Annie')",
+            [],
+        )
+        .unwrap();
+        link_alias(&conn, "1@lid", "5511999999999@s.whatsapp.net");
+        // Rows converge on the canonical side: one chat, both messages,
+        // contact merged, counters merged by max (no per-message inflation).
+        let chats: i64 =
+            conn.query_row("SELECT count(*) FROM chats", [], |r| r.get(0)).unwrap();
+        assert_eq!(chats, 1);
+        let (jid, name, last_ts, unread): (String, String, i64, i64) = conn
+            .query_row("SELECT jid, name, last_ts, unread FROM chats", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(jid, "5511999999999@s.whatsapp.net");
+        assert_eq!(name, "Ann");
+        assert_eq!(last_ts, 200);
+        assert_eq!(unread, 1);
+        let msgs: i64 =
+            conn.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(msgs, 2);
+        let push: String = conn
+            .query_row(
+                "SELECT push_name FROM contacts WHERE jid = '5511999999999@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(push, "Annie");
+    }
+
+    #[test]
+    fn migrate_alias_without_canonical_row_moves_and_clears_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Only the alias side exists (history era, no phone-side traffic yet).
+        conn.execute(
+            "INSERT INTO chats(jid, kind, name, last_ts, unread) VALUES ('1@lid','dm','+1',100,2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(chat, id, sender, ts, server_ts, kind, body, status)
+             VALUES ('1@lid','m1','1@lid',100,100,'text','hi','delivered')",
+            [],
+        )
+        .unwrap();
+        link_alias(&conn, "1@lid", "5511999999999@s.whatsapp.net");
+        // One row, on the canonical side, with the alias fallback cleared so
+        // the next resolution pass re-derives the mapped phone number; the
+        // message and counters moved without inflation.
+        let rows: Vec<(String, String, i64, i64)> = conn
+            .prepare("SELECT jid, name, last_ts, unread FROM chats")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, [("5511999999999@s.whatsapp.net".to_string(), String::new(), 100, 2)]);
+        let msg_chat: String =
+            conn.query_row("SELECT chat FROM messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(msg_chat, "5511999999999@s.whatsapp.net");
+        // The repair pass then fills the mapped phone number.
+        let changed = crate::store::names::backfill_chat_names(&conn);
+        assert_eq!(changed, ["5511999999999@s.whatsapp.net".to_string()]);
+        let name: String =
+            conn.query_row("SELECT name FROM chats", [], |r| r.get(0)).unwrap();
+        assert_eq!(name, "+55 11 99999-9999");
     }
 
     #[test]

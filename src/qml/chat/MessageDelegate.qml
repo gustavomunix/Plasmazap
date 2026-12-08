@@ -156,7 +156,15 @@ Item {
                     QQC2.Label {
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
-                        text: message.locked ? i18nc("@info", "Unlock to view this message") : (message.kind === "text" || message.body !== "" ? message.body : i18nc("@info", "(unsupported message — update to view)"))
+                        text: {
+                            if (message.locked)
+                                return i18nc("@info", "Unlock to view this message");
+                            if (message.kind === "revoked")
+                                return i18nc("@info", "Message deleted");
+                            if (message.kind === "text" || message.body !== "")
+                                return message.body;
+                            return i18nc("@info", "(unsupported message — update to view)");
+                        }
                     }
 
                     RowLayout {

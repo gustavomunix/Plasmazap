@@ -80,6 +80,9 @@ pub const ROLE_DISPLAY_NAME: i32 = 266;
 pub const ROLE_LAST_MESSAGE: i32 = 267;
 pub const ROLE_LAST_MESSAGE_IS_OWN: i32 = 268;
 pub const ROLE_LAST_MESSAGE_SENDER_NAME: i32 = 269;
+/// True when the display name is a phone/raw-JID fallback rather than a
+/// real name: the delegate shows a person/group icon, never initials.
+pub const ROLE_IS_FALLBACK_NAME: i32 = 270;
 
 /// Plain-data chat row for the model (store order: pinned first, then recency).
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +100,9 @@ pub struct ChatRowView {
     /// Resolved display name, never empty for unlocked rows (group subject →
     /// contact → push → formatted phone → raw user).
     pub display_name: String,
+    /// Whether `display_name` is a phone/raw-JID fallback rather than a real
+    /// name (see `store::names::is_fallback_name`).
+    pub is_fallback_name: bool,
     /// Latest message preview (body, or `📷 Photo`-style media label).
     pub last_message: String,
     pub last_message_is_own: bool,
@@ -118,6 +124,7 @@ impl From<&ChatRow> for ChatRowView {
             locked: r.locked,
             favorite: r.favorite,
             display_name: r.name.clone(),
+            is_fallback_name: false,
             last_message: String::new(),
             last_message_is_own: false,
             last_message_sender_name: String::new(),
@@ -130,7 +137,9 @@ impl ChatRowView {
     /// name chain, latest-message preview plus (for groups) its sender name.
     fn enrich(conn: &Connection, row: &ChatRow) -> Self {
         let mut v = ChatRowView::from(row);
-        v.display_name = crate::store::names::resolve_display_name(conn, &row.jid);
+        let canon = chats::resolve_canonical(conn, &row.jid);
+        v.display_name = crate::store::names::resolve_display_name(conn, &canon);
+        v.is_fallback_name = crate::store::names::is_fallback_name(&canon, &v.display_name);
         if let Some(p) = crate::store::names::latest_preview(conn, &row.jid) {
             v.last_message = p.text;
             v.last_message_is_own = p.from_me;
@@ -270,6 +279,7 @@ impl ChatListState {
             ROLE_LAST_MESSAGE_SENDER_NAME => {
                 Cell::Text(if hidden { String::new() } else { r.last_message_sender_name.clone() })
             }
+            ROLE_IS_FALLBACK_NAME => Cell::Bool(!hidden && r.is_fallback_name),
             _ => Cell::Text(String::new()),
         }
     }
@@ -314,13 +324,19 @@ impl ChatListState {
     }
 
     /// Plan a single-row upsert without mutating, so the Qt wrapper can emit
-    /// `begin_insert_rows` before committing.
+    /// `begin_insert_rows` before committing. Rows match by canonical JID,
+    /// so a chat that converged onto its canonical side (learned LID∼PN
+    /// mapping) updates in place instead of duplicating.
     pub fn plan_upsert(&self, conn: &Connection, jid: &str) -> UpsertPlan {
         let canon = chats::resolve_canonical(conn, jid);
         let Some(row) = Self::read_one(conn, &canon) else {
             return UpsertPlan::Missing;
         };
-        if let Some(idx) = self.rows.iter().position(|r| r.jid == row.jid) {
+        if let Some(idx) = self
+            .rows
+            .iter()
+            .position(|r| chats::resolve_canonical(conn, &r.jid) == row.jid)
+        {
             return UpsertPlan::Update { row, idx };
         }
         let pos = self
@@ -356,6 +372,7 @@ impl ChatListState {
     pub fn jids_for_event(ev: &DomainEvent) -> Vec<String> {
         match ev {
             DomainEvent::Delta(ModelDelta::ChatUpserted { jid }) => vec![jid.clone()],
+            DomainEvent::ContactChanged { jid, .. } => vec![jid.clone()],
             DomainEvent::GroupChanged { jid, .. } => vec![jid.clone()],
             DomainEvent::Delta(ModelDelta::MessagesInserted { chat, .. }) => vec![chat.clone()],
             DomainEvent::Delta(ModelDelta::ReceiptChanged { chat }) => vec![chat.clone()],
@@ -679,6 +696,7 @@ impl qobject::ChatListModel {
         h.insert(ROLE_LAST_MESSAGE, QByteArray::from("lastMessage"));
         h.insert(ROLE_LAST_MESSAGE_IS_OWN, QByteArray::from("lastMessageIsOwn"));
         h.insert(ROLE_LAST_MESSAGE_SENDER_NAME, QByteArray::from("lastMessageSenderName"));
+        h.insert(ROLE_IS_FALLBACK_NAME, QByteArray::from("isFallbackName"));
         h
     }
 }
@@ -782,6 +800,47 @@ mod tests {
     }
 
     #[test]
+    fn contact_changed_refreshes_its_chat() {
+        use crate::backend::messages::DomainEvent;
+        // Name sources (contact actions, push names) arrive as
+        // ContactChanged: the list must re-resolve that chat like any
+        // ChatUpserted delta so names appear without a restart.
+        let jids = ChatListState::jids_for_event(&DomainEvent::ContactChanged {
+            jid: "a@s.whatsapp.net".into(),
+            full_name: None,
+            first_name: None,
+            lid_jid: None,
+            pn_jid: None,
+        });
+        assert_eq!(jids, ["a@s.whatsapp.net".to_string()]);
+    }
+
+    #[test]
+    fn plan_upsert_updates_moved_row_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // History-era row stored under the LID side.
+        chats::upsert_chat(&conn, &ChatRow {
+            jid: "12345@lid".into(),
+            kind: "dm".into(),
+            name: "+12345".into(),
+            last_ts: 10,
+            ..ChatRow::default()
+        });
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 1);
+        // Learning the mapping converges the row onto the phone side; the
+        // model must update the existing row, never insert a duplicate.
+        chats::link_alias(&conn, "12345@lid", "5511917765309@s.whatsapp.net");
+        let plan = s.plan_upsert(&conn, "5511917765309@s.whatsapp.net");
+        assert!(matches!(plan, UpsertPlan::Update { .. }));
+        s.commit_upsert(plan);
+        assert_eq!(s.rows().len(), 1);
+        assert_eq!(s.rows()[0].jid, "5511917765309@s.whatsapp.net");
+    }
+
+    #[test]
     fn unknown_jid_plans_missing() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
@@ -879,6 +938,7 @@ mod tests {
         assert_eq!(s.rows().len(), 2);
         let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
         assert_eq!(s.cell(dm, ROLE_DISPLAY_NAME, 0), Cell::Text("Alice".into()));
+        assert_eq!(s.cell(dm, ROLE_IS_FALLBACK_NAME, 0), Cell::Bool(false));
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text("hello".into()));
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE_IS_OWN, 0), Cell::Bool(false));
         // DMs carry no sender prefix: the peer is the display name already.
@@ -887,6 +947,33 @@ mod tests {
         assert_eq!(s.cell(g, ROLE_DISPLAY_NAME, 0), Cell::Text("Family".into()));
         assert_eq!(s.cell(g, ROLE_LAST_MESSAGE, 0), Cell::Text("hi all".into()));
         assert_eq!(s.cell(g, ROLE_LAST_MESSAGE_SENDER_NAME, 0), Cell::Text("Bob".into()));
+    }
+
+    #[test]
+    fn fallback_name_role_flags_phone_and_raw() {
+        let (_d, conn) = preview_db();
+        chats::upsert_chat(
+            &conn,
+            &ChatRow { jid: "5511999999999@s.whatsapp.net".into(), kind: "dm".into(), ..ChatRow::default() },
+        );
+        chats::upsert_chat(
+            &conn,
+            &ChatRow { jid: "99999@lid".into(), kind: "dm".into(), ..ChatRow::default() },
+        );
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        let pn = s.rows().iter().position(|r| r.jid == "5511999999999@s.whatsapp.net").unwrap();
+        assert_eq!(s.cell(pn, ROLE_DISPLAY_NAME, 0), Cell::Text("+55 11 99999-9999".into()));
+        assert_eq!(s.cell(pn, ROLE_IS_FALLBACK_NAME, 0), Cell::Bool(true));
+        let lid = s.rows().iter().position(|r| r.jid == "99999@lid").unwrap();
+        assert_eq!(s.cell(lid, ROLE_DISPLAY_NAME, 0), Cell::Text("99999".into()));
+        assert_eq!(s.cell(lid, ROLE_IS_FALLBACK_NAME, 0), Cell::Bool(true));
+        // Locked rows never leak the flag either.
+        conn.execute("UPDATE chats SET locked = 1 WHERE jid = '99999@lid'", []).unwrap();
+        let mut locked = ChatListState::new();
+        locked.replace(&conn);
+        let li = locked.rows().iter().position(|r| r.jid == "99999@lid").unwrap();
+        assert_eq!(locked.cell(li, ROLE_IS_FALLBACK_NAME, 0), Cell::Bool(false));
     }
 
     #[test]

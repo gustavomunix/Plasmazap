@@ -33,6 +33,8 @@ impl EventSink for HubSink {
 struct Args {
     smoke: bool,
     smoke_page: Option<String>,
+    debug_names: bool,
+    debug_repair: bool,
 }
 
 impl Args {
@@ -46,6 +48,10 @@ fn parse_args() -> Args {
     for arg in std::env::args().skip(1) {
         if arg == "--smoke" {
             a.smoke = true;
+        } else if arg == "--debug-names" {
+            a.debug_names = true;
+        } else if arg == "--debug-repair" {
+            a.debug_repair = true;
         } else if let Some(p) = arg.strip_prefix("--smoke-page=") {
             a.smoke_page = Some(p.to_owned());
         }
@@ -59,6 +65,14 @@ fn main() -> ExitCode {
     cxx_qt::init_qml_module!("io.github.whatsapp_plasma.WhatsAppPlasma");
     let args = parse_args();
     let smoke = args.is_smoke();
+
+    // Headless aggregate diagnostics: no Qt, no network, no secrets printed.
+    if args.debug_names {
+        return whatsappplasma::debug_names::run();
+    }
+    if args.debug_repair {
+        return whatsappplasma::debug_names::run_repair();
+    }
 
     // Smoke runs are hermetic and never start the actor or touch real data.
     let _smoke_tmp;
