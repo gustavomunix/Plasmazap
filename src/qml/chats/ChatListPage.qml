@@ -67,7 +67,7 @@ Kirigami.ScrollablePage {
 
         QQC2.ToolButton {
             Layout.rightMargin: Kirigami.Units.largeSpacing
-            icon.name: "view-filter"
+            icon.name: "filter-symbolic"
             text: i18nc("@action:button", "Filter")
             display: QQC2.AbstractButton.IconOnly
             Accessible.name: i18nc("@action:button", "Filter chats (currently: %1)", page.filterLabel(chatModel.chat_filter))
@@ -131,9 +131,9 @@ Kirigami.ScrollablePage {
 
         delegate: ChatDelegate {
             width: roster.width
-            // The store blanks locked names, so local search can only match
-            // unlocked rows; locked rows stay visible regardless of the query.
-            searchVisible: page.searchText === "" || isLocked || name.toLowerCase().indexOf(page.searchText.toLowerCase()) !== -1
+            // Locked rows stay visible regardless of the query; the rest
+            // match the resolved title (displayName, name or phone number).
+            searchVisible: page.searchText === "" || isLocked || displayTitle.toLowerCase().indexOf(page.searchText.toLowerCase()) !== -1
             onChatOpened: (jid, name) => page.chatSelected(jid, name)
             onUnlockRequested: (jid) => chatModel.unlockChat(jid)
             onContextRequested: (jid, locked) => {

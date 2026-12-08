@@ -8,11 +8,12 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One chat row (Kaidan RosterItemDelegate structure): avatar with initials
-// fallback, group icon + bold name + time on the first row, last-message
-// preview with unread counter (Kaidan MessageCounter) on the second. The
-// model exposes no preview roles yet, so preview/prefix read them via
-// guarded access (model.lastMessage ?? …) and degrade without warnings
-// until the backend provides them. Locked rows render obscured.
+// fallback, group icon + bold name + small time on the first row, last-message
+// preview with unread counter (Kaidan MessageCounter) on the second. The new
+// model roles (displayName, lastMessage, lastMessageIsOwn,
+// lastMessageSenderName) land in parallel, so they are read through guarded
+// access (model.lastMessage ?? …) and degrade without warnings until the
+// backend provides them. Locked rows render obscured.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -43,16 +44,38 @@ QQC2.ItemDelegate {
     property bool searchVisible: true
     property string searchText: ""
 
-    // Guarded preview: these roles do not exist yet and read as undefined.
-    readonly property string lastPreview: model.lastMessage ?? ""
-    readonly property bool lastIsDraft: model.lastMessageIsDraft ?? false
-    readonly property bool lastIsOwn: model.lastMessageIsOwn ?? false
-    readonly property string lastSender: model.lastMessageGroupChatSenderName ?? ""
+    // Phone-number fallback: the user part of the JID ("alice" from
+    // "alice@s.whatsapp.net"), used when no display name is available.
+    readonly property string phoneFallback: {
+        const at = delegate.jid.indexOf("@");
+        const bare = at >= 0 ? delegate.jid.slice(0, at) : delegate.jid;
+        const colon = bare.indexOf(":");
+        return colon >= 0 ? bare.slice(colon + 1) : bare;
+    }
+
+    // Title: the new displayName role when present, else the legacy name,
+    // else the phone number. "Locked chat" only while locked.
+    readonly property string displayTitle: {
+        if (delegate.isLocked)
+            return i18nc("@info", "Locked chat");
+        const display = delegate.model.displayName ?? "";
+        if (display !== "")
+            return display;
+        if (delegate.name !== "")
+            return delegate.name;
+        return delegate.phoneFallback;
+    }
+
+    // Guarded preview: these roles land in parallel and read as undefined
+    // until the backend provides them.
+    readonly property string lastPreview: delegate.model.lastMessage ?? ""
+    readonly property bool lastIsOwn: delegate.model.lastMessageIsOwn ?? false
+    readonly property string lastSender: delegate.model.lastMessageSenderName ?? ""
     readonly property bool isGroup: delegate.kind === "group" || delegate.kind === "community"
 
     visible: searchVisible
     height: searchVisible ? implicitHeight : 0
-    Accessible.name: isLocked ? i18nc("@info:accessibility", "Locked chat") : name
+    Accessible.name: delegate.displayTitle
 
     contentItem: RowLayout {
         spacing: Kirigami.Units.largeSpacing
@@ -60,7 +83,7 @@ QQC2.ItemDelegate {
         Components.Avatar {
             Layout.preferredWidth: Kirigami.Units.gridUnit * 2
             Layout.preferredHeight: Kirigami.Units.gridUnit * 2
-            name: delegate.isLocked ? "" : delegate.name
+            name: delegate.displayTitle
             visible: !delegate.isLocked
         }
         Kirigami.Icon {
@@ -79,7 +102,7 @@ QQC2.ItemDelegate {
                 spacing: Kirigami.Units.smallSpacing
 
                 Kirigami.Icon {
-                    source: "system-users"
+                    source: "system-users-symbolic"
                     Layout.preferredWidth: nameLabel.height
                     Layout.preferredHeight: nameLabel.height
                     visible: delegate.isGroup
@@ -93,12 +116,13 @@ QQC2.ItemDelegate {
                     elide: Text.ElideRight
                     maximumLineCount: 1
                     font.weight: delegate.unreadCount > 0 ? Font.Medium : Font.Normal
-                    text: delegate.name !== "" ? delegate.name : i18nc("@info", "Locked chat")
+                    text: delegate.displayTitle
                 }
 
                 QQC2.Label {
                     color: Kirigami.Theme.disabledTextColor
                     font.weight: Font.Light
+                    font.pixelSize: Kirigami.Theme.defaultFont.pixelSize * 0.95
                     text: delegate.lastTs > 0 ? Qt.formatDateTime(new Date(delegate.lastTs * 1000), Qt.SystemLocaleShortDate) : ""
                 }
             }
@@ -107,20 +131,19 @@ QQC2.ItemDelegate {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
 
-                // Preview prefix (Draft:/Me:/sender:) lights up once the
-                // backend provides the roles; empty until then.
+                // Preview prefix (Kaidan RosterItemDelegate idiom: "You:" for
+                // own messages, "<sender>:" for group peers).
                 QQC2.Label {
                     visible: text !== ""
                     textFormat: Text.PlainText
                     elide: Text.ElideMiddle
                     Layout.maximumWidth: Kirigami.Units.gridUnit * 6
-                    color: delegate.lastIsDraft ? Kirigami.Theme.activeTextColor : Kirigami.Theme.disabledTextColor
-                    font.italic: delegate.lastIsDraft
+                    color: Kirigami.Theme.disabledTextColor
                     text: {
-                        if (delegate.lastIsDraft)
-                            return i18nc("@info:prefix", "Draft:");
+                        if (delegate.lastPreview === "")
+                            return "";
                         if (delegate.lastIsOwn)
-                            return i18nc("@info:prefix", "Me:");
+                            return i18nc("@info:prefix", "You:");
                         if (delegate.lastSender !== "")
                             return i18nc("@info:prefix", "%1:", delegate.lastSender);
                         return "";
@@ -130,21 +153,20 @@ QQC2.ItemDelegate {
                 QQC2.Label {
                     Layout.fillWidth: true
                     elide: Text.ElideRight
-                    color: delegate.lastIsDraft ? Kirigami.Theme.activeTextColor : Kirigami.Theme.disabledTextColor
-                    font.italic: !delegate.isLocked && delegate.lastPreview === "" && delegate.lastTs <= 0
+                    color: delegate.lastPreview !== "" ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
+                    font.weight: delegate.lastPreview !== "" && delegate.unreadCount > 0 ? Font.Normal : Font.Light
+                    font.italic: delegate.lastPreview === ""
                     text: {
                         if (delegate.isLocked)
                             return i18nc("@info", "Unlock to view this chat");
                         if (delegate.lastPreview !== "")
                             return delegate.lastPreview;
-                        if (delegate.lastTs <= 0)
-                            return i18nc("@info", "No messages yet");
-                        return delegate.kind;
+                        return i18nc("@info", "No messages yet");
                     }
                 }
 
                 Kirigami.Icon {
-                    source: "pin"
+                    source: "pin-symbolic"
                     Layout.preferredWidth: Kirigami.Units.iconSizes.small
                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
                     visible: delegate.pinned
@@ -152,7 +174,7 @@ QQC2.ItemDelegate {
                 }
 
                 Kirigami.Icon {
-                    source: "audio-volume-muted"
+                    source: "notifications-disabled-symbolic"
                     Layout.preferredWidth: Kirigami.Units.iconSizes.small
                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
                     visible: delegate.isMuted
@@ -190,7 +212,7 @@ QQC2.ItemDelegate {
         if (delegate.isLocked)
             delegate.unlockRequested(delegate.jid);
         else
-            delegate.chatOpened(delegate.jid, delegate.name);
+            delegate.chatOpened(delegate.jid, delegate.displayTitle);
     }
     onPressAndHold: delegate.contextRequested(delegate.jid, delegate.isLocked)
 
