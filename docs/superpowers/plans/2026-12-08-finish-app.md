@@ -90,6 +90,16 @@ Lots: L9 media = Tasks 11-12; L10 chat actions = Task 13; L8 names = Task 10 (af
 - Tests: mock-link test per action; event→store idempotency tests; smoke.
 - Commit per action group.
 
+### Task 14: Shell polish from user screenshots (rail, list header, chat header, composer)
+- Files: src/qml/nav/NavRail.qml, src/qml/ReadyPage.qml (rail placement only), src/qml/chats/ChatListPage.qml (header only), src/qml/chat/ChatPage.qml (header only), src/qml/chat/Composer.qml (look only), src/qml/elements/* as needed.
+- User words (verbatim, pt-BR): "essa sidebar com os itens esta mal encaixada. Deve ser algo mais na pegada do NeoChat com os icones alinhados superiormente: Chats, Updates, Communities, Calls, Media, > More" ; "A barra com a imagem do perfil da pessoa esta sem paddings e respiros adequados." ; "O kaidan é dono das refs, basta ter curiosidade para ver".
+- Screenshots (read them): /tmp/claude-1000/-home-gusmunix-Developer-WhatsApp-Plasma/5a677d5c-5e8a-4855-9fb3-ce922a21eec4/images/13.png (ours vs Kaidan list header), 14.png (WhatsApp rail), 15.png (our chat header: avatar touching edges, no padding, wrong icons), 16.png (Kaidan composer area), 17.png (Kaidan chat header: large avatar with breathing room, call/video/search icons).
+- Rail: port NeoChat /home/gusmunix/Developer/WhatsApp-Plasma/labs/neochat/src/rooms/SpaceDrawer.qml structure — entries stacked from the TOP in this order: Chats, Updates, Communities, Calls, Media, then a "More" expander (arrow + label) revealing Locked, Archived, Starred; icon + label rows when wide, icon-only with tooltips when narrow; consistent item height/padding; profile avatar pinned at the bottom with proper margins. Nothing vertically centred or floating.
+- List header: exactly Kaidan /home/gusmunix/Developer/WhatsApp-Plasma/labs/kaidan/src/qml/RosterPage.qml header — hamburger/menu button, rounded search field, small filter and favourite tool buttons (normal ToolButton icon size, not oversized), new-chat via menu or small button. No chip row: All/Unread/Favorites/Groups live in the filter button menu (Kaidan /home/gusmunix/Developer/WhatsApp-Plasma/labs/kaidan/src/qml/elements/RosterFilteringArea* or equivalent) with the active filter marked.
+- Chat header: exactly Kaidan /home/gusmunix/Developer/WhatsApp-Plasma/labs/kaidan/src/qml/ChatPage.qml header (see 17.png): Kaidan avatar size and margins, name with Kirigami heading, right-side ToolButtons call-start, camera-video (verify Breeze names), search (system-search), overflow; vertical padding like Kaidan.
+- Composer: Kaidan MessageComposition look (/home/gusmunix/Developer/WhatsApp-Plasma/labs/kaidan/src/qml/elements/ or ChatPage sending pane; 16.png): rounded field with emoji left, attach + mic/send right, proper margins.
+- Tests: smoke ReadyPage, chats/ChatListPage, chat/ChatPage with probe rows, zero warnings. Commit per area.
+
 ## Later waves (planned after wave 1 lands; IDs from recon/phases.md)
 - Wave 2: U2 QML wiring (avatars in rows/header/rail), P2 media (P2-1..P2-4), P3-1 app-state chat actions.
 - Wave 3: P3-2..P3-5 message ops/rich messages, P4 groups/communities.
