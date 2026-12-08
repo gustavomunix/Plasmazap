@@ -221,10 +221,6 @@ pub struct MessageState {
     rows: Vec<MessageView>,
     has_more: bool,
     peer_typing: bool,
-    /// `chats.unread` snapshot taken by `open` (Kaidan parity, Task 17):
-    /// the timeline positions at the first unread message and the
-    /// jump-to-latest button badges this pending count.
-    unread_count: i64,
     authed: HashSet<String>,
     ops: Vec<ModelOp>,
     /// Latest `(received, total)` per in-flight media id (P2-1).
@@ -248,7 +244,6 @@ impl MessageState {
             rows: Vec::new(),
             has_more: false,
             peer_typing: false,
-            unread_count: 0,
             authed: HashSet::new(),
             ops: Vec::new(),
             media_progress: std::collections::HashMap::new(),
@@ -262,7 +257,6 @@ impl MessageState {
         self.rows.clear();
         self.has_more = false;
         self.peer_typing = false;
-        self.unread_count = 0;
         self.authed.clear();
         self.ops.clear();
         self.media_progress.clear();
@@ -283,10 +277,6 @@ impl MessageState {
 
     pub fn peer_typing(&self) -> bool {
         self.peer_typing
-    }
-
-    pub fn unread_count(&self) -> i64 {
-        self.unread_count
     }
 
     pub fn set_typing(&mut self, typing: bool) {
@@ -326,11 +316,6 @@ impl MessageState {
         self.peer_typing = false;
         self.media_progress.clear();
         self.requested_older_for = None;
-        self.unread_count = conn
-            .query_row("SELECT unread FROM chats WHERE jid = ?1", [&canon], |r| {
-                r.get::<_, i64>(0)
-            })
-            .unwrap_or(0);
         if Self::is_locked(conn, &canon) && !self.authed.contains(&canon) {
             self.has_more = false;
             return;
@@ -592,7 +577,6 @@ pub mod qobject {
         #[qproperty(bool, has_more)]
         #[qproperty(bool, peer_typing)]
         #[qproperty(bool, locked)]
-        #[qproperty(i32, unread_count)]
         type MessageModel = super::MessageModelRust;
 
         #[inherit]
@@ -666,7 +650,6 @@ pub struct MessageModelRust {
     has_more: bool,
     peer_typing: bool,
     locked: bool,
-    unread_count: i32,
     state: MessageState,
     db_path: String,
     key_hex: String,
@@ -681,7 +664,6 @@ impl Default for MessageModelRust {
             has_more: false,
             peer_typing: false,
             locked: false,
-            unread_count: 0,
             state: MessageState::new(),
             db_path: String::new(),
             key_hex: String::new(),
@@ -700,19 +682,13 @@ impl qobject::MessageModel {
     }
 
     fn sync_props(mut self: Pin<&mut Self>) {
-        let (has_more, typing, chat, unread_count) = {
+        let (has_more, typing, chat) = {
             let st = &self.as_mut().rust_mut().state;
-            (
-                st.has_more(),
-                st.peer_typing(),
-                st.chat().to_string(),
-                st.unread_count(),
-            )
+            (st.has_more(), st.peer_typing(), st.chat().to_string())
         };
         self.as_mut().set_has_more(has_more);
         self.as_mut().set_peer_typing(typing);
         self.as_mut().set_chat_jid(QString::from(&chat));
-        self.as_mut().set_unread_count(unread_count as i32);
         let locked = match self.as_mut().db() {
             Some(conn) => self.as_mut().rust_mut().state.is_open_locked(&conn),
             None => false,
@@ -1120,28 +1096,6 @@ mod tests {
         // Redelivery of the same batch plans nothing (idempotent).
         assert!(s.plan_head(&conn, 3).is_empty());
         assert_eq!(s.commit_head(Vec::new()), None);
-    }
-
-    /// Kaidan parity (Task 17): opening a chat snapshots its `chats.unread`
-    /// counter so the timeline can position at the first unread message and
-    /// the jump-to-latest button can badge the pending count.
-    #[test]
-    fn open_snapshots_unread_count_from_chats() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
-        let mut s = open_with(&conn, 5);
-        // Inbound intake bumps `chats.unread`; `open` snapshots it.
-        assert_eq!(s.unread_count(), 5);
-        // Clearing the counter (mark-read) is reflected on the next open.
-        conn.execute("UPDATE chats SET unread = 0 WHERE jid = ?1", [CHAT])
-            .unwrap();
-        s.open(&conn, CHAT);
-        assert_eq!(s.unread_count(), 0);
-        // An explicit non-zero counter snapshots too.
-        conn.execute("UPDATE chats SET unread = 3 WHERE jid = ?1", [CHAT])
-            .unwrap();
-        s.open(&conn, CHAT);
-        assert_eq!(s.unread_count(), 3);
     }
 
     /// The QML timeline renders BottomToTop over this model and opens at
