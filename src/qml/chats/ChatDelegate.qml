@@ -42,6 +42,7 @@ QQC2.ItemDelegate {
     required property bool favorite
     // Exposes the row object so roles the backend does not provide yet read as undefined.
     required property var model
+    required property int index
     property bool searchVisible: true
     property string searchText: ""
 
