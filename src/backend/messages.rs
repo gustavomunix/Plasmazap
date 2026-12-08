@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Commands (bridge → backend) and domain events (backend → bridge), plus the hub joining them.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::sync::mpsc;
 
 // L1b translation + history-intake modules. They are declared here — not in
@@ -482,6 +485,17 @@ pub trait EventSink: Send + Sync {
     fn emit(&self, ev: DomainEvent) -> bool;
 }
 
+/// Process-global request id source for `Command`s that carry a `req_id`
+/// (`SendText` from the composer and from notification replies, Task 19
+/// message ops): one counter so `pending-{req_id}` local ids never collide
+/// across senders (F1a contract; F1b calls this for composer sends).
+static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Next send/request id (starts at 1, never 0).
+pub fn next_req_id() -> u64 {
+    NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Default)]
 pub struct Hub {
     commands: Mutex<Option<mpsc::UnboundedSender<Command>>>,
@@ -550,6 +564,14 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.alive
         }
+    }
+
+    #[test]
+    fn next_req_id_is_monotonic_and_nonzero() {
+        let a = next_req_id();
+        let b = next_req_id();
+        assert!(a >= 1);
+        assert!(b > a);
     }
 
     #[test]
