@@ -5,6 +5,8 @@ import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import io.github.whatsapp_plasma.WhatsAppPlasma
 
+import "onboarding" as Onboarding
+
 Kirigami.ApplicationWindow {
     id: root
 
@@ -29,206 +31,33 @@ Kirigami.ApplicationWindow {
         Qt.quit();
     }
 
-    function createPage(url) {
-        const comp = Qt.createComponent(Qt.resolvedUrl(url));
-        if (comp.status !== Component.Ready) {
-            console.warn("createPage: cannot load " + url + ": " + comp.errorString());
-            return null;
-        }
-        const obj = comp.createObject(pageStack);
-        if (!obj)
-            console.warn("createPage: cannot instantiate " + url);
-        return obj;
-    }
-
-    function showWelcome() {
-        if (currentKind === "welcome")
-            return;
-        const page = createPage("onboarding/WelcomePage.qml");
-        if (!page)
-            return;
-        page.accepted.connect(function (method) {
-            showPair(method === "code" ? "code" : "qr");
-        });
-        currentKind = "welcome";
-        pageStack.replace(page);
-    }
-
-    function showPair(kind) {
-        if (currentKind === kind)
-            return;
-        const page = createPage(kind === "code" ? "onboarding/PairCodePage.qml" : "onboarding/PairQrPage.qml");
-        if (!page)
-            return;
-        page.useOtherMethod.connect(function () {
-            showPair(kind === "code" ? "qr" : "code");
-        });
-        currentKind = kind;
-        pageStack.replace(page);
-    }
-
-    function showSyncing() {
-        if (currentKind === "syncing")
-            return;
-        currentKind = "syncing";
-        pageStack.replace(syncingPage);
-    }
-
-    function showReady() {
-        if (currentKind === "ready")
-            return;
-        currentKind = "ready";
-        pageStack.replace(readyShell);
-    }
-
-    function applyState() {
-        switch (AppController.state) {
-        case "onboarding":
-            showWelcome();
-            break;
-        case "pairing":
-            // Keep the current pair page; it is already on the stack.
-            if (currentKind !== "qr" && currentKind !== "code")
-                showPair("qr");
-            break;
-        case "syncing":
-            showSyncing();
-            break;
-        case "ready":
-            showReady();
-            break;
-        default:
-            console.warn("applyState: unknown state '" + AppController.state + "', falling back to WelcomePage");
-            showWelcome();
-            break;
-        }
-    }
-
-    // Ready state: adaptive 3-column layout (plan Task 11). Wide shells show
-    // a labelled rail plus list and conversation; medium shells collapse the
-    // rail to icons and show list or conversation; narrow shells show one
-    // column with a back affordance. Non-chat sections are placeholders
-    // until their lots land.
-    readonly property bool wideShell: root.width >= Kirigami.Units.gridUnit * 65
-    readonly property bool mediumShell: root.width >= Kirigami.Units.gridUnit * 40
-
+    // Pages are instantiated synchronously with createObject (parented to
+    // the stack) and then handed to push/replace as objects. Passing a bare
+    // Component lets the PageRow incubate it asynchronously, which Qt reports
+    // as "Created graphical object was not placed in the graphics scene".
     Component {
-        id: readyShell
-        Kirigami.Page {
-            id: readyPage
-            title: i18nc("@title", "Plasmazap")
-
-            property string selectedChat: ""
-            property string selectedName: ""
-            property string currentSection: "chats"
-
-            ColumnLayout {
-                anchors.fill: parent
-                spacing: 0
-
-                Kirigami.InlineMessage {
-                    Layout.fillWidth: true
-                    type: Kirigami.MessageType.Error
-                    visible: AppController.banned
-                    text: AppController.errorText !== "" ? AppController.errorText : i18nc("@info", "This account is temporarily banned by WhatsApp.")
-                }
-
-                Kirigami.InlineMessage {
-                    Layout.fillWidth: true
-                    type: Kirigami.MessageType.Error
-                    visible: AppController.errorText !== "" && !AppController.banned
-                    text: AppController.errorText
-                    actions: [
-                        Kirigami.Action {
-                            text: i18nc("@action:button", "Try again")
-                            icon.name: "view-refresh"
-                            visible: typeof AppController.retry === "function"
-                            onTriggered: AppController.retry()
-                        }
-                    ]
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    spacing: 0
-
-                    Loader {
-                        id: railLoader
-                        Layout.fillHeight: true
-                        Layout.preferredWidth: item ? item.implicitWidth : 0
-                        visible: root.mediumShell
-                        source: Qt.resolvedUrl("nav/NavRail.qml")
-                        onLoaded: {
-                            item.labelled = Qt.binding(() => root.wideShell);
-                            item.unreadCount = Qt.binding(() => listLoader.item ? listLoader.item.unreadTotal : 0);
-                            item.currentSection = Qt.binding(() => readyPage.currentSection);
-                            item.profileName = Qt.binding(() => AppController.phoneNumber);
-                            item.sectionSelected.connect((section) => readyPage.currentSection = section);
-                        }
-                    }
-
-                    Kirigami.Separator {
-                        Layout.fillHeight: true
-                        visible: railLoader.visible
-                    }
-
-                    Loader {
-                        id: listLoader
-                        Layout.fillHeight: true
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 18
-                        Layout.fillWidth: !root.wideShell
-                        visible: readyPage.currentSection === "chats" && (root.wideShell || readyPage.selectedChat === "")
-                        source: Qt.resolvedUrl("chats/ChatListPage.qml")
-                        onLoaded: {
-                            item.chatSelected.connect((jid, name) => {
-                                readyPage.selectedChat = jid;
-                                readyPage.selectedName = name;
-                                convoLoader.setSource(Qt.resolvedUrl("chat/ChatPage.qml"), {
-                                    "chatJid": jid,
-                                    "chatName": name,
-                                    "showBack": !root.mediumShell
-                                });
-                            });
-                        }
-                    }
-
-                    Kirigami.Separator {
-                        Layout.fillHeight: true
-                        visible: listLoader.visible && convoLoader.visible
-                    }
-
-                    Loader {
-                        id: convoLoader
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        visible: readyPage.currentSection === "chats" && (root.wideShell || readyPage.selectedChat !== "")
-                        source: Qt.resolvedUrl("chat/EmptyChatPage.qml")
-                        onLoaded: {
-                            if (item && typeof item.navigateBack === "function") {
-                                item.navigateBack.connect(() => {
-                                    readyPage.selectedChat = "";
-                                    readyPage.selectedName = "";
-                                });
-                            }
-                        }
-                    }
-
-                    Kirigami.PlaceholderMessage {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        visible: readyPage.currentSection !== "chats"
-                        icon.name: "package"
-                        text: i18nc("@info", "Coming in a later version")
-                        explanation: i18nc("@info", "This section arrives with its own update.")
-                    }
-                }
-            }
+        id: welcomeComp
+        Onboarding.WelcomePage {
+            onAccepted: (method) => root.showPair(method === "code" ? "code" : "qr")
         }
     }
 
     Component {
-        id: syncingPage
+        id: pairQrComp
+        Onboarding.PairQrPage {
+            onUseOtherMethod: () => root.showPair("code")
+        }
+    }
+
+    Component {
+        id: pairCodeComp
+        Onboarding.PairCodePage {
+            onUseOtherMethod: () => root.showPair("qr")
+        }
+    }
+
+    Component {
+        id: syncingComp
         Kirigami.Page {
             title: i18nc("@title", "Plasmazap")
             ColumnLayout {
@@ -269,6 +98,72 @@ Kirigami.ApplicationWindow {
                     ]
                 }
             }
+        }
+    }
+
+    Component {
+        id: readyComp
+        ReadyPage {
+        }
+    }
+
+    function place(comp) {
+        const obj = comp.createObject(pageStack);
+        if (!obj) {
+            console.warn("place: cannot instantiate " + comp);
+            return;
+        }
+        pageStack.replace(obj);
+    }
+
+    function showWelcome() {
+        if (currentKind === "welcome")
+            return;
+        currentKind = "welcome";
+        place(welcomeComp);
+    }
+
+    function showPair(kind) {
+        if (currentKind === kind)
+            return;
+        currentKind = kind;
+        place(kind === "code" ? pairCodeComp : pairQrComp);
+    }
+
+    function showSyncing() {
+        if (currentKind === "syncing")
+            return;
+        currentKind = "syncing";
+        place(syncingComp);
+    }
+
+    function showReady() {
+        if (currentKind === "ready")
+            return;
+        currentKind = "ready";
+        place(readyComp);
+    }
+
+    function applyState() {
+        switch (AppController.state) {
+        case "onboarding":
+            showWelcome();
+            break;
+        case "pairing":
+            // Keep the current pair page; it is already on the stack.
+            if (currentKind !== "qr" && currentKind !== "code")
+                showPair("qr");
+            break;
+        case "syncing":
+            showSyncing();
+            break;
+        case "ready":
+            showReady();
+            break;
+        default:
+            console.warn("applyState: unknown state '" + AppController.state + "', falling back to WelcomePage");
+            showWelcome();
+            break;
         }
     }
 

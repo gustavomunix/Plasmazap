@@ -12,8 +12,12 @@ import org.kde.kirigami as Kirigami
 
 import "../elements" as Elements
 
-Kirigami.ScrollablePage {
+Kirigami.Page {
     id: pane
+
+    // Marker for the ready shell's narrow/wide adaptation (Kaidan
+    // showProperPageForNarrorWindow idiom): true while this page is on top.
+    property bool isEmptyChat: true
 
     title: i18nc("@title", "Plasmazap")
 

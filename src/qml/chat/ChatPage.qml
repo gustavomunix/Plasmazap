@@ -32,12 +32,14 @@ Kirigami.ScrollablePage {
     id: page
 
     signal sendRequested(string chatJid, string body)
-    signal navigateBack()
+
+    // Marker for the ready shell's narrow/wide adaptation (Kaidan
+    // showProperPageForNarrorWindow idiom): true while this page is on top.
+    property bool isChatPage: true
 
     property string chatJid: ""
     property string chatName: ""
     property bool peerTyping: false
-    property bool showBack: false
 
     title: page.chatName !== "" ? page.chatName : i18nc("@title", "Chat")
 
@@ -87,15 +89,6 @@ Kirigami.ScrollablePage {
 
     header: RowLayout {
         spacing: Kirigami.Units.smallSpacing
-
-        QQC2.ToolButton {
-            visible: page.showBack
-            icon.name: "go-previous"
-            text: i18nc("@action:button", "Back")
-            display: QQC2.AbstractButton.IconOnly
-            Accessible.name: i18nc("@action:button", "Back to chats")
-            onClicked: page.navigateBack()
-        }
 
         Components.Avatar {
             Layout.preferredWidth: Kirigami.Units.gridUnit * 2

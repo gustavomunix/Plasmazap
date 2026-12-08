@@ -38,6 +38,12 @@ Item {
     required property double ticks
     required property string mediaId
     required property string quotedId
+    // Exposes the row object so roles the backend does not provide yet read as undefined.
+    required property var model
+
+    // Guarded sender name: the new senderName role lands in parallel and
+    // reads as undefined until the backend provides it.
+    readonly property string senderDisplay: (message.model.senderName ?? "") !== "" ? message.model.senderName : message.sender
 
     property bool showDateHeader: false
     property string dateLabel: ""
@@ -63,7 +69,7 @@ Item {
     // Width comes from the timeline; height follows the wrapped content.
     height: column.implicitHeight
 
-    Accessible.name: fromMe ? i18nc("@info:accessibility", "Your message: %1", body) : i18nc("@info:accessibility", "Message from %1: %2", sender, body)
+    Accessible.name: fromMe ? i18nc("@info:accessibility", "Your message: %1", body) : i18nc("@info:accessibility", "Message from %1: %2", senderDisplay, body)
 
     ColumnLayout {
         id: column
@@ -107,11 +113,11 @@ Item {
 
                     QQC2.Label {
                         Layout.fillWidth: true
-                        visible: !message.fromMe && message.sender !== ""
+                        visible: !message.fromMe && message.senderDisplay !== ""
                         elide: Text.ElideRight
                         font.weight: Font.Medium
-                        color: message.senderColor(message.sender)
-                        text: message.locked ? "" : message.sender
+                        color: message.senderColor(message.senderDisplay)
+                        text: message.locked ? "" : message.senderDisplay
                     }
 
                     ReferencedMessage {
