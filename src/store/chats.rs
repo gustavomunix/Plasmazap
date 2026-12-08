@@ -72,8 +72,14 @@ fn record_alias(conn: &Connection, alias: &str, canonical: &str) -> Result<(), r
 
 /// Insert or replace the chat row for `chat.jid` (after canonicalisation).
 /// `last_ts`/`unread` only advance monotonically so an out-of-order replay
-/// of an older snapshot can never regress them; the chat `name` never
-/// regresses either (a stored real name survives an empty or fallback
+/// of an older snapshot can never regress them — except that a history
+/// re-import carrying a stale unread count never resurrects a chat the user
+/// already read (`unread = 0` at a watermark strictly newer than the replay:
+/// the phone's read state wins over the stale snapshot). Strictly newer
+/// (not equal): a count arriving at the same watermark is fresher phone
+/// state (same-second traffic never advances the watermark) and still wins
+/// by max — pinned by `plan_upsert_inserts_new_and_updates_known`. The chat `name`
+/// never regresses either (a stored real name survives an empty or fallback
 /// replay, mirroring the ranked name chain). Every other column stays
 /// last-writer-wins. Storage errors are logged and swallowed so callers
 /// never lose traffic.
@@ -89,7 +95,8 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
            kind = excluded.kind, name = excluded.name, avatar_id = excluded.avatar_id,
            last_msg_key = excluded.last_msg_key,
            last_ts = max(last_ts, excluded.last_ts),
-           unread = max(unread, excluded.unread),
+           unread = CASE WHEN last_ts > excluded.last_ts AND unread = 0
+                    THEN 0 ELSE max(unread, excluded.unread) END,
            unread_mention = excluded.unread_mention,
            pinned_ts = excluded.pinned_ts, muted_until = excluded.muted_until,
            archived = excluded.archived, locked = excluded.locked,
@@ -983,6 +990,105 @@ mod tests {
             })
             .unwrap();
         assert_eq!((last_ts, unread), (120, 6));
+    }
+
+    #[test]
+    fn history_reimport_does_not_resurrect_read_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let row = |last_ts, unread| ChatRow {
+            jid: "c@s.whatsapp.net".to_string(),
+            last_ts,
+            unread,
+            ..ChatRow::default()
+        };
+        // The user read the chat (counters zeroed at the newest watermark).
+        upsert_chat(&conn, &row(200, 0));
+        // A stale history replay (older snapshot, stale unread count) must
+        // neither re-inflate the counter nor regress the watermark.
+        upsert_chat(&conn, &row(100, 5));
+        let (last_ts, unread): (i64, i64) = conn
+            .query_row("SELECT last_ts, unread FROM chats", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((last_ts, unread), (200, 0));
+        // A newer snapshot (fresher phone state) still advances both.
+        upsert_chat(&conn, &row(300, 2));
+        let (last_ts, unread): (i64, i64) = conn
+            .query_row("SELECT last_ts, unread FROM chats", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((last_ts, unread), (300, 2));
+        // Same watermark, new count: fresher phone state (same-second
+        // traffic never advances the watermark) still wins by max — this is
+        // the `plan_upsert_inserts_new_and_updates_known` contract, so the
+        // guard is strictly-newer only.
+        upsert_chat(&conn, &row(300, 7));
+        let unread: i64 = conn
+            .query_row("SELECT unread FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unread, 7);
+        // And a first sync over a fresh row still takes the phone's count.
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "fresh@s.whatsapp.net".to_string(),
+                last_ts: 400,
+                unread: 3,
+                ..ChatRow::default()
+            },
+        );
+        let fresh: i64 = conn
+            .query_row(
+                "SELECT unread FROM chats WHERE jid = 'fresh@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fresh, 3);
+    }
+
+    #[test]
+    fn stale_replay_messages_do_not_bump_read_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let inbound = |id: &str, ts: i64| MessageRow {
+            chat: "c@s.whatsapp.net".to_string(),
+            id: id.to_string(),
+            sender: "c@s.whatsapp.net".to_string(),
+            ts,
+            ..Default::default()
+        };
+        // The user read the chat at watermark 200.
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "c@s.whatsapp.net".to_string(),
+                last_ts: 200,
+                unread: 0,
+                ..ChatRow::default()
+            },
+        );
+        // A stale replay (rows new to the store, but older than the
+        // watermark) lands without touching the counter or the watermark.
+        assert!(upsert_message(&conn, &inbound("m1", 50)));
+        assert!(upsert_message(&conn, &inbound("m2", 100)));
+        let (last_ts, unread): (i64, i64) = conn
+            .query_row("SELECT last_ts, unread FROM chats", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((last_ts, unread), (200, 0));
+        // Live traffic newer than the watermark still counts.
+        assert!(upsert_message(&conn, &inbound("m3", 250)));
+        let (last_ts, unread): (i64, i64) = conn
+            .query_row("SELECT last_ts, unread FROM chats", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((last_ts, unread), (250, 1));
     }
 
     #[test]
