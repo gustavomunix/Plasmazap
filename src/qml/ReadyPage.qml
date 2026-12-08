@@ -34,8 +34,6 @@ Kirigami.Page {
     // Edge-to-edge columns like the macOS app.
     padding: 0
 
-    // Kaidan pageStack.currentItem idiom: the visible top page.
-    readonly property var currentPage: contentRow.currentItem
     // True while a real conversation is on top (not the list, the empty
     // pane, or a settings page). Drives the Esc/back shortcut in all widths.
     readonly property bool chatOpen: {
@@ -406,6 +404,13 @@ Kirigami.Page {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 defaultColumnWidth: Kirigami.Units.gridUnit * 18
+                // NeoChat Main.qml idiom: DynamicColumns in wide shells so a
+                // column's interactive ColumnView hints (preferredWidth with
+                // its persisted value, min/max) take effect. PageRow's own
+                // FixedColumns sizes every non-last column to
+                // defaultColumnWidth and ignores preferredWidth entirely
+                // (ColumnView childWidth). Narrow shells stay SingleColumn.
+                columnView.columnResizeMode: contentRow.wideMode ? Kirigami.ColumnView.DynamicColumns : Kirigami.ColumnView.SingleColumn
             }
         }
     }
