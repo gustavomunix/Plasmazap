@@ -13,7 +13,7 @@
 //! A trailing backlog is also flushed by every QML invokable, so at most one
 //! window of staleness can survive without further traffic.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -147,25 +147,48 @@ impl From<&ChatRow> for ChatRowView {
 
 impl ChatRowView {
     /// Fill the resolved roles from the store: display name via the ranked
-    /// name chain, latest-message preview plus (for groups) its sender name.
-    fn enrich(conn: &Connection, row: &ChatRow) -> Self {
+    /// name chain, latest-message preview plus (for groups) its sender
+    /// name, sharing lookups across one reload through `cache`.
+    fn enrich_cached(conn: &Connection, row: &ChatRow, cache: &mut EnrichCache) -> Self {
         let mut v = ChatRowView::from(row);
-        let canon = chats::resolve_canonical(conn, &row.jid);
-        v.display_name = crate::store::names::resolve_display_name(conn, &canon);
-        v.is_fallback_name = crate::store::names::is_fallback_name(&canon, &v.display_name);
+        let canon = cache
+            .canon
+            .entry(row.jid.clone())
+            .or_insert_with(|| chats::resolve_canonical(conn, &row.jid))
+            .clone();
+        let (display, fallback) = cache
+            .display
+            .entry(canon.clone())
+            .or_insert_with(|| {
+                let display = crate::store::names::resolve_display_name(conn, &canon);
+                let fallback = crate::store::names::is_fallback_name(&canon, &display);
+                (display, fallback)
+            })
+            .clone();
+        v.display_name = display;
+        v.is_fallback_name = fallback;
         if let Some(p) = crate::store::names::latest_preview(conn, &row.jid) {
             v.last_message = p.text;
             v.last_message_is_own = p.from_me;
             if row.kind == "group" || row.kind == "community" {
-                v.last_message_sender_name =
-                    crate::store::names::resolve_sender_name(conn, &p.sender);
+                v.last_message_sender_name = cache
+                    .sender
+                    .entry(p.sender.clone())
+                    .or_insert_with(|| crate::store::names::resolve_sender_name(conn, &p.sender))
+                    .clone();
             }
         }
-        v.avatar_url = crate::store::avatars::avatar_url_for(
-            conn,
-            crate::store::avatars::AvatarOwner::Chat,
-            &canon,
-        );
+        v.avatar_url = cache
+            .avatar
+            .entry(canon.clone())
+            .or_insert_with(|| {
+                crate::store::avatars::avatar_url_for(
+                    conn,
+                    crate::store::avatars::AvatarOwner::Chat,
+                    &canon,
+                )
+            })
+            .clone();
         v
     }
 }
@@ -183,6 +206,21 @@ pub enum Cell {
     Bool(bool),
     /// String list (Task 19 reaction pills): a `QStringList` variant.
     List(Vec<String>),
+}
+
+/// First-window size for the roster (F1b item 7.2): the GUI thread used to
+/// enrich up to 1000 chats per reload; older windows load on `fetchMore`.
+pub const CHAT_WINDOW: i64 = 200;
+
+/// Per-reload memo for row enrichment (F1b item 7.2): rows converging on
+/// one canonical JID (learned LID∼PN aliases) share every lookup but the
+/// per-row latest-message preview.
+#[derive(Default)]
+pub struct EnrichCache {
+    canon: HashMap<String, String>,
+    display: HashMap<String, (String, bool)>,
+    sender: HashMap<String, String>,
+    avatar: HashMap<String, String>,
 }
 
 /// Filter chips (§7): 0 All, 1 Unread, 2 Favorites, 3 Groups, 4 Archived.
@@ -280,6 +318,8 @@ pub struct ChatListState {
     rows: Vec<ChatRowView>,
     filter: ChatFilter,
     authed: HashSet<String>,
+    /// A full first window means older rows may exist (loaded on `fetchMore`).
+    has_more: bool,
     ops: Vec<ModelOp>,
 }
 
@@ -295,12 +335,17 @@ impl ChatListState {
             rows: Vec::new(),
             filter: ChatFilter::All,
             authed: HashSet::new(),
+            has_more: false,
             ops: Vec::new(),
         }
     }
 
     pub fn rows(&self) -> &[ChatRowView] {
         &self.rows
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.has_more
     }
 
     pub fn filter(&self) -> ChatFilter {
@@ -319,6 +364,7 @@ impl ChatListState {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.authed.clear();
+        self.has_more = false;
         self.ops.clear();
     }
 
@@ -386,12 +432,44 @@ impl ChatListState {
         }
     }
 
-    /// Full reload honoring the filter (Qt wraps it in begin/end reset).
+    /// Full reload honoring the filter (Qt wraps it in begin/end reset):
+    /// the first `CHAT_WINDOW` rows only — older windows load on
+    /// `fetchMore`, so one reload never enriches the whole account.
     pub fn replace(&mut self, conn: &Connection) {
-        self.rows = chats::list_chats(conn, self.filter, 1000, 0)
+        let mut cache = EnrichCache::default();
+        self.rows = chats::list_chats(conn, self.filter, CHAT_WINDOW, 0)
             .iter()
-            .map(|r| ChatRowView::enrich(conn, r))
+            .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
             .collect();
+        self.has_more = self.rows.len() as i64 == CHAT_WINDOW;
+    }
+
+    /// Plan the next older window after the held rows (Qt brackets commit).
+    pub fn plan_fetch(&self, conn: &Connection) -> Vec<ChatRowView> {
+        if !self.has_more {
+            return Vec::new();
+        }
+        let mut cache = EnrichCache::default();
+        chats::list_chats(conn, self.filter, CHAT_WINDOW, self.rows.len() as i64)
+            .iter()
+            .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
+            .collect()
+    }
+
+    /// Commit a fetched window; exactly one Qt primitive (or none). A short
+    /// window clears `has_more`: the account is fully loaded.
+    pub fn commit_fetch(&mut self, rows: Vec<ChatRowView>) -> Option<ModelOp> {
+        if rows.is_empty() {
+            self.has_more = false;
+            return None;
+        }
+        let first = self.rows.len() as i32;
+        self.rows.extend(rows);
+        let last = self.rows.len() as i32 - 1;
+        self.has_more = (last - first + 1) as i64 == CHAT_WINDOW;
+        let op = ModelOp::BeginInsertRows { first, last };
+        self.ops.push(op);
+        Some(op)
     }
 
     fn read_one(conn: &Connection, jid: &str) -> Option<ChatRowView> {
@@ -422,7 +500,7 @@ impl ChatListState {
                 })
             })
             .ok()
-            .map(|r| ChatRowView::enrich(conn, &r))
+            .map(|r| ChatRowView::enrich_cached(conn, &r, &mut EnrichCache::default()))
     }
 
     /// Plan a single-row upsert without mutating, so the Qt wrapper can emit
@@ -590,6 +668,15 @@ pub mod qobject {
         #[cxx_override]
         #[cxx_name = "roleNames"]
         fn role_names(self: &ChatListModel) -> QHash_i32_QByteArray;
+        /// QML `ListView` pulls older windows through these (F1b item 7.2).
+        #[qinvokable]
+        #[cxx_override]
+        #[cxx_name = "canFetchMore"]
+        fn can_fetch_more(self: &ChatListModel, parent: &QModelIndex) -> bool;
+        #[qinvokable]
+        #[cxx_override]
+        #[cxx_name = "fetchMore"]
+        fn fetch_more(self: Pin<&mut ChatListModel>, parent: &QModelIndex);
 
         #[qinvokable]
         #[cxx_name = "openDatabase"]
@@ -960,6 +1047,39 @@ impl qobject::ChatListModel {
         self.as_mut().flush_backlog();
     }
 
+    fn can_fetch_more(&self, parent: &qobject::QModelIndex) -> bool {
+        // List models fetch at the list level only (never under a parent).
+        !parent.is_valid() && self.rust().state.has_more()
+    }
+
+    fn fetch_more(mut self: Pin<&mut Self>, parent: &qobject::QModelIndex) {
+        if parent.is_valid() || !self.as_mut().rust_mut().state.has_more() {
+            return;
+        }
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return;
+        };
+        // SAFETY: `ptr` is this model's cached handle; fetching never calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        let plan = self.as_mut().rust_mut().state.plan_fetch(conn);
+        if plan.is_empty() {
+            self.as_mut().rust_mut().state.commit_fetch(Vec::new());
+            return;
+        }
+        let first = self.as_mut().rust().state.rows().len() as i32;
+        let last = first + plan.len() as i32 - 1;
+        let invalid = QModelIndex::default();
+        unsafe {
+            self.as_mut().begin_insert_rows(&invalid, first, last);
+        }
+        let _ = self.as_mut().rust_mut().state.commit_fetch(plan);
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        unsafe {
+            self.as_mut().end_insert_rows();
+        }
+    }
+
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
         i32::try_from(self.rust().state.rows().len()).unwrap_or(i32::MAX)
     }
@@ -1075,6 +1195,38 @@ mod tests {
         assert!(!g.admit(t0));
         assert!(!g.admit(t0 + COALESCE_WINDOW - Duration::from_nanos(1)));
         assert!(g.admit(t0 + COALESCE_WINDOW));
+    }
+
+    #[test]
+    fn replace_loads_first_window_and_reports_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for ts in 1..=(CHAT_WINDOW + 5) {
+            chats::upsert_chat(&conn, &chat(&format!("c{ts}@x"), 0, ts));
+        }
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        // First window only, newest first — not all 205 rows.
+        assert_eq!(s.rows().len(), CHAT_WINDOW as usize);
+        assert_eq!(s.rows()[0].last_ts, CHAT_WINDOW + 5);
+        assert!(s.has_more());
+        // The next window is the 5 oldest rows.
+        let plan = s.plan_fetch(&conn);
+        assert_eq!(plan.len(), 5);
+        assert_eq!(plan[0].last_ts, 5);
+        let op = s.commit_fetch(plan);
+        assert_eq!(
+            op,
+            Some(ModelOp::BeginInsertRows {
+                first: CHAT_WINDOW as i32,
+                last: CHAT_WINDOW as i32 + 4
+            })
+        );
+        assert_eq!(s.rows().len(), (CHAT_WINDOW + 5) as usize);
+        // A short window clears the flag: nothing left to fetch.
+        assert!(!s.has_more());
+        assert!(s.plan_fetch(&conn).is_empty());
+        assert_eq!(s.commit_fetch(Vec::new()), None);
     }
 
     #[test]

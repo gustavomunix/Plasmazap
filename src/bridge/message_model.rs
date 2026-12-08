@@ -7,7 +7,7 @@
 //! Paging delegates to `store::messages::page_messages` (`PAGE_SIZE` rows per
 //! window); rows already held are never duplicated.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex,
@@ -48,6 +48,10 @@ pub const ROLE_MEDIA_URL: i32 = 268;
 /// Bubble thumbnail as a `data:image/jpeg;base64,…` URL from `thumb_blob`,
 /// empty when the index carries none (P2-1).
 pub const ROLE_THUMBNAIL: i32 = 269;
+/// Thumbnails beyond this blob size never become `data:` URLs (F1b item
+/// 7.3): real JPEG thumbs are tens of KB, so anything larger is corrupt or
+/// wasteful to base64 on the GUI thread.
+pub const THUMB_BLOB_CAP: usize = 256 * 1024;
 /// Integer percent of the in-flight transfer (`received`/`total` from the
 /// latest `MediaProgress`), `-1` when no transfer is tracked (P2-1).
 pub const ROLE_MEDIA_PROGRESS: i32 = 270;
@@ -170,18 +174,44 @@ fn reaction_label(emoji: &str, count: i64) -> String {
     }
 }
 
+/// Per-window memo for timeline enrichment (F1b item 7.3): one chat's 20
+/// rows repeat a few senders, so the name/avatar chain resolves once per
+/// sender, not once per row.
+#[derive(Default)]
+pub struct RowEnrichCache {
+    sender: HashMap<String, (String, String)>,
+}
+
 impl MessageView {
     /// Fill the resolved sender name, avatar, media URLs, quoted preview
     /// and aggregated reactions from the store.
     fn enrich(conn: &Connection, row: &messages::MessageRow) -> Self {
+        Self::enrich_cached(conn, row, &mut RowEnrichCache::default())
+    }
+
+    /// Same enrichment, sharing sender lookups across one window through `cache`.
+    fn enrich_cached(
+        conn: &Connection,
+        row: &messages::MessageRow,
+        cache: &mut RowEnrichCache,
+    ) -> Self {
         let mut v = MessageView::from(row);
-        v.sender_name = crate::store::names::resolve_sender_name(conn, &row.sender);
-        let canon = chats::resolve_canonical(conn, &row.sender);
-        v.avatar_url = crate::store::avatars::avatar_url_for(
-            conn,
-            crate::store::avatars::AvatarOwner::Contact,
-            &canon,
-        );
+        let (name, avatar) = cache
+            .sender
+            .entry(row.sender.clone())
+            .or_insert_with(|| {
+                let name = crate::store::names::resolve_sender_name(conn, &row.sender);
+                let canon = chats::resolve_canonical(conn, &row.sender);
+                let avatar = crate::store::avatars::avatar_url_for(
+                    conn,
+                    crate::store::avatars::AvatarOwner::Contact,
+                    &canon,
+                );
+                (name, avatar)
+            })
+            .clone();
+        v.sender_name = name;
+        v.avatar_url = avatar;
         v.refresh_media(conn);
         if let Some(qid) = row.quoted_id.as_deref().filter(|s| !s.is_empty()) {
             let chat_canon = chats::resolve_canonical(conn, &row.chat);
@@ -200,7 +230,8 @@ impl MessageView {
 
     /// Re-read this row's media URLs from the index (P2-1 `MediaReady`).
     fn refresh_media(&mut self, conn: &Connection) {
-        let (url, thumb, size, duration) = media_cells(conn, self.media_id.as_deref());
+        let (url, thumb, size, duration) =
+            media_cells(conn, self.media_id.as_deref(), &self.kind);
         self.media_url = url;
         self.thumbnail = thumb;
         self.media_size = size;
@@ -209,9 +240,10 @@ impl MessageView {
 }
 
 /// (`mediaUrl`, thumbnail, size, duration) for one timeline media id: the
-/// `file://` local copy when indexed, plus the `data:` thumbnail (both
-/// empty pre-cache); size/duration are 0 when unknown (P2-4).
-fn media_cells(conn: &Connection, media_id: Option<&str>) -> (String, String, i64, i64) {
+/// `file://` local copy when indexed, plus the `data:` thumbnail for visual
+/// kinds only (both empty pre-cache); size/duration are 0 when unknown
+/// (P2-4). Thumbnails beyond `THUMB_BLOB_CAP` stay empty (F1b item 7.3).
+fn media_cells(conn: &Connection, media_id: Option<&str>, kind: &str) -> (String, String, i64, i64) {
     let Some(id) = media_id.filter(|s| !s.is_empty()) else {
         return (String::new(), String::new(), 0, 0);
     };
@@ -223,10 +255,13 @@ fn media_cells(conn: &Connection, media_id: Option<&str>) -> (String, String, i6
         .filter(|p| !p.is_empty())
         .map(|p| format!("file://{p}"))
         .unwrap_or_default();
-    let thumb = row
-        .thumb_blob
-        .map(|b| format!("data:image/jpeg;base64,{}", base64_encode(&b)))
-        .unwrap_or_default();
+    let visual = matches!(kind, "image" | "video" | "sticker");
+    let thumb = match row.thumb_blob {
+        Some(b) if visual && b.len() <= THUMB_BLOB_CAP => {
+            format!("data:image/jpeg;base64,{}", base64_encode(&b))
+        }
+        _ => String::new(),
+    };
     (url, thumb, row.size, row.duration.unwrap_or(0))
 }
 
@@ -411,7 +446,11 @@ impl MessageState {
         }
         let rows = messages::page_messages(conn, &canon, i64::MAX, PAGE_SIZE);
         self.has_more = rows.len() as i64 == PAGE_SIZE;
-        self.rows = rows.iter().map(|r| MessageView::enrich(conn, r)).collect();
+        let mut cache = RowEnrichCache::default();
+        self.rows = rows
+            .iter()
+            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
+            .collect();
     }
 
     /// Open the starred list (Task 19 Starred page): all starred messages,
@@ -426,7 +465,11 @@ impl MessageState {
         self.requested_older_for = None;
         self.has_more = false;
         let rows = messages::starred_messages(conn, STARRED_LIMIT);
-        self.rows = rows.iter().map(|r| MessageView::enrich(conn, r)).collect();
+        let mut cache = RowEnrichCache::default();
+        self.rows = rows
+            .iter()
+            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
+            .collect();
     }
 
     /// Re-read one held row from the store (Task 19 edits, revokes,
@@ -478,9 +521,10 @@ impl MessageState {
         }
         let before = self.rows.last().map(|r| r.ts).unwrap_or(i64::MAX);
         let known = self.known_ids();
+        let mut cache = RowEnrichCache::default();
         messages::page_messages(conn, &self.chat, before, PAGE_SIZE)
             .iter()
-            .map(|r| MessageView::enrich(conn, r))
+            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
             .filter(|r| !known.contains(r.id.as_str()))
             .collect()
     }
@@ -506,9 +550,10 @@ impl MessageState {
             return Vec::new();
         }
         let known = self.known_ids();
+        let mut cache = RowEnrichCache::default();
         messages::page_messages(conn, &self.chat, i64::MAX, n as i64)
             .iter()
-            .map(|r| MessageView::enrich(conn, r))
+            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
             .filter(|r| !known.contains(r.id.as_str()))
             .collect()
     }
@@ -530,12 +575,16 @@ impl MessageState {
         Some(op)
     }
 
-    /// Re-resolve every held row's sender avatar (Task 5); one `dataChanged`
-    /// range when anything changed, so a finished picture fetch refreshes
-    /// the visible senders without reopening the chat.
-    pub fn refresh_avatars(&mut self, conn: &Connection) -> Option<ModelOp> {
+    /// Re-resolve the sender avatar of every held row from `jid` (Task 5,
+    /// F1b item 7.3); one `dataChanged` range when anything changed, so a
+    /// finished picture fetch refreshes the visible senders without
+    /// reopening the chat. Rows from other senders are untouched.
+    pub fn refresh_avatars_for(&mut self, conn: &Connection, jid: &str) -> Option<ModelOp> {
         let mut changed: Option<(i32, i32)> = None;
         for (idx, row) in self.rows.iter_mut().enumerate() {
+            if row.sender != jid && chats::resolve_canonical(conn, &row.sender) != jid {
+                continue;
+            }
             let canon = chats::resolve_canonical(conn, &row.sender);
             let url = crate::store::avatars::avatar_url_for(
                 conn,
@@ -559,6 +608,8 @@ impl MessageState {
     }
 
     /// Fold the `receipts` table into row statuses; one `dataChanged` range.
+    /// Own rows only (F1b item 7.3): ticks render fromMe-only, so inbound
+    /// rows keep the `delivered` status intake stored.
     pub fn refresh_ticks(&mut self, conn: &Connection) -> Option<ModelOp> {
         let mut ranks: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         if let Ok(mut q) = conn.prepare("SELECT msg_id, kind FROM receipts WHERE chat = ?1")
@@ -573,6 +624,9 @@ impl MessageState {
         }
         let mut changed: Option<(i32, i32)> = None;
         for (idx, row) in self.rows.iter_mut().enumerate() {
+            if !row.from_me {
+                continue;
+            }
             let Some(&rank) = ranks.get(&row.id) else {
                 continue;
             };
@@ -1057,8 +1111,12 @@ impl qobject::MessageModel {
                     self.as_mut().end_insert_rows();
                 }
             }
-            DomainEvent::Delta(ModelDelta::AvatarChanged { .. }) => {
-                let op = self.as_mut().rust_mut().state.refresh_avatars(conn);
+            DomainEvent::Delta(ModelDelta::AvatarChanged { jid }) => {
+                let op = self
+                    .as_mut()
+                    .rust_mut()
+                    .state
+                    .refresh_avatars_for(conn, jid);
                 let _ = self.as_mut().rust_mut().state.take_ops();
                 if let Some(ModelOp::DataChanged { first, last }) = op {
                     self.as_mut().emit_data_changed(first, last);
@@ -1607,6 +1665,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         let mut s = open_with(&conn, 2);
+        // Ticks track our own sends: the seeded rows stand in for them
+        // (F1b item 7.3 scopes `refresh_ticks` to `from_me` rows).
+        for r in s.rows.iter_mut() {
+            r.from_me = true;
+        }
         assert_eq!(s.cell(1, ROLE_TICKS), Cell::Int(1));
         messages::set_receipt(&conn, CHAT, "m1", "peer", "read", 99);
         assert_eq!(
@@ -1715,7 +1778,7 @@ mod tests {
             &path,
         );
         // A finished fetch refreshes the held rows in place (one op).
-        let op = s.refresh_avatars(&conn);
+        let op = s.refresh_avatars_for(&conn, "peer@s.whatsapp.net");
         assert_eq!(op, Some(ModelOp::DataChanged { first: 0, last: 0 }));
         assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: 0, last: 0 }]);
         let Cell::Text(url) = s.cell(0, ROLE_AVATAR_URL) else {
@@ -1723,7 +1786,7 @@ mod tests {
         };
         assert!(url.starts_with("file://"), "{url}");
         // Nothing new cached: no op, no churn.
-        assert_eq!(s.refresh_avatars(&conn), None);
+        assert_eq!(s.refresh_avatars_for(&conn, "peer@s.whatsapp.net"), None);
     }
 
     #[test]
@@ -2072,6 +2135,133 @@ mod tests {
         );
         // Unknown chat: nothing to mark.
         assert_eq!(open_mark_read_command(&conn, "ghost@s.whatsapp.net"), None);
+    }
+
+    #[test]
+    fn ticks_refresh_ignores_inbound_rows() {
+        use crate::store::messages::set_receipt;
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Own sent row plus one inbound row (newest first: inbound on top).
+        let mut own = msg("m1", 1);
+        own.from_me = true;
+        assert!(messages::upsert_message(&conn, &own));
+        let mut inbound = msg("m2", 2);
+        inbound.from_me = false;
+        inbound.status = "delivered".into();
+        assert!(messages::upsert_message(&conn, &inbound));
+        // Read receipts land for both ids (the inbound one is a read-self mark).
+        set_receipt(&conn, CHAT, "m1", "peer@s.whatsapp.net", "read", 3);
+        set_receipt(&conn, CHAT, "m2", "peer@s.whatsapp.net", "read", 4);
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        // Only the own row upgrades: ticks render fromMe-only (QML), so the
+        // inbound row keeps `delivered`.
+        assert_eq!(
+            s.refresh_ticks(&conn),
+            Some(ModelOp::DataChanged { first: 1, last: 1 })
+        );
+        assert_eq!(s.rows()[1].status, "read");
+        assert_eq!(s.rows()[0].status, "delivered");
+    }
+
+    #[test]
+    fn avatars_refresh_only_matching_sender() {
+        use crate::store::avatars::{AvatarOwner, record_avatar};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut a = msg("ma", 1);
+        a.sender = "a@s.whatsapp.net".into();
+        assert!(messages::upsert_message(&conn, &a));
+        let mut b = msg("mb", 2);
+        b.sender = "b@s.whatsapp.net".into();
+        assert!(messages::upsert_message(&conn, &b));
+        // Avatar ids live on the contacts table: intake upserts senders.
+        for jid in ["a@s.whatsapp.net", "b@s.whatsapp.net"] {
+            crate::store::contacts::upsert_contact(
+                &conn,
+                &crate::store::contacts::ContactRow {
+                    jid: jid.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert!(s.rows().iter().all(|r| r.avatar_url.is_empty()));
+        // Cache a picture for A only.
+        let media = dir.path().join("media");
+        let path = crate::store::avatars::write_avatar(&media, "a@s.whatsapp.net", "p1", b"x")
+            .unwrap();
+        record_avatar(&conn, AvatarOwner::Contact, "a@s.whatsapp.net", "p1", &path);
+        // The refresh touches A's rows and leaves B's alone.
+        let op = s.refresh_avatars_for(&conn, "a@s.whatsapp.net");
+        assert!(matches!(op, Some(ModelOp::DataChanged { .. })), "{op:?}");
+        assert!(s.rows().iter().all(|r| {
+            if r.sender == "a@s.whatsapp.net" {
+                r.avatar_url.starts_with("file://")
+            } else {
+                r.avatar_url.is_empty()
+            }
+        }));
+        // An unknown sender refreshes nothing.
+        assert_eq!(s.refresh_avatars_for(&conn, "ghost@s.whatsapp.net"), None);
+    }
+
+    #[test]
+    fn thumbnail_builds_only_for_visual_kinds_and_caps_size() {
+        use crate::store::media::{MediaRow, insert_media};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let thumb = vec![0xff, 0xd8, 0x01];
+        for (id, kind) in [("mid-text", "text"), ("mid-img", "image")] {
+            insert_media(
+                &conn,
+                &MediaRow {
+                    id: id.into(),
+                    mime: "image/jpeg".into(),
+                    size: 20,
+                    local_path: Some(format!("/tmp/x/{id}")),
+                    thumb_blob: Some(thumb.clone()),
+                    state: "cached".into(),
+                    ..MediaRow::default()
+                },
+            );
+            let mut m = msg(&format!("m-{id}"), if kind == "text" { 1 } else { 2 });
+            m.kind = kind.into();
+            m.media_id = Some(id.into());
+            assert!(messages::upsert_message(&conn, &m));
+        }
+        // An oversized thumbnail never becomes a `data:` URL.
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid-big".into(),
+                mime: "image/jpeg".into(),
+                size: 300 * 1024,
+                local_path: Some("/tmp/x/mid-big".into()),
+                thumb_blob: Some(vec![0u8; 300 * 1024]),
+                state: "cached".into(),
+                ..MediaRow::default()
+            },
+        );
+        let mut big = msg("m-big", 3);
+        big.kind = "image".into();
+        big.media_id = Some("mid-big".into());
+        assert!(messages::upsert_message(&conn, &big));
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        let by_id = |id: &str| s.rows().iter().find(|r| r.id == id).unwrap().clone();
+        // Text rows never carry a thumbnail, even with a blob indexed.
+        assert_eq!(by_id("m-mid-text").thumbnail, String::new());
+        assert_eq!(
+            by_id("m-mid-text").media_url,
+            "file:///tmp/x/mid-text".to_string()
+        );
+        // Images do — but never beyond the blob cap.
+        assert!(by_id("m-mid-img").thumbnail.starts_with("data:image/jpeg;base64,"));
+        assert_eq!(by_id("m-big").media_url, "file:///tmp/x/mid-big".to_string());
+        assert_eq!(by_id("m-big").thumbnail, String::new());
     }
 
     #[test]
