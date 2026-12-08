@@ -1,20 +1,10 @@
-// SPDX-FileCopyrightText: 2017 Linus Jahn <lnj@kaidan.im>
-// SPDX-FileCopyrightText: 2017 Ilya Bizyaev <bizyaev@zoho.com>
-// SPDX-FileCopyrightText: 2019 Jonah Brüchert <jbb@kaidan.im>
-// SPDX-FileCopyrightText: 2019 Xavier <xavi@delape.net>
-// SPDX-FileCopyrightText: 2019 Filipe Azevedo <pasnox@gmail.com>
-// SPDX-FileCopyrightText: 2019 caca hueto <cacahueto@olomono.de>
-// SPDX-FileCopyrightText: 2019 Melvin Keskin <melvo@olomono.de>
-// SPDX-FileCopyrightText: 2020 Yury Gubich <blue@macaw.me>
-// SPDX-FileCopyrightText: 2022 Bhavy Airi <airiragahv@gmail.com>
-// SPDX-FileCopyrightText: 2023 Bhavy Airi <airiraghav@gmail.com>
-// SPDX-FileCopyrightText: WhatsApp-Plasma contributors
-//
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One message bubble (Kaidan ChatMessage structure): tail-side alignment
 // by `fromMe` with a sharp outer corner on the group's first bubble,
-// quoted strip, status ticks, date pill (Kaidan ChatInfo) and a reactions
-// slot. Reactions/media variants land in P2.
+// quoted strip, status ticks, date pill (Kaidan ChatInfo) and an overlaid
+// reactions pill. Colours come from Theme roles only: own bubbles are the
+// theme background tinted with `positiveTextColor`, others use
+// `alternateBaseColor`. Right-click / press-and-hold opens the bubble menu.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -27,6 +17,12 @@ Item {
 
     signal replyRequested(string msgId)
     signal editRequested(string msgId, string body)
+    // TODO(backend): forward/star/delete have no facade yet; ChatPage
+    // redelivers these for the lot that wires forward_message/star_message/
+    // revoke_message (backend-api.md §93-98).
+    signal forwardRequested(string msgId)
+    signal starRequested(string msgId)
+    signal deleteRequested(string msgId)
 
     required property string msgId
     required property string sender
@@ -42,8 +38,8 @@ Item {
     required property var model
     required property int index
 
-    // Guarded sender name: the new senderName role lands in parallel and
-    // reads as undefined until the backend provides it.
+    // Guarded sender name: the senderName role reads as undefined until the
+    // backend provides it.
     readonly property string senderDisplay: (message.model.senderName ?? "") !== "" ? message.model.senderName : message.sender
 
     property bool showDateHeader: false
@@ -72,10 +68,30 @@ Item {
 
     Accessible.name: fromMe ? i18nc("@info:accessibility", "Your message: %1", body) : i18nc("@info:accessibility", "Message from %1: %2", senderDisplay, body)
 
+    MessageContextMenu {
+        id: bubbleMenu
+        msgId: message.msgId
+        body: message.body
+        fromMe: message.fromMe
+        onReplyRequested: (id) => message.replyRequested(id)
+        onEditRequested: (id, text) => message.editRequested(id, text)
+        onForwardRequested: (id) => message.forwardRequested(id)
+        onStarRequested: (id) => message.starRequested(id)
+        onDeleteRequested: (id) => message.deleteRequested(id)
+    }
+
     ColumnLayout {
         id: column
         width: parent.width
         spacing: Kirigami.Units.smallSpacing
+
+        // Extra air between sender runs; ListView spacing stays tight so
+        // bubbles of one run sit close together.
+        Item {
+            Layout.fillWidth: true
+            Layout.preferredHeight: message.groupBegin ? Kirigami.Units.largeSpacing / 2 : 0
+            visible: message.groupBegin
+        }
 
         // Date pill (Kaidan ChatInfo). ChatPage sets `showDateHeader` for
         // the first message of each day.
@@ -95,16 +111,26 @@ Item {
             }
 
             Rectangle {
-                Layout.preferredWidth: Math.min(bubbleContent.implicitWidth + Kirigami.Units.largeSpacing * 2, message.width - Kirigami.Units.gridUnit * 4)
+                id: bubble
+                Layout.preferredWidth: Math.min(bubbleContent.implicitWidth + Kirigami.Units.largeSpacing * 2, message.width * 0.7)
                 Layout.preferredHeight: bubbleContent.implicitHeight + Kirigami.Units.largeSpacing
-                radius: Kirigami.Units.smallSpacing
+                radius: Kirigami.Units.largeSpacing
                 // Kaidan tail equivalent: the first bubble of a sender run
                 // keeps a sharp outer corner on its side.
-                topRightRadius: message.fromMe && message.groupBegin ? 0 : Kirigami.Units.smallSpacing
-                topLeftRadius: !message.fromMe && message.groupBegin ? 0 : Kirigami.Units.smallSpacing
-                color: message.fromMe ? Qt.tint(Kirigami.Theme.backgroundColor, Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.1)) : Kirigami.Theme.alternateBaseColor
-                border.color: Kirigami.Theme.disabledTextColor
+                topRightRadius: message.fromMe && message.groupBegin ? 0 : Kirigami.Units.largeSpacing
+                topLeftRadius: !message.fromMe && message.groupBegin ? 0 : Kirigami.Units.largeSpacing
+                color: message.fromMe ? Qt.tint(Kirigami.Theme.backgroundColor, Qt.rgba(Kirigami.Theme.positiveTextColor.r, Kirigami.Theme.positiveTextColor.g, Kirigami.Theme.positiveTextColor.b, 0.2)) : Kirigami.Theme.alternateBaseColor
                 opacity: message.locked ? 0.6 : 1.0
+
+                MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.RightButton
+                    onClicked: (mouse) => {
+                        if (mouse.button === Qt.RightButton)
+                            bubbleMenu.popup();
+                    }
+                    onPressAndHold: bubbleMenu.popup()
+                }
 
                 ColumnLayout {
                     id: bubbleContent
@@ -153,9 +179,24 @@ Item {
                             Accessible.name: message.status === "failed" ? i18nc("@info:accessibility", "Send failed") : i18nc("@info:accessibility", "Delivery status: %1", message.status)
                         }
                     }
+                }
+
+                // Reactions ride the bubble's bottom edge, WA-style.
+                Rectangle {
+                    anchors.top: parent.bottom
+                    anchors.topMargin: -height / 2
+                    anchors.right: parent.right
+                    anchors.rightMargin: Kirigami.Units.largeSpacing
+                    visible: message.reactions.length > 0
+                    radius: height / 2
+                    color: Kirigami.Theme.backgroundColor
+                    border.color: Kirigami.Theme.disabledTextColor
+                    implicitWidth: reactionRow.implicitWidth + Kirigami.Units.smallSpacing * 2
+                    implicitHeight: reactionRow.implicitHeight + Kirigami.Units.smallSpacing
 
                     RowLayout {
-                        visible: message.reactions.length > 0
+                        id: reactionRow
+                        anchors.centerIn: parent
                         spacing: Kirigami.Units.smallSpacing
                         Repeater {
                             model: message.reactions
