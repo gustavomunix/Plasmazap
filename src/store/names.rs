@@ -239,26 +239,78 @@ pub const DELETED_LABEL: &str = "Message deleted";
 /// Short label for message kinds with no dedicated preview.
 pub const UNSUPPORTED_LABEL: &str = "Unsupported message";
 
+/// Short label for an empty reaction (e.g. a removed reaction with no text).
+pub const REACTION_LABEL: &str = "Reaction";
+/// Short label for a poll with no question stored.
+pub const POLL_LABEL: &str = "Poll";
+
+/// Preview text for one message row, or `None` when the row is pure
+/// protocol traffic (future types, call/system payloads) that must not
+/// become the list preview while a displayable message exists.
+fn display_preview(text: &str, kind: &str) -> Option<String> {
+    let body = one_line_preview(text);
+    if !body.trim().is_empty() {
+        return Some(body);
+    }
+    match kind {
+        "reaction" | "poll" => None,
+        _ => media_preview(kind),
+    }
+}
+
+/// Fallback label for the newest row when a chat holds no displayable
+/// message at all, so the list never shows "No messages yet" for a chat
+/// that has messages.
+fn fallback_preview(kind: &str) -> String {
+    match kind {
+        "reaction" => REACTION_LABEL.to_string(),
+        "poll" => POLL_LABEL.to_string(),
+        _ => media_preview(kind).unwrap_or_else(|| UNSUPPORTED_LABEL.to_string()),
+    }
+}
+
 pub fn latest_preview(conn: &Connection, chat: &str) -> Option<LatestPreview> {
     let canon = super::chats::resolve_canonical(conn, chat);
-    let (text, kind, from_me, sender, revoked): (String, String, bool, String, bool) = conn
-        .query_row(
+    // Window covers protocol bursts (call/system/future-type rows) so an older
+    // real message still wins the preview; the scan stops at the first
+    // displayable row, so wider chats cost one bounded query.
+    let rows: Vec<(String, String, bool, String, bool)> = conn
+        .prepare(
             "SELECT body, kind, from_me, sender, revoked FROM messages WHERE chat = ?1
-             ORDER BY ts DESC, rowid DESC LIMIT 1",
-            [&canon],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+             ORDER BY ts DESC, rowid DESC LIMIT 50",
         )
+        .ok()?
+        .query_map([&canon], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .ok()?
+        .collect::<Result<_, _>>()
         .ok()?;
-    if revoked {
-        return Some(LatestPreview { text: DELETED_LABEL.to_string(), from_me, sender });
+    let newest = rows.first()?;
+    // Newest displayable message wins; pure protocol rows are skipped so a
+    // call/system/future-type row never hides real content behind
+    // "Unsupported message".
+    for (text, kind, from_me, sender, revoked) in &rows {
+        if *revoked {
+            return Some(LatestPreview {
+                text: DELETED_LABEL.to_string(),
+                from_me: *from_me,
+                sender: sender.clone(),
+            });
+        }
+        if let Some(preview) = display_preview(text, kind) {
+            return Some(LatestPreview {
+                text: preview,
+                from_me: *from_me,
+                sender: sender.clone(),
+            });
+        }
     }
-    let body = one_line_preview(&text);
-    let preview = match kind.as_str() {
-        "text" | "reaction" | "poll" if !body.trim().is_empty() => body,
-        _ if !body.trim().is_empty() => body,
-        _ => media_preview(&kind).unwrap_or_else(|| UNSUPPORTED_LABEL.to_string()),
-    };
-    Some(LatestPreview { text: preview, from_me, sender })
+    Some(LatestPreview {
+        text: fallback_preview(&newest.1),
+        from_me: newest.2,
+        sender: newest.3.clone(),
+    })
 }
 
 /// Emoji-prefixed preview for a media kind with no caption.
@@ -676,6 +728,204 @@ mod tests {
         assert_eq!(one_line_preview("\n  spaced out \t\n"), "spaced out");
         assert_eq!(one_line_preview(""), "");
         assert_eq!(one_line_preview("   "), "");
+    }
+
+    #[test]
+    fn latest_preview_skips_unsupported_rows_for_newest_displayable() {
+        let (_d, conn) = db();
+        let chat = "a@s.whatsapp.net";
+        upsert_chat(&conn, &dm(chat));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m1".to_string(),
+                sender: chat.to_string(),
+                kind: "text".to_string(),
+                body: "hello".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        // A newer protocol/future-type row must not hide the newest
+        // displayable message behind "Unsupported message".
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m2".to_string(),
+                sender: chat.to_string(),
+                kind: "unsupported".to_string(),
+                ts: 20,
+                ..MessageRow::default()
+            },
+        );
+        let p = latest_preview(&conn, chat).unwrap();
+        assert_eq!((p.text.as_str(), p.from_me), ("hello", false));
+    }
+
+    #[test]
+    fn latest_preview_skips_deep_protocol_stack() {
+        let (_d, conn) = db();
+        let chat = "a@s.whatsapp.net";
+        upsert_chat(&conn, &dm(chat));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m0".to_string(),
+                sender: chat.to_string(),
+                kind: "text".to_string(),
+                body: "hello".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        // A burst of protocol/future-type rows (call/system payloads) must
+        // not hide the older real message behind the fallback label.
+        for i in 1..=12 {
+            crate::store::messages::upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: chat.to_string(),
+                    id: format!("p{i}"),
+                    sender: chat.to_string(),
+                    kind: "unsupported".to_string(),
+                    ts: 10 + i,
+                    ..MessageRow::default()
+                },
+            );
+        }
+        assert_eq!(latest_preview(&conn, chat).unwrap().text, "hello");
+    }
+
+    #[test]
+    fn latest_preview_passes_through_reaction_and_poll_bodies() {
+        let (_d, conn) = db();
+        upsert_chat(&conn, &dm("a@s.whatsapp.net"));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: "a@s.whatsapp.net".to_string(),
+                id: "m1".to_string(),
+                sender: "a@s.whatsapp.net".to_string(),
+                kind: "reaction".to_string(),
+                body: "👍".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(
+            latest_preview(&conn, "a@s.whatsapp.net").unwrap().text,
+            "👍"
+        );
+        upsert_chat(&conn, &dm("b@s.whatsapp.net"));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: "b@s.whatsapp.net".to_string(),
+                id: "m1".to_string(),
+                sender: "b@s.whatsapp.net".to_string(),
+                kind: "poll".to_string(),
+                body: "Lunch?".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(
+            latest_preview(&conn, "b@s.whatsapp.net").unwrap().text,
+            "Lunch?"
+        );
+    }
+
+    #[test]
+    fn latest_preview_revoked_newest_wins_over_older_text() {
+        let (_d, conn) = db();
+        let chat = "a@s.whatsapp.net";
+        upsert_chat(&conn, &dm(chat));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m1".to_string(),
+                sender: chat.to_string(),
+                kind: "text".to_string(),
+                body: "hello".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        // The newest row deleted its message: the preview names the deletion
+        // instead of showing the older text.
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m2".to_string(),
+                sender: chat.to_string(),
+                kind: "text".to_string(),
+                revoked: true,
+                ts: 20,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(latest_preview(&conn, chat).unwrap().text, "Message deleted");
+    }
+
+    #[test]
+    fn latest_preview_labels_lone_protocol_rows() {
+        let (_d, conn) = db();
+        // Only protocol rows: the newest still gets a label so the list
+        // never shows "No messages yet" for a chat that has messages.
+        upsert_chat(&conn, &dm("a@s.whatsapp.net"));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: "a@s.whatsapp.net".to_string(),
+                id: "m1".to_string(),
+                sender: "a@s.whatsapp.net".to_string(),
+                kind: "unsupported".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(
+            latest_preview(&conn, "a@s.whatsapp.net").unwrap().text,
+            "Unsupported message"
+        );
+        // Empty reactions/polls name what they are instead of "Unsupported".
+        upsert_chat(&conn, &dm("b@s.whatsapp.net"));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: "b@s.whatsapp.net".to_string(),
+                id: "m1".to_string(),
+                sender: "b@s.whatsapp.net".to_string(),
+                kind: "reaction".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(
+            latest_preview(&conn, "b@s.whatsapp.net").unwrap().text,
+            "Reaction"
+        );
+        upsert_chat(&conn, &dm("c@s.whatsapp.net"));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: "c@s.whatsapp.net".to_string(),
+                id: "m1".to_string(),
+                sender: "c@s.whatsapp.net".to_string(),
+                kind: "poll".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(
+            latest_preview(&conn, "c@s.whatsapp.net").unwrap().text,
+            "Poll"
+        );
     }
 
     #[test]
