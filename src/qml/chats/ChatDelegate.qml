@@ -8,8 +8,9 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One chat row (Kaidan RosterItemDelegate structure, macOS presentation per
-// C-spec §7): fixed-height row with a 48px avatar, semibold name, WhatsApp
-// time column and a single-line preview with ticks and unread badge. Rows
+// C-spec §7): fixed-height row with a gridUnit*2.5 avatar, semibold name,
+// WhatsApp time column and a single-line preview with ticks and unread
+// badge. Rows
 // without a real name show a person/group icon, never phone-derived
 // initials. The new model roles (displayName, lastMessage, lastMessageIsOwn,
 // lastMessageSenderName, isFallbackName) land in parallel, so they are read
@@ -109,26 +110,28 @@ QQC2.ItemDelegate {
     contentItem: RowLayout {
         spacing: Kirigami.Units.largeSpacing
 
-        // Real name: initials avatar. Fallback name: person/group icon,
-        // never initials taken from a phone number.
+        // Real name: initials avatar (Kaidan RosterItemDelegate row size:
+        // font-relative gridUnit*2.5 so it tracks large-text settings).
+        // Fallback name: person/group icon, never initials taken from a
+        // phone number.
         Components.Avatar {
             Layout.alignment: Qt.AlignVCenter
-            Layout.preferredWidth: Kirigami.Units.iconSizes.large
-            Layout.preferredHeight: Kirigami.Units.iconSizes.large
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             name: delegate.displayTitle
             visible: !delegate.isLocked && delegate.hasRealName
         }
         Kirigami.Icon {
             Layout.alignment: Qt.AlignVCenter
-            Layout.preferredWidth: Kirigami.Units.iconSizes.large
-            Layout.preferredHeight: Kirigami.Units.iconSizes.large
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             source: delegate.isGroup ? "system-users" : "user"
             visible: !delegate.isLocked && !delegate.hasRealName
         }
         Kirigami.Icon {
             Layout.alignment: Qt.AlignVCenter
-            Layout.preferredWidth: Kirigami.Units.iconSizes.large
-            Layout.preferredHeight: Kirigami.Units.iconSizes.large
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             source: "object-locked"
             visible: delegate.isLocked
         }
@@ -162,14 +165,16 @@ QQC2.ItemDelegate {
 
                 QQC2.Label {
                     // Fixed narrow date column: every row reserves the same
-                    // width so the name column elides consistently.
+                    // width so the name column elides consistently. Type per
+                    // Kaidan RosterItemDelegate (disabled colour, light
+                    // weight, default font at 0.95); unread rows go green.
                     Layout.preferredWidth: Kirigami.Units.gridUnit * 4
                     Layout.maximumWidth: Kirigami.Units.gridUnit * 4
                     horizontalAlignment: Text.AlignRight
                     elide: Text.ElideRight
                     color: delegate.unreadCount > 0 ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
                     font.weight: delegate.unreadCount > 0 ? Font.Medium : Font.Light
-                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                    font.pixelSize: Kirigami.Theme.defaultFont.pixelSize * 0.95
                     text: delegate.chatTime(delegate.lastTs)
                 }
             }
