@@ -420,6 +420,65 @@ impl LinkDriver for WaLink {
         .map_err(|e| e.to_string())
     }
 
+    /// One outgoing label/quick-reply mutation (Task 31) over
+    /// `Client::labels()`/`Client::quick_replies()` (verified against
+    /// the PINNED v0.8.0 checkout `f326af6`, `src/features/labels.rs`:
+    /// `create_label:287` is documented "Create or update a label. App
+    /// state is an upsert keyed by `label_id`" — rename/recolor rides
+    /// the same call; there is no guarded/write_label API at this pin).
+    /// Chat-label diffs ride one `add_chat_label`/`remove_chat_label`
+    /// call per id (the pinned facade has no batch apply).
+    async fn label_op(&self, op: crate::backend::labels::LabelOp) -> Result<(), String> {
+        use crate::backend::labels::LabelOp;
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        match op {
+            LabelOp::Create { id, name, color } => client
+                .labels()
+                .create_label(&id, &name, color)
+                .await
+                .map_err(|e| e.to_string()),
+            LabelOp::Delete { id } => client
+                .labels()
+                .delete_label(&id)
+                .await
+                .map_err(|e| e.to_string()),
+            LabelOp::SetChatLabels { jid, add, remove } => {
+                let chat: whatsapp_rust::Jid =
+                    jid.parse().map_err(|e| format!("invalid chat JID: {e}"))?;
+                let labels = client.labels();
+                for id in &add {
+                    labels
+                        .add_chat_label(id, &chat)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                for id in &remove {
+                    labels
+                        .remove_chat_label(id, &chat)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            LabelOp::SetQuickReply { id, shortcut, body } => client
+                .quick_replies()
+                .set_quick_reply(&id, &shortcut, &body, Vec::new(), 0)
+                .await
+                .map_err(|e| e.to_string()),
+            LabelOp::DeleteQuickReply { id } => client
+                .quick_replies()
+                .delete_quick_reply(&id)
+                .await
+                .map_err(|e| e.to_string()),
+        }
+    }
+
     /// One outgoing message operation over the crate messaging/reaction/
     /// chat-actions facades (Task 19). Verified against v0.8.0:
     /// `Client::edit_message(EditRequest)` (`client/messaging.rs`),
