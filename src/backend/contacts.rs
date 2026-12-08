@@ -7,11 +7,9 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-
 use super::actor::LinkDriver;
 use super::messages::history::SharedDb;
-use super::messages::{Command, ErrorCode, ModelDelta};
+use super::messages::{ErrorCode, ModelDelta};
 
 /// One search result row for the bridge/contact model.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,21 +29,6 @@ pub struct UserInfoHit {
     pub about: Option<String>,
     pub business_name: Option<String>,
     pub picture_id: Option<String>,
-}
-
-/// Live-link operations the search/security-code paths need. Kept
-/// local to this module (the brief's file list): a production adapter
-/// over the crate `Client` must be wired where the client handle
-/// lives (session/actor — outside this lot's files); tests fake it.
-/// Until that wiring lands, `handle_command` below answers the local
-/// store path and `Unsupported` for phone/username/security lookups.
-#[async_trait]
-pub trait ContactsOps: Send + Sync {
-    async fn contact_search_phone(&self, jid: String) -> Result<bool, String>;
-    async fn contact_by_username(&self, username: String) -> Result<Option<String>, String>;
-    async fn user_info(&self, jid: String) -> Result<Option<UserInfoHit>, String>;
-    /// Raw 60-digit code; grouping is `format_security_code`'s job.
-    async fn security_code(&self, jid: String) -> Result<String, String>;
 }
 
 /// Display-formatted security code: the crate's 60 digits grouped in
@@ -143,11 +126,7 @@ fn apply_user_info(
 
 /// Enrich a phone/username hit: best-effort `get_user_info`, merge +
 /// persist, then shape the `ContactHit`.
-async fn enrich_hit(
-    link: &Arc<dyn ContactsOps>,
-    store: &Option<SharedDb>,
-    jid: &str,
-) -> ContactHit {
+async fn enrich_hit(link: &Arc<dyn LinkDriver>, store: &Option<SharedDb>, jid: &str) -> ContactHit {
     let info = link.user_info(jid.to_string()).await.ok().flatten();
     match store {
         Some(db) => {
@@ -185,7 +164,7 @@ async fn enrich_hit(
 /// local store prefix search. Phone/username hits are enriched via
 /// `get_user_info` and persisted before returning.
 pub async fn search_contacts(
-    link: &Arc<dyn ContactsOps>,
+    link: &Arc<dyn LinkDriver>,
     store: &Option<SharedDb>,
     query: &str,
 ) -> Result<Vec<ContactHit>, ErrorCode> {
@@ -219,7 +198,7 @@ pub async fn search_contacts(
 }
 
 /// Grouped numeric security code for `jid` via the live link.
-pub async fn security_code(link: &Arc<dyn ContactsOps>, jid: &str) -> Result<String, ErrorCode> {
+pub async fn security_code(link: &Arc<dyn LinkDriver>, jid: &str) -> Result<String, ErrorCode> {
     let raw = link
         .security_code(jid.to_string())
         .await
@@ -231,7 +210,7 @@ pub async fn security_code(link: &Arc<dyn ContactsOps>, jid: &str) -> Result<Str
 /// upsert it (the `ContactUpdated` ping path; see `on_contact_updated`).
 /// A fetch failure leaves the stored row untouched.
 pub async fn refresh_about(
-    link: &Arc<dyn ContactsOps>,
+    link: &Arc<dyn LinkDriver>,
     store: &Option<SharedDb>,
     jid: &str,
 ) -> Result<(), ErrorCode> {
@@ -275,30 +254,6 @@ fn identity_fingerprint(ev: &whatsapp_rust::types::events::IdentityChange) -> St
     format!("{h:016x}")
 }
 
-/// Synchronous Task-22 dispatch entry (`SearchContacts`,
-/// `SecurityCode`). The base actor calls this on its loop and emits
-/// the returned delta, so the local store search completes inline
-/// with `ContactSearchDone`; phone/username/security lookups need the
-/// live `ContactsOps` adapter (see the trait docs) and answer
-/// `Unsupported` explicitly until it is wired.
-pub fn handle_command(
-    cmd: Command,
-    _link: &Arc<dyn LinkDriver>,
-    store: &Option<SharedDb>,
-) -> Result<Option<ModelDelta>, ErrorCode> {
-    match cmd {
-        Command::SearchContacts { req_id, query } => {
-            if let Some(db) = store {
-                let q = phone_digits(&query).unwrap_or_else(|| query.trim().to_string());
-                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = crate::store::contacts::search_prefix(&conn, &q);
-            }
-            Ok(Some(ModelDelta::ContactSearchDone { req_id }))
-        }
-        _ => Err(ErrorCode::Unsupported),
-    }
-}
-
 /// `IdentityChange` intake: record a fingerprint notice once per
 /// identity change and refresh the chat row. Re-delivery of the same
 /// change returns `None`.
@@ -333,7 +288,9 @@ mod tests {
     use std::sync::Mutex;
     use tokio::sync::mpsc;
 
-    use crate::backend::messages::Command as Cmd;
+    use crate::backend::accounts::AccountPaths;
+    use crate::backend::keystore::DbKey;
+    use crate::backend::messages::{DomainEvent, PairMode};
     use crate::store::contacts::{ContactRow, get_contact, upsert_contact};
 
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -351,7 +308,30 @@ mod tests {
     }
 
     #[async_trait]
-    impl ContactsOps for FakeContacts {
+    impl LinkDriver for FakeContacts {
+        async fn start(
+            &self,
+            _paths: &AccountPaths,
+            _key: &DbKey,
+            _mode: Option<PairMode>,
+            _events: mpsc::UnboundedSender<DomainEvent>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn fetch_history(
+            &self,
+            _chat: String,
+            _oldest_msg_id: String,
+            _from_me: bool,
+            _ts_ms: i64,
+            _count: i32,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn logout(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn stop(&self) {}
         async fn contact_search_phone(&self, jid: String) -> Result<bool, String> {
             if *self.fail_link.lock().unwrap() {
                 return Err("link down".to_string());
@@ -399,7 +379,7 @@ mod tests {
                 picture_id: None,
             },
         );
-        let link: Arc<dyn ContactsOps> = fake.clone();
+        let link: Arc<dyn LinkDriver> = fake.clone();
         let hits = search_contacts(&link, &Some(db.clone()), "+55 (11) 98765-4321")
             .await
             .expect("phone search");
@@ -438,7 +418,7 @@ mod tests {
                 ..UserInfoHit::default()
             },
         );
-        let link: Arc<dyn ContactsOps> = fake.clone();
+        let link: Arc<dyn LinkDriver> = fake.clone();
         let hits = search_contacts(&link, &Some(db.clone()), "@ann.smith")
             .await
             .expect("username search");
@@ -476,7 +456,7 @@ mod tests {
             );
         }
         let fake = Arc::new(FakeContacts::default());
-        let link: Arc<dyn ContactsOps> = fake.clone();
+        let link: Arc<dyn LinkDriver> = fake.clone();
         let hits = search_contacts(&link, &Some(db.clone()), "ann")
             .await
             .expect("store search");
@@ -503,7 +483,7 @@ mod tests {
     async fn security_code_groups_link_result() {
         let fake = Arc::new(FakeContacts::default());
         *fake.raw_code.lock().unwrap() = "0123456789".repeat(6);
-        let link: Arc<dyn ContactsOps> = fake;
+        let link: Arc<dyn LinkDriver> = fake;
         let code = security_code(&link, PN).await.expect("code");
         assert_eq!(code.split(' ').count(), 12);
         assert_eq!(code.replace(' ', ""), "0123456789".repeat(6));
@@ -514,7 +494,7 @@ mod tests {
         let (_dir, db) = open_store();
         let fake = Arc::new(FakeContacts::default());
         *fake.fail_link.lock().unwrap() = true;
-        let link: Arc<dyn ContactsOps> = fake;
+        let link: Arc<dyn LinkDriver> = fake;
         assert_eq!(
             search_contacts(&link, &Some(db.clone()), "5511987654321").await,
             Err(ErrorCode::Link)
@@ -533,7 +513,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert("5511987654321@s.whatsapp.net".to_string(), true);
-        let link: Arc<dyn ContactsOps> = fake.clone();
+        let link: Arc<dyn LinkDriver> = fake.clone();
         let hits = search_contacts(&link, &Some(db), "0055 11 98765-4321")
             .await
             .expect("00-prefixed phone");
@@ -601,61 +581,5 @@ mod tests {
         // redelivery of the first.
         assert!(on_identity_change(&curr_only, &db).is_some());
         assert!(on_identity_change(&curr_only, &db).is_none());
-    }
-    #[test]
-    fn handle_command_store_search_completes_phone_is_unsupported() {
-        use crate::backend::accounts::AccountPaths;
-        use crate::backend::keystore::DbKey;
-        use crate::backend::messages::{DomainEvent, PairMode};
-        #[derive(Default)]
-        struct FakeLink;
-        #[async_trait]
-        impl LinkDriver for FakeLink {
-            async fn start(
-                &self,
-                _paths: &AccountPaths,
-                _key: &DbKey,
-                _mode: Option<PairMode>,
-                _events: mpsc::UnboundedSender<DomainEvent>,
-            ) -> Result<(), String> {
-                Ok(())
-            }
-            async fn fetch_history(
-                &self,
-                _chat: String,
-                _oldest_msg_id: String,
-                _from_me: bool,
-                _ts_ms: i64,
-                _count: i32,
-            ) -> Result<(), String> {
-                Ok(())
-            }
-            async fn logout(&self) -> Result<(), String> {
-                Ok(())
-            }
-            async fn stop(&self) {}
-        }
-        let (_dir, db) = open_store();
-        let link: Arc<dyn LinkDriver> = Arc::new(FakeLink);
-        let done = handle_command(
-            Cmd::SearchContacts {
-                req_id: 9,
-                query: "ann".into(),
-            },
-            &link,
-            &Some(db.clone()),
-        )
-        .expect("store search completes");
-        assert_eq!(done, Some(ModelDelta::ContactSearchDone { req_id: 9 }));
-        assert_eq!(
-            handle_command(
-                Cmd::SecurityCode {
-                    jid: PN.to_string()
-                },
-                &link,
-                &Some(db),
-            ),
-            Err(ErrorCode::Unsupported)
-        );
     }
 }

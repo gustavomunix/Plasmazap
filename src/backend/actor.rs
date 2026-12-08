@@ -192,6 +192,39 @@ pub trait LinkDriver: Send + Sync {
     async fn resync_contact_names(&self) -> Result<String, String> {
         Ok("skipped".to_string())
     }
+    /// Task 27 contacts/profile link surface. Defaults keep fakes
+    /// offline-capable; `WaLink` drives `client.contacts()` /
+    /// `client.profile()` / `client.signal()`. Errors carry no names,
+    /// numbers or keys.
+    async fn contact_search_phone(&self, _jid: String) -> Result<bool, String> {
+        Err("contact search needs a live link".to_string())
+    }
+    async fn contact_by_username(&self, _username: String) -> Result<Option<String>, String> {
+        Err("contact search needs a live link".to_string())
+    }
+    async fn user_info(
+        &self,
+        _jid: String,
+    ) -> Result<Option<crate::backend::contacts::UserInfoHit>, String> {
+        Ok(None)
+    }
+    /// Raw 60-digit security code from the crate (grouping is the
+    /// backend's display concern, see `contacts::format_security_code`).
+    async fn security_code(&self, _jid: String) -> Result<String, String> {
+        Err("security code needs a live link".to_string())
+    }
+    async fn set_self_name(&self, _name: String) -> Result<(), String> {
+        Err("profile edits need a live link".to_string())
+    }
+    async fn set_self_about(&self, _about: String) -> Result<(), String> {
+        Err("profile edits need a live link".to_string())
+    }
+    async fn set_self_photo(&self, _bytes: Vec<u8>) -> Result<(), String> {
+        Err("profile edits need a live link".to_string())
+    }
+    async fn remove_self_photo(&self) -> Result<(), String> {
+        Err("profile edits need a live link".to_string())
+    }
 }
 
 pub struct ActorDeps {
@@ -605,71 +638,128 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                         |_| None,
                     );
                 }
+                // Task 27: contacts search + security code (async over
+                // the link; `ContactSearchDone` fires on success and on
+                // failure so a waiting search UI never hangs).
                 Some(Command::SearchContacts { req_id, query }) => {
-                    let cmd = Command::SearchContacts { req_id, query };
-                    actor.dispatch_w4(
-                        crate::backend::contacts::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
-                }
-                Some(Command::SetSelfName { req_id, name }) => {
-                    let cmd = Command::SetSelfName { req_id, name };
-                    actor.dispatch_w4(
-                        crate::backend::profile::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
-                }
-                Some(Command::SetSelfAbout { req_id, about }) => {
-                    let cmd = Command::SetSelfAbout { req_id, about };
-                    actor.dispatch_w4(
-                        crate::backend::profile::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
-                }
-                Some(Command::SetSelfPhoto { req_id, path }) => {
-                    let cmd = Command::SetSelfPhoto { req_id, path };
-                    actor.dispatch_w4(
-                        crate::backend::profile::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
-                }
-                Some(Command::RemoveSelfPhoto { req_id }) => {
-                    let cmd = Command::RemoveSelfPhoto { req_id };
-                    actor.dispatch_w4(
-                        crate::backend::profile::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
+                    match crate::backend::contacts::search_contacts(
+                        &actor.deps.link,
+                        &actor.db,
+                        &query,
+                    )
+                    .await
+                    {
+                        Ok(_) => actor.emit(DomainEvent::Delta(ModelDelta::ContactSearchDone {
+                            req_id,
+                        })),
+                        Err(e) => {
+                            actor.error(e, "contact search failed");
+                            actor.emit(DomainEvent::Delta(ModelDelta::ContactSearchDone {
+                                req_id,
+                            }));
+                        }
+                    }
                 }
                 Some(Command::SecurityCode { jid }) => {
-                    let cmd = Command::SecurityCode { jid };
-                    actor.dispatch_w4(
-                        crate::backend::contacts::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
+                    match crate::backend::contacts::security_code(&actor.deps.link, &jid).await {
+                        Ok(code) => actor.emit(DomainEvent::Delta(ModelDelta::SecurityCode {
+                            jid,
+                            code,
+                        })),
+                        Err(e) => actor.error(e, "security code failed"),
+                    }
+                }
+                // Task 27: own-profile edits (link first, then store;
+                // `SelfProfileChanged` on success, explicit error else).
+                Some(Command::SetSelfName { req_id: _, name }) => {
+                    match &actor.reg.active {
+                        Some(account_id) => {
+                            match crate::backend::profile::set_self_name(
+                                &actor.deps.link,
+                                &actor.db,
+                                account_id,
+                                &name,
+                            )
+                            .await
+                            {
+                                Ok(delta) => actor.emit(DomainEvent::Delta(delta)),
+                                Err(e) => actor.error(e, "self profile update failed"),
+                            }
+                        }
+                        None => actor.error(ErrorCode::Internal, "no active account"),
+                    }
+                }
+                Some(Command::SetSelfAbout { req_id: _, about }) => {
+                    match &actor.reg.active {
+                        Some(account_id) => {
+                            match crate::backend::profile::set_self_about(
+                                &actor.deps.link,
+                                &actor.db,
+                                account_id,
+                                &about,
+                            )
+                            .await
+                            {
+                                Ok(delta) => actor.emit(DomainEvent::Delta(delta)),
+                                Err(e) => actor.error(e, "self profile update failed"),
+                            }
+                        }
+                        None => actor.error(ErrorCode::Internal, "no active account"),
+                    }
+                }
+                Some(Command::SetSelfPhoto { req_id: _, path }) => {
+                    let account_id = actor.reg.active.clone();
+                    match account_id {
+                        Some(account_id) => {
+                            let media_dir =
+                                account_paths(&actor.deps.root, &account_id).media;
+                            match crate::backend::profile::set_self_photo(
+                                &actor.deps.link,
+                                &actor.db,
+                                &media_dir,
+                                &account_id,
+                                &path,
+                            )
+                            .await
+                            {
+                                Ok(delta) => {
+                                    actor.emit(DomainEvent::Delta(delta));
+                                    actor.emit(DomainEvent::Delta(ModelDelta::AvatarChanged {
+                                        jid: actor.own_jid_for_avatar(&account_id),
+                                    }));
+                                }
+                                Err(e) => actor.error(e, "self profile update failed"),
+                            }
+                        }
+                        None => {
+                            actor.error(ErrorCode::Internal, "no active account")
+                        }
+                    }
+                }
+                Some(Command::RemoveSelfPhoto { req_id: _ }) => {
+                    let account_id = actor.reg.active.clone();
+                    match account_id {
+                        Some(account_id) => {
+                            match crate::backend::profile::remove_self_photo(
+                                &actor.deps.link,
+                                &actor.db,
+                                &account_id,
+                            )
+                            .await
+                            {
+                                Ok(delta) => {
+                                    actor.emit(DomainEvent::Delta(delta));
+                                    actor.emit(DomainEvent::Delta(ModelDelta::AvatarChanged {
+                                        jid: actor.own_jid_for_avatar(&account_id),
+                                    }));
+                                }
+                                Err(e) => actor.error(e, "self profile update failed"),
+                            }
+                        }
+                        None => {
+                            actor.error(ErrorCode::Internal, "no active account")
+                        }
+                    }
                 }
                 Some(Command::BlockUser { req_id, jid }) => {
                     let cmd = Command::BlockUser { req_id, jid };
@@ -976,6 +1066,19 @@ impl Actor {
                 }
             }
         }
+    }
+
+    /// Own PN JID for `AvatarChanged` deltas after a self-photo edit
+    /// (empty when the registry has no number; models treat an unknown
+    /// JID as a no-op refresh and AppController re-reads the store).
+    fn own_jid_for_avatar(&self, account_id: &str) -> String {
+        self.reg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|a| a.pn.as_ref())
+            .map(|pn| format!("{pn}@s.whatsapp.net"))
+            .unwrap_or_default()
     }
 
     fn active_entry(&self) -> Option<&AccountEntry> {
@@ -1327,6 +1430,16 @@ impl Actor {
             );
         }
         self.maybe_learn_lid_for(&jid).await;
+        // Task 27: name-less pings (`ContactUpdated`) carry no profile
+        // fields — refetch about/business via `get_user_info` and upsert.
+        if full_name.is_none()
+            && first_name.is_none()
+            && let Err(e) =
+                crate::backend::contacts::refresh_about(&self.deps.link, &self.db, &jid).await
+        {
+            // No JID/name in the log: profile fields stay private.
+            log::warn!("contact about refresh failed: {e:?}");
+        }
         // Profile notifications (incl. picture changes) revalidate the avatar.
         self.refresh_avatar_for(&jid);
         self.emit(DomainEvent::ContactChanged {
@@ -3888,6 +4001,69 @@ mod tests {
                 }))
         })
         .await;
+        h.shutdown().await;
+    }
+
+    /// Task 27 fix-round: contacts arms emit their deltas. The fake
+    /// link uses the trait defaults (contact calls error), so a search
+    /// surfaces an explicit `Error{Link}` AND still completes with
+    /// `ContactSearchDone`; a security-code request surfaces the error
+    /// and no `SecurityCode` delta.
+    #[tokio::test]
+    async fn w4c2_contacts_arms_emit_deltas() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        h.tx.send(Command::SearchContacts {
+            req_id: 7,
+            query: "5511987654321".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::ContactSearchDone {
+                    req_id: 7,
+                }))
+        })
+        .await;
+        assert!(h.sink.events().iter().any(|e| matches!(
+            e,
+            DomainEvent::Error {
+                code: ErrorCode::Link,
+                ..
+            }
+        )));
+        h.tx.send(Command::SecurityCode {
+            jid: "5511987654321@s.whatsapp.net".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink
+                .events()
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        DomainEvent::Error {
+                            code: ErrorCode::Link,
+                            ..
+                        }
+                    )
+                })
+                .count()
+                >= 2
+        })
+        .await;
+        assert!(
+            !h.sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, DomainEvent::Delta(ModelDelta::SecurityCode { .. }))),
+            "failed security-code lookup must not emit a code delta"
+        );
         h.shutdown().await;
     }
 }

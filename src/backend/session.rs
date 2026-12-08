@@ -787,6 +787,175 @@ impl LinkDriver for WaLink {
             .unwrap_or(0)
     }
 
+    /// Task 27: `is_on_whatsapp` for one PN JID over
+    /// `Client::contacts()` (verified against v0.8.0
+    /// `src/features/contacts.rs`). Errors name no numbers.
+    async fn contact_search_phone(&self, jid: String) -> Result<bool, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let jid: whatsapp_rust::Jid = jid.parse().map_err(|_| "invalid JID".to_string())?;
+        let results = client
+            .contacts()
+            .is_on_whatsapp(std::slice::from_ref(&jid))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(results.first().is_some_and(|r| r.is_registered))
+    }
+
+    /// Task 27: username resolution over `find_by_username` (bare
+    /// handle; the crate strips one leading `@`). `Found` prefers the
+    /// disclosed PN JID, else the queried LID JID.
+    async fn contact_by_username(&self, username: String) -> Result<Option<String>, String> {
+        use whatsapp_rust::UsernameLookup;
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        match client
+            .contacts()
+            .find_by_username(&username, None)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            UsernameLookup::Found(user) => {
+                Ok(Some(user.pn_jid.as_ref().unwrap_or(&user.jid).to_string()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Task 27: `get_user_info` about/business fields for one JID.
+    async fn user_info(&self, jid: String) -> Result<Option<super::contacts::UserInfoHit>, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let jid: whatsapp_rust::Jid = jid.parse().map_err(|_| "invalid JID".to_string())?;
+        let info = client
+            .contacts()
+            .get_user_info(std::slice::from_ref(&jid))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(info.values().next().map(|u| super::contacts::UserInfoHit {
+            about: u.status.clone(),
+            business_name: u.verified_name.as_ref().and_then(|v| v.name.clone()),
+            picture_id: u.picture_id.clone(),
+        }))
+    }
+
+    /// Task 27: numeric security code over `Client::signal()` —
+    /// V4 for LID peers, V3 (PN-based) otherwise, per the crate's
+    /// version convention. Returns the raw 60 digits.
+    async fn security_code(&self, jid: String) -> Result<String, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let jid: whatsapp_rust::Jid = jid.parse().map_err(|_| "invalid JID".to_string())?;
+        let version = if jid.is_lid() {
+            whatsapp_rust::SecurityCodeVersion::V4
+        } else {
+            whatsapp_rust::SecurityCodeVersion::V3
+        };
+        client
+            .signal()
+            .security_code(&jid, version)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Task 27: own push name over `Client::profile().set_push_name()`
+    /// (presence + app-state sync; a `SyncPending` outcome still sent
+    /// the presence, so it counts as accepted here).
+    async fn set_self_name(&self, name: String) -> Result<(), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        client
+            .profile()
+            .set_push_name(&name)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Task 27: own about over the text-status profile call. The
+    /// crate warns the IQ `set_status_text` is ignored by current
+    /// phones, so non-empty text goes through `set_text_status`
+    /// (WhatsApp Web's MEX mutation, never expiring) and empty clears.
+    async fn set_self_about(&self, about: String) -> Result<(), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let profile = client.profile();
+        if about.trim().is_empty() {
+            profile.clear_text_status().await
+        } else {
+            profile
+                .set_text_status(&about, None, whatsapp_rust::TextStatusExpiry::Never)
+                .await
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// Task 27: own picture over `set_profile_picture`. The crate
+    /// forwards bytes unchanged as JPEG; `profile::set_self_photo`
+    /// owns that contract (JPEG magic + size bound) before this call.
+    async fn set_self_photo(&self, bytes: Vec<u8>) -> Result<(), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        client
+            .profile()
+            .set_profile_picture(bytes)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Task 27: own picture removal over `remove_profile_picture`.
+    async fn remove_self_photo(&self) -> Result<(), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        client
+            .profile()
+            .remove_profile_picture()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     /// Live send path (F1a): the connected `Client` behind a
     /// [`ClientLink`](super::send::ClientLink), following the same
     /// `self.handle.lock().await ... h.client()` pattern as the other live
