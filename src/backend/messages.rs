@@ -10,10 +10,10 @@ use tokio::sync::mpsc;
 // needs no other file: `crate::backend::messages::{translate, history}`.
 #[path = "chat_actions.rs"]
 pub mod chat_actions;
-#[path = "history.rs"]
-pub mod history;
 #[path = "groups.rs"]
 pub mod groups;
+#[path = "history.rs"]
+pub mod history;
 #[path = "translate.rs"]
 pub mod translate;
 

@@ -54,11 +54,7 @@ fn canonical_chat(db: &SharedDb, chat: &str) -> Result<String, String> {
 /// Apply one outgoing mutation: link first, then the store, then the refresh
 /// delta. `Err` leaves the store untouched (the phone never saw it, and the
 /// group notification echo will converge later).
-pub async fn execute(
-    deps: &GroupDeps,
-    chat: &str,
-    mutation: GroupMutation,
-) -> Result<(), String> {
+pub async fn execute(deps: &GroupDeps, chat: &str, mutation: GroupMutation) -> Result<(), String> {
     let canonical = canonical_chat(&deps.db, chat)?;
     deps.link
         .group_mutate(canonical.clone(), mutation.clone())
@@ -311,11 +307,9 @@ mod tests {
             1
         );
         let chats: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM chats WHERE jid = ?1",
-                [&jid],
-                |r| r.get(0),
-            )
+            .query_row("SELECT COUNT(*) FROM chats WHERE jid = ?1", [&jid], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(chats, 1);
     }
@@ -333,11 +327,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let conn = deps.db.lock().unwrap();
-        let members = crate::store::groups::list_participants(&conn, &jid);
+        let members = {
+            let conn = deps.db.lock().unwrap();
+            crate::store::groups::list_participants(&conn, &jid)
+        };
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].role, "admin");
-        drop(conn);
         execute(
             &deps,
             &jid,
@@ -345,8 +340,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let conn = deps.db.lock().unwrap();
-        assert!(crate::store::groups::list_participants(&conn, &jid).is_empty());
+        let empty = {
+            let conn = deps.db.lock().unwrap();
+            crate::store::groups::list_participants(&conn, &jid)
+        };
+        assert!(empty.is_empty());
     }
 
     #[tokio::test]

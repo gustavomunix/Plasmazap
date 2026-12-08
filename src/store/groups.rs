@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension};
 /// the settings page edits. `approval` is the membership-approval mode
 /// (`"on"`/`"off"`); `add_mode` the member-add mode (`"admin_add"` /
 /// `"all_member_add"`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GroupMeta {
     pub jid: String,
     pub subject: String,
@@ -22,22 +22,6 @@ pub struct GroupMeta {
     pub locked: bool,
     pub approval: String,
     pub add_mode: String,
-}
-
-impl Default for GroupMeta {
-    fn default() -> Self {
-        Self {
-            jid: String::new(),
-            subject: String::new(),
-            description: String::new(),
-            owner: None,
-            created: 0,
-            announce: false,
-            locked: false,
-            approval: String::new(),
-            add_mode: String::new(),
-        }
-    }
 }
 
 /// One row of `group_participants`. `role` is the crate `ParticipantType`
@@ -179,6 +163,40 @@ pub fn set_role(conn: &Connection, jid: &str, member: &str, role: &str) -> bool 
         conn.execute(
             "UPDATE group_participants SET role = ?1 WHERE jid = ?2 AND member = ?3",
             rusqlite::params![role, jid, member],
+        ),
+        Ok(1)
+    )
+}
+
+/// Insert a default metadata row for `jid` when none exists (notification
+/// intake for a group the history sync never listed). `true` on success.
+pub fn ensure_group(conn: &Connection, jid: &str) -> bool {
+    conn.execute(
+        "INSERT INTO groups(jid) VALUES (?1) ON CONFLICT(jid) DO NOTHING",
+        [jid],
+    )
+    .is_ok()
+}
+
+/// Replace the stored membership-approval mode (`"on"`/`"off"`).
+/// `false` when no row exists for `jid`.
+pub fn set_approval(conn: &Connection, jid: &str, approval: &str) -> bool {
+    matches!(
+        conn.execute(
+            "UPDATE groups SET approval = ?1 WHERE jid = ?2",
+            rusqlite::params![approval, jid],
+        ),
+        Ok(1)
+    )
+}
+
+/// Replace the stored member-add mode (`"admin_add"`/`"all_member_add"`).
+/// `false` when no row exists for `jid`.
+pub fn set_add_mode(conn: &Connection, jid: &str, add_mode: &str) -> bool {
+    matches!(
+        conn.execute(
+            "UPDATE groups SET add_mode = ?1 WHERE jid = ?2",
+            rusqlite::params![add_mode, jid],
         ),
         Ok(1)
     )

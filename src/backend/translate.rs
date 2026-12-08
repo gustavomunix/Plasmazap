@@ -421,7 +421,9 @@ fn group_to_domain(g: &GroupUpdate) -> DomainEvent {
     }
 }
 
-fn participant_role(p: &whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo) -> &'static str {
+fn participant_role(
+    p: &whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo,
+) -> &'static str {
     use whatsapp_rust::wacore::stanza::groups::GroupParticipantType;
     match p.r#type {
         Some(GroupParticipantType::SuperAdmin) => "superadmin",
@@ -444,7 +446,11 @@ pub fn group_update_parts(g: &GroupUpdate) -> super::GroupUpdateParts {
         A::NotAnnounce => parts.announce = Some(false),
         A::Ephemeral { .. } => {}
         A::MembershipApprovalMode { enabled, .. } => {
-            parts.approval = Some(if *enabled { "on".to_string() } else { "off".to_string() });
+            parts.approval = Some(if *enabled {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            });
         }
         A::MemberAddMode { mode, .. } => parts.add_mode = Some(mode.clone()),
         A::Add { participants, .. } => {
@@ -521,20 +527,14 @@ fn group_actor_name(g: &GroupUpdate) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| {
-            g.participant
-                .as_ref()
-                .map(|p| p.user.as_str().to_string())
-        })
+        .or_else(|| g.participant.as_ref().map(|p| p.user.as_str().to_string()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Someone".to_string())
 }
 
 /// Member label for a system row: the server-supplied display name when
 /// present, else the member's user part.
-fn group_member_name(
-    p: &whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo,
-) -> String {
+fn group_member_name(p: &whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo) -> String {
     p.display_name
         .as_deref()
         .map(str::trim)
@@ -547,13 +547,13 @@ fn duration_label(secs: u32) -> String {
     const DAY: u32 = 86_400;
     const HOUR: u32 = 3_600;
     const MINUTE: u32 = 60;
-    if secs % DAY == 0 {
+    if secs.is_multiple_of(DAY) {
         let d = secs / DAY;
         format!("{d} day{}", if d == 1 { "" } else { "s" })
-    } else if secs % HOUR == 0 {
+    } else if secs.is_multiple_of(HOUR) {
         let h = secs / HOUR;
         format!("{h} hour{}", if h == 1 { "" } else { "s" })
-    } else if secs % MINUTE == 0 {
+    } else if secs.is_multiple_of(MINUTE) {
         let m = secs / MINUTE;
         format!("{m} minute{}", if m == 1 { "" } else { "s" })
     } else {
@@ -606,7 +606,9 @@ fn group_update_text(g: &GroupUpdate) -> Option<String> {
         A::Subject { subject, .. } => {
             format!("{} changed the subject to \u{201c}{subject}\u{201d}", actor)
         }
-        A::Description { id: _, description, .. } => match description {
+        A::Description {
+            id: _, description, ..
+        } => match description {
             Some(_) => format!("{actor} changed the group description"),
             None => format!("{actor} deleted the group description"),
         },
@@ -1288,9 +1290,7 @@ mod tests {
         );
     }
 
-    use whatsapp_rust::wacore::stanza::groups::{
-        GroupNotificationAction, GroupParticipantInfo,
-    };
+    use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction, GroupParticipantInfo};
 
     fn group_update(action: GroupNotificationAction) -> GroupUpdate {
         GroupUpdate::builder()

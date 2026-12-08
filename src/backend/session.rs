@@ -419,30 +419,22 @@ impl LinkDriver for WaLink {
         };
         let groups = client.groups();
         match mutation {
-            GroupMutation::AddMembers(list) => {
-                groups
-                    .add_participants(&jid, &members(&list)?)
-                    .await
-                    .map(|_| ())
-            }
-            GroupMutation::RemoveMembers(list) => {
-                groups
-                    .remove_participants(&jid, &members(&list)?)
-                    .await
-                    .map(|_| ())
-            }
-            GroupMutation::Promote(list) => {
-                groups
-                    .promote_participants(&jid, &members(&list)?)
-                    .await
-                    .map(|_| ())
-            }
-            GroupMutation::Demote(list) => {
-                groups
-                    .demote_participants(&jid, &members(&list)?)
-                    .await
-                    .map(|_| ())
-            }
+            GroupMutation::AddMembers(list) => groups
+                .add_participants(&jid, &members(&list)?)
+                .await
+                .map(|_| ()),
+            GroupMutation::RemoveMembers(list) => groups
+                .remove_participants(&jid, &members(&list)?)
+                .await
+                .map(|_| ()),
+            GroupMutation::Promote(list) => groups
+                .promote_participants(&jid, &members(&list)?)
+                .await
+                .map(|_| ()),
+            GroupMutation::Demote(list) => groups
+                .demote_participants(&jid, &members(&list)?)
+                .await
+                .map(|_| ()),
             GroupMutation::Subject(subject) => {
                 let subject =
                     GroupSubject::new(subject).map_err(|e| format!("invalid subject: {e}"))?;

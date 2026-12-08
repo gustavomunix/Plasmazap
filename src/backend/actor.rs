@@ -514,7 +514,11 @@ impl Actor {
             DomainEvent::BusinessNameChanged { jid, verified_name } => {
                 self.intake_business_name(jid, verified_name).await;
             }
-            DomainEvent::GroupChanged { jid, subject, parts } => {
+            DomainEvent::GroupChanged {
+                jid,
+                subject,
+                parts,
+            } => {
                 self.intake_group(jid, subject, parts).await;
             }
             DomainEvent::Connected => {
@@ -879,8 +883,7 @@ impl Actor {
         // converge on the same rows).
         let system_inserted = if let Some(db) = self.db.as_ref() {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-            let outcome =
-                super::messages::history::intake_group_update(&conn, &jid, &parts);
+            let outcome = super::messages::history::intake_group_update(&conn, &jid, &parts);
             outcome.system_inserted
         } else {
             false
