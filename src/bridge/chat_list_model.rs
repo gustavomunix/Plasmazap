@@ -267,7 +267,7 @@ impl ChatListState {
             ROLE_NAME => Cell::Text(if hidden { String::new() } else { r.name.clone() }),
             ROLE_KIND => Cell::Text(r.kind.clone()),
             ROLE_LAST_TS => Cell::Int(if hidden { 0 } else { r.last_ts }),
-            ROLE_UNREAD => Cell::Int(r.unread),
+            ROLE_UNREAD => Cell::Int(if hidden { 0 } else { r.unread }),
             ROLE_MUTED => Cell::Bool(Self::is_muted_at(r.muted_until, now_secs)),
             ROLE_LOCKED => Cell::Bool(r.locked && !self.authed.contains(&r.jid)),
             ROLE_PINNED => Cell::Bool(r.pinned_ts > 0),
@@ -1066,6 +1066,25 @@ mod tests {
         assert_eq!(s.cell(dm, ROLE_LAST_TS, 0), Cell::Int(0));
         s.unlock("a@s.whatsapp.net");
         assert_eq!(s.cell(dm, ROLE_LAST_TS, 0), Cell::Int(42));
+    }
+
+    #[test]
+    fn locked_row_hides_unread_until_authed() {
+        let (_d, conn) = preview_db();
+        conn.execute(
+            "UPDATE chats SET locked = 1, unread = 5 WHERE jid = 'a@s.whatsapp.net'",
+            [],
+        )
+        .unwrap();
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        // The unread badge is row metadata: locked rows report 0 until
+        // authed, matching the other hidden roles (the visible counter is
+        // already forced to 0 QML-side).
+        assert_eq!(s.cell(dm, ROLE_UNREAD, 0), Cell::Int(0));
+        s.unlock("a@s.whatsapp.net");
+        assert_eq!(s.cell(dm, ROLE_UNREAD, 0), Cell::Int(5));
     }
 }
 

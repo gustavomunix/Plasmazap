@@ -253,7 +253,7 @@ QQC2.ItemDelegate {
                     count: delegate.isLocked ? 0 : Math.round(delegate.unreadCount)
                     muted: delegate.isMuted
                     maxCount: 99
-                    Accessible.name: i18nc("@info:accessibility", "%1 unread messages", Math.round(delegate.unreadCount))
+                    Accessible.name: delegate.isLocked ? "" : i18nc("@info:accessibility", "%1 unread messages", Math.round(delegate.unreadCount))
                 }
             }
         }
