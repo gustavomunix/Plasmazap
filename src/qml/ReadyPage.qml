@@ -106,14 +106,16 @@ Kirigami.Page {
         }
     }
 
-    function openChat(jid, name) {
+    function openChat(jid, name, avatarUrl, isGroup) {
         if (ready.listSections.indexOf(ready.currentSection) === -1)
             ready.currentSection = "chats";
         while (contentRow.depth > 1)
             contentRow.pop();
         pushContent(chatPageComp, {
             "chatJid": jid,
-            "chatName": name
+            "chatName": name,
+            "chatAvatarUrl": avatarUrl ?? "",
+            "chatIsGroup": isGroup ?? false
         });
     }
 
@@ -134,7 +136,7 @@ Kirigami.Page {
     Component {
         id: chatListComp
         Chats.ChatListPage {
-            onChatSelected: (jid, name) => ready.openChat(jid, name)
+            onChatSelected: (jid, name, avatarUrl, isGroup) => ready.openChat(jid, name, avatarUrl, isGroup)
             onShowStarredRequested: ready.pushContent(starredComp)
         }
     }
@@ -348,6 +350,7 @@ Kirigami.Page {
                 unreadCount: ready.listPage ? ready.listPage.unreadTotal : 0
                 currentSection: ready.currentSection
                 profileName: AppController.phoneNumber
+                profileAvatarUrl: AppController.selfAvatarUrl
                 onSectionSelected: (section) => ready.selectSection(section)
             }
 

@@ -28,7 +28,7 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 Kirigami.ScrollablePage {
     id: page
 
-    signal chatSelected(string jid, string name)
+    signal chatSelected(string jid, string name, string avatarUrl, bool isGroup)
     signal newChatRequested
     signal showStarredRequested
 
@@ -283,9 +283,9 @@ Kirigami.ScrollablePage {
             // In "locked" mode only locked rows show; archived rows are
             // already excluded by the model filter in "archived" mode.
             searchVisible: (page.listMode === "locked" ? isLocked : true) && (page.searchText === "" || isLocked || displayTitle.toLowerCase().indexOf(page.searchText.toLowerCase()) !== -1)
-            onChatOpened: (jid, name) => {
+            onChatOpened: (jid, name, avatarUrl, isGroup) => {
                 roster.currentIndex = index;
-                page.chatSelected(jid, name);
+                page.chatSelected(jid, name, avatarUrl, isGroup);
             }
             onUnlockRequested: (jid) => chatModel.unlockChat(jid)
             onContextRequested: (jid, locked, pinned, muted, archived, favorite, hasUnread) => {

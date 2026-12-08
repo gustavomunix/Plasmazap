@@ -45,6 +45,12 @@ Item {
     // Guarded sender name: the senderName role reads as undefined until the
     // backend provides it.
     readonly property string senderDisplay: (message.model.senderName ?? "") !== "" ? message.model.senderName : message.sender
+    // Whether the open chat is a group (set by ChatPage): only group
+    // threads show the sender picture beside the bubble.
+    property bool isGroupChat: false
+    // Cached picture of the sender (`file://` URL, "") from the Task 5
+    // message `avatarUrl` role; "" until the backend provides it.
+    readonly property string senderAvatarUrl: message.model.avatarUrl ?? ""
 
     property bool showDateHeader: false
     property string dateLabel: ""
@@ -112,6 +118,23 @@ Item {
             Item {
                 Layout.fillWidth: true
                 visible: message.fromMe
+            }
+
+            // Group sender picture (Kaidan ChatMessage avatar idiom): the
+            // sender's cached picture on the first bubble of their run;
+            // later bubbles keep a same-size spacer so text stays aligned.
+            // Own messages and 1:1 chats never show it.
+            Elements.Avatar {
+                Layout.alignment: Qt.AlignTop
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 1.5
+                Layout.preferredHeight: Kirigami.Units.gridUnit * 1.5
+                avatarUrl: message.senderAvatarUrl
+                displayName: message.senderDisplay
+                visible: !message.fromMe && message.isGroupChat && message.groupBegin
+            }
+            Item {
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 1.5
+                visible: !message.fromMe && message.isGroupChat && !message.groupBegin
             }
 
             Item {
