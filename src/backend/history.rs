@@ -239,6 +239,33 @@ fn import_history_names(conn: &Connection, sync: &wa::HistorySync) {
         if let (Some(lid), Some(pn)) = (conv.lid_jid.as_ref(), conv.pn_jid.as_ref()) {
             crate::store::chats::link_alias(conn, lid, pn);
         }
+        // Number-change remap: a conversation re-homed to a new number
+        // carries both JIDs (`newJid`/`oldJid`); link them so history-era
+        // rows stored under the old number converge onto the new one.
+        if let (Some(old), Some(new)) = (conv.old_jid.as_ref(), conv.new_jid.as_ref()) {
+            let (old, new) = (old.trim(), new.trim());
+            if !old.is_empty() && !new.is_empty() && old != new {
+                crate::store::chats::link_alias(conn, old, new);
+            }
+        }
+        // Per-message push names (`WebMessageInfo.pushName`): same rule as
+        // the live path — our own push name never fills a contact row.
+        for m in &conv.messages {
+            let Some(info) = m.message.as_option() else { continue };
+            let Some(push) =
+                info.push_name.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some((sender, from_me)) = super::translate::history_message_sender(&conv.id, m)
+            else {
+                continue;
+            };
+            if from_me {
+                continue;
+            }
+            names::note_push_name(conn, &sender, push);
+        }
     }
     for p in &sync.pushnames {
         if let (Some(id), Some(name)) = (p.id.as_ref(), p.pushname.as_ref()) {
@@ -563,6 +590,81 @@ mod tests {
             })
             .collect();
         assert!(deltas.contains(&"5511917765309@s.whatsapp.net".to_string()), "{deltas:?}");
+    }
+
+    #[test]
+    fn import_history_names_records_per_message_pushnames() {
+        let (_dir, conn) = test_db();
+        let sink = VecSink(std::sync::Mutex::new(Vec::new()));
+        // History-sync messages carry per-message push names
+        // (`WebMessageInfo.pushName`, the "pushname in history
+        // conversations" source): the import must record them on the
+        // sender's contact row like the live path does — but never our own
+        // push name from a from_me message.
+        let chat = "g@g.us";
+        let named = |id: &str, from_me: bool, sender: &str, push: &str| {
+            use whatsapp_rust::waproto::protobuf::MessageField;
+            let mut key = wa::MessageKey::default();
+            key.remote_jid = Some(chat.to_string());
+            key.from_me = Some(from_me);
+            key.id = Some(id.to_string());
+            key.participant = Some(sender.to_string());
+            let mut payload = wa::Message::default();
+            payload.conversation = Some("hi".to_string());
+            let mut info = wa::WebMessageInfo::default();
+            info.key = MessageField::some(key);
+            info.message = MessageField::some(payload);
+            info.message_timestamp = Some(1_700_000_001);
+            info.participant = Some(sender.to_string());
+            info.push_name = Some(push.to_string());
+            let mut out = wa::HistorySyncMsg::default();
+            out.message = MessageField::some(info);
+            out
+        };
+        let peer = named("H1", false, "bob@s.whatsapp.net", "Bob");
+        let own = named("H2", true, "me@s.whatsapp.net", "Me");
+        let mut conv = wa::Conversation::default();
+        conv.id = chat.to_string();
+        conv.messages = vec![peer, own];
+        let mut sync = wa::HistorySync::default();
+        sync.conversations = vec![conv];
+        import_history_sync(&conn, &sink, &sync);
+        let push: String = conn
+            .query_row(
+                "SELECT push_name FROM contacts WHERE jid = 'bob@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(push, "Bob");
+        let own_rows: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM contacts WHERE jid = 'me@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(own_rows, 0);
+    }
+
+    #[test]
+    fn import_history_names_links_conversation_number_remap() {
+        let (_dir, conn) = test_db();
+        let sink = VecSink(std::sync::Mutex::new(Vec::new()));
+        // A conversation re-homed to a new number carries both JIDs
+        // (`newJid`/`oldJid`): link the pair so history-era rows stored under
+        // the old number converge onto the new JID.
+        let mut conv = wa::Conversation::default();
+        conv.id = "5511988887777@s.whatsapp.net".to_string();
+        conv.old_jid = Some("5511911112222@s.whatsapp.net".to_string());
+        conv.new_jid = Some("5511988887777@s.whatsapp.net".to_string());
+        let mut sync = wa::HistorySync::default();
+        sync.conversations = vec![conv];
+        import_history_sync(&conn, &sink, &sync);
+        assert_eq!(
+            crate::store::chats::resolve_canonical(&conn, "5511911112222@s.whatsapp.net"),
+            "5511988887777@s.whatsapp.net".to_string()
+        );
     }
 
     #[test]

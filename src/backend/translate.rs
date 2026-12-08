@@ -186,19 +186,28 @@ fn history_conversation_to_chat(conv: &wa::Conversation) -> ChatRow {
     }
 }
 
-/// One store row per history-sync message, or `None` when the entry carries
-/// no keyable payload (nothing to upsert idempotently; never drops traffic
-/// that has an id).
-fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<MessageRow> {
+/// Sender and from-me flag for one history-sync message: `key.participant`
+/// first, then the info-level participant, else the conversation JID.
+/// `None` when the entry carries no keyable payload (shared with
+/// [`history_message_to_row`], which also needs no row in that case).
+pub fn history_message_sender(chat: &str, msg: &wa::HistorySyncMsg) -> Option<(String, bool)> {
     let info = msg.message.as_option()?;
     let key = info.key.as_option()?;
-    let id = key.id.clone()?;
-    let from_me = key.from_me.unwrap_or(false);
     let sender = key
         .participant
         .clone()
         .or_else(|| info.participant.clone())
         .unwrap_or_else(|| chat.to_string());
+    Some((sender, key.from_me.unwrap_or(false)))
+}
+
+/// One store row per history-sync message, or `None` when the entry carries
+/// no keyable payload (nothing to upsert idempotently; never drops traffic
+/// that has an id).
+fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<MessageRow> {
+    let info = msg.message.as_option()?;
+    let id = info.key.as_option()?.id.clone()?;
+    let (sender, from_me) = history_message_sender(chat, msg)?;
     let (kind, body, media_id, revoked) = match info.message.as_option() {
         Some(payload) => content_to_row_parts(wa_to_content(payload)),
         None => ("unsupported".to_string(), String::new(), None, false),
