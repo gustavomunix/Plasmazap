@@ -52,6 +52,10 @@ Kirigami.ScrollablePage {
 
     property string chatJid: ""
     property string chatName: ""
+    // Row's pending count at open time, set by ReadyPage.openChat from the
+    // row's `unreadCount` role (Task 17): the timeline positions at the
+    // first unread and the jump-to-latest button badges this count.
+    property int unreadCount: 0
     // Cached picture of the open chat (`file://` URL, "") and whether it
     // is a group: set by ReadyPage.openChat from the row's `avatarUrl`.
     property string chatAvatarUrl: ""
@@ -308,11 +312,10 @@ Kirigami.ScrollablePage {
         page._readBaseline = 0;
         if (page.chatJid !== "")
             timelineModel.openChat(page.chatJid);
-        // Snapshot the counter before any mark-read clears it (openChat
-        // syncs the property synchronously, so this read is the fresh value).
-        // NOTE: cxx-qt exposes qproperty names verbatim, so this is
-        // `unread_count`, not `unreadCount` (verified against plugin.qmltypes).
-        const unread = timelineModel.unread_count;
+        // The counter is the row's value captured by ReadyPage.openChat
+        // before any mark-read clears it (Component.onCompleted re-runs
+        // this open, so creation-property order does not matter).
+        const unread = page.unreadCount;
         page._newBelow = unread;
         // The model reset already lands on the latest end; re-assert after
         // layout only when stranded mid-history, and move to the first

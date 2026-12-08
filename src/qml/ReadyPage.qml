@@ -120,12 +120,17 @@ Kirigami.Page {
         }
     }
 
-    function openChat(jid, name, avatarUrl, isGroup) {
+    // `unread` is the row's pending count at open time (Task 17): the chat
+    // page badges it and positions at the first unread. Passed as an
+    // initial property; `Component.onCompleted` in ChatPage re-runs the
+    // open, so the value is read correctly regardless of creation order.
+    function openChat(jid, name, avatarUrl, isGroup, unread) {
         if (ready.listSections.indexOf(ready.currentSection) === -1)
             ready.currentSection = "chats";
         while (contentRow.depth > 1)
             contentRow.pop();
         pushContent(chatPageComp, {
+            "unreadCount": unread ?? 0,
             "chatJid": jid,
             "chatName": name,
             "chatAvatarUrl": avatarUrl ?? "",
@@ -162,7 +167,7 @@ Kirigami.Page {
     Component {
         id: chatListComp
         Chats.ChatListPage {
-            onChatSelected: (jid, name, avatarUrl, isGroup) => ready.openChat(jid, name, avatarUrl, isGroup)
+            onChatSelected: (jid, name, avatarUrl, isGroup, unread) => ready.openChat(jid, name, avatarUrl, isGroup, unread)
             onShowStarredRequested: ready.pushContent(starredComp)
         }
     }

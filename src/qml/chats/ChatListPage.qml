@@ -52,7 +52,10 @@ Kirigami.ScrollablePage {
         property int listWidth: Kirigami.Units.gridUnit * 20
     }
 
-    signal chatSelected(string jid, string name, string avatarUrl, bool isGroup)
+    // `unread` carries the row's `unreadCount` role so the pushed chat page
+    // can badge the pending count and open at the first unread (Task 17);
+    // it is read from `model` in delegate scope, no bridge change needed.
+    signal chatSelected(string jid, string name, string avatarUrl, bool isGroup, double unread)
     signal newChatRequested
     signal showStarredRequested
 
@@ -278,7 +281,7 @@ Kirigami.ScrollablePage {
             searchVisible: (page.listMode === "locked" ? isLocked : true) && (page.searchText === "" || isLocked || displayTitle.toLowerCase().indexOf(page.searchText.toLowerCase()) !== -1)
             onChatOpened: (jid, name, avatarUrl, isGroup) => {
                 roster.currentIndex = index;
-                page.chatSelected(jid, name, avatarUrl, isGroup);
+                page.chatSelected(jid, name, avatarUrl, isGroup, model.unreadCount);
             }
             onUnlockRequested: (jid) => chatModel.unlockChat(jid)
             onContextRequested: (jid, locked, pinned, muted, archived, favorite, hasUnread) => {
