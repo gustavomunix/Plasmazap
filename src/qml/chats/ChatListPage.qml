@@ -303,6 +303,20 @@ Kirigami.ScrollablePage {
 
     ChatContextMenu {
         id: rowMenu
-        onUnlockRequested: (jid) => chatModel.unlockChat(jid)
+        // Task 13: row actions run through the model invokables (link →
+        // store → list). Unlock also lifts the per-session cover at once so
+        // the row reveals without waiting for the app-state echo.
+        onUnlockRequested: (jid) => { chatModel.unlockChat(jid); chatModel.lockChat(jid, false); }
+        onLockRequested: (jid) => chatModel.lockChat(jid, true)
+        onPinRequested: (jid) => chatModel.pinChat(jid, true)
+        onUnpinRequested: (jid) => chatModel.pinChat(jid, false)
+        onMuteRequested: (jid, durationSecs) => chatModel.muteChat(jid, durationSecs)
+        onUnmuteRequested: (jid) => chatModel.unmuteChat(jid)
+        onArchiveRequested: (jid) => chatModel.archiveChat(jid, true)
+        onUnarchiveRequested: (jid) => chatModel.archiveChat(jid, false)
+        onMarkReadRequested: (jid) => chatModel.markChatRead(jid, true)
+        onMarkUnreadRequested: (jid) => chatModel.markChatRead(jid, false)
+        onClearChatRequested: (jid) => chatModel.clearChat(jid)
+        onDeleteRequested: (jid) => chatModel.deleteChat(jid)
     }
 }
