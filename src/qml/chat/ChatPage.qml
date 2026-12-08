@@ -12,13 +12,13 @@
 // SPDX-FileCopyrightText: WhatsApp-Plasma contributors
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Conversation column (Kaidan ChatPage structure): avatar/name/typing
-// header, end-to-end notice card, date pills, quoted replies, delivery
-// ticks, jump-to-bottom with count, composer with reply/edit bar, and a
-// locked-chat gate. Kaidan's C++ ChatController/MessageModel do not exist
-// here: `timelineModel` is our MessageModel. Locked chats stay unloadable
-// in the model (`MessageState` refuses); the gate renders the blur plus an
-// unlock action.
+// Conversation column (Kaidan ChatPage structure): avatar/name/presence
+// header with call actions, end-to-end notice card, date pills, quoted
+// replies, delivery ticks, jump-to-bottom with count, composer with
+// reply/edit bar, and a locked-chat gate. Kaidan's C++ ChatController/
+// MessageModel do not exist here: `timelineModel` is our MessageModel.
+// Locked chats stay unloadable in the model (`MessageState` refuses); the
+// gate renders the blur plus an unlock action.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -32,6 +32,12 @@ Kirigami.ScrollablePage {
     id: page
 
     signal sendRequested(string chatJid, string body)
+    // TODO(backend): forward/star/delete and the E2EE "learn more" page
+    // have no facade yet; these stay unwired until their lot lands.
+    signal forwardRequested(string chatJid, string msgId)
+    signal starRequested(string chatJid, string msgId)
+    signal deleteRequested(string chatJid, string msgId)
+    signal e2eeInfoRequested(string chatJid)
 
     // Marker for the ready shell's narrow/wide adaptation (Kaidan
     // showProperPageForNarrorWindow idiom): true while this page is on top.
@@ -40,6 +46,12 @@ Kirigami.ScrollablePage {
     property string chatJid: ""
     property string chatName: ""
     property bool peerTyping: false
+    // Presence line under the name when the backend provides it
+    // ("Online", "last seen …"); empty hides the subtitle.
+    property bool peerOnline: false
+    property string presenceText: ""
+
+    readonly property string subtitleText: page.peerTyping ? i18nc("@info", "typing…") : (page.peerOnline ? i18nc("@info", "Online") : page.presenceText)
 
     title: page.chatName !== "" ? page.chatName : i18nc("@title", "Chat")
 
@@ -65,6 +77,23 @@ Kirigami.ScrollablePage {
             return true;
         }
         return page._firstIndexForDay[key] === index;
+    }
+
+    // WA-style day labels: Today / Yesterday / weekday / full date.
+    function dayLabel(ts) {
+        const day = new Date(ts * 1000);
+        const midnight = new Date();
+        midnight.setHours(0, 0, 0, 0);
+        const dayMidnight = new Date(day);
+        dayMidnight.setHours(0, 0, 0, 0);
+        const diff = Math.round((midnight - dayMidnight) / 86400000);
+        if (diff <= 0)
+            return i18nc("@info", "Today");
+        if (diff === 1)
+            return i18nc("@info", "Yesterday");
+        if (diff < 7)
+            return Qt.formatDate(day, Qt.locale(), "dddd");
+        return Qt.formatDate(day, Qt.SystemLocaleLongDate);
     }
 
     function resetDays() {
@@ -110,9 +139,75 @@ Kirigami.ScrollablePage {
             QQC2.Label {
                 Layout.fillWidth: true
                 elide: Text.ElideRight
-                color: Kirigami.Theme.disabledTextColor
-                text: page.peerTyping ? i18nc("@info", "typing…") : ""
-                visible: page.peerTyping
+                font: Kirigami.Theme.smallFont
+                color: (page.peerTyping || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
+                text: page.subtitleText
+                visible: page.subtitleText !== ""
+            }
+        }
+
+        // TODO(backend): voice/video calls need the voip facade; the
+        // buttons stay disabled with an explanatory tooltip until then.
+        QQC2.ToolButton {
+            icon.name: "video-symbolic"
+            text: i18nc("@action:button", "Video call")
+            display: QQC2.AbstractButton.IconOnly
+            enabled: false
+            Accessible.name: i18nc("@info:accessibility", "Video call (not yet supported)")
+            QQC2.ToolTip.text: i18nc("@info:tooltip", "Video calls are not yet supported")
+            QQC2.ToolTip.visible: hovered
+        }
+
+        QQC2.ToolButton {
+            icon.name: "call-start"
+            text: i18nc("@action:button", "Voice call")
+            display: QQC2.AbstractButton.IconOnly
+            enabled: false
+            Accessible.name: i18nc("@info:accessibility", "Voice call (not yet supported)")
+            QQC2.ToolTip.text: i18nc("@info:tooltip", "Voice calls are not yet supported")
+            QQC2.ToolTip.visible: hovered
+        }
+
+        QQC2.ToolButton {
+            id: headerMenuButton
+            icon.name: "overflow-menu"
+            text: i18nc("@action:button", "Conversation options")
+            display: QQC2.AbstractButton.IconOnly
+            Accessible.name: i18nc("@info:accessibility", "Conversation options")
+            onClicked: headerMenu.popup(headerMenuButton, 0, headerMenuButton.height)
+
+            QQC2.Menu {
+                id: headerMenu
+                // TODO(backend/info-drawers): every entry below awaits its
+                // target (contact/group info, media overview, in-chat
+                // search, mute, clear-chat); disabled until those land.
+                QQC2.MenuItem {
+                    icon.name: "user"
+                    text: i18nc("@action:button", "View contact")
+                    enabled: false
+                }
+                QQC2.MenuItem {
+                    icon.name: "image-x-generic"
+                    text: i18nc("@action:button", "Media, links and docs")
+                    enabled: false
+                }
+                QQC2.MenuItem {
+                    icon.name: "system-search"
+                    text: i18nc("@action:button", "Search")
+                    enabled: false
+                }
+                QQC2.MenuItem {
+                    icon.name: "audio-volume-muted"
+                    text: i18nc("@action:button", "Mute notifications")
+                    enabled: false
+                }
+                QQC2.MenuSeparator {
+                }
+                QQC2.MenuItem {
+                    icon.name: "edit-delete"
+                    text: i18nc("@action:button", "Clear chat")
+                    enabled: false
+                }
             }
         }
     }
@@ -135,12 +230,15 @@ Kirigami.ScrollablePage {
     ListView {
         id: timeline
         model: timelineModel
-        spacing: Kirigami.Units.smallSpacing
+        // Tight inside sender runs; MessageDelegate adds air on groupBegin.
+        spacing: Kirigami.Units.smallSpacing / 2
 
-        header: Kirigami.InlineMessage {
+        header: Elements.SystemNotice {
             width: timeline.width
-            type: Kirigami.MessageType.Information
-            text: i18nc("@info", "Messages are end-to-end encrypted. No one outside of this chat can read them.")
+            iconName: "object-locked"
+            highlighted: true
+            text: i18nc("@info", "Messages are end-to-end encrypted. No one outside of this chat can read them. <a href=\"e2ee\">Click to learn more.</a>")
+            onLinkActivated: (link) => page.e2eeInfoRequested(page.chatJid)
         }
 
         headerPositioning: ListView.InlineHeader
@@ -149,10 +247,13 @@ Kirigami.ScrollablePage {
             width: timeline.width
             locked: timelineModel.locked
             showDateHeader: page.isDayBreak(index, ts)
-            dateLabel: Qt.formatDate(new Date(ts * 1000), Qt.SystemLocaleLongDate)
+            dateLabel: page.dayLabel(ts)
             groupBegin: page.isGroupBegin(index, sender, fromMe, ts)
             onReplyRequested: (msgId) => composer.replyToBody = msgId
             onEditRequested: (msgId, body) => composer.editingBody = body
+            onForwardRequested: (msgId) => page.forwardRequested(page.chatJid, msgId)
+            onStarRequested: (msgId) => page.starRequested(page.chatJid, msgId)
+            onDeleteRequested: (msgId) => page.deleteRequested(page.chatJid, msgId)
         }
 
         onAtYEndChanged: {

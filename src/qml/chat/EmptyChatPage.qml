@@ -1,13 +1,10 @@
-// SPDX-FileCopyrightText: 2018 Jonah Brüchert <jbb@kaidan.im>
-// SPDX-FileCopyrightText: 2019 Melvin Keskin <melvo@olomono.de>
-// SPDX-FileCopyrightText: 2021 Linus Jahn <lnj@kaidan.im>
-// SPDX-FileCopyrightText: WhatsApp-Plasma contributors
-//
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Empty conversation pane (Kaidan EmptyChatPage structure): the tiled chat
-// backdrop with a centred ChatInfo pill until a chat is selected.
+// backdrop with a centred Breeze illustration, a prompt, and the
+// end-to-end-encryption note until a chat is selected.
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 
 import "../elements" as Elements
@@ -23,21 +20,32 @@ Kirigami.Page {
 
     background: Elements.ImageBackground {}
 
-    RowLayout {
-        spacing: 0
-        anchors.fill: parent
+    ColumnLayout {
+        anchors.centerIn: parent
+        width: Math.min(parent.width - Kirigami.Units.largeSpacing * 2, Kirigami.Units.gridUnit * 24)
+        spacing: Kirigami.Units.largeSpacing
 
-        Item {
-            Layout.fillWidth: true
+        Kirigami.Icon {
+            Layout.alignment: Qt.AlignHCenter
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 4
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 4
+            source: "dialog-messages"
+            Accessible.name: i18nc("@info:accessibility", "No chat selected")
         }
 
-        Elements.ChatInfo {
+        QQC2.Label {
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            font.bold: true
             text: i18nc("@info", "Select a chat to start messaging")
-            Layout.maximumWidth: parent.width
         }
 
-        Item {
+        Elements.SystemNotice {
             Layout.fillWidth: true
+            iconName: "object-locked"
+            highlighted: true
+            text: i18nc("@info", "Your personal messages are end-to-end encrypted.")
         }
     }
 }

@@ -29,9 +29,9 @@ QQC2.Label {
     }
     onCountChanged: {
         // Instead of setting text declaratively, it is set here to prevent it from displaying "0"
-        // while fading out because of opacity slowly becoming 0.
+        // while fading out because of opacity slowly becoming 0. WA caps the pill at 99+.
         if (count) {
-            text = count > 9999 ? "9999+" : count
+            text = count > 99 ? "99+" : count
         }
     }
 
