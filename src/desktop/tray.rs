@@ -8,6 +8,23 @@ use cxx_qt_lib::QQmlApplicationEngine;
 // directories (QTBUG-93443), and src/kde_shim.rs already lives in src/. Linking per notes §C.
 unsafe extern "C" {
     fn wap_install_tray_c(engine: *mut c_void, app_id: *const c_char, app_id_len: usize, title: *const c_char, title_len: usize) -> bool;
+    fn wap_tray_set_unread_c(count: i32);
+}
+
+/// Negative counts are meaningless on a badge: clamp to zero before the FFI
+/// call so every caller shares one saturation rule.
+pub fn saturate_unread(count: i64) -> i32 {
+    i32::try_from(count).unwrap_or(i32::MAX).max(0)
+}
+
+/// Update the tray unread badge (P1-2). No-op before `install_tray` ran: the
+/// C++ side holds no item and returns early.
+pub fn set_unread(count: i64) {
+    let count = saturate_unread(count);
+    // SAFETY: plain-int FFI, no pointers cross the boundary.
+    unsafe {
+        wap_tray_set_unread_c(count);
+    }
 }
 
 /// Installs the KStatusNotifierItem for the first root window; false (and no changes) when there is none.
@@ -18,5 +35,27 @@ pub fn install_tray(engine: Pin<&mut QQmlApplicationEngine>) -> bool {
     unsafe {
         let engine = engine.get_unchecked_mut() as *mut QQmlApplicationEngine as *mut c_void;
         wap_install_tray_c(engine, app_id.as_ptr().cast(), app_id.len(), title.as_ptr().cast(), title.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_badge_saturates() {
+        assert_eq!(saturate_unread(0), 0);
+        assert_eq!(saturate_unread(5), 5);
+        assert_eq!(saturate_unread(-3), 0);
+        assert_eq!(saturate_unread(i64::from(i32::MAX) + 1), i32::MAX);
+    }
+
+    /// 0 → N → 0 badge walk. Safe headless: before `install_tray` the C++
+    /// side holds no item and the update is a no-op.
+    #[test]
+    fn unread_counter_transitions() {
+        set_unread(0);
+        set_unread(5);
+        set_unread(0);
     }
 }
