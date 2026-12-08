@@ -100,6 +100,12 @@ Lots: L9 media = Tasks 11-12; L10 chat actions = Task 13; L8 names = Task 10 (af
 - Composer: Kaidan MessageComposition look (/home/gusmunix/Developer/WhatsApp-Plasma/labs/kaidan/src/qml/elements/ or ChatPage sending pane; 16.png): rounded field with emoji left, attach + mic/send right, proper margins.
 - Tests: smoke ReadyPage, chats/ChatListPage, chat/ChatPage with probe rows, zero warnings. Commit per area.
 
+### Task 15: Resizable list column and Esc closes the chat
+- Files: src/qml/ReadyPage.qml, src/qml/chats/ChatListPage.qml (width hints only), src/qml/chat/ChatPage.qml (only if needed for close).
+- User words (verbatim): "devem ser horizontalmente cambiavel o tamanho da conversa. a unica que nao mexe pra horizontal sao as [rail entries]. agora a gente consegue definir o tamanho do chat encurtando o tamanho das conversas e ESC fecha a conversa."
+- Requirement: the chat-list column is resizable by dragging its right edge (Kirigami PageRow column resize: `Kirigami.ColumnView.interactiveResizeEnabled: true` with min/preferred/max widths, as Kaidan/NeoChat do — check /home/gusmunix/Developer/WhatsApp-Plasma/labs/neochat/src for interactiveResizeEnabled usage), the conversation takes the remaining width; the rail keeps a fixed width. Persist the chosen list width across restarts (KConfig/Settings already used in the app, or QtCore Settings). Esc closes the open conversation in ALL widths (wide: back to the empty-chat pane; narrow: back to the list); Esc must not fire while a popup/menu/search field consumes it.
+- Tests: smoke ReadyPage; a QML probe asserting Esc pops the chat page in wide mode. Commit: "ui: resizable chat list and Esc closes chat".
+
 ## Later waves (planned after wave 1 lands; IDs from recon/phases.md)
 - Wave 2: U2 QML wiring (avatars in rows/header/rail), P2 media (P2-1..P2-4), P3-1 app-state chat actions.
 - Wave 3: P3-2..P3-5 message ops/rich messages, P4 groups/communities.
