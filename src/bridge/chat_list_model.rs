@@ -180,6 +180,8 @@ pub enum Cell {
     Text(String),
     Int(i64),
     Bool(bool),
+    /// String list (Task 19 reaction pills): a `QStringList` variant.
+    List(Vec<String>),
 }
 
 /// Filter chips (§7): 0 All, 1 Unread, 2 Favorites, 3 Groups, 4 Archived.
@@ -662,6 +664,18 @@ pub(crate) fn cell_to_variant(cell: Cell) -> QVariant {
         Cell::Text(s) => QVariant::from(&QString::from(&s)),
         Cell::Int(v) => QVariant::from(&v),
         Cell::Bool(v) => QVariant::from(&v),
+        // Task 19: `QList<QString>` (`append_clone`, opaque element) →
+        // `QStringList::from(&QList)` → `QVariant` (verified against
+        // cxx-qt-lib 0.8 `qstringlist.rs`/`qlist` sources); QML reads it
+        // as a JS array of strings.
+        Cell::List(items) => {
+            let mut qlist = cxx_qt_lib::QList::<QString>::default();
+            for item in &items {
+                qlist.append_clone(&QString::from(item));
+            }
+            let qsl = cxx_qt_lib::QStringList::from(&qlist);
+            QVariant::from(&qsl)
+        }
     }
 }
 
