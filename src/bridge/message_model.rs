@@ -46,6 +46,12 @@ pub const ROLE_THUMBNAIL: i32 = 269;
 /// Integer percent of the in-flight transfer (`received`/`total` from the
 /// latest `MediaProgress`), `-1` when no transfer is tracked (P2-1).
 pub const ROLE_MEDIA_PROGRESS: i32 = 270;
+/// Media byte size from the index (`size`, 0 when unknown) for file chips
+/// (P2-4).
+pub const ROLE_MEDIA_SIZE: i32 = 271;
+/// Media play length in seconds from the index (`duration`, 0 when unknown)
+/// for audio/video rows (P2-4).
+pub const ROLE_MEDIA_DURATION: i32 = 272;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +77,10 @@ pub struct MessageView {
     /// Bubble thumbnail (`data:` URL or empty) from the index `thumb_blob`
     /// (P2-1).
     pub thumbnail: String,
+    /// Media byte size from the index for file chips (P2-4).
+    pub media_size: i64,
+    /// Media play length in seconds from the index (P2-4).
+    pub media_duration: i64,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -89,6 +99,8 @@ impl From<&messages::MessageRow> for MessageView {
             avatar_url: String::new(),
             media_url: String::new(),
             thumbnail: String::new(),
+            media_size: 0,
+            media_duration: 0,
         }
     }
 }
@@ -110,20 +122,23 @@ impl MessageView {
 
     /// Re-read this row's media URLs from the index (P2-1 `MediaReady`).
     fn refresh_media(&mut self, conn: &Connection) {
-        let (url, thumb) = media_cells(conn, self.media_id.as_deref());
+        let (url, thumb, size, duration) = media_cells(conn, self.media_id.as_deref());
         self.media_url = url;
         self.thumbnail = thumb;
+        self.media_size = size;
+        self.media_duration = duration;
     }
 }
 
-/// (`mediaUrl`, thumbnail) for one timeline media id: the `file://` local
-/// copy when indexed, plus the `data:` thumbnail (both empty pre-cache).
-fn media_cells(conn: &Connection, media_id: Option<&str>) -> (String, String) {
+/// (`mediaUrl`, thumbnail, size, duration) for one timeline media id: the
+/// `file://` local copy when indexed, plus the `data:` thumbnail (both
+/// empty pre-cache); size/duration are 0 when unknown (P2-4).
+fn media_cells(conn: &Connection, media_id: Option<&str>) -> (String, String, i64, i64) {
     let Some(id) = media_id.filter(|s| !s.is_empty()) else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), 0, 0);
     };
     let Some(row) = crate::store::media::get_media(conn, id) else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), 0, 0);
     };
     let url = row
         .local_path
@@ -134,7 +149,7 @@ fn media_cells(conn: &Connection, media_id: Option<&str>) -> (String, String) {
         .thumb_blob
         .map(|b| format!("data:image/jpeg;base64,{}", base64_encode(&b)))
         .unwrap_or_default();
-    (url, thumb)
+    (url, thumb, row.size, row.duration.unwrap_or(0))
 }
 
 /// Minimal RFC 4648 base-64 encoder (no new dependency: `--locked` gate).
@@ -526,6 +541,8 @@ impl MessageState {
             ROLE_MEDIA_URL => Cell::Text(r.media_url.clone()),
             ROLE_THUMBNAIL => Cell::Text(r.thumbnail.clone()),
             ROLE_MEDIA_PROGRESS => Cell::Int(self.media_percent(r.media_id.as_deref())),
+            ROLE_MEDIA_SIZE => Cell::Int(r.media_size),
+            ROLE_MEDIA_DURATION => Cell::Int(r.media_duration),
             _ => Cell::Text(String::new()),
         }
     }
@@ -939,6 +956,8 @@ impl qobject::MessageModel {
         h.insert(ROLE_MEDIA_URL, QByteArray::from("mediaUrl"));
         h.insert(ROLE_THUMBNAIL, QByteArray::from("thumbnail"));
         h.insert(ROLE_MEDIA_PROGRESS, QByteArray::from("mediaProgress"));
+        h.insert(ROLE_MEDIA_SIZE, QByteArray::from("mediaSize"));
+        h.insert(ROLE_MEDIA_DURATION, QByteArray::from("mediaDuration"));
         h
     }
 }
@@ -1285,6 +1304,33 @@ mod tests {
         };
         assert!(thumb.starts_with("data:image/jpeg;base64,"), "{thumb}");
         assert_eq!(s.cell(0, ROLE_MEDIA_PROGRESS), Cell::Int(-1));
+    }
+
+    #[test]
+    fn media_roles_expose_size_and_duration() {
+        use crate::store::media::{MediaRow, insert_media};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid-sz".into(),
+                mime: "video/mp4".into(),
+                size: 1_048_576,
+                duration: Some(65),
+                state: "pending".into(),
+                ..MediaRow::default()
+            },
+        );
+        assert!(messages::upsert_message(
+            &conn,
+            &media_msg("mm2", 2, "mid-sz")
+        ));
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert_eq!(s.rows().len(), 1);
+        assert_eq!(s.cell(0, ROLE_MEDIA_SIZE), Cell::Int(1_048_576));
+        assert_eq!(s.cell(0, ROLE_MEDIA_DURATION), Cell::Int(65));
     }
 
     #[test]
