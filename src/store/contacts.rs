@@ -80,7 +80,9 @@ pub fn search_prefix(conn: &rusqlite::Connection, query: &str) -> Vec<ContactRow
     }
     let pat = format!(
         "{}%",
-        q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        q.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
     );
     let sql = format!(
         "SELECT {CONTACT_COLS} FROM contacts
@@ -136,16 +138,14 @@ pub fn get_self_profile(conn: &rusqlite::Connection) -> (String, String) {
 /// fingerprint is seen (re-delivery of the same event is a no-op), so
 /// the intake emits one notice per identity change. Fingerprints are
 /// hashes of key material — never the keys themselves.
-pub fn record_identity_notice(
-    conn: &rusqlite::Connection,
-    jid: &str,
-    fingerprint: &str,
-) -> bool {
+pub fn record_identity_notice(conn: &rusqlite::Connection, jid: &str, fingerprint: &str) -> bool {
     let key = format!("identity_notice:{jid}");
     let current: Option<String> = conn
-        .query_row("SELECT value FROM settings_kv WHERE key = ?1", [&key], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT value FROM settings_kv WHERE key = ?1",
+            [&key],
+            |r| r.get(0),
+        )
         .optional()
         .unwrap_or(None);
     if current.as_deref() == Some(fingerprint) {

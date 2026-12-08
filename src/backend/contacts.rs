@@ -119,11 +119,7 @@ fn apply_user_info(
 
 /// Enrich a phone/username hit: best-effort `get_user_info`, merge +
 /// persist, then shape the `ContactHit`.
-async fn enrich_hit(
-    link: &Arc<dyn LinkDriver>,
-    store: &Option<SharedDb>,
-    jid: &str,
-) -> ContactHit {
+async fn enrich_hit(link: &Arc<dyn LinkDriver>, store: &Option<SharedDb>, jid: &str) -> ContactHit {
     let info = link.user_info(jid.to_string()).await.ok().flatten();
     match store {
         Some(db) => {
@@ -258,7 +254,7 @@ pub fn on_identity_change(
     let fingerprint = identity_fingerprint(ev);
     let conn = store.lock().unwrap_or_else(|e| e.into_inner());
     crate::store::contacts::record_identity_notice(&conn, &jid, &fingerprint)
-        .then(|| ModelDelta::ChatUpserted { jid })
+        .then_some(ModelDelta::ChatUpserted { jid })
 }
 
 /// `ContactUpdated` intake: the ping carries no profile fields, so
@@ -326,7 +322,13 @@ mod tests {
         async fn stop(&self) {}
         async fn contact_search_phone(&self, jid: String) -> Result<bool, String> {
             self.phone_queries.lock().unwrap().push(jid.clone());
-            Ok(self.registered.lock().unwrap().get(&jid).copied().unwrap_or(false))
+            Ok(self
+                .registered
+                .lock()
+                .unwrap()
+                .get(&jid)
+                .copied()
+                .unwrap_or(false))
         }
         async fn contact_by_username(&self, username: String) -> Result<Option<String>, String> {
             self.username_queries.lock().unwrap().push(username.clone());
@@ -350,10 +352,7 @@ mod tests {
     async fn is_on_whatsapp_search_mock() {
         let (_dir, db) = open_store();
         let fake = Arc::new(FakeContacts::default());
-        fake.registered
-            .lock()
-            .unwrap()
-            .insert(PN.to_string(), true);
+        fake.registered.lock().unwrap().insert(PN.to_string(), true);
         fake.infos.lock().unwrap().insert(
             PN.to_string(),
             UserInfoHit {
@@ -412,9 +411,10 @@ mod tests {
             fake.username_queries.lock().unwrap().as_slice(),
             ["@ann.smith"]
         );
-        let conn = db.lock().unwrap();
-        assert!(get_contact(&conn, PN).is_some());
-        drop(conn);
+        {
+            let conn = db.lock().unwrap();
+            assert!(get_contact(&conn, PN).is_some());
+        }
         let hits = search_contacts(&link, &Some(db), "@ghost")
             .await
             .expect("username miss");

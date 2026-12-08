@@ -833,10 +833,7 @@ impl LinkDriver for WaLink {
     }
 
     /// Task 27: `get_user_info` about/business fields for one JID.
-    async fn user_info(
-        &self,
-        jid: String,
-    ) -> Result<Option<super::contacts::UserInfoHit>, String> {
+    async fn user_info(&self, jid: String) -> Result<Option<super::contacts::UserInfoHit>, String> {
         let client = self
             .handle
             .lock()

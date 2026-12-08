@@ -1433,8 +1433,7 @@ impl Actor {
         // Task 27: name-less pings (`ContactUpdated`) carry no profile
         // fields — refetch about/business via `get_user_info` and upsert.
         if full_name.is_none() && first_name.is_none() {
-            let _ =
-                crate::backend::contacts::refresh_about(&self.deps.link, &self.db, &jid).await;
+            let _ = crate::backend::contacts::refresh_about(&self.deps.link, &self.db, &jid).await;
         }
         // Profile notifications (incl. picture changes) revalidate the avatar.
         self.refresh_avatar_for(&jid);

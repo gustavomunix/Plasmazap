@@ -237,7 +237,11 @@ mod tests {
         }
 
         // Empty name is rejected before the link.
-        assert!(set_self_name(&link, &Some(db), "acc1", "   ").await.is_err());
+        assert!(
+            set_self_name(&link, &Some(db), "acc1", "   ")
+                .await
+                .is_err()
+        );
         assert_eq!(fake.names.lock().unwrap().len(), 1);
     }
 }
