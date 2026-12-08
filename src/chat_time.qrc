@@ -1,0 +1,8 @@
+<RCC>
+  <!-- Pure-JS chat date bucket (ChatTime.js) colocated with ChatDelegate.qml
+       inside the QML module resources so the delegate can import it
+       relatively. Paths are relative to this file. -->
+  <qresource prefix="/qt/qml/io/github/whatsapp_plasma/WhatsAppPlasma">
+    <file alias="src/qml/chats/ChatTime.js">qml/chats/ChatTime.js</file>
+  </qresource>
+</RCC>
