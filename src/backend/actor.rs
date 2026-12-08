@@ -86,6 +86,16 @@ pub trait LinkDriver: Send + Sync {
     async fn fetch_avatar(&self, _jid: String, _known_id: Option<String>) -> AvatarFetch {
         AvatarFetch::Failed
     }
+    /// Snapshot-replay the contact app-state collection (`critical_unblock_low`,
+    /// home of the `contact` and `lid_contact` verbs): a mirror that missed
+    /// the initial bootstrap (restored database, dropped events) learns every
+    /// contact name, and the replayed `ContactUpdate` events persist through
+    /// the ordinary intake path. Returns a summary of collection names only
+    /// (`synced=[…] retryable=[…] fatal=[…]` — no accounts, no contacts). The
+    /// default (`Ok("skipped")`) keeps fakes offline-capable.
+    async fn resync_contact_names(&self) -> Result<String, String> {
+        Ok("skipped".to_string())
+    }
 }
 
 pub struct ActorDeps {
@@ -109,6 +119,10 @@ struct Actor {
     /// LIDs already resolved against the crate's LID∼PN cache (hit or miss):
     /// each unknown-mapping LID costs one cache lookup, ever.
     looked_up_lids: HashSet<String>,
+    /// A contact-collection snapshot was requested this process (or the
+    /// mirror needed none): at most one replay per process, never a
+    /// per-reconnect storm.
+    contact_resync_done: bool,
     /// Avatars with a fetch in flight (Task 5): bulk and event refreshes
     /// share this so a JID is never fetched twice concurrently.
     avatar_inflight: Arc<Mutex<HashSet<String>>>,
@@ -130,6 +144,7 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
         last_dropped: 0,
         fetched_groups: HashSet::new(),
         looked_up_lids: HashSet::new(),
+        contact_resync_done: false,
         avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
     };
     actor.startup().await;
@@ -179,6 +194,24 @@ async fn recv_link(rx: &mut Option<mpsc::UnboundedReceiver<DomainEvent>>) -> Opt
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// True when some DM row still shows an empty or phone-fallback name: the
+/// mirror missed contact sources (restored database, dropped events) and a
+/// contact-collection snapshot may repair it. Group rows resolve through
+/// subjects, never through contacts, so they never count.
+fn mirror_needs_contact_resync(conn: &rusqlite::Connection) -> bool {
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT jid, name FROM chats")
+        .and_then(|mut q| {
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default();
+    rows.into_iter().any(|(jid, name)| {
+        !crate::store::names::is_group_jid(&jid)
+            && (name.trim().is_empty() || crate::store::names::is_fallback_name(&jid, &name))
+    })
 }
 
 impl Actor {
@@ -325,8 +358,17 @@ impl Actor {
             DomainEvent::ContactChanged { jid, full_name, first_name, lid_jid, pn_jid } => {
                 self.intake_contact(jid, full_name, first_name, lid_jid, pn_jid).await;
             }
+            DomainEvent::BusinessNameChanged { jid, verified_name } => {
+                self.intake_business_name(jid, verified_name).await;
+            }
             DomainEvent::GroupChanged { jid, subject } => self.intake_group(jid, subject).await,
             DomainEvent::Connected => {
+                // The connection is up, so the crate serves a contact
+                // snapshot now: when the mirror shows phone numbers instead
+                // of names, one replay per process replays every contact
+                // through the ordinary intake path. Runs before the forward
+                // so the replayed names land with the connect itself.
+                self.maybe_resync_contacts().await;
                 self.emit(DomainEvent::Connected);
                 // The crate's LID∼PN cache is warm now: resolve stored LIDs,
                 // fetch missing group subjects and refill fallback names, so
@@ -463,6 +505,47 @@ impl Actor {
         self.refresh_avatar_for(&jid);
         self.emit(DomainEvent::ContactChanged { jid: jid.clone(), full_name, first_name, lid_jid, pn_jid });
         self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
+    }
+
+    /// Verified-business-name intake: the name flows through the ranked chain
+    /// (contact row plus chat name, never worse-over-better), then the chat
+    /// list refreshes off the changed JID.
+    async fn intake_business_name(&mut self, jid: String, verified_name: String) {
+        if let Some(db) = self.db.as_ref() {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::store::names::note_business_name(&conn, &jid, &verified_name);
+        }
+        self.maybe_learn_lid_for(&jid).await;
+        self.emit(DomainEvent::BusinessNameChanged { jid: jid.clone(), verified_name });
+        self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
+    }
+
+    /// One contact-collection snapshot per process, and only when the mirror
+    /// looks stale (a DM still shows an empty or phone-fallback name): the
+    /// crate's bootstrap already snapshots never-synced collections, so this
+    /// repairs exactly the mirrors that missed it. A failure keeps the flag
+    /// clear so the next connect retries; success (or a healthy mirror) sets
+    /// it. Error detail stays out of the log: collection outcomes name
+    /// collections only, failures name nothing.
+    async fn maybe_resync_contacts(&mut self) {
+        if self.contact_resync_done {
+            return;
+        }
+        let stale = self.db.as_ref().is_some_and(|db| {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            mirror_needs_contact_resync(&conn)
+        });
+        if !stale {
+            self.contact_resync_done = true;
+            return;
+        }
+        match self.deps.link.resync_contact_names().await {
+            Ok(summary) => {
+                log::info!("contact resync requested: {summary}");
+                self.contact_resync_done = true;
+            }
+            Err(_) => log::warn!("contact resync failed; will retry on next connect"),
+        }
     }
 
     /// Resolve `jid` itself when it is an unmapped LID (contact events name
@@ -866,6 +949,7 @@ mod tests {
         logouts: Mutex<usize>,
         fetches: Mutex<Vec<FetchCall>>,
         avatar_fetches: Mutex<Vec<(String, Option<String>)>>,
+        resyncs: Mutex<Vec<String>>,
         drops: Mutex<u64>,
         tx: Mutex<Option<mpsc::UnboundedSender<DomainEvent>>>,
         lid_map: Mutex<HashMap<String, String>>,
@@ -918,6 +1002,12 @@ mod tests {
         ) -> AvatarFetch {
             self.avatar_fetches.lock().unwrap().push((jid.clone(), known_id));
             self.avatars.lock().unwrap().get(&jid).cloned().unwrap_or(AvatarFetch::Failed)
+        }
+
+        async fn resync_contact_names(&self) -> Result<String, String> {
+            let summary = "synced=[critical_unblock_low]".to_string();
+            self.resyncs.lock().unwrap().push(summary.clone());
+            Ok(summary)
         }
     }
 
@@ -1146,6 +1236,160 @@ mod tests {
         };
         assert_eq!(name("5511917765309@s.whatsapp.net"), "+55 11 91776-5309");
         assert_eq!(name("g@g.us"), "Family");
+    }
+
+    #[tokio::test]
+    async fn contact_changed_intake_persists_and_refreshes() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, last_ts)
+                 VALUES ('5511917765309@s.whatsapp.net','dm','+55 11 91776-5309',10)",
+                [],
+            )
+            .unwrap();
+        }
+        let h = spawn_with(root, keys);
+        h.wait_events(2).await;
+        h.link.inject(DomainEvent::ContactChanged {
+            jid: "5511917765309@s.whatsapp.net".into(),
+            full_name: Some("Ann Doe".into()),
+            first_name: Some("Ann".into()),
+            lid_jid: Some("12345@lid".into()),
+            pn_jid: Some("5511917765309@s.whatsapp.net".into()),
+        });
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::ChatUpserted { jid })
+                    if jid == "5511917765309@s.whatsapp.net")
+            })
+        })
+        .await;
+        let root = h.shutdown().await;
+        let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+        let (name, saved): (String, String) = conn
+            .query_row(
+                "SELECT c.name, t.saved_name FROM chats c
+                 JOIN contacts t ON t.jid = c.jid WHERE c.jid = ?1",
+                ["5511917765309@s.whatsapp.net"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Ann Doe");
+        assert_eq!(saved, "Ann Doe");
+        assert_eq!(
+            crate::store::chats::pn_for_lid(&conn, "12345@lid"),
+            Some("5511917765309@s.whatsapp.net".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn business_name_intake_persists_and_refreshes() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, last_ts)
+                 VALUES ('5511917765309@s.whatsapp.net','dm','+55 11 91776-5309',10)",
+                [],
+            )
+            .unwrap();
+        }
+        let h = spawn_with(root, keys);
+        h.wait_events(2).await;
+        h.link.inject(DomainEvent::BusinessNameChanged {
+            jid: "5511917765309@s.whatsapp.net".into(),
+            verified_name: "Acme Inc".into(),
+        });
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::ChatUpserted { jid })
+                    if jid == "5511917765309@s.whatsapp.net")
+            })
+        })
+        .await;
+        let root = h.shutdown().await;
+        let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+        let (name, business): (String, String) = conn
+            .query_row(
+                "SELECT c.name, t.business_name FROM chats c
+                 JOIN contacts t ON t.jid = c.jid WHERE c.jid = ?1",
+                ["5511917765309@s.whatsapp.net"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Acme Inc");
+        assert_eq!(business, "Acme Inc");
+    }
+
+    #[tokio::test]
+    async fn connected_resyncs_contact_collection_when_names_missing() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, last_ts)
+                 VALUES ('5511917765309@s.whatsapp.net','dm','+55 11 91776-5309',10)",
+                [],
+            )
+            .unwrap();
+        }
+        let h = spawn_with(root, keys);
+        h.wait_events(2).await;
+        h.link.inject(DomainEvent::Connected);
+        // The resync decision precedes the `Connected` forward, so the
+        // forwarded event itself proves the decision ran.
+        assert_eq!(h.wait_events(3).await[2], DomainEvent::Connected);
+        assert_eq!(
+            *h.link.resyncs.lock().unwrap(),
+            vec!["synced=[critical_unblock_low]".to_string()]
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connected_skips_contact_resync_when_names_resolve() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, last_ts)
+                 VALUES ('c@s.whatsapp.net','dm','Cee',10)",
+                [],
+            )
+            .unwrap();
+        }
+        let h = spawn_with(root, keys);
+        h.wait_events(2).await;
+        h.link.inject(DomainEvent::Connected);
+        assert_eq!(h.wait_events(3).await[2], DomainEvent::Connected);
+        assert!(h.link.resyncs.lock().unwrap().is_empty());
+        h.shutdown().await;
     }
 
     #[tokio::test]

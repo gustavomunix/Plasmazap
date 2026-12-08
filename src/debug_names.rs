@@ -56,6 +56,7 @@ struct Buckets {
     stored_real: i64,
     contact_saved: i64,
     contact_push: i64,
+    contact_business: i64,
     stored_fallback: i64,
     formatted_phone: i64,
     raw_user: i64,
@@ -95,11 +96,11 @@ fn compute_buckets(conn: &Connection) -> Buckets {
             b.stored_real += 1;
             continue;
         }
-        let (saved, push): (String, String) = conn
+        let (saved, push, business): (String, String, String) = conn
             .query_row(
-                "SELECT saved_name, push_name FROM contacts WHERE jid = ?1",
+                "SELECT saved_name, push_name, business_name FROM contacts WHERE jid = ?1",
                 [&canon],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap_or_default();
         if !saved.trim().is_empty() {
@@ -108,6 +109,10 @@ fn compute_buckets(conn: &Connection) -> Buckets {
         }
         if !push.trim().is_empty() {
             b.contact_push += 1;
+            continue;
+        }
+        if !business.trim().is_empty() {
+            b.contact_business += 1;
             continue;
         }
         if !t.is_empty() {
@@ -185,6 +190,7 @@ fn print_buckets(tag: &str, b: &Buckets) {
     println!("{tag}_stored_real={}", b.stored_real);
     println!("{tag}_contact_saved={}", b.contact_saved);
     println!("{tag}_contact_push={}", b.contact_push);
+    println!("{tag}_contact_business={}", b.contact_business);
     println!("{tag}_stored_fallback={}", b.stored_fallback);
     println!("{tag}_formatted_phone={}", b.formatted_phone);
     println!("{tag}_raw_user={}", b.raw_user);
@@ -365,6 +371,7 @@ pub fn run() -> ExitCode {
     let mut stored_real = 0i64;
     let mut contact_saved = 0i64;
     let mut contact_push = 0i64;
+    let mut contact_business = 0i64;
     let mut stored_fallback = 0i64;
     let mut formatted_phone = 0i64;
     let mut raw_user = 0i64;
@@ -403,27 +410,27 @@ pub fn run() -> ExitCode {
             stored_real += 1;
             continue;
         }
-        let (saved, push): (String, String) = conn
+        let (saved, push, business): (String, String, String) = conn
             .query_row(
-                "SELECT saved_name, push_name FROM contacts WHERE jid = ?1",
+                "SELECT saved_name, push_name, business_name FROM contacts WHERE jid = ?1",
                 [&canon],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap_or_default();
         // Counterpart alias side, like the real chain.
-        let (mut saved, mut push) = (saved, push);
-        if saved.trim().is_empty() && push.trim().is_empty() {
+        let (mut saved, mut push, mut business) = (saved, push, business);
+        if saved.trim().is_empty() && push.trim().is_empty() && business.trim().is_empty() {
             let counterpart = match domain_of(&canon) {
                 "lid" => crate::store::chats::pn_for_lid(&conn, &canon),
                 "s.whatsapp.net" => crate::store::chats::lid_for_pn(&conn, &canon),
                 _ => None,
             };
             if let Some(other) = counterpart {
-                (saved, push) = conn
+                (saved, push, business) = conn
                     .query_row(
-                        "SELECT saved_name, push_name FROM contacts WHERE jid = ?1",
+                        "SELECT saved_name, push_name, business_name FROM contacts WHERE jid = ?1",
                         [&other],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .unwrap_or_default();
             }
@@ -434,6 +441,10 @@ pub fn run() -> ExitCode {
         }
         if !push.trim().is_empty() {
             contact_push += 1;
+            continue;
+        }
+        if !business.trim().is_empty() {
+            contact_business += 1;
             continue;
         }
         if !stored_trim.is_empty() {
@@ -486,6 +497,7 @@ pub fn run() -> ExitCode {
     println!("bucket_stored_real={stored_real}");
     println!("bucket_contact_saved={contact_saved}");
     println!("bucket_contact_push={contact_push}");
+    println!("bucket_contact_business={contact_business}");
     println!("bucket_stored_fallback={stored_fallback}");
     println!("bucket_formatted_phone={formatted_phone}");
     println!("bucket_raw_user={raw_user}");

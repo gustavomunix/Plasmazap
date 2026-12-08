@@ -25,7 +25,7 @@ use whatsapp_rust::client::Client;
 use whatsapp_rust::http::{HttpClient, HttpRequest, UreqHttpClient};
 use whatsapp_rust::{
     ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
-    Server,
+    Server, WAPatchName,
 };
 use whatsapp_rust::types::events::{EventInterest, Subscription};
 use whatsapp_rust::{CallbackEventHandler, EventDelivery};
@@ -302,6 +302,25 @@ impl LinkDriver for WaLink {
             .ok()
             .flatten()
             .map(|entry| format!("{}@s.whatsapp.net", entry.phone_number))
+    }
+
+    /// Snapshot-replay the contact app-state collection (`critical_unblock_low`,
+    /// home of the `contact` and `lid_contact` verbs per the crate's app-state
+    /// schemas): the replayed `ContactUpdate` events reach the actor through
+    /// the ordinary event path. The summary names collections only — never
+    /// accounts, names or numbers.
+    async fn resync_contact_names(&self) -> Result<String, String> {
+        let client = self.handle.lock().await.as_ref().map(|h| h.client()).ok_or("not connected")?;
+        client
+            .resync_app_state_collection(WAPatchName::CriticalUnblockLow)
+            .await
+            .map(|report| {
+                format!(
+                    "synced={:?} retryable={:?} fatal={:?} skipped={:?}",
+                    report.synced, report.retryable, report.fatal, report.skipped
+                )
+            })
+            .map_err(|e| format!("{e:?}"))
     }
 
     async fn stop(&self) {

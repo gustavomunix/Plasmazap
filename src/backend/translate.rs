@@ -520,6 +520,21 @@ mod tests {
                 pn_jid: Some("5511917765309@s.whatsapp.net".into()),
             })
         );
+        // `ContactUpdated` is a profile-change ping, not an app-state action:
+        // it carries the JID only, never names.
+        let ping = Event::ContactUpdated(
+            ContactUpdated::builder().jid(Jid::pn("5511917765309")).timestamp(ts()).build(),
+        );
+        assert_eq!(
+            event_to_domain(&ping),
+            Some(DomainEvent::ContactChanged {
+                jid: "5511917765309@s.whatsapp.net".into(),
+                full_name: None,
+                first_name: None,
+                lid_jid: None,
+                pn_jid: None,
+            })
+        );
     }
 
     #[test]
