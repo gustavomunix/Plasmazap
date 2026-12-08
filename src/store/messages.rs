@@ -32,7 +32,9 @@ pub struct MessageRow {
 /// foreign key always holds. Every attempt also advances the chat row:
 /// `last_ts` tracks the newest seen timestamp (monotonic `max`, so replays
 /// are idempotent) and `unread` grows by one per newly inserted inbound
-/// (non-`from_me`) message — duplicates never double-count.
+/// (non-`from_me`) message at or past the chat watermark — older replays
+/// against a zeroed counter never re-inflate it, and duplicates never
+/// double-count (see `touch_chat_for_message`).
 pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
     let chat = super::chats::resolve_canonical(conn, &msg.chat);
     let sender = super::chats::resolve_canonical(conn, &msg.sender);
@@ -109,10 +111,23 @@ pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
 }
 
 /// Advance the chat row for one message intake: `last_ts` is the newest seen
-/// timestamp, `unread` grows only for newly inserted inbound messages.
+/// timestamp; `unread` grows for newly inserted inbound messages at or past
+/// the chat watermark, and for older rows only while the chat still shows
+/// unread. A row older than everything already seen arriving at a zeroed
+/// counter (history re-imports, offline replays after a read) predates the
+/// last read, so counting it would resurrect a chat the phone already
+/// cleared; the same older row arriving with a live unread balance still
+/// counts (it may be a genuinely missed message — pinned by
+/// `upsert_message_advances_last_ts_and_unread`). Same-timestamp rows always
+/// count: live bursts routinely share one second. (`unread` is listed before
+/// `last_ts` so the comparisons always see the pre-update row, regardless of
+/// per-column evaluation order.)
 fn touch_chat_for_message(conn: &Connection, chat: &str, ts: i64, count_unread: bool) {
     if let Err(e) = conn.execute(
-        "UPDATE chats SET last_ts = max(last_ts, ?2), unread = unread + ?3 WHERE jid = ?1",
+        "UPDATE chats SET
+            unread = unread + CASE WHEN ?3 = 1 AND (?2 >= last_ts OR unread > 0) THEN 1 ELSE 0 END,
+            last_ts = max(last_ts, ?2)
+         WHERE jid = ?1",
         rusqlite::params![chat, ts, if count_unread { 1 } else { 0 }],
     ) {
         log::warn!("touch_chat_for_message failed for {chat}: {e}");

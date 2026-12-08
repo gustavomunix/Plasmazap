@@ -115,6 +115,33 @@ fn apply_store(conn: &Connection, jid: &str, action: &ChatAction, now: i64) -> b
     }
 }
 
+/// Stub a chat row for an app-state read/unread mark that arrived before
+/// history sync created the row (F1a): without it the later history import
+/// would resurrect the unread count the phone already cleared. `last_ts`
+/// carries the event time so the re-import guard in
+/// [`crate::store::chats::upsert_chat`] recognises the stub as newer than
+/// the stale snapshot; `read = false` plants `unread = 1` (at least one
+/// unread, never inflated). Garbage JIDs plant nothing. Idempotent: a row
+/// that appeared meanwhile (or re-delivery) reports no move.
+fn plant_read_stub(conn: &Connection, jid: &str, read: bool, now: i64) -> bool {
+    if jid.parse::<whatsapp_rust::Jid>().is_err() {
+        return false;
+    }
+    let jid = crate::store::chats::resolve_canonical(conn, jid);
+    let unread = if read { 0 } else { 1 };
+    match conn.execute(
+        "INSERT INTO chats(jid, unread, last_ts) VALUES (?1, ?2, ?3)
+         ON CONFLICT(jid) DO NOTHING",
+        rusqlite::params![jid, unread, now],
+    ) {
+        Ok(n) => n == 1,
+        Err(e) => {
+            log::warn!("read stub failed for {jid}: {e}");
+            false
+        }
+    }
+}
+
 /// Apply one incoming app-state event to the store. Idempotent: re-delivery
 /// converges on the same row state (pin carries the event time so two
 /// deliveries agree on one `pinned_ts`).
@@ -142,7 +169,9 @@ pub fn intake(conn: &Connection, ev: &DomainEvent, now: i64) -> IncomingResult {
             (jid.clone(), chats::set_locked(conn, jid, *locked), false)
         }
         DomainEvent::ChatReadChanged { jid, read } => {
-            (jid.clone(), chats::set_chat_read(conn, jid, *read), false)
+            let moved =
+                chats::set_chat_read(conn, jid, *read) || plant_read_stub(conn, jid, *read, now);
+            (jid.clone(), moved, false)
         }
         DomainEvent::ChatDeleted { jid } => (jid.clone(), chats::delete_chat_row(conn, jid), true),
         DomainEvent::ChatCleared { jid } => {
@@ -608,6 +637,84 @@ mod tests {
                     archived: true
                 },
                 0
+            ),
+            IncomingResult::Ignored
+        ));
+    }
+
+    #[test]
+    fn read_event_before_row_creates_stub_zero_unread() {
+        let (_dir, db) = open_db();
+        let conn = db.lock().unwrap();
+        // An app-state "mark read" that arrives before history sync created
+        // the row must plant a zero-unread stub (not stay lost): the later
+        // history import then cannot resurrect the count.
+        let ev = DomainEvent::ChatReadChanged {
+            jid: "c@s.whatsapp.net".into(),
+            read: true,
+        };
+        assert!(matches!(
+            intake(&conn, &ev, 500),
+            IncomingResult::Upserted(_)
+        ));
+        let (unread, last_ts): (i64, i64) = conn
+            .query_row(
+                "SELECT unread, last_ts FROM chats WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((unread, last_ts), (0, 500));
+        // Re-delivery converges on the same zeroed state.
+        assert!(matches!(
+            intake(&conn, &ev, 500),
+            IncomingResult::Upserted(_)
+        ));
+        // The later history import keeps the cleared counter: the stub
+        // watermark (500) is newer than the stale snapshot (100).
+        crate::store::chats::upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "c@s.whatsapp.net".into(),
+                last_ts: 100,
+                unread: 4,
+                ..ChatRow::default()
+            },
+        );
+        let unread: i64 = conn
+            .query_row(
+                "SELECT unread FROM chats WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread, 0);
+        // `read = false` before the row plants "at least one unread".
+        let ev = DomainEvent::ChatReadChanged {
+            jid: "d@s.whatsapp.net".into(),
+            read: false,
+        };
+        assert!(matches!(
+            intake(&conn, &ev, 500),
+            IncomingResult::Upserted(_)
+        ));
+        let unread: i64 = conn
+            .query_row(
+                "SELECT unread FROM chats WHERE jid = 'd@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread, 1);
+        // Garbage JIDs still plant nothing.
+        assert!(matches!(
+            intake(
+                &conn,
+                &DomainEvent::ChatReadChanged {
+                    jid: "not a jid".into(),
+                    read: true,
+                },
+                500
             ),
             IncomingResult::Ignored
         ));

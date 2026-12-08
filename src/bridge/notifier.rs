@@ -6,21 +6,16 @@
 //! mirrors the same suppressions before calling `sendEvent()`.
 
 use std::pin::Pin;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use cxx_qt::{CxxQtThread, Threading};
 use cxx_qt_lib::QString;
 use rusqlite::Connection;
 
-use crate::backend::messages::{Command, DomainEvent, EventSink, ReceivedMessage, hub};
+use crate::backend::messages::{
+    Command, DomainEvent, EventSink, ReceivedMessage, hub, next_req_id,
+};
 use crate::store::{chats, names};
-
-/// First request id for notification replies. The composer send is still
-/// unwired, so this counter is the single `SendText` id source for now.
-static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Build the send for an inline notification reply, or `None` when the text
 /// carries nothing: blank replies never reach the hub.
@@ -164,11 +159,8 @@ pub struct NotifierBridgeRust;
 
 impl qobject::NotifierBridge {
     fn reply(self: Pin<&mut Self>, chat_jid: &QString, text: &QString) {
-        let Some(cmd) = reply_command(
-            &chat_jid.to_string(),
-            &text.to_string(),
-            NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed),
-        ) else {
+        let Some(cmd) = reply_command(&chat_jid.to_string(), &text.to_string(), next_req_id())
+        else {
             return;
         };
         hub().send(cmd);

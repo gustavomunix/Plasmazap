@@ -41,6 +41,11 @@ pub enum AvatarFetch {
     Failed,
 }
 
+/// Wire `type` of a read-synced-from-own-device receipt: our own phone read
+/// the chat, so the local unread counters follow the phone (F1a). Pinned to
+/// `ReceiptType::ReadSelf.as_wire_str()` in `read_self_receipt_clears_unread`.
+const READ_SELF_KIND: &str = "read-self";
+
 #[async_trait]
 pub trait LinkDriver: Send + Sync {
     /// `mode: None` resumes an already-paired account.
@@ -64,6 +69,13 @@ pub trait LinkDriver: Send + Sync {
     ) -> Result<(), String>;
     async fn logout(&self) -> Result<(), String>;
     async fn stop(&self);
+    /// Live send path for `Command::{SendText, MarkRead, SubscribePresence}`
+    /// (F1a): the [`SendLink`](super::send::SendLink) driving
+    /// `Client::send_message`/`mark_as_read`; `None` (default) while no link
+    /// runs — the actor then fails sends explicitly instead of dropping them.
+    async fn send_link(&self) -> Option<Arc<dyn super::send::SendLink>> {
+        None
+    }
     /// Group subject for `jid` from the phone's group info
     /// (`Client::groups().fetch_metadata`), or `None` when unknown. Used
     /// once per group missing a subject; the default (`None`) keeps fakes
@@ -247,21 +259,20 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                     return;
                 }
                 Some(Command::StartPairing(mode)) => actor.start_pairing(mode).await,
-                // L1b scaffolding: chat commands are defined (Task 4) but
-                // executed by the L1f send path (Task 9); never drop them
-                // silently — surface an explicit error until then.
-                Some(Command::SendText { req_id, .. }) => actor.error(
-                    ErrorCode::Internal,
-                    format!("SendText {req_id} lands in the L1f send path (Task 9)"),
-                ),
-                Some(Command::MarkRead { chat, .. }) => actor.error(
-                    ErrorCode::Internal,
-                    format!("MarkRead {chat} lands in the L1f send path (Task 9)"),
-                ),
-                Some(Command::SubscribePresence { chat }) => actor.error(
-                    ErrorCode::Internal,
-                    format!("SubscribePresence {chat} lands in the L1f send path (Task 9)"),
-                ),
+                Some(Command::SendText {
+                    req_id,
+                    chat,
+                    body,
+                    quoted_id,
+                }) => {
+                    actor.run_send_text(req_id, chat, body, quoted_id).await;
+                }
+                Some(Command::MarkRead { chat, up_to_ts }) => {
+                    actor.run_mark_read(chat, up_to_ts).await;
+                }
+                Some(Command::SubscribePresence { chat }) => {
+                    actor.run_subscribe_presence(chat).await;
+                }
                 Some(Command::Retry) => {
                     if actor.link_rx.is_none() {
                         actor.startup().await;
@@ -1161,6 +1172,71 @@ impl Actor {
         }
     }
 
+    /// Owned inputs for the send path (F1a): the active `app.db`, a live
+    /// send link — or [`NoLink`](super::send::NoLink) while offline so sends
+    /// fail explicitly as `Link` instead of dropping silently — plus the
+    /// delta sink and our own JID for outbound rows.
+    async fn send_deps(&self) -> Option<super::send::SendDeps> {
+        let db = self.db.clone()?;
+        let link: Arc<dyn super::send::SendLink> = match self.deps.link.send_link().await {
+            Some(link) => link,
+            None => Arc::new(super::send::NoLink),
+        };
+        let own_id = self
+            .active_entry()
+            .and_then(|a| a.pn.clone())
+            .map(|pn| format!("{pn}@s.whatsapp.net"))
+            .unwrap_or_default();
+        Some(super::send::SendDeps {
+            db,
+            link,
+            sink: self.deps.sink.clone(),
+            own_id,
+        })
+    }
+
+    /// `Command::SendText` (F1a): queue the pending row and drive the link.
+    /// Offline the row still lands as `failed` with `SendResult{Link}` —
+    /// sends never go silent. Without a database the command errors as
+    /// `Storage`, like the other store-backed commands.
+    async fn run_send_text(
+        &self,
+        req_id: u64,
+        chat: String,
+        body: String,
+        quoted_id: Option<String>,
+    ) {
+        let Some(deps) = self.send_deps().await else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        super::send::send_text(&deps, req_id, &chat, &body, quoted_id.as_deref()).await;
+    }
+
+    /// `Command::MarkRead` (F1a): receipt the inbound rows, then zero the
+    /// counters; link failures surface as `Link` and keep the counters.
+    async fn run_mark_read(&self, chat: String, up_to_ts: i64) {
+        let Some(deps) = self.send_deps().await else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        if let Err(e) = super::send::mark_read(&deps, &chat, up_to_ts).await {
+            self.error(ErrorCode::Link, e.to_string());
+        }
+    }
+
+    /// `Command::SubscribePresence` (F1a): subscribe; failures surface as
+    /// `Link`, never silently.
+    async fn run_subscribe_presence(&self, chat: String) {
+        let Some(deps) = self.send_deps().await else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        if let Err(e) = super::send::subscribe_presence(&deps, &chat).await {
+            self.error(ErrorCode::Link, e.to_string());
+        }
+    }
+
     /// Run one outgoing message operation (Task 19): the link accepts the
     /// mutation first, then the store moves (`message_ops::execute`);
     /// failures surface as explicit `Link` errors, never silently.
@@ -1286,7 +1362,12 @@ impl Actor {
         }
     }
 
-    /// Idempotent receipt intake: later writes overwrite earlier ones.
+    /// Idempotent receipt intake: later writes overwrite earlier ones. A
+    /// `read-self` mark (our own phone read the chat) additionally recomputes
+    /// `chats.unread` as the inbound rows newer than the newest read point —
+    /// offline replays and history re-imports can only inflate the counter,
+    /// never the phone's own read state — and refreshes the chat list off a
+    /// `ChatUpserted` next to the usual `ReceiptChanged`.
     fn intake_receipts(&self, receipts: Vec<ReceiptMark>) {
         if receipts.is_empty() {
             return;
@@ -1295,8 +1376,32 @@ impl Actor {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
         persist_receipts(&conn, &receipts);
         let mut chats: HashSet<&str> = HashSet::new();
+        let mut read_self: HashMap<&str, i64> = HashMap::new();
         for r in &receipts {
             chats.insert(r.chat.as_str());
+            if r.kind == READ_SELF_KIND {
+                read_self
+                    .entry(r.chat.as_str())
+                    .and_modify(|ts| *ts = (*ts).max(r.ts))
+                    .or_insert(r.ts);
+            }
+        }
+        for (chat, read_ts) in &read_self {
+            let canon = crate::store::chats::resolve_canonical(&conn, chat);
+            let unread: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM messages WHERE chat = ?1 AND from_me = 0 AND ts > ?2",
+                    rusqlite::params![canon, read_ts],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if let Err(e) = conn.execute(
+                "UPDATE chats SET unread = ?1, unread_mention = 0 WHERE jid = ?2",
+                rusqlite::params![unread, canon],
+            ) {
+                log::warn!("read-self clear unread failed for {canon}: {e}");
+            }
+            self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid: canon }));
         }
         for chat in chats {
             self.emit(DomainEvent::Delta(ModelDelta::ReceiptChanged {
@@ -1462,6 +1567,7 @@ mod tests {
         starts: Mutex<Vec<Option<PairMode>>>,
         logouts: Mutex<usize>,
         fetches: Mutex<Vec<FetchCall>>,
+        send_link: Mutex<Option<Arc<RecordingSendLink>>>,
         avatar_fetches: Mutex<Vec<(String, Option<String>)>>,
         chat_actions: Mutex<Vec<(String, ChatAction)>>,
         resyncs: Mutex<Vec<String>>,
@@ -1509,6 +1615,13 @@ mod tests {
             Ok(())
         }
         async fn stop(&self) {}
+        async fn send_link(&self) -> Option<Arc<dyn crate::backend::send::SendLink>> {
+            self.send_link
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|l| l as Arc<dyn crate::backend::send::SendLink>)
+        }
         fn dropped_full(&self) -> u64 {
             *self.drops.lock().unwrap()
         }
@@ -1604,6 +1717,71 @@ mod tests {
     impl VecSink {
         fn events(&self) -> Vec<DomainEvent> {
             self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// One recorded `send_read_receipt` call: chat plus `(sender, id)` pairs.
+    type ReceiptCall = (String, Vec<(String, String)>);
+
+    /// Recording [`SendLink`](crate::backend::send::SendLink) behind the
+    /// fake driver: the F1a send-path tests observe exactly what the actor
+    /// drove over the link. `fail` flips every call to `Link`.
+    #[derive(Default)]
+    struct RecordingSendLink {
+        texts: Mutex<Vec<(String, String, Option<String>)>>,
+        receipts: Mutex<Vec<ReceiptCall>>,
+        fail: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl crate::backend::send::SendLink for RecordingSendLink {
+        async fn send_text_message(
+            &self,
+            chat: &str,
+            body: String,
+            quoted_id: Option<String>,
+        ) -> Result<String, crate::backend::send::SendError> {
+            self.texts
+                .lock()
+                .unwrap()
+                .push((chat.to_string(), body, quoted_id));
+            if *self.fail.lock().unwrap() {
+                return Err(crate::backend::send::SendError::Link("down".to_string()));
+            }
+            Ok("SERVER1".to_string())
+        }
+
+        async fn send_read_receipt(
+            &self,
+            chat: &str,
+            message_ids: Vec<(String, String)>,
+        ) -> Result<(), crate::backend::send::SendError> {
+            self.receipts
+                .lock()
+                .unwrap()
+                .push((chat.to_string(), message_ids));
+            if *self.fail.lock().unwrap() {
+                return Err(crate::backend::send::SendError::Link("down".to_string()));
+            }
+            Ok(())
+        }
+
+        async fn subscribe_presence(
+            &self,
+            _chat: &str,
+        ) -> Result<(), crate::backend::send::SendError> {
+            if *self.fail.lock().unwrap() {
+                return Err(crate::backend::send::SendError::Link("down".to_string()));
+            }
+            Ok(())
+        }
+
+        async fn set_typing(
+            &self,
+            _chat: &str,
+            _typing: bool,
+        ) -> Result<(), crate::backend::send::SendError> {
+            Ok(())
         }
     }
 
@@ -2604,6 +2782,319 @@ mod tests {
                 1_700_000_000_000,
                 20
             )]
+        );
+        h.shutdown().await;
+    }
+
+    /// F1a: `Command::SendText` inserts the pending row, drives the link, and
+    /// reports the correlated `SendResult` plus list/timeline refreshes.
+    #[tokio::test]
+    async fn send_text_command_inserts_row_and_calls_link() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let link = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        let req_id = crate::backend::messages::next_req_id();
+        h.tx.send(Command::SendText {
+            req_id,
+            chat: "c@s.whatsapp.net".into(),
+            body: "hello".into(),
+            quoted_id: None,
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult { req_id: r, error: None })
+                    if *r == req_id
+                )
+            })
+        })
+        .await;
+        assert_eq!(
+            *link.texts.lock().unwrap(),
+            [("c@s.whatsapp.net".to_string(), "hello".to_string(), None)]
+        );
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("key created at startup")
+            .to_hex();
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM messages WHERE chat = 'c@s.whatsapp.net' AND id = 'SERVER1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, crate::backend::send::STATUS_SENT);
+        let events = h.sink.events();
+        assert!(
+            events.contains(&DomainEvent::Delta(ModelDelta::MessagesInserted {
+                chat: "c@s.whatsapp.net".into(),
+                rows: 1,
+            }))
+        );
+        assert!(
+            events.contains(&DomainEvent::Delta(ModelDelta::ChatUpserted {
+                jid: "c@s.whatsapp.net".into(),
+            }))
+        );
+        h.shutdown().await;
+    }
+
+    /// F1a: with no live link the send still lands as a `failed` row with an
+    /// explicit `Link` result — never silent.
+    #[tokio::test]
+    async fn send_text_without_link_marks_failed() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        // No `send_link` installed: the driver reports no live link.
+        let req_id = crate::backend::messages::next_req_id();
+        h.tx.send(Command::SendText {
+            req_id,
+            chat: "c@s.whatsapp.net".into(),
+            body: "hello".into(),
+            quoted_id: None,
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: r,
+                        error: Some(ErrorCode::Link),
+                    }) if *r == req_id
+                )
+            })
+        })
+        .await;
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("key created at startup")
+            .to_hex();
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let local_id = format!("pending-{req_id}");
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM messages WHERE chat = 'c@s.whatsapp.net' AND id = ?1",
+                [local_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, crate::backend::send::STATUS_FAILED);
+        h.shutdown().await;
+    }
+
+    /// F1a: `Command::MarkRead` receipts the inbound rows over the link,
+    /// zeroes the counters, and refreshes both the timeline and the list.
+    #[tokio::test]
+    async fn mark_read_command_clears_unread_and_receipts_inbound() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("key created at startup")
+            .to_hex();
+        {
+            let conn = open_p1(&paths.app_db, &key).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, unread) VALUES ('c@s.whatsapp.net','dm','Cee',3)",
+                [],
+            )
+            .unwrap();
+            for (id, ts) in [("m1", 1_700_000_001), ("m2", 1_700_000_002)] {
+                conn.execute(
+                    "INSERT INTO messages(chat, id, sender, ts, server_ts, kind, body, status)
+                     VALUES ('c@s.whatsapp.net', ?1, 'c@s.whatsapp.net', ?2, ?2, 'text', 'hi', 'delivered')",
+                    rusqlite::params![id, ts],
+                )
+                .unwrap();
+            }
+        }
+        let link = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        h.tx.send(Command::MarkRead {
+            chat: "c@s.whatsapp.net".into(),
+            up_to_ts: 1_700_000_002,
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::ChatUpserted { jid })
+                    if jid == "c@s.whatsapp.net"
+                )
+            })
+        })
+        .await;
+        assert_eq!(
+            *link.receipts.lock().unwrap(),
+            [(
+                "c@s.whatsapp.net".to_string(),
+                vec![
+                    ("c@s.whatsapp.net".to_string(), "m1".to_string()),
+                    ("c@s.whatsapp.net".to_string(), "m2".to_string()),
+                ]
+            )]
+        );
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let unread: i64 = conn
+            .query_row(
+                "SELECT unread FROM chats WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread, 0);
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::ReceiptChanged {
+                    chat: "c@s.whatsapp.net".into(),
+                }))
+        );
+        h.shutdown().await;
+    }
+
+    /// F1a: a `read-self` receipt (our own phone read the chat) recomputes
+    /// `chats.unread` from the rows newer than the read point and refreshes
+    /// the list; other receipt kinds only persist. The wire string is pinned
+    /// to `ReceiptType::ReadSelf` of the pinned whatsapp-rust.
+    #[tokio::test]
+    async fn read_self_receipt_clears_unread() {
+        use crate::store::open_p1;
+        assert_eq!(
+            whatsapp_rust::types::presence::ReceiptType::ReadSelf.as_wire_str(),
+            "read-self"
+        );
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("key created at startup")
+            .to_hex();
+        {
+            let conn = open_p1(&paths.app_db, &key).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, unread) VALUES ('c@s.whatsapp.net','dm','Cee',5)",
+                [],
+            )
+            .unwrap();
+            for (id, ts) in [("m1", 10), ("m2", 20), ("m3", 30)] {
+                conn.execute(
+                    "INSERT INTO messages(chat, id, sender, ts, server_ts, kind, body, status)
+                     VALUES ('c@s.whatsapp.net', ?1, 'c@s.whatsapp.net', ?2, ?2, 'text', 'hi', 'delivered')",
+                    rusqlite::params![id, ts],
+                )
+                .unwrap();
+            }
+        }
+        let mark = |kind: &str, ts: i64| ReceiptMark {
+            chat: "c@s.whatsapp.net".into(),
+            msg_id: "m3".into(),
+            participant: "c@s.whatsapp.net".into(),
+            kind: kind.into(),
+            ts,
+        };
+        h.link.inject(DomainEvent::ReceiptChanged {
+            receipts: vec![mark("read-self", 25)],
+        });
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::ChatUpserted { jid })
+                    if jid == "c@s.whatsapp.net"
+                )
+            })
+        })
+        .await;
+        // Only the row newer than the read point (ts 30 > 25) stays unread.
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let unread: i64 = conn
+            .query_row(
+                "SELECT unread FROM chats WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread, 1);
+        // A peer delivery receipt persists without recomputing the counter.
+        h.link.inject(DomainEvent::ReceiptChanged {
+            receipts: vec![mark("delivery", 100)],
+        });
+        until(|| {
+            h.sink
+                .events()
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        DomainEvent::Delta(ModelDelta::ReceiptChanged { chat })
+                        if chat == "c@s.whatsapp.net"
+                    )
+                })
+                .count()
+                >= 2
+        })
+        .await;
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let unread: i64 = conn
+            .query_row(
+                "SELECT unread FROM chats WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread, 1);
+        assert_eq!(
+            h.sink
+                .events()
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        DomainEvent::Delta(ModelDelta::ChatUpserted { jid })
+                        if jid == "c@s.whatsapp.net"
+                    )
+                })
+                .count(),
+            1
         );
         h.shutdown().await;
     }

@@ -63,6 +63,18 @@ impl SendError {
     }
 }
 
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The inner string is the raw chat JID (a phone number): never
+            // surface it in error text (logs or UI).
+            SendError::InvalidChat(_) => write!(f, "invalid chat JID"),
+            SendError::Link(e) => write!(f, "link error: {e}"),
+            SendError::Storage(e) => write!(f, "storage error: {e}"),
+        }
+    }
+}
+
 /// Transport behind the send path: faked in tests, [`ClientLink`] in production.
 ///
 /// Verified against `labs/whatsapp-rust` (v0.8.0 tag): `Client::send_message`
@@ -88,6 +100,40 @@ pub trait SendLink: Send + Sync {
     async fn subscribe_presence(&self, chat: &str) -> Result<(), SendError>;
     /// Typing in (`true`) / out (`false`) for `chat`.
     async fn set_typing(&self, chat: &str, typing: bool) -> Result<(), SendError>;
+}
+
+/// Offline [`SendLink`]: every call fails as [`SendError::Link`]. The actor
+/// uses it when no link runs so `Command::SendText` still inserts its
+/// pending row and marks it `failed` (explicit `SendResult{Link}`) instead
+/// of dropping the command silently.
+pub struct NoLink;
+
+#[async_trait]
+impl SendLink for NoLink {
+    async fn send_text_message(
+        &self,
+        _chat: &str,
+        _body: String,
+        _quoted_id: Option<String>,
+    ) -> Result<String, SendError> {
+        Err(SendError::Link("not connected".to_string()))
+    }
+
+    async fn send_read_receipt(
+        &self,
+        _chat: &str,
+        _message_ids: Vec<(String, String)>,
+    ) -> Result<(), SendError> {
+        Err(SendError::Link("not connected".to_string()))
+    }
+
+    async fn subscribe_presence(&self, _chat: &str) -> Result<(), SendError> {
+        Err(SendError::Link("not connected".to_string()))
+    }
+
+    async fn set_typing(&self, _chat: &str, _typing: bool) -> Result<(), SendError> {
+        Err(SendError::Link("not connected".to_string()))
+    }
 }
 
 /// Live [`SendLink`] over `whatsapp_rust::client::Client`.
@@ -272,9 +318,14 @@ pub async fn send_text(
             }
             deps.sink
                 .emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
-                    chat: canonical,
+                    chat: canonical.clone(),
                     rows: 1,
                 }));
+            // The new row moves the chat preview/order: refresh the list off
+            // the same send, next to the timeline insert.
+            deps.sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted {
+                jid: canonical,
+            }));
             deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
                 req_id,
                 error: None,
@@ -332,8 +383,14 @@ pub async fn mark_read(deps: &SendDeps, chat: &str, up_to_ts: i64) -> Result<(),
     }
     deps.sink
         .emit(DomainEvent::Delta(ModelDelta::ReceiptChanged {
-            chat: canonical,
+            chat: canonical.clone(),
         }));
+    // The zeroed counters live on the chat row: refresh the list and the
+    // badge off the same mark-read, or the UI would keep showing the stale
+    // unread until the next unrelated event.
+    deps.sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted {
+        jid: canonical,
+    }));
     Ok(())
 }
 
