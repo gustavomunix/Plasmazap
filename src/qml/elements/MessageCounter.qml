@@ -13,6 +13,9 @@ import org.kde.kirigami as Kirigami
 QQC2.Label {
     property int count: 0
     property bool muted: false
+    // Display cap ("99+" style). Defaults to the legacy 9999+ cap so
+    // existing uses are unaffected; chat rows set 99 per C-spec §7.
+    property int maxCount: 9999
 
     color: Kirigami.Theme.backgroundColor
     font.pixelSize: Kirigami.Theme.defaultFont.pixelSize * 0.9
@@ -31,7 +34,7 @@ QQC2.Label {
         // Instead of setting text declaratively, it is set here to prevent it from displaying "0"
         // while fading out because of opacity slowly becoming 0.
         if (count) {
-            text = count > 9999 ? "9999+" : count
+            text = count > maxCount ? maxCount + "+" : count
         }
     }
 

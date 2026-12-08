@@ -19,6 +19,10 @@ Kirigami.ApplicationWindow {
     title: i18nc("@title:window", "Plasmazap")
     visible: false
 
+    // Three-column shell (rail + list + conversation), §4.
+    minimumWidth: 1024
+    minimumHeight: 640
+
     pageStack.initialPage: Kirigami.Page {
         title: i18nc("@title", "Plasmazap")
     }

@@ -11,12 +11,12 @@
 // SPDX-FileCopyrightText: WhatsApp-Plasma contributors
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Chat list column (Kaidan RosterPage structure): a compact search field up
-// top with the filters behind a toolbar filter button (filter dialog), rows
-// with a context menu, and an empty state. Kaidan's RosterFilterModel has
-// no counterpart here, so filtering stays delegate-local (`searchVisible`):
-// the model exposes no text-filter invokable, so there is no model/proxy
-// side to drive.
+// Chat list column (Kaidan RosterPage structure, macOS presentation per
+// C-spec §6): ⋯ menu + "Chats" title + new-chat button, rounded search,
+// inline single-select filter chips (All/Unread/Favorites/Groups), rows
+// with a context menu, and an end-to-end-encrypted footer. The Locked and
+// Archived sidebar entries reuse this page with `listMode` filtering the
+// rows; the model exposes no text filter, so search stays delegate-local.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -27,13 +27,19 @@ Kirigami.ScrollablePage {
     id: page
 
     signal chatSelected(string jid, string name)
+    signal newChatRequested
+    signal showStarredRequested
 
-    title: i18nc("@title", "Chats")
+    // "all" (default), "locked" (only locked rows) or "archived"
+    // (model Archived filter). Set by the sidebar More section.
+    property string listMode: "all"
     property string searchText: ""
     property int unreadTotal: chatModel.total_unread
     // History-sync progress (0-100); -1 while idle so the empty state falls
     // back to the static string. Fed by the backend SyncProgress delta path.
     property int syncProgress: -1
+
+    title: page.listMode === "archived" ? i18nc("@title", "Archived") : page.listMode === "locked" ? i18nc("@action:button", "Locked") : i18nc("@title", "Chats")
 
     // Filter labels mirror the model's ChatFilter ordinals
     // (0 All, 1 Unread, 2 Favorites, 3 Groups, 4 Archived).
@@ -47,16 +53,53 @@ Kirigami.ScrollablePage {
         }
     }
 
-    header: RowLayout {
+    Component.onCompleted: {
+        if (page.listMode === "archived")
+            chatModel.requestChatFilter(4);
+    }
+
+    header: ColumnLayout {
         spacing: Kirigami.Units.smallSpacing
+
+        RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.smallSpacing
+            Layout.rightMargin: Kirigami.Units.smallSpacing
+
+            QQC2.ToolButton {
+                icon.name: "overflow-menu"
+                display: QQC2.AbstractButton.IconOnly
+                Accessible.name: i18nc("@info:accessibility", "Chat list options")
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Chat list options")
+                QQC2.ToolTip.visible: hovered
+                onClicked: listMenu.popup()
+            }
+
+            Kirigami.Heading {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                level: 2
+                text: page.title
+            }
+
+            QQC2.ToolButton {
+                icon.name: "list-add"
+                display: QQC2.AbstractButton.IconOnly
+                Accessible.name: i18nc("@info:accessibility", "New chat")
+                QQC2.ToolTip.text: i18nc("@action:button", "New chat")
+                QQC2.ToolTip.visible: hovered
+                // TODO: contact picker has no backend support yet.
+                onClicked: page.newChatRequested()
+            }
+        }
 
         Kirigami.SearchField {
             id: searchField
             Layout.fillWidth: true
             Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.topMargin: Kirigami.Units.smallSpacing
-            Layout.bottomMargin: Kirigami.Units.smallSpacing
-            placeholderText: i18nc("@info:placeholder", "Search chats…")
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            placeholderText: i18nc("@info:placeholder", "Search")
             Accessible.name: i18nc("@info:accessibility", "Search chats")
             onTextChanged: page.searchText = text
             Keys.onEscapePressed: {
@@ -65,38 +108,88 @@ Kirigami.ScrollablePage {
             }
         }
 
-        QQC2.ToolButton {
-            Layout.rightMargin: Kirigami.Units.largeSpacing
-            icon.name: "filter-symbolic"
-            text: i18nc("@action:button", "Filter")
-            display: QQC2.AbstractButton.IconOnly
-            Accessible.name: i18nc("@action:button", "Filter chats (currently: %1)", page.filterLabel(chatModel.chat_filter))
-            QQC2.ToolTip.text: i18nc("@info:tooltip", "Filter chats (currently: %1)", page.filterLabel(chatModel.chat_filter))
-            QQC2.ToolTip.visible: hovered
-            onClicked: filterDialog.open()
-        }
-    }
-
-    QQC2.Dialog {
-        id: filterDialog
-        title: i18nc("@title:dialog", "Filter chats")
-        modal: true
-        standardButtons: QQC2.Dialog.Close
-        ColumnLayout {
+        // Inline single-select filter chips (C-spec §6, WAFilterPills):
+        // "All" is the default. Hidden for the Locked/Archived modes,
+        // which already define what the list shows.
+        RowLayout {
+            visible: page.listMode === "all"
             spacing: Kirigami.Units.smallSpacing
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
             Repeater {
-                model: [0, 1, 2, 3, 4]
-                delegate: QQC2.RadioButton {
+                model: [0, 1, 2, 3]
+                delegate: QQC2.ToolButton {
                     required property int modelData
+                    checkable: true
                     checked: chatModel.chat_filter === modelData
                     text: page.filterLabel(modelData)
                     Accessible.name: text
-                    onClicked: {
-                        chatModel.requestChatFilter(modelData);
-                        filterDialog.close();
-                    }
+                    onClicked: chatModel.requestChatFilter(modelData)
                 }
             }
+        }
+    }
+
+    // ⋯ menu per C-spec §12. Items without backend support stay disabled
+    // with a TODO (never fake data); Archived/Starred navigate.
+    QQC2.Menu {
+        id: listMenu
+        QQC2.MenuItem {
+            // Disabled: group creation has no backend support.
+            text: i18nc("@action:menu", "New group")
+            icon.name: "list-add"
+            enabled: false
+        }
+        QQC2.MenuItem {
+            // Disabled: community creation has no backend support.
+            text: i18nc("@action:menu", "New community")
+            icon.name: "system-users"
+            enabled: false
+        }
+        QQC2.MenuSeparator {
+        }
+        QQC2.MenuItem {
+            text: i18nc("@action:menu", "Archived")
+            icon.name: "archive-insert"
+            onTriggered: chatModel.requestChatFilter(4)
+        }
+        QQC2.MenuItem {
+            text: i18nc("@action:menu", "Starred")
+            icon.name: "rating"
+            onTriggered: page.showStarredRequested()
+        }
+        QQC2.MenuSeparator {
+        }
+        QQC2.MenuItem {
+            // Disabled: settings navigation lands with the settings lot.
+            text: i18nc("@action:menu", "Settings")
+            icon.name: "settings-configure"
+            enabled: false
+        }
+        QQC2.MenuItem {
+            // Disabled: logout has no backend support (destructive — never fake).
+            text: i18nc("@action:menu", "Log out")
+            icon.name: "object-unlocked"
+            enabled: false
+        }
+    }
+
+    footer: RowLayout {
+        spacing: Kirigami.Units.smallSpacing
+        Kirigami.Icon {
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.preferredWidth: Kirigami.Units.iconSizes.small
+            Layout.preferredHeight: Kirigami.Units.iconSizes.small
+            source: "object-locked"
+        }
+        QQC2.Label {
+            Layout.fillWidth: true
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            wrapMode: Text.Wrap
+            font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+            color: Kirigami.Theme.disabledTextColor
+            text: i18nc("@info", "Your personal messages are end-to-end encrypted")
         }
     }
 
@@ -122,10 +215,8 @@ Kirigami.ScrollablePage {
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 2
             icon.name: "dialog-messages"
-            text: i18nc("@info", "No chats here yet")
-            explanation: page.syncProgress >= 0
-                ? i18nc("@info", "Syncing chats… %1%", page.syncProgress)
-                : i18nc("@info", "Chats will appear once history syncs.")
+            text: page.listMode === "archived" ? i18nc("@info", "No archived chats") : page.listMode === "locked" ? i18nc("@info", "No locked chats") : i18nc("@info", "No chats here yet")
+            explanation: page.syncProgress >= 0 ? i18nc("@info", "Syncing chats… %1%", page.syncProgress) : i18nc("@info", "Chats will appear once history syncs.")
             visible: roster.count === 0
         }
 
@@ -133,12 +224,19 @@ Kirigami.ScrollablePage {
             width: roster.width
             // Locked rows stay visible regardless of the query; the rest
             // match the resolved title (displayName, name or phone number).
-            searchVisible: page.searchText === "" || isLocked || displayTitle.toLowerCase().indexOf(page.searchText.toLowerCase()) !== -1
+            // In "locked" mode only locked rows show; archived rows are
+            // already excluded by the model filter in "archived" mode.
+            searchVisible: (page.listMode === "locked" ? isLocked : true) && (page.searchText === "" || isLocked || displayTitle.toLowerCase().indexOf(page.searchText.toLowerCase()) !== -1)
             onChatOpened: (jid, name) => page.chatSelected(jid, name)
             onUnlockRequested: (jid) => chatModel.unlockChat(jid)
-            onContextRequested: (jid, locked) => {
+            onContextRequested: (jid, locked, pinned, muted, archived, favorite, hasUnread) => {
                 rowMenu.jid = jid;
                 rowMenu.locked = locked;
+                rowMenu.pinned = pinned;
+                rowMenu.muted = muted;
+                rowMenu.archived = archived;
+                rowMenu.favorite = favorite;
+                rowMenu.hasUnread = hasUnread;
                 rowMenu.popup();
             }
         }
