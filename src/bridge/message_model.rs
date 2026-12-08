@@ -192,6 +192,11 @@ pub struct RowEnrichCache {
     reactions: HashMap<String, HashMap<String, Vec<(String, i64)>>>,
     media: HashMap<String, crate::store::media::MediaRow>,
     quoted: HashMap<String, HashMap<String, messages::MessageRow>>,
+    /// Chats whose three batches already ran in this window. A row from a
+    /// covered chat takes the batch result (possibly empty) with no
+    /// single-row fallback query; uncovered chats (single-row `enrich`,
+    /// `refresh_row`) still use the fallbacks.
+    batched: HashSet<String>,
 }
 
 /// Canonical JID through the window memo (F2a item 4).
@@ -268,6 +273,7 @@ fn enrich_window(
             chat_canon.clone(),
             messages::messages_for_ids(conn, chat_canon, &quoted_ids),
         );
+        cache.batched.insert(chat_canon.clone());
     }
     rows.iter()
         .zip(canons.iter())
@@ -297,16 +303,18 @@ impl MessageView {
         let (name, avatar) = sender_of(conn, cache, &row.sender);
         v.sender_name = name;
         v.avatar_url = avatar;
-        if let Some(id) = row.media_id.as_deref().filter(|s| !s.is_empty())
-            && let Some(m) = cache.media.get(id)
-        {
-            let (url, thumb, size, duration) = media_cells_from_row(m, &v.kind);
-            v.media_url = url;
-            v.thumbnail = thumb;
-            v.media_size = size;
-            v.media_duration = duration;
-        } else {
-            v.refresh_media(conn);
+        if let Some(id) = row.media_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(m) = cache.media.get(id) {
+                let (url, thumb, size, duration) = media_cells_from_row(m, &v.kind);
+                v.media_url = url;
+                v.thumbnail = thumb;
+                v.media_size = size;
+                v.media_duration = duration;
+            } else if !cache.batched.contains(chat_canon) {
+                // Uncovered chat (single-row path): re-read directly. A
+                // covered chat already proved the id unknown — stay empty.
+                v.refresh_media(conn);
+            }
         }
         if let Some(qid) = row.quoted_id.as_deref().filter(|s| !s.is_empty()) {
             let quoted = cache
@@ -314,19 +322,25 @@ impl MessageView {
                 .get(chat_canon)
                 .and_then(|m| m.get(qid))
                 .cloned()
-                .or_else(|| messages::message_by_id_canon(conn, chat_canon, qid));
+                .or_else(|| {
+                    (!cache.batched.contains(chat_canon))
+                        .then(|| messages::message_by_id_canon(conn, chat_canon, qid))
+                        .flatten()
+                });
             if let Some(q) = quoted {
                 let (qsender, _) = sender_of(conn, cache, &q.sender);
                 v.quoted_sender = qsender;
                 v.quoted_body = q.body.clone();
             }
         }
-        let reactions = cache
-            .reactions
-            .get(chat_canon)
-            .and_then(|m| m.get(&row.id))
-            .cloned()
-            .unwrap_or_else(|| messages::reactions_for_canon(conn, chat_canon, &row.id));
+        let reactions: Vec<(String, i64)> =
+            match cache.reactions.get(chat_canon).and_then(|m| m.get(&row.id)) {
+                Some(list) => list.clone(),
+                // Covered chat, no entry: genuinely reaction-free.
+                None if cache.batched.contains(chat_canon) => Vec::new(),
+                // Uncovered chat (single-row path): look it up directly.
+                None => messages::reactions_for_canon(conn, chat_canon, &row.id),
+            };
         v.reactions = reactions
             .iter()
             .map(|(emoji, count)| reaction_label(emoji, *count))
@@ -531,6 +545,8 @@ impl MessageState {
     }
 
     fn is_locked(conn: &Connection, chat: &str) -> bool {
+        #[cfg(test)]
+        crate::store::test_count_query();
         conn.query_row("SELECT locked FROM chats WHERE jid = ?1", [chat], |r| {
             r.get::<_, bool>(0)
         })
@@ -2523,6 +2539,71 @@ mod tests {
         assert_eq!(row("cb@s.whatsapp.net", "m1").reactions, ["❤️"]);
         assert_eq!(row("ca@s.whatsapp.net", "r").quoted_body, "alpha");
         assert_eq!(row("cb@s.whatsapp.net", "r").quoted_body, "beta");
+    }
+
+    /// Review r0 + brief Tests: statement-count assertion for `open`.
+    /// Opening a window must issue a bounded number of statements that does
+    /// not grow with the row count (no per-row N+1): the same 5-sender
+    /// window costs the same for 20 and 40 stored rows. For the fixture
+    /// below (every JID pre-recorded at intake, so no alias writes during
+    /// `open`) the budget is 21 statements: chat resolve, locked check,
+    /// page query, window canon, reactions batch and quoted batch (one
+    /// each), plus per distinct sender one canon, one names and one avatar
+    /// lookup. Media/quote batch helpers issue nothing when their id list
+    /// is empty, and plain-text `rich_data` issues nothing.
+    #[test]
+    fn open_statement_count_is_bounded_and_row_independent() {
+        use crate::store::contacts::{ContactRow, upsert_contact};
+        use crate::store::messages::set_reaction;
+        use crate::store::{test_query_count, test_reset_query_count};
+        fn fixture(n: i64) -> (tempfile::TempDir, rusqlite::Connection) {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+            for (n, name) in ["Ann", "Bob", "Cid", "Dan", "Eli"].iter().enumerate() {
+                upsert_contact(
+                    &conn,
+                    &ContactRow {
+                        jid: format!("s{n}@s.whatsapp.net"),
+                        saved_name: name.to_string(),
+                        ..ContactRow::default()
+                    },
+                );
+            }
+            for ts in 1..=n {
+                let mut m = msg(&format!("m{ts}"), ts);
+                m.sender = format!("s{}@s.whatsapp.net", ts % 5);
+                m.kind = "text".into();
+                m.body = format!("hello {ts}");
+                if ts == n {
+                    m.quoted_id = Some(format!("m{}", n - 1));
+                }
+                assert!(messages::upsert_message(&conn, &m));
+            }
+            set_reaction(
+                &conn,
+                CHAT,
+                &format!("m{n}"),
+                "s0@s.whatsapp.net",
+                "👍",
+                n + 1,
+            );
+            (dir, conn)
+        }
+        let (_d, conn) = fixture(20);
+        // Quoted target exists (m19), so no fallback lookup fires.
+        test_reset_query_count();
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert_eq!(s.rows().len(), 20);
+        assert_eq!(test_query_count(), 21);
+        // Twice the stored rows, same window shape and senders: identical
+        // cost. A per-row N+1 would double it.
+        let (_d40, conn40) = fixture(40);
+        test_reset_query_count();
+        let mut s40 = MessageState::new();
+        s40.open(&conn40, CHAT);
+        assert_eq!(s40.rows().len(), 20);
+        assert_eq!(test_query_count(), 21);
     }
 
     /// F2a item 4: the thumbnail cap is 48 KB — a 64 KB blob (valid under

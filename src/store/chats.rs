@@ -50,6 +50,8 @@ pub fn is_dm_jid(jid: &str) -> bool {
 }
 
 fn lookup_alias(conn: &Connection, alias: &str) -> Result<Option<String>, rusqlite::Error> {
+    #[cfg(test)]
+    super::test_count_query();
     conn.prepare_cached("SELECT canonical FROM jid_alias WHERE alias = ?1")?
         .query_row([alias], |r| r.get(0))
         .map(Some)
@@ -68,6 +70,8 @@ fn user_prefix_range(user: &str) -> (String, String) {
 }
 
 fn record_alias(conn: &Connection, alias: &str, canonical: &str) -> Result<(), rusqlite::Error> {
+    #[cfg(test)]
+    super::test_count_query();
     conn.execute(
         "INSERT INTO jid_alias(alias, canonical) VALUES (?1, ?2) ON CONFLICT(alias) DO NOTHING",
         [alias, canonical],
@@ -155,6 +159,8 @@ pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
     // table.
     let user = user_part(jid);
     let (lo, hi) = user_prefix_range(user);
+    #[cfg(test)]
+    super::test_count_query();
     let seen: Result<Vec<(String, String)>, _> = conn
         .prepare_cached("SELECT alias, canonical FROM jid_alias WHERE alias >= ?1 AND alias < ?2")
         .and_then(|mut q| {
@@ -540,6 +546,8 @@ pub fn pn_for_lid(conn: &Connection, jid: &str) -> Option<String> {
 fn lid_counterpart(conn: &Connection, jid: &str) -> Option<String> {
     let user = user_part(jid);
     let (lo, hi) = user_prefix_range(user);
+    #[cfg(test)]
+    super::test_count_query();
     let pairs: Vec<(String, String)> = conn
         .prepare_cached(
             "SELECT alias, canonical FROM jid_alias WHERE canonical >= ?1 AND canonical < ?2",
@@ -567,6 +575,8 @@ pub fn lid_for_pn(conn: &Connection, jid: &str) -> Option<String> {
     }
     let user = user_part(jid);
     let (lo, hi) = user_prefix_range(user);
+    #[cfg(test)]
+    super::test_count_query();
     let pairs: Vec<(String, String)> = conn
         .prepare_cached(
             "SELECT alias, canonical FROM jid_alias WHERE canonical >= ?1 AND canonical < ?2",

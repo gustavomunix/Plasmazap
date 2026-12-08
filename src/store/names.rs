@@ -162,6 +162,8 @@ fn contact_names(conn: &Connection, jid: &str) -> (String, String, String) {
 /// path resolves each distinct sender once and reuses it for every row.
 pub fn contact_names_for_canon(conn: &Connection, canon: &str) -> (String, String, String) {
     let one = |key: &str| -> (String, String, String) {
+        #[cfg(test)]
+        crate::store::test_count_query();
         conn.prepare_cached(
             "SELECT saved_name, push_name, business_name FROM contacts WHERE jid = ?1",
         )

@@ -152,6 +152,8 @@ pub fn stored_avatar(
 ) -> (Option<String>, Option<String>) {
     let table = owner_table(owner);
     let sql = format!("SELECT avatar_id, avatar_path FROM {table} WHERE jid = ?1");
+    #[cfg(test)]
+    crate::store::test_count_query();
     conn.prepare_cached(&sql)
         .and_then(|mut q| q.query_row([jid], |r| Ok((r.get(0)?, r.get(1)?))))
         .unwrap_or((None, None))

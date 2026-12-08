@@ -130,6 +130,38 @@ fn shared_ptr(path: &str, key_hex: &str) -> Option<*const Connection> {
     })
 }
 
+// Test-only statement counter for the brief's "statement-count assertion
+// for `open`" (review r0): this build offers SQLite no statement hook
+// (rusqlite without the `trace`/`hooks` features, and `Cargo.toml` is a
+// forbidden file), so the query functions on the open path count their
+// own prepared statements here. Every increment site issues exactly one
+// statement; the counter is thread-local, so parallel tests never pollute
+// each other — reset it immediately before the measured section. Compiled
+// out entirely outside `cfg(test)`: the prod binary and hot path are
+// untouched.
+#[cfg(test)]
+thread_local! {
+    static TEST_QUERY_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one issued statement on the current thread (see above).
+#[cfg(test)]
+pub fn test_count_query() {
+    TEST_QUERY_COUNT.with(|c| c.set(c.get() + 1));
+}
+
+/// Statements counted on the current thread since the last reset.
+#[cfg(test)]
+pub fn test_query_count() -> u64 {
+    TEST_QUERY_COUNT.with(|c| c.get())
+}
+
+/// Zero the current thread's statement count before a measured section.
+#[cfg(test)]
+pub fn test_reset_query_count() {
+    TEST_QUERY_COUNT.with(|c| c.set(0));
+}
+
 /// One lazily-opened, reused SQLCipher handle per model (F1b perf item
 /// 7.1: `open_p1` runs the key KDF plus `PRAGMA`s plus migrations, so
 /// every GUI-thread call reusing this handle removes one full open per

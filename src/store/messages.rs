@@ -183,6 +183,8 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> Result<MessageRow, rusqlite::Error> 
 /// Newest-first message window ending before `before_ts` (exclusive).
 /// Storage errors yield an empty window and a warning.
 pub fn page_messages(conn: &Connection, chat: &str, before_ts: i64, limit: i64) -> Vec<MessageRow> {
+    #[cfg(test)]
+    crate::store::test_count_query();
     let sql = format!(
         "SELECT {MESSAGE_COLS} FROM messages WHERE chat = ?1 AND ts < ?2
          ORDER BY ts DESC, rowid DESC LIMIT ?3"
@@ -422,6 +424,8 @@ pub fn message_by_id(conn: &Connection, chat: &str, id: &str) -> Option<MessageR
 /// [`message_by_id`] for an already-canonical chat (F2a item 4): the open
 /// path resolves the window's chat once and reuses it for every row.
 pub fn message_by_id_canon(conn: &Connection, chat_canon: &str, id: &str) -> Option<MessageRow> {
+    #[cfg(test)]
+    crate::store::test_count_query();
     let sql = format!("SELECT {MESSAGE_COLS} FROM messages WHERE chat = ?1 AND id = ?2 LIMIT 1");
     conn.prepare_cached(&sql)
         .and_then(|mut q| {
@@ -444,6 +448,8 @@ pub fn messages_for_ids(
     if ids.is_empty() {
         return out;
     }
+    #[cfg(test)]
+    crate::store::test_count_query();
     let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!("SELECT {MESSAGE_COLS} FROM messages WHERE chat = ?1 AND id IN ({marks})");
     let params: Vec<&dyn rusqlite::ToSql> = std::iter::once(&chat_canon as &dyn rusqlite::ToSql)
@@ -550,6 +556,8 @@ pub fn reactions_for_canon(
     chat_canon: &str,
     msg_id: &str,
 ) -> Vec<(String, i64)> {
+    #[cfg(test)]
+    crate::store::test_count_query();
     conn.prepare_cached(
         "SELECT emoji, count(*), min(ts) FROM reactions
          WHERE chat = ?1 AND msg_id = ?2 GROUP BY emoji
@@ -577,6 +585,8 @@ pub fn reactions_for_many(
     if msg_ids.is_empty() {
         return out;
     }
+    #[cfg(test)]
+    crate::store::test_count_query();
     let marks = msg_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
         "SELECT msg_id, emoji, count(*), min(ts) FROM reactions

@@ -190,6 +190,8 @@ fn row_to_media(r: &rusqlite::Row<'_>) -> Result<MediaRow, rusqlite::Error> {
 /// Read one media index row by id; `None` when never indexed. Used by the
 /// P2-1 transfer path to build CDN params from the stored columns.
 pub fn get_media(conn: &rusqlite::Connection, id: &str) -> Option<MediaRow> {
+    #[cfg(test)]
+    crate::store::test_count_query();
     conn.prepare_cached(
         "SELECT id, mime, size, sha256, enc_sha256, direct_path, media_key,
             local_path, thumb_blob, duration, width, height, waveform, state
@@ -210,6 +212,8 @@ pub fn get_media_many(
     if ids.is_empty() {
         return out;
     }
+    #[cfg(test)]
+    crate::store::test_count_query();
     let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
         "SELECT id, mime, size, sha256, enc_sha256, direct_path, media_key,
