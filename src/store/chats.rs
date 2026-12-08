@@ -744,6 +744,19 @@ pub fn set_pinned(conn: &Connection, jid: &str, pinned: bool, now_ts: i64) -> bo
     )
 }
 
+/// Set `favorite` on an existing chat row (F2a item 3: local-only, there
+/// is no server-side favorite in this client). Like the other action
+/// writers, unknown chats stay untouched.
+pub fn set_favorite(conn: &Connection, jid: &str, favorite: bool) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    update_one(
+        conn,
+        "UPDATE chats SET favorite = ?1 WHERE jid = ?2",
+        &jid,
+        favorite as i64,
+    )
+}
+
 /// Set the mute expiry (epoch seconds; `i64::MAX` = indefinite, `0` = off).
 pub fn set_muted_until(conn: &Connection, jid: &str, until_secs: i64) -> bool {
     let jid = resolve_canonical(conn, jid);
@@ -864,6 +877,39 @@ mod tests {
     use crate::store::messages::{MessageRow, upsert_message};
 
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    /// F2a item 3: `set_favorite` flips the flag on an existing row only
+    /// (no stub for unknown chats), and the Favorites filter follows it.
+    #[test]
+    fn set_favorite_round_trip_and_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "c@s.whatsapp.net".to_string(),
+                ..ChatRow::default()
+            },
+        );
+        assert!(set_favorite(&conn, "c@s.whatsapp.net", true));
+        let fav: bool = conn
+            .query_row(
+                "SELECT favorite FROM chats WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(fav);
+        assert_eq!(list_chats(&conn, ChatFilter::Favorites, 10, 0).len(), 1);
+        assert!(set_favorite(&conn, "c@s.whatsapp.net", false));
+        assert!(list_chats(&conn, ChatFilter::Favorites, 10, 0).is_empty());
+        // Unknown chats stay untouched: no row planted, `false` returned.
+        assert!(!set_favorite(&conn, "ghost@s.whatsapp.net", true));
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
 
     #[test]
     fn total_unread_sums_all_rows() {

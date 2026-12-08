@@ -90,14 +90,14 @@ pub fn open_app_db(path: &Path, key_hex: &str) -> Result<Connection, StoreError>
     Ok(conn)
 }
 
-/// Process-wide shared handle for the GUI thread (F2a item 4): every chat
-/// open used to pay a full `open_app_db` (key KDF, `PRAGMA`s, migration
-/// probe) plus a cold page cache, because each model owned its own
-/// `CachedConn`. All models live on the Qt thread, so one handle per
-/// `(path, key)` shared through this `thread_local` makes the second open
-/// reuse a warm connection with cached statements. Models on other threads
-/// get their own `thread_local` slot, so the GUI-thread-only contract of
-/// `CachedConn::ptr` is unchanged.
+// Process-wide shared handle for the GUI thread (F2a item 4): every chat
+// open used to pay a full `open_app_db` (key KDF, `PRAGMA`s, migration
+// probe) plus a cold page cache, because each model owned its own
+// `CachedConn`. All models live on the Qt thread, so one handle per
+// `(path, key)` shared through this `thread_local` makes the second open
+// reuse a warm connection with cached statements. Models on other threads
+// get their own `thread_local` slot, so the GUI-thread-only contract of
+// `CachedConn::ptr` is unchanged.
 thread_local! {
     static SHARED_CONN: std::cell::RefCell<Option<(String, String, Connection)>> =
         std::cell::RefCell::new(None);
