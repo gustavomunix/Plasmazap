@@ -23,8 +23,12 @@ Kirigami.ApplicationWindow {
     minimumWidth: 1024
     minimumHeight: 640
 
+    // Replaced synchronously in Component.onCompleted (applyState), so this
+    // page never paints — but it must not flash a toolbar either (U6a: the
+    // ready shell draws its own chrome with the global toolbar disabled).
     pageStack.initialPage: Kirigami.Page {
         title: i18nc("@title", "Plasmazap")
+        globalToolBarStyle: Kirigami.ApplicationHeaderStyle.None
     }
 
     function smokeReport() {

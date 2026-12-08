@@ -108,6 +108,7 @@ PAGES=(
     chats/ChatListPage
     chat/ChatPage
     chat/EmptyChatPage
+    settings/SettingsPage
     settings/GeneralPage
     settings/AccountPage
     settings/PrivacyPage
