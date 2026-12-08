@@ -171,8 +171,8 @@ Kirigami.Page {
             Layout.fillHeight: true
         }
 
-        // Footer: avatar + "You" + edit entry (opens the profile section;
-        // profile editing itself has no backend support yet — see TODO).
+        // Footer: avatar + "You" + edit entry (opens Settings; per-page
+        // editing backend lands with its own phase — see each page's TODO).
         // Icon-only shells show just the avatar button (the pencil would
         // clip); the avatar itself carries the edit action and tooltip.
         RowLayout {
@@ -192,22 +192,20 @@ Kirigami.Page {
             QQC2.ToolButton {
                 icon.name: "document-edit"
                 display: QQC2.AbstractButton.IconOnly
-                QQC2.ToolTip.text: i18nc("@action:button", "Edit profile")
+                QQC2.ToolTip.text: i18nc("@action:button", "Settings")
                 QQC2.ToolTip.visible: hovered
-                Accessible.name: i18nc("@info:accessibility", "Edit profile")
-                // TODO: profile editing has no backend support; the section
-                // is a placeholder until the account/settings lot lands.
-                onClicked: rail.sectionSelected("profile")
+                Accessible.name: i18nc("@info:accessibility", "Open settings")
+                onClicked: rail.sectionSelected("settings")
             }
         }
         QQC2.ToolButton {
             visible: !rail.labelled
             Layout.alignment: Qt.AlignHCenter
             display: QQC2.AbstractButton.IconOnly
-            QQC2.ToolTip.text: i18nc("@action:button", "Edit profile")
+            QQC2.ToolTip.text: i18nc("@action:button", "Settings")
             QQC2.ToolTip.visible: hovered
-            Accessible.name: i18nc("@info:accessibility", "Edit profile")
-            onClicked: rail.sectionSelected("profile")
+            Accessible.name: i18nc("@info:accessibility", "Open settings")
+            onClicked: rail.sectionSelected("settings")
             contentItem: Components.Avatar {
                 name: rail.profileName !== "" ? rail.profileName : i18nc("@info", "You")
             }

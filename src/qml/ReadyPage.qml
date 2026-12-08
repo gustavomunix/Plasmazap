@@ -18,6 +18,8 @@ import "calls" as Calls
 import "updates" as Updates
 import "communities" as Communities
 import "media" as Media
+import "settings" as Settings
+import "system" as System
 
 Kirigami.Page {
     id: ready
@@ -52,8 +54,8 @@ Kirigami.Page {
             return i18nc("@action:button", "Archived");
         case "starred":
             return i18nc("@action:button", "Starred");
-        case "profile":
-            return i18nc("@info", "Profile");
+        case "settings":
+            return i18nc("@title", "Settings");
         default:
             return i18nc("@title", "Chats");
         }
@@ -93,6 +95,8 @@ Kirigami.Page {
             pushContent(callsComp);
         } else if (section === "media") {
             pushContent(mediaComp);
+        } else if (section === "settings") {
+            pushContent(settingsComp);
         } else {
             // Starred messages and profile editing have no backend support
             // yet; placeholders until their lots land.
@@ -172,6 +176,64 @@ Kirigami.Page {
     }
 
     Component {
+        id: settingsComp
+        Settings.SettingsPage {
+            onSettingsPageRequested: (name) => ready.openSettingsPage(name)
+        }
+    }
+
+    function openSettingsPage(name) {
+        const comps = {
+            "general": generalSettingsComp,
+            "account": accountSettingsComp,
+            "notifications": notificationsSettingsComp,
+            "privacy": privacySettingsComp,
+            "storage": storageSettingsComp,
+            "about": aboutSettingsComp
+        };
+        if (comps[name] !== undefined)
+            pushContent(comps[name]);
+        else
+            console.warn("openSettingsPage: unknown page '" + name + "'");
+    }
+
+    Component {
+        id: generalSettingsComp
+        Settings.GeneralPage {
+        }
+    }
+
+    Component {
+        id: accountSettingsComp
+        Settings.AccountPage {
+        }
+    }
+
+    Component {
+        id: notificationsSettingsComp
+        Settings.NotificationsPage {
+        }
+    }
+
+    Component {
+        id: privacySettingsComp
+        Settings.PrivacyPage {
+        }
+    }
+
+    Component {
+        id: storageSettingsComp
+        Settings.StoragePage {
+        }
+    }
+
+    Component {
+        id: aboutSettingsComp
+        Settings.AboutPage {
+        }
+    }
+
+    Component {
         id: starredComp
         Kirigami.ScrollablePage {
             title: ready.sectionTitle("starred")
@@ -215,6 +277,32 @@ Kirigami.Page {
         context: Qt.WindowShortcut
         enabled: ready.listSections.indexOf(ready.currentSection) !== -1 && contentRow.depth > 1 && !contentRow.wideMode
         onActivated: contentRow.pop()
+    }
+
+    // App-wide notifications (P1-1): instantiated once with the shell so
+    // reply/mark-read reach the backend even while a settings page is open.
+    // `openChatJid` follows the pushed chat page ("" on list/settings pages);
+    // the tray badge itself is driven from Rust (`ChatListModel` → `tray`).
+    System.Notifier {
+        id: notifier
+        openChatJid: (contentRow.currentItem && contentRow.currentItem.chatJid !== undefined) ? contentRow.currentItem.chatJid : ""
+        windowFocused: Qt.application.state === Qt.ApplicationActive
+        unreadCount: ready.listPage ? ready.listPage.unreadTotal : 0
+        onReplySent: (chatJid, text) => NotifierBridge.reply(chatJid, text)
+        onMarkReadRequested: (chatJid) => NotifierBridge.markRead(chatJid)
+    }
+
+    // Inbound firing path (P1-1): the bridge emits one signal per survived
+    // message; `notifyMessage` applies the open-chat/focus suppression it
+    // owns and only then calls `sendEvent()`. The false flags are exact:
+    // emission itself proves muted/locked/mention suppression passed
+    // Rust-side. Reply/mark-read come back through the handlers above,
+    // so the loop is closed in this file.
+    Connections {
+        target: NotifierBridge
+        function onMessageArrived(chatJid, title, body) {
+            notifier.notifyMessage(chatJid, title, body, false, false, false);
+        }
     }
 
     ColumnLayout {

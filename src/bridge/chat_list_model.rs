@@ -23,6 +23,7 @@ use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QStri
 use rusqlite::Connection;
 
 use crate::backend::messages::{DomainEvent, EventSink, ModelDelta, hub};
+use crate::desktop::tray;
 use crate::store::chats::{self, CHAT_COLS, ChatFilter, ChatRow};
 
 /// Coalescing window: at most one `queue` per model per window (Task 7).
@@ -542,6 +543,8 @@ impl qobject::ChatListModel {
             self.as_mut().end_reset_model();
         }
         self.as_mut().sync_totals();
+        // Unfiltered sum: the badge must survive list filters (P1-2).
+        tray::set_unread(chats::total_unread(&conn));
     }
 
     /// Apply one backlog event with correct Qt bracketing (plan → begin →
@@ -613,6 +616,8 @@ impl qobject::ChatListModel {
             self.as_mut().end_reset_model();
         }
         self.as_mut().sync_totals();
+        // Logout/wipe: no chats, no badge.
+        tray::set_unread(0);
     }
 
     fn flush_backlog(mut self: Pin<&mut Self>) {
@@ -644,6 +649,7 @@ impl qobject::ChatListModel {
             self.as_mut().apply_one(&conn, ev);
         }
         self.as_mut().sync_totals();
+        tray::set_unread(chats::total_unread(&conn));
     }
 
     fn open_database(mut self: Pin<&mut Self>, path: &QString, key_hex: &QString) -> bool {
