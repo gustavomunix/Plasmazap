@@ -729,6 +729,16 @@ impl LinkDriver for WaLink {
             .map(|e| e.handler.stats().dropped_full)
             .unwrap_or(0)
     }
+
+    /// Live send path (F1a): the connected `Client` behind a
+    /// [`ClientLink`](super::send::ClientLink), following the same
+    /// `self.handle.lock().await ... h.client()` pattern as the other live
+    /// operations above. `None` while no handle runs, so the actor fails
+    /// sends explicitly as `Link` instead of dropping them.
+    async fn send_link(&self) -> Option<Arc<dyn super::send::SendLink>> {
+        let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
+        Some(Arc::new(super::send::ClientLink::new(client)))
+    }
 }
 
 #[cfg(test)]
