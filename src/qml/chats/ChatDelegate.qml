@@ -8,8 +8,9 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One chat row (Kaidan RosterItemDelegate structure, macOS presentation per
-// C-spec §7): fixed-height row with a 48px avatar, semibold name, WhatsApp
-// time column and a single-line preview with ticks and unread badge. Rows
+// C-spec §7): fixed-height row with a gridUnit*2.5 avatar, semibold name,
+// WhatsApp time column and a single-line preview with ticks and unread
+// badge. Rows
 // without a real name show a person/group icon, never phone-derived
 // initials. The new model roles (displayName, lastMessage, lastMessageIsOwn,
 // lastMessageSenderName, isFallbackName) land in parallel, so they are read
@@ -109,26 +110,28 @@ QQC2.ItemDelegate {
     contentItem: RowLayout {
         spacing: Kirigami.Units.largeSpacing
 
-        // Real name: initials avatar. Fallback name: person/group icon,
-        // never initials taken from a phone number.
+        // Real name: initials avatar (Kaidan RosterItemDelegate row size:
+        // font-relative gridUnit*2.5 so it tracks large-text settings).
+        // Fallback name: person/group icon, never initials taken from a
+        // phone number.
         Components.Avatar {
             Layout.alignment: Qt.AlignVCenter
-            Layout.preferredWidth: Kirigami.Units.iconSizes.large
-            Layout.preferredHeight: Kirigami.Units.iconSizes.large
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             name: delegate.displayTitle
             visible: !delegate.isLocked && delegate.hasRealName
         }
         Kirigami.Icon {
             Layout.alignment: Qt.AlignVCenter
-            Layout.preferredWidth: Kirigami.Units.iconSizes.large
-            Layout.preferredHeight: Kirigami.Units.iconSizes.large
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             source: delegate.isGroup ? "system-users" : "user"
             visible: !delegate.isLocked && !delegate.hasRealName
         }
         Kirigami.Icon {
             Layout.alignment: Qt.AlignVCenter
-            Layout.preferredWidth: Kirigami.Units.iconSizes.large
-            Layout.preferredHeight: Kirigami.Units.iconSizes.large
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             source: "object-locked"
             visible: delegate.isLocked
         }
@@ -161,9 +164,17 @@ QQC2.ItemDelegate {
                 }
 
                 QQC2.Label {
+                    // Fixed narrow date column: every row reserves the same
+                    // width so the name column elides consistently. Type per
+                    // Kaidan RosterItemDelegate (disabled colour, light
+                    // weight, default font at 0.95); unread rows go green.
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 4
+                    Layout.maximumWidth: Kirigami.Units.gridUnit * 4
+                    horizontalAlignment: Text.AlignRight
+                    elide: Text.ElideRight
                     color: delegate.unreadCount > 0 ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
                     font.weight: delegate.unreadCount > 0 ? Font.Medium : Font.Light
-                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                    font.pixelSize: Kirigami.Theme.defaultFont.pixelSize * 0.95
                     text: delegate.chatTime(delegate.lastTs)
                 }
             }
@@ -172,16 +183,16 @@ QQC2.ItemDelegate {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
 
-                // Own-message ticks before the preview (C-spec §7). The model
-                // exposes no read state yet, so a sent tick is shown dimmed;
-                // TODO: tint read ticks with highlightColor once a
-                // message-status role lands.
-                QQC2.Label {
-                    visible: delegate.lastIsOwn && delegate.lastPreview !== ""
-                    textFormat: Text.PlainText
-                    color: Kirigami.Theme.disabledTextColor
-                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
-                    text: "✓✓"
+                // Own-message tick before the preview (C-spec §7): a Breeze
+                // icon, never an emoji glyph. The model exposes no read
+                // state yet, so a sent tick is shown; TODO: swap to a
+                // read-state icon once a message-status role lands.
+                Kirigami.Icon {
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
+                    source: "mail-sent-symbolic"
+                    visible: delegate.lastIsOwn && delegate.lastPreview !== "" && !delegate.isLocked
                     Accessible.name: i18nc("@info:accessibility", "Sent")
                 }
 
@@ -192,6 +203,9 @@ QQC2.ItemDelegate {
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     Layout.maximumWidth: Kirigami.Units.gridUnit * 6
+                    // Keep the gap to the preview constant whether the
+                    // prefix elides or not (Kaidan RosterItemDelegate idiom).
+                    Layout.rightMargin: implicitWidth > width ? -Kirigami.Units.smallSpacing : 0
                     color: Kirigami.Theme.disabledTextColor
                     text: {
                         if (delegate.lastPreview === "")
@@ -208,6 +222,7 @@ QQC2.ItemDelegate {
                     Layout.fillWidth: true
                     elide: Text.ElideRight
                     maximumLineCount: 1
+                    wrapMode: Text.NoWrap
                     color: delegate.lastPreview !== "" ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
                     font.weight: delegate.lastPreview !== "" && delegate.unreadCount > 0 ? Font.Normal : Font.Light
                     font.italic: delegate.lastPreview === ""
@@ -224,7 +239,7 @@ QQC2.ItemDelegate {
                     source: "pin-symbolic"
                     Layout.preferredWidth: Kirigami.Units.iconSizes.small
                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                    visible: delegate.pinned
+                    visible: delegate.pinned && !delegate.isLocked
                     Accessible.name: i18nc("@info:accessibility", "Pinned")
                 }
 
@@ -232,17 +247,18 @@ QQC2.ItemDelegate {
                     source: "notifications-disabled-symbolic"
                     Layout.preferredWidth: Kirigami.Units.iconSizes.small
                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                    visible: delegate.isMuted
+                    visible: delegate.isMuted && !delegate.isLocked
                     Accessible.name: i18nc("@info:accessibility", "Muted")
                 }
 
                 // Unread counter pill (Kaidan MessageCounter: accent fill,
                 // muted chats dimmed), capped at 99+ like the macOS app.
+                // Locked rows hide the count: the cover owns that state.
                 Elements.MessageCounter {
-                    count: Math.round(delegate.unreadCount)
+                    count: delegate.isLocked ? 0 : Math.round(delegate.unreadCount)
                     muted: delegate.isMuted
                     maxCount: 99
-                    Accessible.name: i18nc("@info:accessibility", "%1 unread messages", Math.round(delegate.unreadCount))
+                    Accessible.name: delegate.isLocked ? "" : i18nc("@info:accessibility", "%1 unread messages", Math.round(delegate.unreadCount))
                 }
             }
         }

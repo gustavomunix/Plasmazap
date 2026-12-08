@@ -638,6 +638,21 @@ mod tests {
     }
 
     #[test]
+    fn one_line_preview_collapses_newlines() {
+        assert_eq!(one_line_preview("line1\nline2\r\nline3"), "line1 line2 line3");
+        assert_eq!(one_line_preview("a\n\n\nb"), "a b");
+        assert_eq!(one_line_preview("tab\there"), "tab here");
+    }
+
+    #[test]
+    fn one_line_preview_trims() {
+        assert_eq!(one_line_preview("  padded  "), "padded");
+        assert_eq!(one_line_preview("\n  spaced out \t\n"), "spaced out");
+        assert_eq!(one_line_preview(""), "");
+        assert_eq!(one_line_preview("   "), "");
+    }
+
+    #[test]
     fn latest_preview_text_and_media_labels() {
         let (_d, conn) = db();
         let chat = "a@s.whatsapp.net";

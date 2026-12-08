@@ -266,8 +266,8 @@ impl ChatListState {
             ROLE_JID => Cell::Text(r.jid.clone()),
             ROLE_NAME => Cell::Text(if hidden { String::new() } else { r.name.clone() }),
             ROLE_KIND => Cell::Text(r.kind.clone()),
-            ROLE_LAST_TS => Cell::Int(r.last_ts),
-            ROLE_UNREAD => Cell::Int(r.unread),
+            ROLE_LAST_TS => Cell::Int(if hidden { 0 } else { r.last_ts }),
+            ROLE_UNREAD => Cell::Int(if hidden { 0 } else { r.unread }),
             ROLE_MUTED => Cell::Bool(Self::is_muted_at(r.muted_until, now_secs)),
             ROLE_LOCKED => Cell::Bool(r.locked && !self.authed.contains(&r.jid)),
             ROLE_PINNED => Cell::Bool(r.pinned_ts > 0),
@@ -1018,6 +1018,73 @@ mod tests {
         let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text("📷 Photo".into()));
         assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: dm as i32, last: dm as i32 }]);
+    }
+
+    #[test]
+    fn multiline_body_yields_one_line_last_message_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        chats::upsert_chat(
+            &conn,
+            &ChatRow { jid: "a@s.whatsapp.net".into(), kind: "dm".into(), ..ChatRow::default() },
+        );
+        crate::store::messages::upsert_message(
+            &conn,
+            &crate::store::messages::MessageRow {
+                chat: "a@s.whatsapp.net".into(),
+                id: "m1".into(),
+                sender: "a@s.whatsapp.net".into(),
+                kind: "text".into(),
+                body: "line1\nline2\nline3\nline4\nline5".into(),
+                ts: 10,
+                ..Default::default()
+            },
+        );
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        let Cell::Text(preview) = s.cell(dm, ROLE_LAST_MESSAGE, 0) else {
+            panic!("lastMessage role must be text");
+        };
+        assert!(!preview.contains('\n'), "preview must be one line, got {preview:?}");
+        assert_eq!(preview, "line1 line2 line3 line4 line5");
+    }
+
+    #[test]
+    fn locked_row_hides_last_ts_until_authed() {
+        let (_d, conn) = preview_db();
+        conn.execute(
+            "UPDATE chats SET locked = 1, last_ts = 42 WHERE jid = 'a@s.whatsapp.net'",
+            [],
+        )
+        .unwrap();
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        // The date column is row metadata: locked rows show no timestamp
+        // until authed, matching the other hidden preview roles.
+        assert_eq!(s.cell(dm, ROLE_LAST_TS, 0), Cell::Int(0));
+        s.unlock("a@s.whatsapp.net");
+        assert_eq!(s.cell(dm, ROLE_LAST_TS, 0), Cell::Int(42));
+    }
+
+    #[test]
+    fn locked_row_hides_unread_until_authed() {
+        let (_d, conn) = preview_db();
+        conn.execute(
+            "UPDATE chats SET locked = 1, unread = 5 WHERE jid = 'a@s.whatsapp.net'",
+            [],
+        )
+        .unwrap();
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        // The unread badge is row metadata: locked rows report 0 until
+        // authed, matching the other hidden roles (the visible counter is
+        // already forced to 0 QML-side).
+        assert_eq!(s.cell(dm, ROLE_UNREAD, 0), Cell::Int(0));
+        s.unlock("a@s.whatsapp.net");
+        assert_eq!(s.cell(dm, ROLE_UNREAD, 0), Cell::Int(5));
     }
 }
 

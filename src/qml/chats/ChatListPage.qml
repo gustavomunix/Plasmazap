@@ -11,12 +11,14 @@
 // SPDX-FileCopyrightText: WhatsApp-Plasma contributors
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Chat list column (Kaidan RosterPage structure, macOS presentation per
-// C-spec §6): ⋯ menu + "Chats" title + new-chat button, rounded search,
-// inline single-select filter chips (All/Unread/Favorites/Groups), rows
-// with a context menu, and an end-to-end-encrypted footer. The Locked and
-// Archived sidebar entries reuse this page with `listMode` filtering the
-// rows; the model exposes no text filter, so search stays delegate-local.
+// Chat list column (Kaidan RosterPage/SearchBarPage structure, macOS
+// presentation per C-spec §6): one toolbar-height header row (⋯ menu +
+// compact search + filter + favourite + new-chat, no big title), inline
+// single-select filter chips (All/Unread/Favorites/Groups, mirrored in the
+// filter-button menu), rows with a context menu, and an
+// end-to-end-encrypted footer. The Locked and Archived sidebar entries reuse
+// this page with `listMode` filtering the rows; the model exposes no text
+// filter, so search stays delegate-local.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -62,93 +64,125 @@ Kirigami.ScrollablePage {
             chatModel.requestChatFilter(4);
     }
 
-    header: ColumnLayout {
-        spacing: Kirigami.Units.smallSpacing
-
-        RowLayout {
+    // Single toolbar-height header row (Kaidan SearchBarPage idiom): menu +
+    // compact search field + filter + favourite + new-chat. No big title;
+    // the WhatsApp filters (All/Unread/Favorites/Groups) are exposed through
+    // the filter button menu, mirroring the chips below.
+    header: QQC2.Control {
+        leftPadding: Kirigami.Units.largeSpacing
+        rightPadding: Kirigami.Units.largeSpacing
+        topPadding: Kirigami.Units.smallSpacing
+        bottomPadding: Kirigami.Units.smallSpacing
+        contentItem: ColumnLayout {
             spacing: Kirigami.Units.smallSpacing
-            Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.rightMargin: Kirigami.Units.largeSpacing
 
-            QQC2.ToolButton {
-                icon.name: "overflow-menu"
-                display: QQC2.AbstractButton.IconOnly
-                Accessible.name: i18nc("@info:accessibility", "Chat list options")
-                QQC2.ToolTip.text: i18nc("@info:tooltip", "Chat list options")
-                QQC2.ToolTip.visible: hovered
-                onClicked: listMenu.popup()
-            }
-
-            Kirigami.Heading {
+            RowLayout {
                 Layout.fillWidth: true
-                horizontalAlignment: Text.AlignHCenter
-                level: 2
-                text: page.title
-            }
+                spacing: Kirigami.Units.smallSpacing
 
-            QQC2.ToolButton {
-                icon.name: "list-add"
-                display: QQC2.AbstractButton.IconOnly
-                Accessible.name: i18nc("@info:accessibility", "New chat")
-                QQC2.ToolTip.text: i18nc("@action:button", "New chat")
-                QQC2.ToolTip.visible: hovered
-                // TODO: contact picker has no backend support yet.
-                onClicked: page.newChatRequested()
-            }
-        }
+                QQC2.ToolButton {
+                    icon.name: "overflow-menu"
+                    display: QQC2.AbstractButton.IconOnly
+                    Accessible.name: i18nc("@info:accessibility", "Chat list options")
+                    QQC2.ToolTip.text: i18nc("@info:tooltip", "Chat list options")
+                    QQC2.ToolTip.visible: hovered
+                    onClicked: listMenu.popup()
+                }
 
-        Kirigami.SearchField {
-            id: searchField
-            Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.rightMargin: Kirigami.Units.largeSpacing
-            placeholderText: i18nc("@info:placeholder", "Search")
-            Accessible.name: i18nc("@info:accessibility", "Search chats")
-            onTextChanged: page.searchText = text
-            Keys.onEscapePressed: {
-                clear();
-                roster.currentIndex = -1;
-            }
-        }
-
-        // Inline single-select filter chips (C-spec §6, WAFilterPills):
-        // "All" is the default. Hidden for the Locked/Archived modes,
-        // which already define what the list shows. Pill styling follows the
-        // theme roles: highlighted pill when active, alternate fill at rest.
-        RowLayout {
-            visible: page.listMode === "all"
-            spacing: Kirigami.Units.smallSpacing
-            Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.rightMargin: Kirigami.Units.largeSpacing
-            Repeater {
-                model: [0, 1, 2, 3]
-                delegate: QQC2.ToolButton {
-                    id: chip
-                    required property int modelData
-                    checkable: true
-                    checked: chatModel.chat_filter === modelData
-                    text: page.filterLabel(modelData)
-                    Accessible.name: text
-                    onClicked: chatModel.requestChatFilter(modelData)
-                    Layout.preferredHeight: Kirigami.Units.gridUnit * 1.75
-                    leftPadding: Kirigami.Units.largeSpacing
-                    rightPadding: Kirigami.Units.largeSpacing
-                    contentItem: QQC2.Label {
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                        elide: Text.ElideRight
-                        color: chip.checked ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
-                        font.weight: chip.checked ? Font.Medium : Font.Normal
-                        text: chip.text
-                    }
-                    background: Rectangle {
-                        radius: height / 2
-                        color: chip.checked ? Kirigami.Theme.highlightColor : Kirigami.Theme.alternateBackgroundColor
-                        opacity: !chip.checked && chip.hovered ? 0.8 : 1
+                Kirigami.SearchField {
+                    id: searchField
+                    Layout.fillWidth: true
+                    placeholderText: i18nc("@info:placeholder", "Search")
+                    Accessible.name: i18nc("@info:accessibility", "Search chats")
+                    onTextChanged: page.searchText = text
+                    Keys.onEscapePressed: {
+                        clear();
+                        roster.currentIndex = -1;
                     }
                 }
+
+                QQC2.ToolButton {
+                    icon.name: "filter-symbolic"
+                    display: QQC2.AbstractButton.IconOnly
+                    highlighted: chatModel.chat_filter !== 0
+                    Accessible.name: i18nc("@info:accessibility", "Filter chats")
+                    QQC2.ToolTip.text: i18nc("@info:tooltip", "Filter chats")
+                    QQC2.ToolTip.visible: hovered
+                    onClicked: filterMenu.popup()
+                }
+
+                QQC2.ToolButton {
+                    icon.name: "rating"
+                    display: QQC2.AbstractButton.IconOnly
+                    Accessible.name: i18nc("@info:accessibility", "Starred chats")
+                    QQC2.ToolTip.text: i18nc("@info:tooltip", "Starred chats")
+                    QQC2.ToolTip.visible: hovered
+                    onClicked: page.showStarredRequested()
+                }
+
+                QQC2.ToolButton {
+                    icon.name: "list-add"
+                    display: QQC2.AbstractButton.IconOnly
+                    Accessible.name: i18nc("@info:accessibility", "New chat")
+                    QQC2.ToolTip.text: i18nc("@action:button", "New chat")
+                    QQC2.ToolTip.visible: hovered
+                    // TODO: contact picker has no backend support yet.
+                    onClicked: page.newChatRequested()
+                }
+            }
+
+            // Inline single-select filter chips (C-spec §6, WAFilterPills):
+            // "All" is the default. Hidden for the Locked/Archived modes,
+            // which already define what the list shows. Pill styling follows
+            // the theme roles: highlighted pill when active, alternate fill
+            // at rest.
+            RowLayout {
+                visible: page.listMode === "all"
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                Repeater {
+                    model: [0, 1, 2, 3]
+                    delegate: QQC2.ToolButton {
+                        id: chip
+                        required property int modelData
+                        checkable: true
+                        checked: chatModel.chat_filter === modelData
+                        text: page.filterLabel(modelData)
+                        Accessible.name: text
+                        onClicked: chatModel.requestChatFilter(modelData)
+                        Layout.preferredHeight: Kirigami.Units.gridUnit * 1.75
+                        leftPadding: Kirigami.Units.largeSpacing
+                        rightPadding: Kirigami.Units.largeSpacing
+                        contentItem: QQC2.Label {
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            elide: Text.ElideRight
+                            color: chip.checked ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+                            font.weight: chip.checked ? Font.Medium : Font.Normal
+                            text: chip.text
+                        }
+                        background: Rectangle {
+                            radius: height / 2
+                            color: chip.checked ? Kirigami.Theme.highlightColor : Kirigami.Theme.alternateBackgroundColor
+                            opacity: !chip.checked && chip.hovered ? 0.8 : 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Kaidan filter-button menu: the same WhatsApp filters as the chips.
+    QQC2.Menu {
+        id: filterMenu
+        Repeater {
+            model: [0, 1, 2, 3]
+            delegate: QQC2.MenuItem {
+                required property int modelData
+                checkable: true
+                checked: chatModel.chat_filter === modelData
+                text: page.filterLabel(modelData)
+                onTriggered: chatModel.requestChatFilter(modelData)
             }
         }
     }
