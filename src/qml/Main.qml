@@ -14,6 +14,10 @@ Kirigami.ApplicationWindow {
     property string smokePage: ""
     property bool smokeArmed: false
     property bool smokeDone: false
+    // Optional `--smoke-delay=<ms>`: wait before the smoke report so a
+    // smoke-page probe can observe post-layout state on a Timer. Default 0
+    // keeps the historical quit-immediately behavior.
+    property int smokeDelayMs: 0
     property string currentKind: ""
 
     title: i18nc("@title:window", "Plasmazap")
@@ -37,6 +41,14 @@ Kirigami.ApplicationWindow {
         smokeDone = true;
         console.info("SMOKE: window shown " + width + "x" + height);
         Qt.quit();
+    }
+
+    // Delayed smoke-report timer for `--smoke-delay` (see smokeDelayMs).
+    Timer {
+        id: smokeDelayTimer
+        interval: root.smokeDelayMs
+        repeat: false
+        onTriggered: root.smokeReport()
     }
 
     // Pages are instantiated synchronously with createObject (parented to
@@ -202,6 +214,8 @@ Kirigami.ApplicationWindow {
             else if (args[i].startsWith("--smoke-page=")) {
                 smokeArmed = true;
                 smokePage = args[i].substring("--smoke-page=".length);
+            } else if (args[i].startsWith("--smoke-delay=")) {
+                smokeDelayMs = parseInt(args[i].substring("--smoke-delay=".length), 10) || 0;
             }
         }
         applyState();
@@ -222,7 +236,10 @@ Kirigami.ApplicationWindow {
                     Qt.exit(1);
                     return;
                 }
-                Qt.callLater(smokeReport);
+                if (root.smokeDelayMs > 0)
+                    smokeDelayTimer.start();
+                else
+                    Qt.callLater(smokeReport);
             }
         });
     }
