@@ -56,7 +56,7 @@ Kirigami.ScrollablePage {
     // can badge the pending count and open at the first unread (Task 17);
     // it is read from `model` in delegate scope, no bridge change needed.
     signal chatSelected(string jid, string name, string avatarUrl, bool isGroup, double unread)
-    signal newChatRequested
+    signal newGroupRequested
     signal showStarredRequested
     // Row "View contact" target: ReadyPage pushes the contact info page.
     signal contactInfoRequested(string jid)
@@ -158,14 +158,20 @@ Kirigami.ScrollablePage {
                 onClicked: filterMenu.popup()
             }
 
+            // Same filter as Filter menu > Favorites (chat_filter 2): a
+            // checked star is exactly the active Favorites filter, an
+            // unchecked star is back to All. Never navigates: starred
+            // messages live in the Starred section and the ⋯ menu.
             QQC2.ToolButton {
                 id: starredButton
-                icon.name: starredButton.down ? "starred-symbolic" : "rating-unrated"
+                checkable: true
+                checked: chatModel.chat_filter === 2
+                icon.name: checked ? "starred-symbolic" : "rating-unrated"
                 display: QQC2.AbstractButton.IconOnly
-                Accessible.name: i18nc("@info:accessibility", "Starred chats")
-                QQC2.ToolTip.text: i18nc("@info:tooltip", "Starred chats")
+                Accessible.name: i18nc("@info:accessibility", "Show favorite chats")
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Show favorite chats")
                 QQC2.ToolTip.visible: hovered
-                onClicked: page.showStarredRequested()
+                onClicked: chatModel.requestChatFilter(chatModel.chat_filter === 2 ? 0 : 2)
             }
 
             QQC2.ToolButton {
@@ -174,8 +180,7 @@ Kirigami.ScrollablePage {
                 Accessible.name: i18nc("@info:accessibility", "New chat")
                 QQC2.ToolTip.text: i18nc("@action:button", "New chat")
                 QQC2.ToolTip.visible: hovered
-                // TODO: contact picker has no backend support yet.
-                onClicked: page.newChatRequested()
+                onClicked: newChatDialog.open()
             }
         }
     }
@@ -314,6 +319,15 @@ Kirigami.ScrollablePage {
                 rowMenu.popup();
             }
         }
+    }
+
+    // Kaidan ContactAdditionDialog idiom: the + button opens this modal;
+    // a started chat opens through the usual chatSelected path, and the
+    // new-group entry forwards to the shell's group-create page.
+    NewChatDialog {
+        id: newChatDialog
+        onChatStarted: (jid, name) => page.chatSelected(jid, name, "", false, 0)
+        onGroupCreateRequested: page.newGroupRequested()
     }
 
     ChatContextMenu {

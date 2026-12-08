@@ -5,14 +5,13 @@
 // contactInfo(jid) returns {jid, displayName, phone, about, avatarUrl,
 // isGroup, blocked, isBusiness, participantCount}. Until that invokable
 // lands, the typeof guard keeps this page loadable with a placeholder
-// instead of failing.
+// instead of failing. Narrow shells only: wide shells open
+// ContactInfoDialog (Kaidan openOverlay idiom) via ReadyPage.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import io.github.whatsapp_plasma.WhatsAppPlasma
-
-import "../elements" as Elements
 
 Kirigami.ScrollablePage {
     id: root
@@ -32,7 +31,10 @@ Kirigami.ScrollablePage {
         if (root.contactJid === "" || typeof chatModel.contactInfo !== "function")
             return;
         try {
-            root.info = JSON.parse(chatModel.contactInfo(root.contactJid));
+            // A keyless payload ("{}" without a database) is no info: keep
+            // the placeholder instead of binding undefined keys.
+            const payload = JSON.parse(chatModel.contactInfo(root.contactJid));
+            root.info = (payload && payload.jid) ? payload : null;
         } catch (e) {
             console.warn("Contact info: cannot parse backend payload");
         }
@@ -52,92 +54,8 @@ Kirigami.ScrollablePage {
         explanation: i18nc("@info", "Contact details are not available yet.")
     }
 
-    ColumnLayout {
+    ContactInfoContent {
         width: root.width
-        visible: root.info !== null
-        spacing: Kirigami.Units.smallSpacing
-
-        Elements.Avatar {
-            Layout.alignment: Qt.AlignHCenter
-            Layout.topMargin: Kirigami.Units.largeSpacing * 2
-            Layout.preferredWidth: Kirigami.Units.gridUnit * 5
-            Layout.preferredHeight: Kirigami.Units.gridUnit * 5
-            avatarUrl: root.info !== null ? root.info.avatarUrl : ""
-            displayName: root.info !== null ? root.info.displayName : ""
-            isGroup: root.info !== null ? root.info.isGroup : false
-        }
-
-        Kirigami.Heading {
-            Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.rightMargin: Kirigami.Units.largeSpacing
-            level: 2
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideMiddle
-            text: root.info !== null ? root.info.displayName : ""
-        }
-
-        QQC2.Label {
-            Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.rightMargin: Kirigami.Units.largeSpacing
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
-            color: Kirigami.Theme.disabledTextColor
-            text: root.info !== null ? root.info.phone : ""
-            visible: root.info !== null && root.info.phone !== ""
-        }
-
-        QQC2.Label {
-            Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.rightMargin: Kirigami.Units.largeSpacing
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.Wrap
-            text: root.info !== null ? root.info.about : ""
-            visible: root.info !== null && root.info.about !== ""
-        }
-
-        Kirigami.Separator {
-            Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.rightMargin: Kirigami.Units.largeSpacing
-            Layout.topMargin: Kirigami.Units.smallSpacing
-            Layout.bottomMargin: Kirigami.Units.smallSpacing
-            visible: root.info !== null && (root.info.isBusiness || root.info.blocked || root.info.isGroup)
-        }
-
-        QQC2.Label {
-            Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.rightMargin: Kirigami.Units.largeSpacing
-            horizontalAlignment: Text.AlignHCenter
-            color: Kirigami.Theme.disabledTextColor
-            font: Kirigami.Theme.smallFont
-            text: root.info !== null && root.info.isGroup ? i18nc("@info", "%1 participants", root.info.participantCount) : ""
-            visible: root.info !== null && root.info.isGroup
-        }
-
-        QQC2.Label {
-            Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.rightMargin: Kirigami.Units.largeSpacing
-            horizontalAlignment: Text.AlignHCenter
-            color: Kirigami.Theme.disabledTextColor
-            font: Kirigami.Theme.smallFont
-            text: i18nc("@info", "Business account")
-            visible: root.info !== null && root.info.isBusiness
-        }
-
-        QQC2.Label {
-            Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.largeSpacing
-            Layout.rightMargin: Kirigami.Units.largeSpacing
-            horizontalAlignment: Text.AlignHCenter
-            color: Kirigami.Theme.disabledTextColor
-            font: Kirigami.Theme.smallFont
-            text: i18nc("@info", "Blocked")
-            visible: root.info !== null && root.info.blocked
-        }
+        info: root.info
     }
 }

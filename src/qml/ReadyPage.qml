@@ -14,6 +14,7 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 import "nav" as Nav
 import "chats" as Chats
 import "chat" as Chat
+import "groups" as Groups
 import "info" as Info
 import "starred" as Starred
 import "calls" as Calls
@@ -171,9 +172,22 @@ Kirigami.Page {
     }
 
     // Row "View contact" and chat header info button land here: the info
-    // page reads its payload from ChatListModel.contactInfo (F2a
+    // page/dialog reads its payload from ChatListModel.contactInfo (F2a
     // contract), degrading to a placeholder until that invokable lands.
+    // Kaidan openOverlay idiom: a sane-size closable dialog on wide
+    // shells; the pushed page stays for narrow shells.
     function openContactInfo(jid) {
+        if (ready.isPhysicallyWide()) {
+            const dlg = contactInfoDialogComp.createObject(ready, {
+                "contactJid": jid
+            });
+            if (!dlg) {
+                console.warn("openContactInfo: cannot instantiate dialog");
+                return;
+            }
+            dlg.open();
+            return;
+        }
         pushContent(contactInfoComp, {
             "contactJid": jid
         });
@@ -211,6 +225,25 @@ Kirigami.Page {
             onChatSelected: (jid, name, avatarUrl, isGroup, unread) => ready.openChat(jid, name, avatarUrl, isGroup, unread)
             onShowStarredRequested: ready.showStarred()
             onContactInfoRequested: (jid) => ready.openContactInfo(jid)
+            onNewGroupRequested: ready.openGroupCreate()
+        }
+    }
+
+    // New-group entry of the NewChatDialog: pushes the existing
+    // group-create UI; its createRequested lands with the groups lot.
+    function openGroupCreate() {
+        if (ready.listSections.indexOf(ready.currentSection) === -1)
+            ready.selectSection("chats");
+        while (contentRow.depth > 1)
+            contentRow.pop();
+        const obj = pushContent(groupCreateComp);
+        if (obj)
+            obj.cancelled.connect(() => { if (contentRow.currentItem === obj) contentRow.pop(); });
+    }
+
+    Component {
+        id: groupCreateComp
+        Groups.CreateGroupPage {
         }
     }
 
@@ -230,6 +263,12 @@ Kirigami.Page {
     Component {
         id: contactInfoComp
         Info.ContactInfoDrawer {
+        }
+    }
+
+    Component {
+        id: contactInfoDialogComp
+        Info.ContactInfoDialog {
         }
     }
 
