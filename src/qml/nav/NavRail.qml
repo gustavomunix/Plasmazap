@@ -10,6 +10,8 @@ import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import org.kde.kirigamiaddons.components as Components
 
+import "../elements" as Elements
+
 Kirigami.Page {
     id: rail
 
@@ -73,14 +75,39 @@ Kirigami.Page {
                 color: entry.checked ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor
                 text: entry.entryLabel
             }
-            // Unread/total count at the right edge (theme roles only).
+            // Chats unread pill at the right edge (same MessageCounter as
+            // the chat rows: filled accent, "99+" above 99, hidden at 0).
+            Elements.MessageCounter {
+                visible: rail.labelled && entry.showCount && entry.section === "chats" && entry.count > 0
+                count: entry.count
+                maxCount: 99
+                Accessible.name: i18nc("@info:accessibility", "%1 unread chats", entry.count)
+            }
+            // Other entries keep the neutral text count.
             QQC2.Label {
-                visible: rail.labelled && entry.showCount && entry.count > 0
+                visible: rail.labelled && entry.showCount && entry.count > 0 && entry.section !== "chats"
                 font.weight: Font.Medium
-                color: entry.section === "chats" ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.textColor
+                color: Kirigami.Theme.textColor
                 text: entry.count > 99 ? i18nc("@info", "99+") : String(entry.count)
                 Accessible.name: i18nc("@info:accessibility", "%1 items", entry.count)
             }
+        }
+
+        // Icon-only shells: the row shows no count, so badge the entry's
+        // top-right corner instead (at least 1 grid unit wide). Anchored
+        // to the entry itself: the icon is not a sibling, so anchoring to
+        // it warns ("isn't a parent or sibling").
+        Elements.MessageCounter {
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.topMargin: Kirigami.Units.smallSpacing / 2
+            anchors.rightMargin: Kirigami.Units.smallSpacing / 2
+            visible: !rail.labelled && entry.showCount && entry.section === "chats" && entry.count > 0
+            count: entry.count
+            maxCount: 99
+            width: Math.max(implicitWidth, Kirigami.Units.gridUnit)
+            z: 1
+            Accessible.name: i18nc("@info:accessibility", "%1 unread chats", entry.count)
         }
 
         background: Rectangle {
@@ -138,14 +165,17 @@ Kirigami.Page {
             Layout.fillWidth: true
             Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             icon.name: rail.moreExpanded ? "arrow-down" : "arrow-right"
-            text: rail.labelled ? i18nc("@action:button", "More") : ""
-            display: rail.labelled ? QQC2.AbstractButton.TextBesideIcon : QQC2.AbstractButton.IconOnly
+            // No own label: the inner Label below is the single text
+            // source, and IconOnly + an empty background stop the style
+            // from painting its own icon/label behind the contentItem.
+            text: ""
+            display: QQC2.AbstractButton.IconOnly
             QQC2.ToolTip.text: i18nc("@action:button", "More")
             QQC2.ToolTip.visible: !rail.labelled && hovered
             Accessible.name: i18nc("@info:accessibility", "More sections")
-            Accessible.checkable: true
-            Accessible.checked: rail.moreExpanded
             onClicked: rail.moreExpanded = !rail.moreExpanded
+
+            background: Item {}
 
             // Same left-aligned icon column + label as RailEntry above
             // (same spacing, icon size, height): the default ToolButton
@@ -165,7 +195,7 @@ Kirigami.Page {
                     visible: rail.labelled
                     elide: Text.ElideRight
                     color: Kirigami.Theme.textColor
-                    text: moreButton.text
+                    text: i18nc("@action:button", "More")
                 }
             }
         }
