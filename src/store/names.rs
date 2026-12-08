@@ -579,6 +579,32 @@ mod tests {
     }
 
     #[test]
+    fn contact_action_name_resolves_across_lid_mapping() {
+        let (_d, conn) = db();
+        // Contact action arrives on the PN side carrying the LID∼PN pair:
+        // the LID chat shows the contact name, never raw LID digits — and a
+        // LID chat with only the mapping (no name anywhere) shows the mapped
+        // phone number instead of the LID user part.
+        note_contact_name(
+            &conn,
+            "5511917765309@s.whatsapp.net",
+            Some("Ann Doe"),
+            Some("Ann"),
+            Some("12345@lid"),
+            Some("5511917765309@s.whatsapp.net"),
+        );
+        upsert_chat(&conn, &dm("12345@lid"));
+        assert_eq!(resolve_display_name(&conn, "12345@lid"), "Ann Doe");
+        assert_eq!(
+            resolve_display_name(&conn, "5511917765309@s.whatsapp.net"),
+            "Ann Doe"
+        );
+        crate::store::chats::link_alias(&conn, "99999@lid", "15551234567@s.whatsapp.net");
+        upsert_chat(&conn, &dm("99999@lid"));
+        assert_eq!(resolve_display_name(&conn, "99999@lid"), "+15551234567");
+    }
+
+    #[test]
     fn backfill_fills_empty_names_from_every_source() {
         let (_d, conn) = db();
         // DM with only a contact row.
