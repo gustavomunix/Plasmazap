@@ -55,6 +55,10 @@ pub enum ContactPlan {
 pub struct ContactState {
     rows: Vec<ContactView>,
     ops: Vec<ModelOp>,
+    /// Last security code with the JID it was issued for (Task 27
+    /// fix): the QML dialog must not show one global value that could
+    /// belong to a different contact than the one requested.
+    security_code: Option<(String, String)>,
     /// New-chat search filter (Task 27): lowercase prefix matched
     /// against display name, JID and about (plus digit-prefix of the
     /// JID user part for phone-shaped queries). Empty shows all.
@@ -72,6 +76,7 @@ impl ContactState {
         Self {
             rows: Vec::new(),
             ops: Vec::new(),
+            security_code: None,
             filter: String::new(),
         }
     }
@@ -104,6 +109,16 @@ impl ContactState {
             .collect::<Vec<_>>();
         rows.sort_by_key(|a| a.name.to_lowercase());
         rows
+    }
+
+    /// Record the latest `(jid, grouped code)` pair.
+    pub fn note_security_code(&mut self, jid: &str, code: &str) {
+        self.security_code = Some((jid.to_string(), code.to_string()));
+    }
+
+    /// The recorded `(jid, code)` pair, if any code was delivered.
+    pub fn security_code(&self) -> Option<&(String, String)> {
+        self.security_code.as_ref()
     }
 
     /// Set the search filter (stored lowercased/trimmed; the next
@@ -149,6 +164,7 @@ impl ContactState {
         self.rows.clear();
         self.ops.clear();
         self.filter.clear();
+        self.security_code = None;
     }
 
     /// Whether the canon JID is currently displayed (used to spot a
@@ -236,6 +252,7 @@ pub mod qobject {
         // Task 27: last security code delivered by the backend
         // (`SecurityCode` delta), grouped digits or empty.
         #[qproperty(QString, security_code)]
+        #[qproperty(QString, security_code_jid)]
         type ContactModel = super::ContactModelRust;
 
         #[inherit]
@@ -310,6 +327,7 @@ pub mod qobject {
 
 pub struct ContactModelRust {
     security_code: QString,
+    security_code_jid: QString,
     state: ContactState,
     /// Lazily-opened, reused handle (F1b item 7.1): one `open_p1` per
     /// model, not one per flush/reload.
@@ -322,6 +340,7 @@ impl Default for ContactModelRust {
     fn default() -> Self {
         Self {
             security_code: QString::default(),
+            security_code_jid: QString::default(),
             state: ContactState::new(),
             db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
@@ -477,7 +496,9 @@ impl qobject::ContactModel {
                     }
                     self.as_mut().search_done();
                 }
-                DomainEvent::Delta(ModelDelta::SecurityCode { code, .. }) => {
+                DomainEvent::Delta(ModelDelta::SecurityCode { jid, code }) => {
+                    self.as_mut().rust_mut().state.note_security_code(jid, code);
+                    self.as_mut().set_security_code_jid(QString::from(jid));
                     self.as_mut().set_security_code(QString::from(code));
                 }
                 _ => {
@@ -695,6 +716,22 @@ mod tests {
         s.clear();
         s.replace(&conn);
         assert_eq!(s.rows().len(), 2);
+    }
+
+    #[test]
+    fn security_code_pair_retains_its_jid() {
+        let mut s = ContactState::new();
+        assert_eq!(s.security_code(), None);
+        s.note_security_code("5511987654321@s.whatsapp.net", "12345 67890");
+        assert_eq!(
+            s.security_code(),
+            Some(&(
+                "5511987654321@s.whatsapp.net".to_string(),
+                "12345 67890".to_string()
+            ))
+        );
+        s.clear();
+        assert_eq!(s.security_code(), None);
     }
 
     #[test]
