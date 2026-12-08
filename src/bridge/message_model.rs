@@ -9,7 +9,10 @@
 
 use std::collections::HashSet;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
@@ -693,6 +696,53 @@ impl MessageState {
     }
 }
 
+/// Process-wide send id source (F1b; replaces the per-model and notifier
+/// counters once `crate::backend::messages::next_req_id` lands in F1a).
+static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic id for every outgoing send (`SendText`/`EditMessage`/`ForwardMessage`).
+pub(crate) fn next_req_id() -> u64 {
+    NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Build the send for the composer, or `None` when the body carries
+/// nothing: blank sends never reach the hub (mirrors the notifier
+/// `reply_command` rule). An empty `quoted_id` means no quote.
+pub fn send_command(chat: &str, body: &str, quoted_id: &str) -> Option<Command> {
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
+    Some(Command::SendText {
+        req_id: next_req_id(),
+        chat: chat.to_string(),
+        body: body.to_string(),
+        quoted_id: (!quoted_id.is_empty()).then(|| quoted_id.to_string()),
+    })
+}
+
+/// Build the mark-read for an opened chat, or `None` when opening must not
+/// clear anything: unknown chats, chats with nothing unread, and locked
+/// chats (opening never loads their rows) stay silent. `i64::MAX` covers
+/// every inbound row (the actor filters by `ts <= up_to_ts`).
+pub fn open_mark_read_command(conn: &Connection, jid: &str) -> Option<Command> {
+    let canon = chats::resolve_canonical(conn, jid);
+    let (unread, locked): (i64, bool) = conn
+        .query_row(
+            "SELECT unread, locked FROM chats WHERE jid = ?1",
+            [&canon],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    if locked || unread <= 0 {
+        return None;
+    }
+    Some(Command::MarkRead {
+        chat: canon,
+        up_to_ts: i64::MAX,
+    })
+}
+
 // Qt face: notes §B/§E, same shape as `chat_list_model`.
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -781,6 +831,20 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "openChat"]
         fn open_chat(self: Pin<&mut MessageModel>, jid: &QString);
+        /// Composer send (F1b; F1c calls `timelineModel.sendText(...)`):
+        /// blank bodies are ignored, otherwise one `Command::SendText`.
+        #[qinvokable]
+        #[cxx_name = "sendText"]
+        fn send_text(
+            self: Pin<&mut MessageModel>,
+            chat_jid: &QString,
+            body: &QString,
+            quoted_id: &QString,
+        );
+        /// Mark `chat` read up to the newest row (F1b).
+        #[qinvokable]
+        #[cxx_name = "markChatRead"]
+        fn mark_chat_read(self: Pin<&mut MessageModel>, chat_jid: &QString);
         #[qinvokable]
         #[cxx_name = "loadOlder"]
         fn load_older(self: Pin<&mut MessageModel>);
@@ -1135,6 +1199,36 @@ impl qobject::MessageModel {
             self.as_mut().end_reset_model();
         }
         self.as_mut().sync_props();
+        // Opening shows every row, so the unread count the roster captured
+        // earlier is now stale: mark read (fire-and-forget) when the chat
+        // has unread rows and is not locked.
+        if let Some(cmd) = open_mark_read_command(&conn, &jid) {
+            hub().send(cmd);
+        }
+    }
+
+    fn send_text(
+        mut self: Pin<&mut Self>,
+        chat_jid: &QString,
+        body: &QString,
+        quoted_id: &QString,
+    ) {
+        if let Some(cmd) = send_command(
+            &chat_jid.to_string(),
+            &body.to_string(),
+            &quoted_id.to_string(),
+        ) {
+            hub().send(cmd);
+        }
+        self.as_mut().flush_backlog();
+    }
+
+    fn mark_chat_read(mut self: Pin<&mut Self>, chat_jid: &QString) {
+        hub().send(Command::MarkRead {
+            chat: chat_jid.to_string(),
+            up_to_ts: i64::MAX,
+        });
+        self.as_mut().flush_backlog();
     }
 
     fn load_older(mut self: Pin<&mut Self>) {
@@ -1190,11 +1284,9 @@ impl qobject::MessageModel {
     }
 
     /// Monotonic id source for `EditMessage`/`ForwardMessage` `req_id`s
-    /// (mirrors the notifier's `SendText` id source: one counter per model).
+    /// (shares the module counter with `send_command`).
     fn next_req_id() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
-        NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
+        next_req_id()
     }
 
     fn open_starred(mut self: Pin<&mut Self>) {
@@ -1878,6 +1970,87 @@ mod tests {
             panic!("richData role must be text");
         };
         assert_eq!(json, "{\"type\":\"text\"}");
+    }
+
+    #[test]
+    fn send_text_invokable_builds_command() {
+        // Blank bodies never reach the hub.
+        assert_eq!(send_command("a@s.whatsapp.net", "   ", ""), None);
+        assert_eq!(send_command("a@s.whatsapp.net", "", "q1"), None);
+        // Non-blank bodies trim; an empty quote means no quote.
+        let first = send_command("a@s.whatsapp.net", "  hi  ", "").unwrap();
+        let Command::SendText {
+            req_id: r1,
+            chat,
+            body,
+            quoted_id,
+        } = first
+        else {
+            panic!("send_command must build SendText, got {first:?}");
+        };
+        assert_eq!(chat, "a@s.whatsapp.net");
+        assert_eq!(body, "hi");
+        assert_eq!(quoted_id, None);
+        // A quoted id rides along; every send mints a fresh id.
+        let second = send_command("a@s.whatsapp.net", "hi", "q1").unwrap();
+        let Command::SendText {
+            req_id: r2,
+            quoted_id,
+            ..
+        } = second
+        else {
+            panic!("send_command must build SendText, got {second:?}");
+        };
+        assert_eq!(quoted_id, Some("q1".to_string()));
+        assert!(r2 > r1, "req ids must increase: {r1} then {r2}");
+    }
+
+    #[test]
+    fn open_chat_requests_mark_read_only_when_unread() {
+        use crate::store::chats::ChatRow;
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Unread and unlocked: mark everything read.
+        chats::upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: CHAT.into(),
+                unread: 3,
+                ..ChatRow::default()
+            },
+        );
+        assert_eq!(
+            open_mark_read_command(&conn, CHAT),
+            Some(Command::MarkRead {
+                chat: CHAT.into(),
+                up_to_ts: i64::MAX,
+            })
+        );
+        // Nothing unread: stay silent.
+        chats::upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "read@s.whatsapp.net".into(),
+                ..ChatRow::default()
+            },
+        );
+        assert_eq!(open_mark_read_command(&conn, "read@s.whatsapp.net"), None);
+        // Unread but locked: opening never loads rows, so never mark read.
+        chats::upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "locked@s.whatsapp.net".into(),
+                unread: 5,
+                locked: true,
+                ..ChatRow::default()
+            },
+        );
+        assert_eq!(
+            open_mark_read_command(&conn, "locked@s.whatsapp.net"),
+            None
+        );
+        // Unknown chat: nothing to mark.
+        assert_eq!(open_mark_read_command(&conn, "ghost@s.whatsapp.net"), None);
     }
 
     #[test]
