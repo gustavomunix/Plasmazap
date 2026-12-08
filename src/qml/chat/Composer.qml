@@ -158,12 +158,18 @@ ColumnLayout {
                 Accessible.name: i18nc("@action:button", "Insert emoji")
                 onClicked: composer.emojiRequested()
             }
+            // Kaidan ChatPageSendingPane.messageArea idiom: no frame of its
+            // own (background: null), the text sits directly on the pane
+            // surface instead of a small pill inside it.
             QQC2.TextArea {
                 id: field
                 objectName: "composerField"
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(field.contentHeight + field.topPadding + field.bottomPadding, composer.maxFieldHeight)
+                background: null
                 wrapMode: Text.Wrap
+                selectByMouse: true
+                verticalAlignment: TextEdit.AlignVCenter
                 placeholderText: i18nc("@info:placeholder", "Message")
                 Accessible.name: i18nc("@info:accessibility", "Message text")
                 Keys.onReturnPressed: (event) => composer.handleReturn(event)
