@@ -41,6 +41,25 @@ ColumnLayout {
     property string editingMsgId: ""
     // Field text (lets hosts prefill/restore per-chat drafts).
     property alias fieldText: field.text
+    // Quick replies (Task 32): `{id,shortcut,body}` rows. Hosts/probes
+    // may inject; otherwise `refreshQuickReplies()` fills
+    // `_modelQuickReplies` from the chat-list model's `quickReplies()`
+    // store read (AppController-free, like NewChatDialog's own model).
+    // An injected non-empty list wins over the model copy.
+    property var quickReplies: []
+    property var _modelQuickReplies: []
+    // Escape dismissed the popup for the current token; typing resets.
+    property bool _qrDismissed: false
+
+    readonly property var filteredQuickReplies: composer.filterQuickReplies()
+    // Popup state for hosts/probes (the Popup itself reparents to the
+    // window overlay while open, so it is not walkable from here).
+    readonly property bool quickReplyPopupOpen: quickReplyPopup.visible
+    readonly property int quickReplyMatchCount: composer.filteredQuickReplies.length
+    // Availability is computed from token/filter state, not the
+    // Popup's own visible flag (a Popup needs a window scene to open;
+    // Enter must insert whenever a pick would be shown).
+    readonly property bool quickReplyAvailable: !composer._qrDismissed && composer.slashToken() !== "" && composer.filteredQuickReplies.length > 0
 
     readonly property bool showingPreview: composer.replyToBody !== "" || composer.editingBody !== ""
     readonly property real maxFieldHeight: Kirigami.Units.gridUnit * 6
@@ -63,7 +82,109 @@ ColumnLayout {
         if (event.modifiers & Qt.ShiftModifier)
             return;
         event.accepted = true;
+        // Quick-reply popup open: Enter inserts the picked body into
+        // the field instead of sending (Task 32).
+        if (composer.quickReplyAvailable && quickReplyList.currentIndex >= 0 && quickReplyList.currentIndex < composer.filteredQuickReplies.length) {
+            composer.insertQuickReply(composer.filteredQuickReplies[quickReplyList.currentIndex].body);
+            return;
+        }
         composer.trySend();
+    }
+
+    // --- Quick replies (Task 32) -----------------------------------
+    // Current word start (after the last space/newline before the
+    // cursor) and the `/shortcut` token ending at the cursor.
+    function tokenStart() {
+        const before = field.text.substring(0, field.cursorPosition);
+        return Math.max(before.lastIndexOf(" "), before.lastIndexOf("\n")) + 1;
+    }
+
+    function slashToken() {
+        const token = field.text.substring(composer.tokenStart(), field.cursorPosition);
+        return token.startsWith("/") ? token : "";
+    }
+
+    function normalizedShortcut(shortcut) {
+        const text = String(shortcut ?? "");
+        return text.startsWith("/") ? text.slice(1) : text;
+    }
+
+    function normalizeReply(entry) {
+        let parsed = entry;
+        if (typeof parsed === "string") {
+            try {
+                parsed = JSON.parse(parsed);
+            } catch (e) {
+                return null;
+            }
+        }
+        if (!parsed || parsed.shortcut === undefined || parsed.body === undefined)
+            return null;
+        return { id: String(parsed.id ?? ""), shortcut: composer.normalizedShortcut(parsed.shortcut), body: String(parsed.body) };
+    }
+
+    function effectiveReplies() {
+        const source = composer.quickReplies.length > 0 ? composer.quickReplies : composer._modelQuickReplies;
+        let out = [];
+        for (let i = 0; i < source.length; i++) {
+            const normalized = composer.normalizeReply(source[i]);
+            if (normalized)
+                out.push(normalized);
+        }
+        return out;
+    }
+
+    function filterQuickReplies() {
+        const token = composer.slashToken();
+        if (token === "")
+            return [];
+        const prefix = token.slice(1).toLowerCase();
+        let out = [];
+        for (const reply of composer.effectiveReplies()) {
+            if (reply.shortcut.toLowerCase().startsWith(prefix))
+                out.push(reply);
+        }
+        return out;
+    }
+
+    function refreshQuickReplies() {
+        if (!composer._quickReplyModel || typeof composer._quickReplyModel.quickReplies !== "function")
+            return;
+        let parsed = [];
+        try {
+            parsed = JSON.parse(composer._quickReplyModel.quickReplies());
+        } catch (e) {
+            return;
+        }
+        if (parsed.length > 0 || composer.quickReplies.length === 0)
+            composer._modelQuickReplies = parsed;
+    }
+
+    // Replace the `/shortcut` token before the cursor with `body`
+    // (text after the cursor is kept); the popup closes with the token.
+    function insertQuickReply(body) {
+        const start = composer.tokenStart();
+        const end = field.cursorPosition;
+        field.text = field.text.substring(0, start) + body + field.text.substring(end);
+        field.cursorPosition = start + body.length;
+        composer._qrDismissed = true;
+        field.forceActiveFocus();
+    }
+
+    // AppController-free store read for the popup (Task 32). The model
+    // type is created dynamically, not imported: the WhatsAppPlasma
+    // module registers its types in-process (no plugin library), so a
+    // static import breaks standalone qmltestrunner loads
+    // (tst_Composer) while createQmlObject resolves in the app and
+    // degrades to the injected `quickReplies` list elsewhere.
+    property var _quickReplyModel: null
+    Component.onCompleted: {
+        try {
+            composer._quickReplyModel = Qt.createQmlObject('import io.github.whatsapp_plasma.WhatsAppPlasma; ChatListModel {}', composer);
+            composer._quickReplyModel.objectName = "quickReplyModel";
+        } catch (e) {
+            composer._quickReplyModel = null;
+        }
     }
 
     // Reply/edit strip (ReferencedMessage idiom): accent bar plus what is
@@ -183,8 +304,92 @@ ColumnLayout {
                 Keys.onEnterPressed: (event) => composer.handleReturn(event)
                 // Esc drops the field's focus (and is consumed here), so the
                 // shell's Esc-to-close-chat never fires while typing; a
-                // second Esc then closes the conversation.
-                Keys.onEscapePressed: focus = false
+                // second Esc then closes the conversation. With the
+                // quick-reply popup open, the first Esc only closes it.
+                Keys.onEscapePressed: {
+                    if (composer.quickReplyAvailable)
+                        composer._qrDismissed = true;
+                    else
+                        focus = false;
+                }
+                Keys.onUpPressed: (event) => {
+                    if (composer.quickReplyAvailable) {
+                        quickReplyList.moveCurrentIndexUp();
+                        event.accepted = true;
+                    }
+                }
+                Keys.onDownPressed: (event) => {
+                    if (composer.quickReplyAvailable) {
+                        quickReplyList.moveCurrentIndexDown();
+                        event.accepted = true;
+                    }
+                }
+                onTextChanged: {
+                    composer._qrDismissed = false;
+                    if (composer.slashToken() !== "")
+                        composer.refreshQuickReplies();
+                }
+
+                // Quick-reply popup (Task 32): opens while the current
+                // word is a `/shortcut` token with matches, above the
+                // field like the attach grid. Enter/Up/Down/Esc are
+                // handled on the field above; clicks insert directly.
+                QQC2.Popup {
+                    id: quickReplyPopup
+                    objectName: "quickReplyPopup"
+                    parent: field
+                    x: 0
+                    y: -height - Kirigami.Units.smallSpacing
+                    width: Math.max(field.width, Kirigami.Units.gridUnit * 12)
+                    height: quickReplyList.height + padding * 2
+                    padding: Kirigami.Units.smallSpacing
+                    closePolicy: QQC2.Popup.NoAutoClose
+                    visible: composer.quickReplyAvailable
+                    background: Rectangle {
+                        color: Kirigami.Theme.backgroundColor
+                        radius: Kirigami.Units.largeSpacing
+                        border.color: Kirigami.Theme.disabledTextColor
+                    }
+
+                    ListView {
+                        id: quickReplyList
+                        objectName: "quickReplyList"
+                        width: parent.width
+                        height: Math.min(count, 5) * Kirigami.Units.gridUnit * 2.5
+                        model: composer.filteredQuickReplies
+                        currentIndex: 0
+                        clip: true
+                        onCountChanged: {
+                            if (count > 0 && currentIndex < 0)
+                                currentIndex = 0;
+                        }
+
+                        delegate: QQC2.ItemDelegate {
+                            required property var modelData
+                            width: quickReplyList.width
+                            highlighted: ListView.isCurrentItem
+                            Accessible.name: i18nc("@info:accessibility", "Quick reply %1", "/" + modelData.shortcut)
+
+                            contentItem: RowLayout {
+                                spacing: Kirigami.Units.smallSpacing
+
+                                QQC2.Label {
+                                    font.weight: Font.Medium
+                                    text: "/" + modelData.shortcut
+                                }
+
+                                QQC2.Label {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    color: Kirigami.Theme.disabledTextColor
+                                    text: modelData.body
+                                }
+                            }
+
+                            onClicked: composer.insertQuickReply(modelData.body)
+                        }
+                    }
+                }
             }
             QQC2.ToolButton {
                 id: attachButton
