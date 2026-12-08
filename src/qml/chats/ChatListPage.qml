@@ -58,6 +58,8 @@ Kirigami.ScrollablePage {
     signal chatSelected(string jid, string name, string avatarUrl, bool isGroup, double unread)
     signal newChatRequested
     signal showStarredRequested
+    // Row "View contact" target: ReadyPage pushes the contact info page.
+    signal contactInfoRequested(string jid)
 
     // "all" (default), "locked" (only locked rows) or "archived"
     // (model Archived filter). Set by the sidebar More section.
@@ -319,6 +321,11 @@ Kirigami.ScrollablePage {
         // Task 13: row actions run through the model invokables (link →
         // store → list). Unlock also lifts the per-session cover at once so
         // the row reveals without waiting for the app-state echo.
+        // Favorites follow the F2a contract (ChatListModel.favoriteChat):
+        // the typeof guard keeps clicks warning-free until it lands.
+        onFavoriteRequested: (jid) => { if (typeof chatModel.favoriteChat === "function") chatModel.favoriteChat(jid, true); }
+        onUnfavoriteRequested: (jid) => { if (typeof chatModel.favoriteChat === "function") chatModel.favoriteChat(jid, false); }
+        onViewContactRequested: (jid) => page.contactInfoRequested(jid)
         onUnlockRequested: (jid) => { chatModel.unlockChat(jid); chatModel.lockChat(jid, false); }
         onLockRequested: (jid) => chatModel.lockChat(jid, true)
         onPinRequested: (jid) => chatModel.pinChat(jid, true)

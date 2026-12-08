@@ -14,6 +14,7 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 import "nav" as Nav
 import "chats" as Chats
 import "chat" as Chat
+import "info" as Info
 import "starred" as Starred
 import "calls" as Calls
 import "updates" as Updates
@@ -95,7 +96,32 @@ Kirigami.Page {
     // 3 grid units wide, with tooltips and the More expander.
     readonly property bool compactRail: ready.width < Kirigami.Units.gridUnit * 60
 
+    // Starred keeps the list column alive (Kaidan openChatView idiom):
+    // pop the right pane back to the list, then push Starred beside it.
+    // Wide shells show list + starred side by side; narrow shells show
+    // Starred with back going to the list. The list model is never touched.
+    function showStarred() {
+        if (ready.listSections.indexOf(ready.currentSection) === -1) {
+            ready.currentSection = "chats";
+            while (contentRow.depth > 0)
+                contentRow.pop();
+            ready.listPage = pushContent(chatListComp, {});
+        }
+        while (contentRow.depth > 1)
+            contentRow.pop();
+        pushContent(starredComp);
+    }
+
     function selectSection(section) {
+        // Starred is a right-pane view over the live list, not a section
+        // that replaces it (the star button must never empty the chats).
+        // Set the section after: showStarred falls back to "chats" when it
+        // has to rebuild the list, and the rail must highlight Starred.
+        if (section === "starred") {
+            ready.showStarred();
+            ready.currentSection = "starred";
+            return;
+        }
         ready.currentSection = section;
         ready.listPage = null;
         while (contentRow.depth > 0)
@@ -144,6 +170,15 @@ Kirigami.Page {
         });
     }
 
+    // Row "View contact" and chat header info button land here: the info
+    // page reads its payload from ChatListModel.contactInfo (F2a
+    // contract), degrading to a placeholder until that invokable lands.
+    function openContactInfo(jid) {
+        pushContent(contactInfoComp, {
+            "contactJid": jid
+        });
+    }
+
     // Closes the open conversation in ALL widths (wide: back to the
     // empty-chat pane; narrow: back to the list). No-op unless a real
     // conversation is on top.
@@ -174,7 +209,8 @@ Kirigami.Page {
         id: chatListComp
         Chats.ChatListPage {
             onChatSelected: (jid, name, avatarUrl, isGroup, unread) => ready.openChat(jid, name, avatarUrl, isGroup, unread)
-            onShowStarredRequested: ready.pushContent(starredComp)
+            onShowStarredRequested: ready.showStarred()
+            onContactInfoRequested: (jid) => ready.openContactInfo(jid)
         }
     }
 
@@ -187,6 +223,13 @@ Kirigami.Page {
     Component {
         id: chatPageComp
         Chat.ChatPage {
+            onInfoRequested: (jid) => ready.openContactInfo(jid)
+        }
+    }
+
+    Component {
+        id: contactInfoComp
+        Info.ContactInfoDrawer {
         }
     }
 
@@ -376,19 +419,21 @@ Kirigami.Page {
             ]
         }
 
-        RowLayout {
+        // Anchored shell, never a RowLayout: layout size negotiation fed
+        // back into PageRow.wideMode ("Binding loop detected for property
+        // wideMode"). Anchors have no implicit-size feedback, so the loop
+        // is gone; the free width dimension follows each implicitWidth.
+        Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 0
 
             Nav.NavRail {
                 id: rail
-                // Pin the rail to its own width: a Kirigami.Page inside a
-                // RowLayout otherwise stretches and starves the PageRow.
-                Layout.fillHeight: true
-                Layout.fillWidth: false
-                Layout.preferredWidth: rail.implicitWidth
-                Layout.maximumWidth: rail.implicitWidth
+                anchors {
+                    left: parent.left
+                    top: parent.top
+                    bottom: parent.bottom
+                }
                 labelled: !ready.compactRail
                 unreadCount: ready.listPage ? ready.listPage.unreadChats : 0
                 currentSection: ready.currentSection
@@ -398,13 +443,22 @@ Kirigami.Page {
             }
 
             Kirigami.Separator {
-                Layout.fillHeight: true
+                id: railSeparator
+                anchors {
+                    left: rail.right
+                    top: parent.top
+                    bottom: parent.bottom
+                }
             }
 
             Kirigami.PageRow {
                 id: contentRow
-                Layout.fillWidth: true
-                Layout.fillHeight: true
+                anchors {
+                    left: railSeparator.right
+                    right: parent.right
+                    top: parent.top
+                    bottom: parent.bottom
+                }
                 defaultColumnWidth: Kirigami.Units.gridUnit * 18
                 // NeoChat Main.qml idiom: DynamicColumns in wide shells so a
                 // column's interactive ColumnView hints (preferredWidth with

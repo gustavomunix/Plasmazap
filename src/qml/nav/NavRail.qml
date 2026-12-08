@@ -263,14 +263,25 @@ Kirigami.Page {
             visible: !rail.labelled
             Layout.alignment: Qt.AlignHCenter
             Layout.bottomMargin: Kirigami.Units.largeSpacing
+            padding: Kirigami.Units.smallSpacing
             display: QQC2.AbstractButton.IconOnly
             QQC2.ToolTip.text: i18nc("@action:button", "Settings")
             QQC2.ToolTip.visible: hovered
             Accessible.name: i18nc("@info:accessibility", "Open settings")
             onClicked: rail.sectionSelected("settings")
-            contentItem: Components.Avatar {
-                source: rail.profileAvatarUrl
-                name: rail.profileName !== "" ? rail.profileName : i18nc("@info", "You")
+            // Sized wrapper: an Avatar as a bare contentItem fills the whole
+            // button (gridUnit*3 wide), far past the 22px icon box of the
+            // labelled footer. Pin it to iconSizes.medium and center it.
+            contentItem: Item {
+                implicitWidth: Kirigami.Units.iconSizes.medium
+                implicitHeight: Kirigami.Units.iconSizes.medium
+                Components.Avatar {
+                    anchors.centerIn: parent
+                    width: Kirigami.Units.iconSizes.medium
+                    height: Kirigami.Units.iconSizes.medium
+                    source: rail.profileAvatarUrl
+                    name: rail.profileName !== "" ? rail.profileName : i18nc("@info", "You")
+                }
             }
         }
     }

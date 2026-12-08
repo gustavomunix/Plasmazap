@@ -117,17 +117,38 @@ ColumnLayout {
     // buttons and field sit on one themed surface.
     QQC2.Pane {
         Layout.fillWidth: true
+        Layout.minimumHeight: Kirigami.Units.gridUnit * 2.5
+        // Single content child (Kaidan ChatPageSendingPane idiom): a Pane
+        // only derives its implicit size from its content with exactly one
+        // child, so the input row owns the height and the DropArea lives in
+        // the background below.
+        implicitHeight: row.implicitHeight + topPadding + bottomPadding
         padding: Kirigami.Units.smallSpacing
         background: Rectangle {
             color: Kirigami.Theme.backgroundColor
             radius: Kirigami.Units.largeSpacing
             border.color: Kirigami.Theme.disabledTextColor
+
+            // Dragged files land here (Kaidan drop idiom): images and clips
+            // send as "photos", everything else as "file". Locked chats take
+            // no attachments: the drop is refused outright.
+            DropArea {
+                anchors.fill: parent
+                onDropped: (drop) => {
+                    if (!composer.enabled) {
+                        drop.accepted = false;
+                        return;
+                    }
+                    for (const url of drop.urls)
+                        composer.fileChosen(composer.kindForUrl(url.toString()), url.toString());
+                }
+            }
         }
 
         // Kaidan ChatPageSendingPane order: emoji left of the field,
         // attach + mic/send right of it.
         RowLayout {
-            anchors.fill: parent
+            id: row
             spacing: Kirigami.Units.smallSpacing
 
             QQC2.ToolButton {
@@ -139,6 +160,7 @@ ColumnLayout {
             }
             QQC2.TextArea {
                 id: field
+                objectName: "composerField"
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(field.contentHeight + field.topPadding + field.bottomPadding, composer.maxFieldHeight)
                 wrapMode: Text.Wrap
@@ -261,20 +283,6 @@ ColumnLayout {
             }
         }
 
-        // Dragged files land here (Kaidan drop idiom): images and clips
-        // send as "photos", everything else as "file". Locked chats take
-        // no attachments: the drop is refused outright.
-        DropArea {
-            anchors.fill: parent
-            onDropped: (drop) => {
-                if (!composer.enabled) {
-                    drop.accepted = false;
-                    return;
-                }
-                for (const url of drop.urls)
-                    composer.fileChosen(composer.kindForUrl(url.toString()), url.toString());
-            }
-        }
     }
 
     // Pasted images cannot ride the text field: hand them to the backend

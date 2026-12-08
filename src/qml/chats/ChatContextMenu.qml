@@ -94,7 +94,7 @@ QQC2.Menu {
         onTriggered: menu.hasUnread ? menu.markReadRequested(menu.jid) : menu.markUnreadRequested(menu.jid)
     }
     QQC2.MenuItem {
-        // TODO: favorites have no backend support yet.
+        // Favorites run through ChatListModel.favoriteChat (F2a contract).
         text: menu.favorite ? i18nc("@action:menu", "Remove from favorites") : i18nc("@action:menu", "Add to favorites")
         icon.name: "emblem-favorite"
         visible: !menu.locked
@@ -104,7 +104,8 @@ QQC2.Menu {
         visible: !menu.locked
     }
     QQC2.MenuItem {
-        // TODO: contact info page has no backend support yet.
+        // Opens the contact info page (payload via ChatListModel.contactInfo,
+        // F2a contract; the page degrades to a placeholder until it lands).
         text: i18nc("@action:menu", "View contact")
         icon.name: "user"
         visible: !menu.locked

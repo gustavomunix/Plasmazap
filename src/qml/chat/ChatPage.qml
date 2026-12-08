@@ -165,7 +165,6 @@ Kirigami.ScrollablePage {
                 id: avatarActionButton
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.topMargin: -Kirigami.Units.mediumSpacing
                 Layout.leftMargin: -Kirigami.Units.smallSpacing
                 hoverEnabled: true
                 Accessible.name: page.chatName !== "" ? i18nc("@info:accessibility", "Open details for %1", page.chatName) : i18nc("@info:accessibility", "Open chat details")
@@ -177,6 +176,9 @@ Kirigami.ScrollablePage {
                     Elements.Avatar {
                         Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
                         Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
+                        Layout.maximumWidth: Kirigami.Units.gridUnit * 2.5
+                        Layout.maximumHeight: Kirigami.Units.gridUnit * 2.5
+                        Layout.alignment: Qt.AlignVCenter
                         avatarUrl: page.chatAvatarUrl
                         displayName: page.chatName
                         isGroup: page.chatIsGroup
@@ -260,12 +262,13 @@ Kirigami.ScrollablePage {
                 QQC2.Menu {
                     id: headerMenu
                     // TODO(backend/info-drawers): every entry below awaits its
-                    // target (contact/group info, media overview, in-chat
-                    // search, mute, clear-chat); disabled until those land.
+                    // target (media overview, in-chat search, mute,
+                    // clear-chat); disabled until those land. View contact
+                    // opens the info page (F2b wiring + F2a payload).
                     QQC2.MenuItem {
                         icon.name: "user"
                         text: i18nc("@action:button", "View contact")
-                        enabled: false
+                        onTriggered: page.infoRequested(page.chatJid)
                     }
                     QQC2.MenuItem {
                         icon.name: "image-x-generic"
@@ -316,11 +319,20 @@ Kirigami.ScrollablePage {
         timeline.positionViewAtIndex(0, ListView.End);
     }
 
+    // Jid this page instance already opened: onChatJidChanged and
+    // Component.onCompleted both call openNewest for the same chat, so the
+    // second call is a no-op (each open replays a full synchronous model
+    // load on the GUI thread).
+    property string _openedJid: ""
+
     // Newest-first model (index 0 = newest) shown Kaidan-style: index 0
     // at the visual bottom, so the chat opens at the newest message; with
     // unread messages it opens at the first unread instead (Kaidan :717-721
     // intent: the unread rows sit below the viewport, badged on the button).
     function openNewest() {
+        if (page._openedJid === page.chatJid)
+            return;
+        page._openedJid = page.chatJid;
         page._readBaseline = 0;
         if (page.chatJid !== "")
             timelineModel.openChat(page.chatJid);
@@ -556,6 +568,7 @@ Kirigami.ScrollablePage {
     footer: Composer {
         id: composer
         width: parent.width
+        height: implicitHeight
         enabled: !timelineModel.locked
         // sendRequested stays for outside observers (ReadyPage owns no
         // timeline, so ChatPage drives MessageModel.sendText directly).
