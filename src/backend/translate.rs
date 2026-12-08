@@ -142,17 +142,26 @@ pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
 }
 
 /// One chat row per history-sync conversation. Pure: canonicalisation happens
-/// at the store boundary (`upsert_chat`), never here.
+/// at the store boundary (`upsert_chat`), never here. For groups the wire
+/// `name` is the subject, so it outranks `display_name`; for DMs the phone
+/// keeps `display_name` first (it carries the contact's own naming).
 fn history_conversation_to_chat(conv: &wa::Conversation) -> ChatRow {
-    ChatRow {
-        jid: conv.id.clone(),
-        kind: if conv.id.ends_with("@g.us") { "group".to_string() } else { "dm".to_string() },
-        name: conv
-            .display_name
+    let is_group = conv.id.ends_with("@g.us");
+    let name = if is_group {
+        conv.name
+            .clone()
+            .or_else(|| conv.display_name.clone())
+            .or_else(|| conv.username.clone())
+    } else {
+        conv.display_name
             .clone()
             .or_else(|| conv.name.clone())
             .or_else(|| conv.username.clone())
-            .unwrap_or_default(),
+    };
+    ChatRow {
+        jid: conv.id.clone(),
+        kind: if is_group { "group".to_string() } else { "dm".to_string() },
+        name: name.unwrap_or_default(),
         last_ts: conv
             .last_msg_timestamp
             .or(conv.conversation_timestamp)
@@ -250,15 +259,38 @@ fn chat_presence_to_domain(c: &ChatPresenceUpdate) -> DomainEvent {
 }
 
 fn contact_to_domain(u: &ContactUpdate) -> DomainEvent {
-    DomainEvent::ContactChanged { jid: u.jid.to_string() }
+    // `wa::ContactAction`: fullName/firstName plus the lidJid/pnJid pair the
+    // crate also uses to learn LID∼PN mappings.
+    let action = u.action.as_ref();
+    DomainEvent::ContactChanged {
+        jid: u.jid.to_string(),
+        full_name: action.full_name.clone(),
+        first_name: action.first_name.clone(),
+        lid_jid: action.lid_jid.clone(),
+        pn_jid: action.pn_jid.clone(),
+    }
 }
 
 fn contact_updated_to_domain(u: &ContactUpdated) -> DomainEvent {
-    DomainEvent::ContactChanged { jid: u.jid.to_string() }
+    DomainEvent::ContactChanged {
+        jid: u.jid.to_string(),
+        full_name: None,
+        first_name: None,
+        lid_jid: None,
+        pn_jid: None,
+    }
 }
 
 fn group_to_domain(g: &GroupUpdate) -> DomainEvent {
-    DomainEvent::GroupChanged { jid: g.group_jid.to_string() }
+    // Only a subject-change action carries a new name; every other action
+    // leaves naming to the stored subject / group-info fetch in the actor.
+    let subject = match g.action.as_ref() {
+        whatsapp_rust::wacore::stanza::groups::GroupNotificationAction::Subject { subject, .. } => {
+            Some(subject.clone())
+        }
+        _ => None,
+    };
+    DomainEvent::GroupChanged { jid: g.group_jid.to_string(), subject }
 }
 
 fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {

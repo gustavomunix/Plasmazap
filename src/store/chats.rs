@@ -72,11 +72,14 @@ fn record_alias(conn: &Connection, alias: &str, canonical: &str) -> Result<(), r
 
 /// Insert or replace the chat row for `chat.jid` (after canonicalisation).
 /// `last_ts`/`unread` only advance monotonically so an out-of-order replay
-/// of an older snapshot can never regress them; every other column stays
+/// of an older snapshot can never regress them; the chat `name` never
+/// regresses either (a stored real name survives an empty or fallback
+/// replay, mirroring the ranked name chain). Every other column stays
 /// last-writer-wins. Storage errors are logged and swallowed so callers
 /// never lose traffic.
 pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
     let jid = resolve_canonical(conn, &chat.jid);
+    let name = pick_chat_name(conn, &jid, &chat.name);
     let r = conn.execute(
         "INSERT INTO chats(jid, kind, name, avatar_id, last_msg_key, last_ts,
             unread, unread_mention, pinned_ts, muted_until, archived, locked,
@@ -96,7 +99,7 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
         rusqlite::params![
             jid,
             chat.kind,
-            chat.name,
+            name,
             chat.avatar_id,
             chat.last_msg_key,
             chat.last_ts,
@@ -177,6 +180,136 @@ pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
             jid.to_string()
         }
     }
+}
+
+/// Record an explicit LID∼PN pair learned from the wire (contact actions,
+/// history-sync mappings): `alias` (usually the `@lid` JID) names the same
+/// person as `canonical` (usually the `@s.whatsapp.net` JID). Explicit pairs
+/// overwrite first-seen guesses so a learned mapping always wins over a
+/// coincidence. Storage errors are logged and swallowed like every other
+/// store-boundary write.
+pub fn link_alias(conn: &Connection, alias: &str, canonical: &str) {
+    if alias.is_empty() || canonical.is_empty() || alias == canonical {
+        return;
+    }
+    if let Err(e) = conn.execute(
+        "INSERT INTO jid_alias(alias, canonical) VALUES (?1, ?2)
+         ON CONFLICT(alias) DO UPDATE SET canonical = excluded.canonical",
+        [alias, canonical],
+    ) {
+        log::warn!("link_alias failed for {alias}: {e}");
+    }
+}
+
+/// Phone-number JID for a `@lid` JID via the learned LID∼PN mapping: exact
+/// alias first, else the same-user entry under the phone domain. `None` when
+/// unmapped, or when `jid` is not a `@lid` JID.
+pub fn pn_for_lid(conn: &Connection, jid: &str) -> Option<String> {
+    if domain_part(jid) != "lid" {
+        return None;
+    }
+    match lookup_alias(conn, jid) {
+        Ok(Some(canon)) if domain_part(&canon) == "s.whatsapp.net" => return Some(canon),
+        Err(e) => {
+            log::warn!("pn_for_lid lookup failed for {jid}: {e}");
+            return None;
+        }
+        _ => {}
+    }
+    lid_counterpart(conn, jid)
+}
+
+/// Same-user phone JID for a LID, found by scanning learned pairs (covers
+/// mappings learned under either direction before an exact alias existed).
+fn lid_counterpart(conn: &Connection, jid: &str) -> Option<String> {
+    let user = user_part(jid);
+    let pairs: Vec<(String, String)> = conn
+        .prepare("SELECT alias, canonical FROM jid_alias")
+        .and_then(|mut q| {
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default();
+    pairs.into_iter().find_map(|(alias, canonical)| {
+        if domain_part(&canonical) != "s.whatsapp.net" {
+            return None;
+        }
+        (user_part(&alias) == user || user_part(&canonical) == user).then_some(canonical)
+    })
+}
+
+/// LID JID for a phone-number JID via the learned mapping (reverse of
+/// [`pn_for_lid`]): exact reverse alias first, else the same-user scan.
+/// `None` when unmapped, or when `jid` is not a `@s.whatsapp.net` JID.
+pub fn lid_for_pn(conn: &Connection, jid: &str) -> Option<String> {
+    if domain_part(jid) != "s.whatsapp.net" {
+        return None;
+    }
+    let pairs: Vec<(String, String)> = conn
+        .prepare("SELECT alias, canonical FROM jid_alias")
+        .and_then(|mut q| {
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default();
+    let user = user_part(jid);
+    pairs.into_iter().find_map(|(alias, canonical)| {
+        if domain_part(&alias) != "lid" || user_part(&canonical) != user {
+            return None;
+        }
+        Some(alias)
+    })
+}
+
+/// Incoming chat name for [`upsert_chat`]: the stored name wins when it is
+/// real and the incoming one is empty or a mere fallback, so a replayed
+/// older snapshot can never clobber a learned name; otherwise the incoming
+/// (fresh snapshot) wins. Ranked writes should still go through
+/// `store::names::set_chat_name`.
+fn pick_chat_name(conn: &Connection, jid: &str, incoming: &str) -> String {
+    if incoming.trim().is_empty() {
+        let stored: String = conn
+            .query_row("SELECT name FROM chats WHERE jid = ?1", [jid], |r| r.get(0))
+            .unwrap_or_default();
+        if !stored.trim().is_empty() {
+            return stored;
+        }
+        return String::new();
+    }
+    // A fallback replay (raw JID / formatted phone) never beats a real name.
+    // `names` is the ranking authority; a local fallback check here avoids a
+    // module cycle (names depends on chats).
+    let user = user_part(jid);
+    let looks_fallback =
+        incoming == jid || incoming == user || looks_like_phone_name(incoming);
+    if looks_fallback {
+        let stored: String = conn
+            .query_row("SELECT name FROM chats WHERE jid = ?1", [jid], |r| r.get(0))
+            .unwrap_or_default();
+        if !stored.trim().is_empty() && !looks_like_phone_name(stored.trim()) && stored.trim() != jid {
+            return stored;
+        }
+    }
+    incoming.to_string()
+}
+
+/// A phone-looking display string (`+` plus digits/separators): an
+/// auto-derived fallback, not a real name. Mirrors `names::is_fallback_name`
+/// without the dependency.
+fn looks_like_phone_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    if chars.next() != Some('+') {
+        return false;
+    }
+    let mut digits = 0;
+    for c in chars {
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else if !matches!(c, ' ' | '-' | '(' | ')') {
+            return false;
+        }
+    }
+    digits > 0
 }
 
 /// Chat-list filter chips (§7).

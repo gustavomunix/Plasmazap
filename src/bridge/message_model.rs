@@ -33,6 +33,7 @@ pub const ROLE_STATUS: i32 = 262;
 pub const ROLE_TICKS: i32 = 263;
 pub const ROLE_MEDIA_ID: i32 = 264;
 pub const ROLE_QUOTED_ID: i32 = 265;
+pub const ROLE_SENDER_NAME: i32 = 266;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +47,9 @@ pub struct MessageView {
     pub status: String,
     pub media_id: Option<String>,
     pub quoted_id: Option<String>,
+    /// Resolved sender display name, never empty (same chain as the chat
+    /// list: contact → push → formatted phone → raw user).
+    pub sender_name: String,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -60,7 +64,17 @@ impl From<&messages::MessageRow> for MessageView {
             status: r.status.clone(),
             media_id: r.media_id.clone(),
             quoted_id: r.quoted_id.clone(),
+            sender_name: r.sender.clone(),
         }
+    }
+}
+
+impl MessageView {
+    /// Fill the resolved sender name from the store.
+    fn enrich(conn: &Connection, row: &messages::MessageRow) -> Self {
+        let mut v = MessageView::from(row);
+        v.sender_name = crate::store::names::resolve_sender_name(conn, &row.sender);
+        v
     }
 }
 
@@ -203,7 +217,7 @@ impl MessageState {
         }
         let rows = messages::page_messages(conn, &canon, i64::MAX, PAGE_SIZE);
         self.has_more = rows.len() as i64 == PAGE_SIZE;
-        self.rows = rows.iter().map(MessageView::from).collect();
+        self.rows = rows.iter().map(|r| MessageView::enrich(conn, r)).collect();
     }
 
     pub fn is_open_locked(&self, conn: &Connection) -> bool {
@@ -226,7 +240,7 @@ impl MessageState {
         let known = self.known_ids();
         messages::page_messages(conn, &self.chat, before, PAGE_SIZE)
             .iter()
-            .map(MessageView::from)
+            .map(|r| MessageView::enrich(conn, r))
             .filter(|r| !known.contains(r.id.as_str()))
             .collect()
     }
@@ -254,7 +268,7 @@ impl MessageState {
         let known = self.known_ids();
         messages::page_messages(conn, &self.chat, i64::MAX, n as i64)
             .iter()
-            .map(MessageView::from)
+            .map(|r| MessageView::enrich(conn, r))
             .filter(|r| !known.contains(r.id.as_str()))
             .collect()
     }
@@ -324,6 +338,7 @@ impl MessageState {
             ROLE_TICKS => Cell::Int(status_rank(&r.status)),
             ROLE_MEDIA_ID => Cell::Text(r.media_id.clone().unwrap_or_default()),
             ROLE_QUOTED_ID => Cell::Text(r.quoted_id.clone().unwrap_or_default()),
+            ROLE_SENDER_NAME => Cell::Text(r.sender_name.clone()),
             _ => Cell::Text(String::new()),
         }
     }
@@ -706,6 +721,7 @@ impl qobject::MessageModel {
         h.insert(ROLE_TICKS, QByteArray::from("ticks"));
         h.insert(ROLE_MEDIA_ID, QByteArray::from("mediaId"));
         h.insert(ROLE_QUOTED_ID, QByteArray::from("quotedId"));
+        h.insert(ROLE_SENDER_NAME, QByteArray::from("senderName"));
         h
     }
 }
@@ -893,6 +909,45 @@ mod tests {
         assert!(!s.peer_typing());
         s.set_typing(true);
         assert!(s.peer_typing());
+    }
+
+    #[test]
+    fn sender_name_resolves_via_contact_then_push_then_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Contact name wins.
+        crate::store::contacts::upsert_contact(
+            &conn,
+            &crate::store::contacts::ContactRow {
+                jid: "peer@s.whatsapp.net".into(),
+                saved_name: "Alice".into(),
+                push_name: "Al".into(),
+                ..Default::default()
+            },
+        );
+        let s = open_with(&conn, 1);
+        assert_eq!(s.cell(0, ROLE_SENDER), Cell::Text("peer@s.whatsapp.net".into()));
+        assert_eq!(s.cell(0, ROLE_SENDER_NAME), Cell::Text("Alice".into()));
+        // Bare JID with nothing known: formatted phone, never empty.
+        let mut bare = msg("bare", 99);
+        bare.sender = "5511917765309@s.whatsapp.net".into();
+        assert!(messages::upsert_message(&conn, &bare));
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        let idx = s.rows().iter().position(|r| r.id == "bare").unwrap();
+        assert_eq!(s.cell(idx, ROLE_SENDER_NAME), Cell::Text("+55 11 91776-5309".into()));
+    }
+
+    #[test]
+    fn sender_name_follows_new_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut s = open_with(&conn, 1);
+        assert_eq!(s.cell(0, ROLE_SENDER_NAME), Cell::Text("peer".into()));
+        // A push name learned later resolves the same sender on reload.
+        crate::store::names::note_push_name(&conn, "peer@s.whatsapp.net", "Annie");
+        s.open(&conn, CHAT);
+        assert_eq!(s.cell(0, ROLE_SENDER_NAME), Cell::Text("Annie".into()));
     }
 }
 

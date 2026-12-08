@@ -278,7 +278,7 @@ impl qobject::ContactModel {
     }
 
     fn apply_one(mut self: Pin<&mut Self>, conn: &Connection, ev: &DomainEvent) {
-        let DomainEvent::ContactChanged { jid } = ev else {
+        let DomainEvent::ContactChanged { jid, .. } = ev else {
             return;
         };
         let plan = self.as_mut().rust_mut().state.plan_change(conn, jid);

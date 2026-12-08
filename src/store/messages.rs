@@ -95,21 +95,12 @@ fn touch_chat_for_message(conn: &Connection, chat: &str, ts: i64, count_unread: 
 /// Only direct-message chats take the sender's name — group/newsletter chats
 /// keep their subject (empty until history sync or a subject change provides
 /// one). Never overwrites an existing name.
+///
+/// Delegates to the ranked name chain ([`super::names::note_push_name`]): an
+/// empty or phone-fallback DM name takes the push name, a real name never
+/// loses to it, and the push name is also recorded on the contact row.
 pub fn ensure_chat_name(conn: &Connection, jid: &str, name: &str) {
-    let name = name.trim();
-    if name.is_empty() {
-        return;
-    }
-    let chat = super::chats::resolve_canonical(conn, jid);
-    if !super::chats::is_dm_jid(&chat) {
-        return;
-    }
-    if let Err(e) = conn.execute(
-        "UPDATE chats SET name = ?2 WHERE jid = ?1 AND name = ''",
-        rusqlite::params![chat, name],
-    ) {
-        log::warn!("ensure_chat_name failed for {chat}: {e}");
-    }
+    super::names::note_push_name(conn, jid, name);
 }
 
 /// `messages` columns in row-mapping order.

@@ -13,6 +13,7 @@ pub mod labels;
 pub mod media;
 pub mod messages;
 pub mod migrations;
+pub mod names;
 pub mod schema;
 
 #[derive(thiserror::Error, Debug)]
