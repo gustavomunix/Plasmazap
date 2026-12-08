@@ -12,6 +12,19 @@ fn block_after(qml: &str, marker: &str, len: usize) -> String {
     qml[start..std::cmp::min(start + len, qml.len())].to_string()
 }
 
+/// Text from `start` up to the next `end` marker: one combo call
+/// site, so value sets are pinned per category, not file-wide
+/// (r0 Minor).
+fn block_between(qml: &str, start: &str, end: &str) -> String {
+    let s = qml
+        .find(start)
+        .unwrap_or_else(|| panic!("start marker not found: {start}"));
+    let e = qml[s + start.len()..]
+        .find(end)
+        .unwrap_or_else(|| panic!("end marker not found: {end}"));
+    qml[s..s + start.len() + e].to_string()
+}
+
 #[test]
 fn t30_privacy_page_combo_rows_bound_to_model() {
     let qml = include_str!("../src/qml/settings/PrivacyPage.qml");
@@ -76,6 +89,74 @@ fn t30_privacy_page_combo_rows_bound_to_model() {
         qml.contains("setSetting("),
         "T30: combo activation must call PrivacyModel.setSetting"
     );
+    // Per-category value sets (pinned crate is_valid_value):
+    // windowed to each call site so a wrong extra value in one
+    // combo cannot hide behind another combo's entry (r0 Minor).
+    let audience = [
+        ("\"last\"", "category: \"online\""),
+        ("\"profile\"", "category: \"status\""),
+        ("\"status\"", "category: \"groupadd\""),
+        ("\"groupadd\"", "category: \"readreceipts\""),
+    ];
+    for (start, end) in audience {
+        let block = block_between(qml, start, end);
+        for value in [
+            "\"all\"",
+            "\"contacts\"",
+            "\"contact_blacklist\"",
+            "\"none\"",
+        ] {
+            assert!(
+                block.contains(value),
+                "T30: {start} combo must offer {value}"
+            );
+        }
+        assert!(
+            !block.contains("match_last_seen"),
+            "T30: {start} combo must not offer match_last_seen"
+        );
+    }
+    let online = block_between(qml, "\"online\"", "category: \"profile\"");
+    assert!(
+        online.contains("\"all\"") && online.contains("\"match_last_seen\""),
+        "T30: online combo offers all + match_last_seen"
+    );
+    assert!(
+        !online.contains("\"contacts\"") && !online.contains("\"none\""),
+        "T30: online combo offers no contacts/none values"
+    );
+    // Last call site on the page: window to its model entries.
+    let receipts = block_after(qml, "\"readreceipts\"", 700);
+    assert!(
+        receipts.contains("\"all\"") && receipts.contains("\"none\""),
+        "T30: read receipts offers all + none"
+    );
+    assert!(
+        !receipts.contains("\"contacts\""),
+        "T30: read receipts offers no contacts value"
+    );
+    // Non-optimistic display (r0 Important): no binding drives
+    // currentIndex from the cached value (a user pick would stick
+    // on the failure path, where no settingsChanged ever lands);
+    // sync() sets the index imperatively and activation restores
+    // the cached index right after sending the write.
+    assert!(
+        !qml.contains("currentIndex: indexOf"),
+        "T30: currentIndex must not be bound to the cached value"
+    );
+    assert!(
+        qml.contains("combo.currentIndex = combo.indexOf(combo.wireValue);"),
+        "T30: sync() must drive currentIndex imperatively"
+    );
+    assert!(
+        qml.contains("currentIndex = indexOf(wireValue);"),
+        "T30: activation must restore the cached index"
+    );
+    // Kaidan's Array.isArray guard restored (r0 Minor).
+    assert!(
+        qml.contains("if (Array.isArray(combo.model))"),
+        "T30: indexOf must keep Kaidan's array-model guard"
+    );
     assert!(
         qml.contains("refreshSettings("),
         "T30: page must refresh the cached settings on open"
@@ -102,19 +183,31 @@ fn t30_blocklist_page_list_unblock_and_empty_state() {
         "T30: page must refresh the blocklist on open"
     );
     // Delegate rows carry the model roles (jid/name/avatarUrl/
-    // blockedTsMs) as required properties.
+    // blockedTsMs) as required properties. index/model are not
+    // declared: the delegate never reads them (r0 Minor).
     for role in [
         "required property string jid",
         "required property string name",
         "required property string avatarUrl",
         "required property double blockedTsMs",
-        "required property int index",
     ] {
         assert!(
             qml.contains(role),
             "T30: blocklist delegate must declare `{role}`"
         );
     }
+    assert!(
+        !qml.contains("required property int index")
+            && !qml.contains("required property var model"),
+        "T30: delegate must not declare unused index/model roles"
+    );
+    // Pending unblock state is cleared however the dialog closes
+    // (cancel, Escape, outside press, or confirm) (r0 Minor).
+    let dialog = block_after(qml, "id: unblockDialog", 900);
+    assert!(
+        dialog.contains("onClosed:") && dialog.contains("pendingJid = \"\""),
+        "T30: dialog close must clear the pending unblock state"
+    );
     assert!(
         qml.contains("unblock("),
         "T30: the tap action must call PrivacyModel.unblock"
