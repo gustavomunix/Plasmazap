@@ -28,10 +28,15 @@ Kirigami.Dialog {
     signal applyRequested(string jid, var labelIds)
 
     // Every live label as `{id,name,color}` objects (Task 31 JSON).
-    // Hosts/probes may inject; `refreshLabels()` refills from the store
-    // model and only replaces a non-empty list with a non-empty result,
-    // so an injected list survives a database-less probe.
+    // Hosts/probes may inject via `labelsList`; `refreshLabels()` fills
+    // the separate `_modelLabels` from the store model. Effective rows
+    // are the injected list when non-empty, else the loaded one — the
+    // loaded copy is replaced unconditionally (mirrors Composer's
+    // quickReplies/_modelQuickReplies split), so a store that emptied
+    // (all labels deleted elsewhere) clears stale rows on reopen.
     property var labelsList: []
+    property var _modelLabels: []
+    readonly property var effectiveLabels: root.labelsList.length > 0 ? root.labelsList : root._modelLabels
     // Apply-mode target ("" = manage mode) and its current label ids.
     property string targetJid: ""
     property var targetLabelIds: []
@@ -83,8 +88,10 @@ Kirigami.Dialog {
         } catch (e) {
             return;
         }
-        if (parsed.length > 0 || root.labelsList.length === 0)
-            root.labelsList = parsed;
+        // Injected list (probe/host) wins; otherwise the loaded copy
+        // always tracks the store, including the empty result.
+        if (root.labelsList.length === 0)
+            root._modelLabels = parsed;
     }
 
     function resetForm() {
@@ -172,7 +179,7 @@ Kirigami.Dialog {
         // Label rows: colour dot + name, then mode actions (edit/delete
         // while managing, a checkbox while applying to a chat).
         Repeater {
-            model: root.labelsList
+            model: root.effectiveLabels
             delegate: RowLayout {
                 required property var modelData
                 objectName: "labelRow"
@@ -224,7 +231,7 @@ Kirigami.Dialog {
         QQC2.Label {
             Layout.fillWidth: true
             horizontalAlignment: Text.AlignHCenter
-            visible: root.labelsList.length === 0
+            visible: root.effectiveLabels.length === 0
             color: Kirigami.Theme.disabledTextColor
             font.italic: true
             text: i18nc("@info", "No labels yet")

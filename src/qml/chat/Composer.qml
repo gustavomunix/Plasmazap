@@ -60,6 +60,11 @@ ColumnLayout {
     // Popup's own visible flag (a Popup needs a window scene to open;
     // Enter must insert whenever a pick would be shown).
     readonly property bool quickReplyAvailable: !composer._qrDismissed && composer.slashToken() !== "" && composer.filteredQuickReplies.length > 0
+    // Selection exposed for hosts/probes (the list lives in the popup).
+    property alias quickReplyCurrentIndex: quickReplyList.currentIndex
+    // Previous slash token, so the store is re-read only when a token
+    // starts (not on every keystroke while it is active).
+    property string _lastSlashToken: ""
 
     readonly property bool showingPreview: composer.replyToBody !== "" || composer.editingBody !== ""
     readonly property real maxFieldHeight: Kirigami.Units.gridUnit * 6
@@ -82,10 +87,12 @@ ColumnLayout {
         if (event.modifiers & Qt.ShiftModifier)
             return;
         event.accepted = true;
-        // Quick-reply popup open: Enter inserts the picked body into
-        // the field instead of sending (Task 32).
-        if (composer.quickReplyAvailable && quickReplyList.currentIndex >= 0 && quickReplyList.currentIndex < composer.filteredQuickReplies.length) {
-            composer.insertQuickReply(composer.filteredQuickReplies[quickReplyList.currentIndex].body);
+        // Quick-reply popup available: Enter inserts the picked body
+        // into the field instead of sending (Task 32). A transiently
+        // out-of-range index is a no-op, never a send of the token.
+        if (composer.quickReplyAvailable) {
+            if (quickReplyList.currentIndex >= 0 && quickReplyList.currentIndex < composer.filteredQuickReplies.length)
+                composer.insertQuickReply(composer.filteredQuickReplies[quickReplyList.currentIndex].body);
             return;
         }
         composer.trySend();
@@ -156,7 +163,9 @@ ColumnLayout {
         } catch (e) {
             return;
         }
-        if (parsed.length > 0 || composer.quickReplies.length === 0)
+        // Injected list wins; otherwise the loaded copy always tracks
+        // the store, including the empty result (LabelEditor pattern).
+        if (composer.quickReplies.length === 0)
             composer._modelQuickReplies = parsed;
     }
 
@@ -326,8 +335,10 @@ ColumnLayout {
                 }
                 onTextChanged: {
                     composer._qrDismissed = false;
-                    if (composer.slashToken() !== "")
+                    const token = composer.slashToken();
+                    if (token !== "" && composer._lastSlashToken === "")
                         composer.refreshQuickReplies();
+                    composer._lastSlashToken = token;
                 }
 
                 // Quick-reply popup (Task 32): opens while the current
@@ -343,8 +354,16 @@ ColumnLayout {
                     width: Math.max(field.width, Kirigami.Units.gridUnit * 12)
                     height: quickReplyList.height + padding * 2
                     padding: Kirigami.Units.smallSpacing
-                    closePolicy: QQC2.Popup.NoAutoClose
+                    closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
                     visible: composer.quickReplyAvailable
+                    // An outside press closes the popup without breaking
+                    // the token; sync that into _qrDismissed so the
+                    // binding does not resurrect it until the next
+                    // keystroke (which resets the flag in onTextChanged).
+                    onVisibleChanged: {
+                        if (!visible && composer.quickReplyAvailable)
+                            composer._qrDismissed = true;
+                    }
                     background: Rectangle {
                         color: Kirigami.Theme.backgroundColor
                         radius: Kirigami.Units.largeSpacing

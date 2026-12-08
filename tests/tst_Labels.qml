@@ -260,4 +260,82 @@ TestCase {
         compare(sendSpy.count, 1);
         c.destroy();
     }
+
+    // Fix round (Important): the loaded copy tracks the store in both
+    // directions — once the store empties, reopening shows no ghost
+    // rows. The injected list still wins over the loaded copy.
+    function test_label_editor_loaded_labels_clear_when_store_empties() {
+        const e = editorComponent.createObject(null, { width: 480, height: 640 });
+        verify(e !== null, "LabelEditor failed to instantiate");
+        e._modelLabels = [{ "id": "1", "name": "Work", "color": "3" }];
+        wait(30);
+        compare(e.effectiveLabels.length, 1);
+        compare(findAllByName(e, "labelRow", []).length, 1);
+        // Store emptied elsewhere: refresh would assign [] to the
+        // loaded copy; effective rows must clear with it.
+        e._modelLabels = [];
+        wait(30);
+        compare(e.effectiveLabels.length, 0);
+        compare(findAllByName(e, "labelRow", []).length, 0);
+        // Injected list wins over whatever the loaded copy holds.
+        e.labelsList = [{ "id": "9", "name": "Injected", "color": "0" }];
+        e._modelLabels = [{ "id": "1", "name": "Work", "color": "3" }];
+        wait(30);
+        compare(e.effectiveLabels.length, 1);
+        compare(String(e.effectiveLabels[0].id), "9");
+        e.destroy();
+    }
+
+    // Fix round (Minor): toggle semantics behind the apply-sheet
+    // checkboxes, and the Save button enablement from the name field.
+    function test_label_editor_toggle_and_save_button() {
+        const e = editorComponent.createObject(null, { width: 480, height: 640 });
+        verify(e !== null, "LabelEditor failed to instantiate");
+        e.labelsList = [{ "id": "1", "name": "Work", "color": "3" }, { "id": "2", "name": "Trips", "color": "7" }];
+        applySpy.target = e;
+        applySpy.clear();
+        e.openForChat("a@s.whatsapp.net", ["2"]);
+        verify(e.isSelected("2"), "preselected label must report selected");
+        verify(!e.isSelected("1"), "unselected label must report unselected");
+        e.toggleLabel("2");
+        verify(!e.isSelected("2"), "toggle must deselect");
+        e.toggleLabel("1");
+        verify(e.isSelected("1"), "toggle must select");
+        e.submitApply();
+        verify(applySpy.count === 1, "applyRequested expected once");
+        compare(String(applySpy.signalArguments[0][1]), "1");
+
+        const nameField = findByName(e, "labelNameField");
+        const saveButton = findByName(e, "labelSaveButton");
+        verify(nameField !== null && saveButton !== null, "form controls must exist");
+        nameField.text = "";
+        verify(!saveButton.enabled, "Save must be disabled with an empty name");
+        nameField.text = "Family";
+        wait(30);
+        verify(saveButton.enabled, "Save must enable once a name is typed");
+        e.destroy();
+    }
+
+    // Fix round (Minor): a transiently out-of-range popup index makes
+    // Enter a no-op — it must never send the partial `/token`.
+    function test_composer_invalid_index_is_noop() {
+        const c = composerComponent.createObject(null, { width: 400 });
+        verify(c !== null, "Composer failed to instantiate");
+        c.quickReplies = [{ "id": "1", "shortcut": "thanks", "body": "Thank you!" }];
+        sendSpy.target = c;
+        sendSpy.clear();
+        const field = findByName(c, "composerField");
+        verify(field !== null, "composerField must exist");
+        field.text = "/th";
+        field.cursorPosition = field.text.length;
+        wait(80);
+        verify(c.quickReplyAvailable, "popup must be available");
+        c.quickReplyCurrentIndex = 5;
+        wait(30);
+        c.handleReturn({ modifiers: 0, accepted: false });
+        wait(30);
+        compare(field.text, "/th");
+        compare(sendSpy.count, 0);
+        c.destroy();
+    }
 }
