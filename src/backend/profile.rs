@@ -8,15 +8,32 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+
 use super::actor::LinkDriver;
 use super::messages::history::SharedDb;
-use super::messages::{ErrorCode, ModelDelta};
+use super::messages::{Command, ErrorCode, ModelDelta};
+
+/// Live-link operations the self-profile edits need. Local to this
+/// module (the brief's file list) for the same reason as
+/// `contacts::ContactsOps`: the production adapter over the crate
+/// `Client` must be wired where the client handle lives
+/// (session/actor — outside this lot's files). Until then the
+/// synchronous `handle_command` below answers `Unsupported`
+/// explicitly instead of silently dropping edits.
+#[async_trait]
+pub trait ProfileOps: Send + Sync {
+    async fn set_self_name(&self, name: String) -> Result<(), String>;
+    async fn set_self_about(&self, about: String) -> Result<(), String>;
+    async fn set_self_photo(&self, bytes: Vec<u8>) -> Result<(), String>;
+    async fn remove_self_photo(&self) -> Result<(), String>;
+}
 
 /// Set the own push name: link first, then the `account` row. An
 /// empty (after trim) name is rejected before the link, matching the
 /// crate's own validation.
 pub async fn set_self_name(
-    link: &Arc<dyn LinkDriver>,
+    link: &Arc<dyn ProfileOps>,
     store: &Option<SharedDb>,
     account_id: &str,
     name: &str,
@@ -41,7 +58,7 @@ pub async fn set_self_name(
 /// store. The value is trimmed once here so the link (which trims to
 /// decide clear-vs-set) and the stored copy always agree.
 pub async fn set_self_about(
-    link: &Arc<dyn LinkDriver>,
+    link: &Arc<dyn ProfileOps>,
     store: &Option<SharedDb>,
     account_id: &str,
     about: &str,
@@ -74,7 +91,7 @@ fn is_jpeg(bytes: &[u8]) -> bool {
 /// first, then cache through the Task-5 avatar store (`self` key half,
 /// `current` picture id — the account row stores only the path).
 pub async fn set_self_photo(
-    link: &Arc<dyn LinkDriver>,
+    link: &Arc<dyn ProfileOps>,
     store: &Option<SharedDb>,
     media_dir: &Path,
     account_id: &str,
@@ -97,10 +114,23 @@ pub async fn set_self_photo(
     Ok(ModelDelta::SelfProfileChanged)
 }
 
+/// Synchronous Task-22 dispatch entry. Every self-profile mutation
+/// needs the live `ProfileOps` adapter (see the trait docs), which
+/// this lot cannot wire from its file list, so each command answers
+/// `Unsupported` explicitly; the actor surfaces that error instead
+/// of pretending the edit landed.
+pub fn handle_command(
+    _cmd: Command,
+    _link: &Arc<dyn LinkDriver>,
+    _store: &Option<SharedDb>,
+) -> Result<Option<ModelDelta>, ErrorCode> {
+    Err(ErrorCode::Unsupported)
+}
+
 /// Remove the own profile picture: link first, then clear the cached
 /// copy (file best-effort) and the account row.
 pub async fn remove_self_photo(
-    link: &Arc<dyn LinkDriver>,
+    link: &Arc<dyn ProfileOps>,
     store: &Option<SharedDb>,
     account_id: &str,
 ) -> Result<ModelDelta, ErrorCode> {
@@ -127,11 +157,6 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex;
-    use tokio::sync::mpsc;
-
-    use crate::backend::accounts::AccountPaths;
-    use crate::backend::keystore::DbKey;
-    use crate::backend::messages::{DomainEvent, PairMode};
 
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
@@ -144,30 +169,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl LinkDriver for FakeProfile {
-        async fn start(
-            &self,
-            _paths: &AccountPaths,
-            _key: &DbKey,
-            _mode: Option<PairMode>,
-            _events: mpsc::UnboundedSender<DomainEvent>,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        async fn fetch_history(
-            &self,
-            _chat: String,
-            _oldest_msg_id: String,
-            _from_me: bool,
-            _ts_ms: i64,
-            _count: i32,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        async fn logout(&self) -> Result<(), String> {
-            Ok(())
-        }
-        async fn stop(&self) {}
+    impl ProfileOps for FakeProfile {
         async fn set_self_name(&self, name: String) -> Result<(), String> {
             self.names.lock().unwrap().push(name);
             Ok(())
@@ -192,7 +194,7 @@ mod tests {
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         let db: SharedDb = Arc::new(Mutex::new(conn));
         let fake = Arc::new(FakeProfile::default());
-        let link: Arc<dyn LinkDriver> = fake.clone();
+        let link: Arc<dyn ProfileOps> = fake.clone();
         let media_dir = dir.path().join("media");
 
         // Name: delta + persisted, link saw the trimmed value.
