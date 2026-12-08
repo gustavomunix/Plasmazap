@@ -21,7 +21,7 @@ use rusqlite::Connection;
 
 use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
 use crate::bridge::chat_list_model::{Cell, ModelOp, SinkGate, cell_to_variant};
-use crate::store::{chats, messages};
+use crate::store::{CachedConn, chats, messages};
 
 /// Rows per window (matches the plan's 20 + 10 paging shape).
 pub const PAGE_SIZE: i64 = 20;
@@ -911,8 +911,9 @@ pub struct MessageModelRust {
     peer_typing: bool,
     locked: bool,
     state: MessageState,
-    db_path: String,
-    key_hex: String,
+    /// Lazily-opened, reused handle: `open_p1` (key KDF + migrations) runs
+    /// once, not on every flush/open/load (F1b item 7.1).
+    db: CachedConn,
     gate: Arc<Mutex<SinkGate>>,
     backlog: Arc<Mutex<Vec<DomainEvent>>>,
 }
@@ -925,8 +926,7 @@ impl Default for MessageModelRust {
             peer_typing: false,
             locked: false,
             state: MessageState::new(),
-            db_path: String::new(),
-            key_hex: String::new(),
+            db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
             backlog: Arc::new(Mutex::new(Vec::new())),
         }
@@ -934,11 +934,12 @@ impl Default for MessageModelRust {
 }
 
 impl qobject::MessageModel {
-    fn db(&self) -> Option<Connection> {
-        if self.db_path.is_empty() {
-            return None;
-        }
-        crate::store::open_p1(std::path::Path::new(&self.db_path), &self.key_hex).ok()
+    /// Raw cached handle for one call sequence. SAFETY (all uses below):
+    /// the handle is only replaced by `db.set` (`open_database`,
+    /// `try_auto_open`) or dropped by `db.clear` (`forget_db`); no method
+    /// holding the derived `&Connection` calls those before it is done.
+    fn db_ptr(mut self: Pin<&mut Self>) -> Option<*const Connection> {
+        self.as_mut().rust_mut().db.ptr()
     }
 
     fn sync_props(mut self: Pin<&mut Self>) {
@@ -949,8 +950,13 @@ impl qobject::MessageModel {
         self.as_mut().set_has_more(has_more);
         self.as_mut().set_peer_typing(typing);
         self.as_mut().set_chat_jid(QString::from(&chat));
-        let locked = match self.as_mut().db() {
-            Some(conn) => self.as_mut().rust_mut().state.is_open_locked(&conn),
+        let locked = match self.as_mut().db_ptr() {
+            // SAFETY: `ptr` is this model's cached handle; `is_open_locked`
+            // never calls `db.set`/`db.clear`.
+            Some(ptr) => {
+                let conn: &Connection = unsafe { &*ptr };
+                self.as_mut().rust_mut().state.is_open_locked(conn)
+            }
             None => false,
         };
         self.as_mut().set_locked(locked);
@@ -1109,17 +1115,18 @@ impl qobject::MessageModel {
     /// (mirrors `ChatListModel::try_auto_open`; explicit `openDatabase`
     /// calls always win). No reload here: rows load on `openChat`.
     fn try_auto_open(mut self: Pin<&mut Self>) -> bool {
-        if !self.as_mut().rust_mut().db_path.is_empty() {
+        if self.as_mut().rust_mut().db.is_configured() {
             return false;
         }
         let Some((path, key)) = crate::store::active_db::active_db() else {
             return false;
         };
-        self.as_mut().rust_mut().db_path = path.to_string_lossy().into_owned();
-        self.as_mut().rust_mut().key_hex = key;
-        if self.as_mut().db().is_none() {
-            self.as_mut().rust_mut().db_path.clear();
-            self.as_mut().rust_mut().key_hex.clear();
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&path.to_string_lossy(), &key);
+        if self.as_mut().db_ptr().is_none() {
+            self.as_mut().rust_mut().db.clear();
             return false;
         }
         true
@@ -1127,8 +1134,7 @@ impl qobject::MessageModel {
 
     /// Forget the database (logout/account wipe) and empty the timeline.
     fn forget_db(mut self: Pin<&mut Self>) {
-        self.as_mut().rust_mut().db_path.clear();
-        self.as_mut().rust_mut().key_hex.clear();
+        self.as_mut().rust_mut().db.clear();
         let empty = {
             let st = &self.as_mut().rust_mut().state;
             st.rows().is_empty() && st.chat().is_empty()
@@ -1169,31 +1175,40 @@ impl qobject::MessageModel {
             self.as_mut().forget_db();
             return;
         }
-        let Some(conn) = self.as_mut().db() else {
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
+        // SAFETY: `ptr` is this model's cached handle; the apply path
+        // never calls `db.set`/`db.clear` (only `forget_db` does, and it
+        // already returned above).
+        let conn: &Connection = unsafe { &*ptr };
         for ev in &events {
-            self.as_mut().apply_one(&conn, ev);
+            self.as_mut().apply_one(conn, ev);
         }
         self.as_mut().sync_props();
     }
 
     fn open_database(mut self: Pin<&mut Self>, path: &QString, key_hex: &QString) -> bool {
-        self.as_mut().rust_mut().db_path = path.to_string();
-        self.as_mut().rust_mut().key_hex = key_hex.to_string();
-        self.as_mut().db().is_some()
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&path.to_string(), &key_hex.to_string());
+        self.as_mut().db_ptr().is_some()
     }
 
     fn open_chat(mut self: Pin<&mut Self>, jid: &QString) {
         self.as_mut().flush_backlog();
-        let Some(conn) = self.as_mut().db() else {
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
+        // SAFETY: `ptr` is this model's cached handle; opening never calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
         let jid = jid.to_string();
         unsafe {
             self.as_mut().begin_reset_model();
         }
-        self.as_mut().rust_mut().state.open(&conn, &jid);
+        self.as_mut().rust_mut().state.open(conn, &jid);
         let _ = self.as_mut().rust_mut().state.take_ops();
         unsafe {
             self.as_mut().end_reset_model();
@@ -1202,7 +1217,7 @@ impl qobject::MessageModel {
         // Opening shows every row, so the unread count the roster captured
         // earlier is now stale: mark read (fire-and-forget) when the chat
         // has unread rows and is not locked.
-        if let Some(cmd) = open_mark_read_command(&conn, &jid) {
+        if let Some(cmd) = open_mark_read_command(conn, &jid) {
             hub().send(cmd);
         }
     }
@@ -1233,10 +1248,13 @@ impl qobject::MessageModel {
 
     fn load_older(mut self: Pin<&mut Self>) {
         self.as_mut().flush_backlog();
-        let Some(conn) = self.as_mut().db() else {
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
-        let plan = self.as_mut().rust_mut().state.plan_older(&conn);
+        // SAFETY: `ptr` is this model's cached handle; paging never calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        let plan = self.as_mut().rust_mut().state.plan_older(conn);
         if plan.is_empty() {
             // Local DB exhausted: ask the phone for older history once per
             // oldest row (PDO history-sync on-demand). The answer re-enters
@@ -1291,13 +1309,16 @@ impl qobject::MessageModel {
 
     fn open_starred(mut self: Pin<&mut Self>) {
         self.as_mut().flush_backlog();
-        let Some(conn) = self.as_mut().db() else {
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
+        // SAFETY: `ptr` is this model's cached handle; opening never calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
         unsafe {
             self.as_mut().begin_reset_model();
         }
-        self.as_mut().rust_mut().state.open_starred(&conn);
+        self.as_mut().rust_mut().state.open_starred(conn);
         let _ = self.as_mut().rust_mut().state.take_ops();
         unsafe {
             self.as_mut().end_reset_model();

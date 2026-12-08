@@ -85,6 +85,73 @@ pub fn open_app_db(path: &Path, key_hex: &str) -> Result<Connection, StoreError>
     Ok(conn)
 }
 
+/// One lazily-opened, reused SQLCipher handle per model (F1b perf item
+/// 7.1: `open_p1` runs the key KDF plus `PRAGMA`s plus migrations, so
+/// every GUI-thread call reusing this handle removes one full open per
+/// flush/open/load/filter switch). The handle lives on the GUI thread
+/// only (Qt wrappers take a raw pointer while emitting signals; see the
+/// `ptr` audit notes at each use).
+#[derive(Default)]
+pub struct CachedConn {
+    path: String,
+    key_hex: String,
+    conn: Option<Connection>,
+}
+
+impl CachedConn {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Point at a new database, dropping any open handle (the next `ptr`
+    /// reopens lazily, so `openDatabase`/re-key never serves a stale file).
+    pub fn set(&mut self, path: &str, key_hex: &str) {
+        self.conn = None;
+        self.path = path.to_string();
+        self.key_hex = key_hex.to_string();
+    }
+
+    /// Forget everything (logout/account wipe): the next `ptr` is `None`.
+    pub fn clear(&mut self) {
+        self.conn = None;
+        self.path.clear();
+        self.key_hex.clear();
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.path.is_empty()
+    }
+
+    /// Lazily open (the first use runs `open_p1`); `false` when
+    /// unconfigured or the key fails. An open handle is never reopened.
+    pub fn ensure(&mut self) -> bool {
+        if self.conn.is_some() {
+            return true;
+        }
+        if !self.is_configured() {
+            return false;
+        }
+        match open_p1(Path::new(&self.path), &self.key_hex) {
+            Ok(conn) => {
+                self.conn = Some(conn);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Raw handle for Qt wrappers that must emit signals while reading.
+    /// SAFETY at each use: valid until the next `set`/`clear` on this same
+    /// object; no wrapper drops or replaces the handle while derived
+    /// references are live (audited per call site).
+    pub fn ptr(&mut self) -> Option<*const Connection> {
+        if !self.ensure() {
+            return None;
+        }
+        self.conn.as_ref().map(|c| c as *const Connection)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +206,47 @@ mod tests {
             Err(StoreError::Sqlite(_)) => {}
             other => panic!("expected Sqlite error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cached_connection_is_reused() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("app.db").to_string_lossy().into_owned();
+        let mut db = CachedConn::new();
+        // Unconfigured: no handle, no open attempted.
+        assert!(!db.is_configured());
+        assert!(!db.ensure());
+        assert_eq!(db.ptr(), None);
+        db.set(&path, KEY);
+        assert!(db.is_configured());
+        // Two lazy opens return the same handle: the second `open_p1`
+        // (key KDF + migrations) never runs.
+        assert!(db.ensure());
+        let first = db.ptr().unwrap() as usize;
+        db.conn
+            .as_ref()
+            .unwrap()
+            .execute("INSERT INTO settings VALUES ('k', 'v')", [])
+            .unwrap();
+        assert!(db.ensure());
+        let second = db.ptr().unwrap() as usize;
+        assert_eq!(first, second, "ptr() twice must reuse one handle");
+        // ...and the write through the first handle is visible: same conn.
+        let v: String = db
+            .conn
+            .as_ref()
+            .unwrap()
+            .query_row("SELECT value FROM settings WHERE key = 'k'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(v, "v");
+        // Re-pointing drops the handle; logout clears everything.
+        db.set(&path, KEY);
+        assert!(db.is_configured());
+        db.clear();
+        assert!(!db.is_configured());
+        assert_eq!(db.ptr(), None);
     }
 
     #[test]

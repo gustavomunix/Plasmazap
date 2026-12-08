@@ -24,6 +24,7 @@ use rusqlite::Connection;
 
 use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
 use crate::desktop::tray;
+use crate::store::CachedConn;
 use crate::store::chats::{self, CHAT_COLS, ChatFilter, ChatRow};
 
 /// Coalescing window: at most one `queue` per model per window (Task 7).
@@ -637,8 +638,9 @@ pub struct ChatListModelRust {
     total_unread: i32,
     unread_chats: i32,
     state: ChatListState,
-    db_path: String,
-    key_hex: String,
+    /// Lazily-opened, reused handle: `open_p1` (key KDF + migrations) runs
+    /// once, not on every flush/open/reload/filter switch (F1b item 7.1).
+    db: CachedConn,
     gate: Arc<Mutex<SinkGate>>,
     backlog: Arc<Mutex<Vec<DomainEvent>>>,
 }
@@ -650,8 +652,7 @@ impl Default for ChatListModelRust {
             total_unread: 0,
             unread_chats: 0,
             state: ChatListState::new(),
-            db_path: String::new(),
-            key_hex: String::new(),
+            db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
             backlog: Arc::new(Mutex::new(Vec::new())),
         }
@@ -703,11 +704,12 @@ pub fn unread_chats(conn: &Connection) -> i32 {
 }
 
 impl qobject::ChatListModel {
-    fn db(&self) -> Option<Connection> {
-        if self.db_path.is_empty() {
-            return None;
-        }
-        crate::store::open_p1(std::path::Path::new(&self.db_path), &self.key_hex).ok()
+    /// Raw cached handle for one call sequence. SAFETY (all uses below):
+    /// the handle is only replaced by `db.set` (`open_database`,
+    /// `try_auto_open`) or dropped by `db.clear` (`forget_db`); no method
+    /// holding the derived `&Connection` calls those before it is done.
+    fn db_ptr(mut self: Pin<&mut Self>) -> Option<*const Connection> {
+        self.as_mut().rust_mut().db.ptr()
     }
 
     fn sync_totals(mut self: Pin<&mut Self>, conn: &Connection) {
@@ -719,21 +721,18 @@ impl qobject::ChatListModel {
         self.as_mut().set_unread_chats(unread_chats(conn));
     }
 
-    fn reload_reset(mut self: Pin<&mut Self>) {
-        let Some(conn) = self.as_mut().db() else {
-            return;
-        };
+    fn reload_reset(mut self: Pin<&mut Self>, conn: &Connection) {
         unsafe {
             self.as_mut().begin_reset_model();
         }
-        self.as_mut().rust_mut().state.replace(&conn);
+        self.as_mut().rust_mut().state.replace(conn);
         let _ = self.as_mut().rust_mut().state.take_ops();
         unsafe {
             self.as_mut().end_reset_model();
         }
-        self.as_mut().sync_totals(&conn);
+        self.as_mut().sync_totals(conn);
         // Unfiltered sum: the badge must survive list filters (P1-2).
-        tray::set_unread(chats::total_unread(&conn));
+        tray::set_unread(chats::total_unread(conn));
     }
 
     /// Apply one backlog event with correct Qt bracketing (plan → begin →
@@ -780,27 +779,30 @@ impl qobject::ChatListModel {
     /// Explicit `openDatabase` calls always win: a model that already has a
     /// database never auto-opens.
     fn try_auto_open(mut self: Pin<&mut Self>) -> bool {
-        if !self.as_mut().rust_mut().db_path.is_empty() {
+        if self.as_mut().rust_mut().db.is_configured() {
             return false;
         }
         let Some((path, key)) = crate::store::active_db::active_db() else {
             return false;
         };
-        self.as_mut().rust_mut().db_path = path.to_string_lossy().into_owned();
-        self.as_mut().rust_mut().key_hex = key;
-        if self.as_mut().db().is_none() {
-            self.as_mut().rust_mut().db_path.clear();
-            self.as_mut().rust_mut().key_hex.clear();
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&path.to_string_lossy(), &key);
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            self.as_mut().rust_mut().db.clear();
             return false;
-        }
-        self.as_mut().reload_reset();
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
         true
     }
 
     /// Forget the database (logout/account wipe) and empty the list.
     fn forget_db(mut self: Pin<&mut Self>) {
-        self.as_mut().rust_mut().db_path.clear();
-        self.as_mut().rust_mut().key_hex.clear();
+        self.as_mut().rust_mut().db.clear();
         if self.as_mut().rust_mut().state.rows().is_empty() {
             return;
         }
@@ -843,9 +845,14 @@ impl qobject::ChatListModel {
             self.as_mut().forget_db();
             return;
         }
-        let Some(conn) = self.as_mut().db() else {
+        // One handle for the flush and the reload below (F1b item 7.1).
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
+        // SAFETY: `ptr` is this model's cached handle; the flush path
+        // never calls `db.set`/`db.clear` (only `forget_db` does, and it
+        // already returned above).
+        let conn: &Connection = unsafe { &*ptr };
         // A delete removes the row: a per-row upsert would plan `Missing`
         // and leave the stale row behind, so reload the whole window. A
         // non-All filter already reloads for the same reason.
@@ -854,23 +861,28 @@ impl qobject::ChatListModel {
             .any(|ev| matches!(ev, DomainEvent::ChatDeleted { .. }));
         let needs_reset = self.as_mut().rust_mut().state.filter() != ChatFilter::All || deleted;
         if needs_reset {
-            self.as_mut().reload_reset();
+            self.as_mut().reload_reset(conn);
             return;
         }
         for ev in &events {
-            self.as_mut().apply_one(&conn, ev);
+            self.as_mut().apply_one(conn, ev);
         }
-        self.as_mut().sync_totals(&conn);
-        tray::set_unread(chats::total_unread(&conn));
+        self.as_mut().sync_totals(conn);
+        tray::set_unread(chats::total_unread(conn));
     }
 
     fn open_database(mut self: Pin<&mut Self>, path: &QString, key_hex: &QString) -> bool {
-        self.as_mut().rust_mut().db_path = path.to_string();
-        self.as_mut().rust_mut().key_hex = key_hex.to_string();
-        if self.as_mut().db().is_none() {
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&path.to_string(), &key_hex.to_string());
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return false;
-        }
-        self.as_mut().reload_reset();
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
         true
     }
 
@@ -880,13 +892,26 @@ impl qobject::ChatListModel {
             .state
             .set_filter(filter_from_int(filter));
         self.as_mut().flush_backlog();
-        self.as_mut().reload_reset();
+        // Same handle the flush just used: no second `open_p1`.
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return;
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
     }
 
     fn unlock_chat(mut self: Pin<&mut Self>, jid: &QString) {
         self.as_mut().rust_mut().state.unlock(&jid.to_string());
         self.as_mut().flush_backlog();
-        self.as_mut().reload_reset();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return;
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
     }
 
     /// Task 13 row-menu actions: fire-and-forget `Command`s on the hub (the
