@@ -8,9 +8,9 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One chat row (Kaidan RosterItemDelegate structure, macOS presentation per
-// C-spec §7): fixed-height row with a gridUnit*2.5 avatar, semibold name,
+// C-spec §7): content-height row with a gridUnit*2.5 avatar, semibold name,
 // WhatsApp time column and a single-line preview with ticks and unread
-// badge. Rows
+// badge. No separators between rows (Kaidan has none). Rows
 // without a real name show a person/group icon, never phone-derived
 // initials. The new model roles (displayName, lastMessage, lastMessageIsOwn,
 // lastMessageSenderName, isFallbackName) land in parallel, so they are read
@@ -103,9 +103,9 @@ QQC2.ItemDelegate {
     }
 
     visible: searchVisible
-    // Fixed row height (~4.5 grid units); layouts honor implicitHeight
-    // while the ListView uses the explicit height binding.
-    implicitHeight: Kirigami.Units.gridUnit * 4.5
+    // Content-driven height (Kaidan ClickableItemDelegate idiom: avatar +
+    // delegate paddings define the row); the explicit binding only collapses
+    // filtered-out rows.
     height: searchVisible ? implicitHeight : 0
     highlighted: ListView.isCurrentItem
     Accessible.name: delegate.displayTitle
@@ -163,12 +163,10 @@ QQC2.ItemDelegate {
                 }
 
                 QQC2.Label {
-                    // Fixed narrow date column: every row reserves the same
-                    // width so the name column elides consistently. Type per
-                    // Kaidan RosterItemDelegate (disabled colour, light
-                    // weight, default font at 0.95); unread rows go green.
-                    Layout.preferredWidth: Kirigami.Units.gridUnit * 4
-                    Layout.maximumWidth: Kirigami.Units.gridUnit * 4
+                    // Date sized to its content (Kaidan RosterItemDelegate:
+                    // no fixed column, text sized by the formatted string).
+                    // Type per Kaidan (disabled colour, light weight,
+                    // default font at 0.95); unread rows go green.
                     horizontalAlignment: Text.AlignRight
                     elide: Text.ElideRight
                     color: delegate.unreadCount > 0 ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
@@ -182,15 +180,17 @@ QQC2.ItemDelegate {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
 
-                // Own-message tick before the preview (C-spec §7): a Breeze
-                // icon, never an emoji glyph. The model exposes no read
-                // state yet, so a sent tick is shown; TODO: swap to a
-                // read-state icon once a message-status role lands.
+                // Own-message tick before the preview (C-spec §7): Kaidan's
+                // message-state icon (MessageModel DeliveryStateIcon for
+                // Sent/Delivered), never an emoji glyph or a queued-mail
+                // glyph. The model exposes no read state yet, so every own
+                // message shows the sent tick; TODO: tint with
+                // Theme.focusColor once a message-status role lands.
                 Kirigami.Icon {
                     Layout.alignment: Qt.AlignVCenter
                     Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
                     Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
-                    source: "mail-sent-symbolic"
+                    source: "emblem-ok-symbolic"
                     visible: delegate.lastIsOwn && delegate.lastPreview !== "" && !delegate.isLocked
                     Accessible.name: i18nc("@info:accessibility", "Sent")
                 }
@@ -261,14 +261,6 @@ QQC2.ItemDelegate {
                 }
             }
         }
-    }
-
-    // Hairline between rows (C-spec §7).
-    Kirigami.Separator {
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        visible: delegate.searchVisible
     }
 
     // Obscuring overlay while locked (blur-equivalent without effect imports).
