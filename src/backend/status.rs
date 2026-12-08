@@ -313,21 +313,57 @@ pub fn translate_status_message(m: &ReceivedMessage) -> Option<StatusRow> {
     if m.chat != STATUS_BROADCAST_JID || m.op != ReceivedOp::Insert {
         return None;
     }
-    let ts_ms = m.ts.checked_mul(1000)?;
+    status_row_from_parts(
+        &m.msg_id,
+        &m.sender,
+        m.ts,
+        &m.kind,
+        &m.body,
+        m.media_id.clone(),
+    )
+}
+
+/// Same translation for the durability-hook seam, which classifies crate
+/// traffic into store `MessageRow`s (`IntakeOutcome::Insert`) rather than
+/// `ReceivedMessage`s: only fresh, unexpired broadcast rows become
+/// status rows.
+pub fn translate_status_row(row: &crate::store::messages::MessageRow) -> Option<StatusRow> {
+    if row.chat != STATUS_BROADCAST_JID {
+        return None;
+    }
+    status_row_from_parts(
+        &row.id,
+        &row.sender,
+        row.ts,
+        &row.kind,
+        &row.body,
+        row.media_id.clone(),
+    )
+}
+
+fn status_row_from_parts(
+    status_id: &str,
+    sender_jid: &str,
+    ts_secs: i64,
+    kind: &str,
+    body: &str,
+    media_id: Option<String>,
+) -> Option<StatusRow> {
+    let ts_ms = ts_secs.checked_mul(1000)?;
     if status::is_expired(ts_ms, now_ms()) {
         return None;
     }
     Some(StatusRow {
-        status_id: m.msg_id.clone(),
-        sender_jid: m.sender.clone(),
+        status_id: status_id.to_string(),
+        sender_jid: sender_jid.to_string(),
         ts_ms,
-        kind: if m.kind.is_empty() {
+        kind: if kind.is_empty() {
             "text".to_string()
         } else {
-            m.kind.clone()
+            kind.to_string()
         },
-        body: m.body.clone(),
-        media_id: m.media_id.clone(),
+        body: body.to_string(),
+        media_id,
         privacy: String::new(),
         revoked: false,
         expired: false,
@@ -833,7 +869,7 @@ mod tests {
     #[derive(Default)]
     struct FakeStatusLink {
         texts: StdMutex<Vec<(String, Vec<String>)>>,
-        images: StdMutex<Vec<usize>>,
+        images: StdMutex<Vec<(usize, usize)>>,
         videos: StdMutex<Vec<u32>>,
         revokes: StdMutex<Vec<(String, Vec<String>)>>,
         mutes: StdMutex<Vec<(String, bool)>>,
@@ -858,13 +894,13 @@ mod tests {
         }
         async fn post_image(
             &self,
-            _data: Vec<u8>,
+            data: Vec<u8>,
             thumb: Vec<u8>,
             _caption: &str,
             _privacy: &str,
             _recipients: Vec<String>,
         ) -> Result<String, String> {
-            self.images.lock().unwrap().push(thumb.len());
+            self.images.lock().unwrap().push((data.len(), thumb.len()));
             Ok("FAKE-IMG".into())
         }
         async fn post_video(
@@ -1286,7 +1322,7 @@ mod tests {
                 error: None,
             })
         );
-        assert_eq!(*fake.images.lock().unwrap(), vec![3]);
+        assert_eq!(*fake.images.lock().unwrap(), vec![(11, 3)]);
         let posted = run_status_command(
             &deps,
             Command::PostStatusVideo {
@@ -1418,5 +1454,49 @@ mod tests {
         );
         let conn = db.lock().unwrap();
         assert!(is_muted(&conn, "a@s.whatsapp.net"));
+    }
+
+    #[tokio::test]
+    async fn status_image_post_decrypts_encrypted_cache() {
+        let (mut deps, fake, _db) = deps();
+        let keep = tempfile::tempdir().unwrap();
+        let key = [7u8; 32];
+        let plaintext = b"\xff\xd8enc-jpeg-bytes";
+        crate::store::media::write_media_file(keep.path(), &key, "enc1", plaintext).unwrap();
+        deps.file_key = Some(key);
+        deps.media_dir = Some(keep.path().to_path_buf());
+        {
+            let conn = deps.db.lock().unwrap();
+            crate::store::media::insert_media(
+                &conn,
+                &crate::store::media::MediaRow {
+                    id: "enc1".into(),
+                    mime: "image/jpeg".into(),
+                    thumb_blob: Some(vec![5]),
+                    ..Default::default()
+                },
+            );
+        }
+        let posted = run_status_command(
+            &deps,
+            Command::PostStatusImage {
+                req_id: 21,
+                media_id: "enc1".into(),
+                caption: "enc".into(),
+                privacy: "contacts".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            posted,
+            Some(ModelDelta::StatusPosted {
+                req_id: 21,
+                status_id: Some("FAKE-IMG".into()),
+                error: None,
+            })
+        );
+        // The link received the decrypted plaintext, not ciphertext.
+        assert_eq!(*fake.images.lock().unwrap(), vec![(plaintext.len(), 1)]);
     }
 }

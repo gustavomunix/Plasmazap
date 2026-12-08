@@ -931,11 +931,6 @@ impl Actor {
         });
     }
 
-    /// Task 22 dispatch for wave-4 stub commands: run the owning backend
-    /// module's `handle_command` and surface its result. `on_err` maps the
-    /// stub's `ErrorCode` onto the correlated delta for commands whose
-    /// delta carries one (`StatusPosted`, `BotsChanged`); anything else
-    /// becomes an explicit `Error` event — never silent, never a panic.
     /// Task 23 live status dispatch: run the async status handler against
     /// the link's [`StatusLink`](super::status::StatusLink) when one is
     /// live, else fall back to the sync shim (local mute/privacy persists,
@@ -983,6 +978,11 @@ impl Actor {
         })
     }
 
+    /// Task 22 dispatch for wave-4 stub commands: run the owning backend
+    /// module's `handle_command` and surface its result. `on_err` maps the
+    /// stub's `ErrorCode` onto the correlated delta for commands whose
+    /// delta carries one (`StatusPosted`, `BotsChanged`); anything else
+    /// becomes an explicit `Error` event — never silent, never a panic.
     fn dispatch_w4(
         &self,
         result: Result<Option<ModelDelta>, ErrorCode>,
