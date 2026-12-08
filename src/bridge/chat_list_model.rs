@@ -486,6 +486,27 @@ pub fn labels_json(conn: &Connection) -> String {
     serde_json::Value::Array(items).to_string()
 }
 
+/// Every quick reply as JSON (Task 32, the `quickReplies()` invokable):
+/// `[{"id":…,"shortcut":…,"body":…}]` in the store's shortcut order.
+/// The brief asked for a QVariantList return; pinned cxx-qt 0.8.1
+/// rejects `QList<QVariant>` invokable returns ("Type not supported by
+/// CXX-Qt!") and exposes no `QVariantValue` for `QVariantMap`, so the
+/// shape matches `labels_json` (verified against the cxx-qt-lib 0.8.1
+/// sources in the cargo registry).
+pub fn quick_replies_json(conn: &Connection) -> String {
+    let items: Vec<serde_json::Value> = crate::store::labels::quick_reply_list(conn)
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "shortcut": r.shortcut,
+                "body": r.body,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
+}
+
 /// Planned single-row upsert: computed before any Qt signal so the wrapper can
 /// `begin_insert_rows` first, then commit, then `end_insert_rows`.
 #[derive(Debug, Clone)]
@@ -917,6 +938,12 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "labels"]
         fn labels(self: Pin<&mut ChatListModel>) -> QString;
+        /// Task 32: every quick reply as JSON (`[{id,shortcut,body}]`,
+        /// see [`super::quick_replies_json`]); the composer popup
+        /// re-reads it when a `/shortcut` token opens.
+        #[qinvokable]
+        #[cxx_name = "quickReplies"]
+        fn quick_replies(self: Pin<&mut ChatListModel>) -> QString;
         #[qinvokable]
         #[cxx_name = "unlockChat"]
         fn unlock_chat(self: Pin<&mut ChatListModel>, jid: &QString);
@@ -1283,6 +1310,19 @@ impl qobject::ChatListModel {
         // calls `db.set`/`db.clear`.
         let conn: &Connection = unsafe { &*ptr };
         QString::from(&labels_json(conn))
+    }
+
+    /// Task 32: every quick reply as JSON (see the Qt face). Without a
+    /// database the caller gets an empty array.
+    fn quick_replies(mut self: Pin<&mut Self>) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        // SAFETY: `ptr` is this model's cached handle; nothing below
+        // calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&quick_replies_json(conn))
     }
 
     fn unlock_chat(mut self: Pin<&mut Self>, jid: &QString) {
@@ -2363,6 +2403,42 @@ mod tests {
         assert_eq!(arr[0]["id"], "1");
         assert_eq!(arr[0]["name"], "Work");
         assert_eq!(arr[0]["color"], "3");
+    }
+
+    #[test]
+    fn quick_replies_json_lists_store_rows_by_shortcut() {
+        // Task 32: the `quickReplies()` invokable carries every store
+        // row as a JSON array in shortcut order, so the composer popup
+        // can parse `{id,shortcut,body}` per element. (A QVariantList
+        // return is rejected by pinned cxx-qt 0.8.1 — "Type not
+        // supported by CXX-Qt!" for QList<QVariant> — so the shape
+        // matches `labels_json` above.)
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::labels::quick_reply_upsert(
+            &conn,
+            &crate::store::labels::QuickReplyRow {
+                id: "2".into(),
+                shortcut: "thanks".into(),
+                body: "Thank you!".into(),
+            },
+        );
+        crate::store::labels::quick_reply_upsert(
+            &conn,
+            &crate::store::labels::QuickReplyRow {
+                id: "1".into(),
+                shortcut: "hi".into(),
+                body: "Hello".into(),
+            },
+        );
+        let v: serde_json::Value = serde_json::from_str(&quick_replies_json(&conn)).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], "1");
+        assert_eq!(arr[0]["shortcut"], "hi");
+        assert_eq!(arr[0]["body"], "Hello");
+        assert_eq!(arr[1]["shortcut"], "thanks");
+        assert_eq!(arr[1]["body"], "Thank you!");
     }
 
     #[test]
