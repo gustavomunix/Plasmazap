@@ -130,10 +130,12 @@ Kirigami.Page {
             visible: !rail.labelled
         }
 
+        // Same height as the section entries above, so the rail reads as one
+        // evenly spaced stack (NeoChat SpaceDrawer idiom).
         QQC2.ToolButton {
             visible: rail.labelled
             Layout.fillWidth: true
-            Layout.preferredHeight: Kirigami.Units.gridUnit * 2
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             icon.name: rail.moreExpanded ? "arrow-down" : "arrow-right"
             text: rail.labelled ? i18nc("@action:button", "More") : ""
             display: rail.labelled ? QQC2.AbstractButton.TextBesideIcon : QQC2.AbstractButton.IconOnly
