@@ -6,3 +6,4 @@ pub mod media;
 pub mod messages;
 pub mod send;
 pub mod session;
+pub mod structured;

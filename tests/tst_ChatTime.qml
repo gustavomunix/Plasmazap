@@ -44,6 +44,12 @@ TestCase {
         compare(ChatTime.dateKind(secs(new Date(2026, 11, 2, 12, 0)), noon), 3);
     }
 
+    function test_two_days_ago() {
+        // Exact w4 screenshot case: Dec 6 (Sunday) with "now" Dec 8 must be
+        // the short-weekday bucket, never a long date string.
+        compare(ChatTime.dateKind(secs(new Date(2026, 11, 6, 12, 0)), noon), 3);
+    }
+
     function test_old_date() {
         // 7+ days ago -> short locale date bucket.
         compare(ChatTime.dateKind(secs(new Date(2026, 11, 1, 12, 0)), noon), 4);

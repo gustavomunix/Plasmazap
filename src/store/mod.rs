@@ -10,6 +10,7 @@ pub mod avatars;
 pub mod calls;
 pub mod chats;
 pub mod contacts;
+pub mod groups;
 pub mod labels;
 pub mod media;
 pub mod messages;

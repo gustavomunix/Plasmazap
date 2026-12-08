@@ -43,6 +43,34 @@ pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
         log::warn!("upsert_message stub chat failed for {chat}: {e}");
         return false;
     }
+    // The `media_id` FK requires the index row first: stub a `pending`
+    // entry when the transfer lot has not indexed this id yet, so intake
+    // never drops a media row (dangling ids used to fail the insert and —
+    // on the hook path — roll back the whole batch). Existing index rows
+    // are never touched (`DO NOTHING` keeps their CDN columns intact).
+    if let Some(media_id) = msg.media_id.as_deref()
+        && let Err(e) = conn.execute(
+            "INSERT INTO media(id, state) VALUES (?1, 'pending') ON CONFLICT(id) DO NOTHING",
+            [media_id],
+        )
+    {
+        log::warn!("upsert_message media stub failed for {chat}: {e}");
+        return false;
+    }
+    // Signal traffic (`poll_vote`/`event_response` rows from translate):
+    // fold the ballot/response into its table and keep no timeline row, so
+    // every intake path (live + history sync) stays clean with no actor
+    // changes. The parent id rides `body`, the voter is `sender`.
+    if msg.kind == "poll_vote" {
+        let changed = record_poll_vote(conn, &chat, &msg.body, &sender, "", msg.ts);
+        touch_chat_for_message(conn, &chat, msg.ts, changed && !msg.from_me);
+        return changed;
+    }
+    if msg.kind == "event_response" {
+        let changed = record_event_response(conn, &chat, &msg.body, &sender, "", msg.ts);
+        touch_chat_for_message(conn, &chat, msg.ts, changed && !msg.from_me);
+        return changed;
+    }
     let inserted = match conn.execute(
         "INSERT INTO messages(chat, id, sender, from_me, ts, server_ts, kind, body,
             content_blob, quoted_chat, quoted_id, edited_ts, revoked, status,
@@ -153,6 +181,197 @@ pub fn page_messages(conn: &Connection, chat: &str, before_ts: i64, limit: i64) 
             log::warn!("page_messages failed for {chat}: {e}");
             Vec::new()
         }
+    }
+}
+
+/// Record one poll ballot; later ballots from the same voter replace earlier
+/// ones (last-vote-wins, mirroring the crate's `aggregate_votes`). Returns
+/// `true` when the table learned something new (new voter or changed hash).
+/// `options_hash` is `""` while the ballot is still sealed (decryption needs
+/// the creation secret, owned by the tally lot); sealed ballots count toward
+/// the total but toward no option.
+pub fn record_poll_vote(
+    conn: &Connection,
+    chat: &str,
+    poll_id: &str,
+    voter: &str,
+    options_hash: &str,
+    ts: i64,
+) -> bool {
+    let chat = super::chats::resolve_canonical(conn, chat);
+    let voter = super::chats::resolve_canonical(conn, voter);
+    let new = match conn.execute(
+        "INSERT INTO poll_votes(chat, poll_id, voter, options_hash, ts)
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(chat, poll_id, voter) DO NOTHING",
+        rusqlite::params![chat, poll_id, voter, options_hash, ts],
+    ) {
+        Ok(n) => n == 1,
+        Err(e) => {
+            log::warn!("record_poll_vote failed for {chat}:{poll_id}: {e}");
+            return false;
+        }
+    };
+    if new {
+        return true;
+    }
+    match conn.execute(
+        "UPDATE poll_votes SET options_hash = ?4, ts = ?5
+         WHERE chat = ?1 AND poll_id = ?2 AND voter = ?3
+           AND options_hash != ?4",
+        rusqlite::params![chat, poll_id, voter, options_hash, ts],
+    ) {
+        Ok(n) => n == 1,
+        Err(e) => {
+            log::warn!("record_poll_vote update failed for {chat}:{poll_id}: {e}");
+            false
+        }
+    }
+}
+
+/// `(options_hash, ballots)` per hash for one poll, sealed `""` included.
+pub fn poll_vote_counts(conn: &Connection, chat: &str, poll_id: &str) -> Vec<(String, i64)> {
+    match conn.prepare(
+        "SELECT options_hash, count(*) FROM poll_votes
+         WHERE chat = ?1 AND poll_id = ?2 GROUP BY options_hash",
+    ) {
+        Ok(mut q) => q
+            .query_map(rusqlite::params![chat, poll_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map(|rows| rows.collect::<Result<Vec<_>, _>>().unwrap_or_default())
+            .unwrap_or_default(),
+        Err(e) => {
+            log::warn!("poll_vote_counts failed for {chat}:{poll_id}: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Record one event RSVP; later responses from the same participant replace
+/// earlier ones. Empty `response` means sealed (payload decrypts with the
+/// creation secret). Returns `true` when the table learned something new.
+pub fn record_event_response(
+    conn: &Connection,
+    chat: &str,
+    event_id: &str,
+    participant: &str,
+    response: &str,
+    ts: i64,
+) -> bool {
+    let chat = super::chats::resolve_canonical(conn, chat);
+    let participant = super::chats::resolve_canonical(conn, participant);
+    let new = match conn.execute(
+        "INSERT INTO event_responses(chat, event_id, participant, response, ts)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(chat, event_id, participant) DO NOTHING",
+        rusqlite::params![chat, event_id, participant, response, ts],
+    ) {
+        Ok(n) => n == 1,
+        Err(e) => {
+            log::warn!("record_event_response failed for {chat}:{event_id}: {e}");
+            return false;
+        }
+    };
+    if new {
+        return true;
+    }
+    match conn.execute(
+        "UPDATE event_responses SET response = ?4, ts = ?5
+         WHERE chat = ?1 AND event_id = ?2 AND participant = ?3
+           AND response != ?4",
+        rusqlite::params![chat, event_id, participant, response, ts],
+    ) {
+        Ok(n) => n == 1,
+        Err(e) => {
+            log::warn!("record_event_response update failed for {chat}:{event_id}: {e}");
+            false
+        }
+    }
+}
+
+/// `(response, count)` per response string for one event.
+pub fn event_response_counts(conn: &Connection, chat: &str, event_id: &str) -> Vec<(String, i64)> {
+    match conn.prepare(
+        "SELECT response, count(*) FROM event_responses
+         WHERE chat = ?1 AND event_id = ?2 GROUP BY response",
+    ) {
+        Ok(mut q) => q
+            .query_map(rusqlite::params![chat, event_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map(|rows| rows.collect::<Result<Vec<_>, _>>().unwrap_or_default())
+            .unwrap_or_default(),
+        Err(e) => {
+            log::warn!("event_response_counts failed for {chat}:{event_id}: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Open a view-once row exactly once: returns its `(body, media_id)` and
+/// clears both so the row renders the "Opened" placeholder afterwards.
+/// Returns `None` when the row is absent, is not view-once, or was already
+/// opened (never yields the bytes twice).
+pub fn consume_view_once(
+    conn: &Connection,
+    chat: &str,
+    id: &str,
+) -> Option<(String, Option<String>)> {
+    let (view_once, body, media_id): (bool, String, Option<String>) = conn
+        .query_row(
+            "SELECT view_once, body, media_id FROM messages WHERE chat = ?1 AND id = ?2",
+            rusqlite::params![chat, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()?;
+    if !view_once || (body.is_empty() && media_id.is_none()) {
+        return None;
+    }
+    if let Err(e) = conn.execute(
+        "UPDATE messages SET body = '', media_id = NULL WHERE chat = ?1 AND id = ?2",
+        rusqlite::params![chat, id],
+    ) {
+        log::warn!("consume_view_once failed for {chat}:{id}: {e}");
+        return None;
+    }
+    Some((body, media_id))
+}
+
+/// Delete rows past their disappearing-timer deadline; returns the number
+/// purged. Rows without `expires_at` are never touched.
+pub fn sweep_expired(conn: &Connection, now: i64) -> usize {
+    match conn.execute(
+        "DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+        [now],
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            log::warn!("sweep_expired failed: {e}");
+            0
+        }
+    }
+}
+
+/// Set a chat's disappearing-message timer (`chats.ephemeral_secs`); `None`
+/// (or `0`) disables it. Creates the chat row as a stub when missing.
+pub fn set_ephemeral_secs(conn: &Connection, chat: &str, secs: Option<i64>) {
+    let chat = super::chats::resolve_canonical(conn, chat);
+    let secs = match secs {
+        Some(s) if s > 0 => Some(s),
+        _ => None,
+    };
+    if let Err(e) = conn.execute(
+        "INSERT INTO chats(jid) VALUES (?1) ON CONFLICT(jid) DO NOTHING",
+        [&chat],
+    ) {
+        log::warn!("set_ephemeral_secs stub failed for {chat}: {e}");
+        return;
+    }
+    if let Err(e) = conn.execute(
+        "UPDATE chats SET ephemeral_secs = ?2 WHERE jid = ?1",
+        rusqlite::params![chat, secs],
+    ) {
+        log::warn!("set_ephemeral_secs failed for {chat}: {e}");
     }
 }
 
@@ -559,19 +778,47 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         seed_text(&conn, "m1", "v1", 100);
-        assert!(apply_edit(&conn, "chat1@s.whatsapp.net", "m1", "v2", "text", 200));
+        assert!(apply_edit(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            "v2",
+            "text",
+            200
+        ));
         let row = message_by_id(&conn, "chat1@s.whatsapp.net", "m1").unwrap();
         assert_eq!(row.body, "v2");
         assert_eq!(row.edited_ts, Some(200));
         // Redelivery converges (same ts rewrites, never duplicates history).
-        assert!(apply_edit(&conn, "chat1@s.whatsapp.net", "m1", "v2", "text", 200));
+        assert!(apply_edit(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            "v2",
+            "text",
+            200
+        ));
         // Older edits never regress a newer body.
-        assert!(apply_edit(&conn, "chat1@s.whatsapp.net", "m1", "v1", "text", 100));
+        assert!(apply_edit(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            "v1",
+            "text",
+            100
+        ));
         let row = message_by_id(&conn, "chat1@s.whatsapp.net", "m1").unwrap();
         assert_eq!(row.body, "v2");
         assert_eq!(row.edited_ts, Some(200));
         // Missing target: nothing to converge.
-        assert!(!apply_edit(&conn, "chat1@s.whatsapp.net", "nope", "v2", "text", 200));
+        assert!(!apply_edit(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "nope",
+            "v2",
+            "text",
+            200
+        ));
     }
 
     #[test]
@@ -628,7 +875,14 @@ mod tests {
         let agg = reactions_for(&conn, "chat1@s.whatsapp.net", "m1");
         assert_eq!(agg, vec![("❤️".to_string(), 2), ("👍".to_string(), 1)]);
         // Empty emoji removes that reactor's reaction.
-        set_reaction(&conn, "chat1@s.whatsapp.net", "m1", "b@s.whatsapp.net", "", 114);
+        set_reaction(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            "b@s.whatsapp.net",
+            "",
+            114,
+        );
         let agg = reactions_for(&conn, "chat1@s.whatsapp.net", "m1");
         assert_eq!(agg, vec![("❤️".to_string(), 2)]);
     }
@@ -672,5 +926,196 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    // -- Task 20: rich writers ------------------------------------------
+
+    fn vote_msg(poll_id: &str, voter: &str, id: &str) -> MessageRow {
+        MessageRow {
+            chat: "chat1@s.whatsapp.net".to_string(),
+            id: id.to_string(),
+            sender: voter.to_string(),
+            ts: 100,
+            kind: "poll_vote".to_string(),
+            body: poll_id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn poll_vote_last_wins_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert!(record_poll_vote(&conn, "c", "p1", "a", "h1", 10));
+        assert!(record_poll_vote(&conn, "c", "p1", "b", "h2", 11));
+        // Redelivery of the same ballot learns nothing.
+        assert!(!record_poll_vote(&conn, "c", "p1", "a", "h1", 12));
+        // A changed ballot replaces the earlier one…
+        assert!(record_poll_vote(&conn, "c", "p1", "a", "h2", 13));
+        let mut counts = poll_vote_counts(&conn, "c", "p1");
+        counts.sort();
+        assert_eq!(counts, vec![("h2".to_string(), 2)]);
+        // …and sealed ballots (empty hash) count toward the total only.
+        assert!(record_poll_vote(&conn, "c", "p1", "c", "", 14));
+        let total: i64 = poll_vote_counts(&conn, "c", "p1")
+            .iter()
+            .map(|(_, n)| n)
+            .sum();
+        assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn event_response_last_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert!(record_event_response(&conn, "c", "e1", "a", "going", 10));
+        assert!(!record_event_response(&conn, "c", "e1", "a", "going", 11));
+        assert!(record_event_response(&conn, "c", "e1", "a", "maybe", 12));
+        let counts = event_response_counts(&conn, "c", "e1");
+        assert_eq!(counts, vec![("maybe".to_string(), 1)]);
+    }
+
+    #[test]
+    fn signal_rows_fold_without_timeline_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert!(upsert_message(
+            &conn,
+            &vote_msg("p1", "v@s.whatsapp.net", "v1")
+        ));
+        // No timeline row kept…
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        // …but the ballot landed and inbound activity bumped unread.
+        assert_eq!(
+            poll_vote_counts(&conn, "chat1@s.whatsapp.net", "p1").len(),
+            1
+        );
+        let unread: i64 = conn
+            .query_row(
+                "SELECT unread FROM chats WHERE jid = 'chat1@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread, 1);
+        // Duplicate signal delivery learns nothing and bumps nothing.
+        assert!(!upsert_message(
+            &conn,
+            &vote_msg("p1", "v@s.whatsapp.net", "v2")
+        ));
+        let unread: i64 = conn
+            .query_row(
+                "SELECT unread FROM chats WHERE jid = 'chat1@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread, 1);
+    }
+
+    #[test]
+    fn view_once_opens_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut m = msg("m1");
+        m.view_once = true;
+        m.body = "secret".to_string();
+        m.media_id = Some("deadbeef".to_string());
+        assert!(upsert_message(&conn, &m));
+        // First open yields the bytes and clears the row…
+        assert_eq!(
+            consume_view_once(&conn, "chat1@s.whatsapp.net", "m1"),
+            Some(("secret".to_string(), Some("deadbeef".to_string())))
+        );
+        let (body, media): (String, Option<String>) = conn
+            .query_row(
+                "SELECT body, media_id FROM messages WHERE chat = 'chat1@s.whatsapp.net' AND id = 'm1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((body.as_str(), media), ("", None));
+        // …second open yields nothing (purge semantics).
+        assert_eq!(consume_view_once(&conn, "chat1@s.whatsapp.net", "m1"), None);
+        // Plain rows are never consumable.
+        assert!(upsert_message(&conn, &msg("m2")));
+        assert_eq!(consume_view_once(&conn, "chat1@s.whatsapp.net", "m2"), None);
+        // Unknown rows are never consumable.
+        assert_eq!(
+            consume_view_once(&conn, "chat1@s.whatsapp.net", "nope"),
+            None
+        );
+    }
+
+    #[test]
+    fn upsert_stubs_missing_media_index_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // A media row landing before its index entry used to fail the FK
+        // and — on the hook path — roll back the whole intake batch.
+        let mut m = msg("img1");
+        m.kind = "image".to_string();
+        m.media_id = Some("fresh-sha".to_string());
+        assert!(upsert_message(&conn, &m));
+        let state: String = conn
+            .query_row("SELECT state FROM media WHERE id = 'fresh-sha'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "pending");
+    }
+
+    #[test]
+    fn expiry_sweep_purges_only_past_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut past = msg("past");
+        past.expires_at = Some(100);
+        let mut future = msg("future");
+        future.expires_at = Some(300);
+        let mut plain = msg("plain");
+        plain.ts = 50;
+        assert!(upsert_message(&conn, &past));
+        assert!(upsert_message(&conn, &future));
+        assert!(upsert_message(&conn, &plain));
+        assert_eq!(sweep_expired(&conn, 200), 1);
+        let mut ids: Vec<String> = conn
+            .prepare("SELECT id FROM messages")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["future".to_string(), "plain".to_string()]);
+        assert_eq!(sweep_expired(&conn, 200), 0);
+    }
+
+    #[test]
+    fn ephemeral_timer_sets_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        set_ephemeral_secs(&conn, "chat1@s.whatsapp.net", Some(86400));
+        let v: Option<i64> = conn
+            .query_row(
+                "SELECT ephemeral_secs FROM chats WHERE jid = 'chat1@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, Some(86400));
+        // Zero disables (NULL), like the crate's `set_ephemeral` with 0.
+        set_ephemeral_secs(&conn, "chat1@s.whatsapp.net", Some(0));
+        let v: Option<i64> = conn
+            .query_row(
+                "SELECT ephemeral_secs FROM chats WHERE jid = 'chat1@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, None);
     }
 }

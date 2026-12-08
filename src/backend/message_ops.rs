@@ -27,27 +27,19 @@ use crate::store::messages::MessageRow;
 #[derive(Debug, Clone, PartialEq)]
 pub enum MsgOp {
     /// Replace our own message's body (edit own only; enforced by the crate).
-    Edit {
-        body: String,
-    },
+    Edit { body: String },
     /// Revoke (delete for everyone) the target. Own messages use a sender
     /// revoke; others need group admin rights (server-checked).
     Revoke,
     /// Delete the target for me only (app-state echo converges devices).
     DeleteForMe,
     /// React with `emoji`; empty removes our reaction.
-    React {
-        emoji: String,
-    },
+    React { emoji: String },
     /// Forward the target's body to `to_chat` as a new text message (media
     /// blobs are not re-uploaded; the caption/body carries over).
-    Forward {
-        to_chat: String,
-    },
+    Forward { to_chat: String },
     /// Star (`true`) or unstar the target.
-    Star {
-        starred: bool,
-    },
+    Star { starred: bool },
 }
 
 /// Resolved addressing for one op: canonical chat, the target row identity,
@@ -127,16 +119,18 @@ pub async fn execute(deps: &OpDeps, chat: &str, target_id: &str, op: MsgOp) -> R
         MsgOp::Forward { to_chat } => {
             let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
             let canon_to = crate::store::chats::resolve_canonical(&conn, to_chat);
-            deps.sink.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
-                chat: canon_to,
-                rows: 1,
-            }));
+            deps.sink
+                .emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                    chat: canon_to,
+                    rows: 1,
+                }));
         }
         _ => {
-            deps.sink.emit(DomainEvent::Delta(ModelDelta::MessageChanged {
-                chat: canonical,
-                msg_id: target_id.to_string(),
-            }));
+            deps.sink
+                .emit(DomainEvent::Delta(ModelDelta::MessageChanged {
+                    chat: canonical,
+                    msg_id: target_id.to_string(),
+                }));
         }
     }
     Ok(())
@@ -154,7 +148,8 @@ fn apply_store(
     use crate::store::messages;
     match &call.op {
         MsgOp::Edit { body } => {
-            let kind = message_kind(conn, &call.chat, &call.msg_id).unwrap_or_else(|| "text".into());
+            let kind =
+                message_kind(conn, &call.chat, &call.msg_id).unwrap_or_else(|| "text".into());
             messages::apply_edit(conn, &call.chat, &call.msg_id, body, &kind, now)
         }
         MsgOp::Revoke => messages::apply_revoke(conn, &call.chat, &call.msg_id),
@@ -196,9 +191,7 @@ fn apply_store(
                 },
             )
         }
-        MsgOp::Star { starred } => {
-            messages::set_starred(conn, &call.chat, &call.msg_id, *starred)
-        }
+        MsgOp::Star { starred } => messages::set_starred(conn, &call.chat, &call.msg_id, *starred),
     }
 }
 
@@ -224,6 +217,8 @@ fn received_outcome(m: &super::ReceivedMessage) -> IntakeOutcome {
             body: m.body.clone(),
             media_id: m.media_id.clone(),
             quoted_id: m.quoted_id.clone(),
+            view_once: m.view_once,
+            content_blob: m.content_blob.clone(),
             status: if m.from_me {
                 "sent".to_string()
             } else {
@@ -279,13 +274,11 @@ pub fn intake(conn: &Connection, ev: &DomainEvent) -> Option<(String, String)> {
             starred,
         } => {
             let canon = crate::store::chats::resolve_canonical(conn, chat);
-            messages::set_starred(conn, &canon, msg_id, *starred)
-                .then(|| (canon, msg_id.clone()))
+            messages::set_starred(conn, &canon, msg_id, *starred).then(|| (canon, msg_id.clone()))
         }
         DomainEvent::MessageDeleted { chat, msg_id } => {
             let canon = crate::store::chats::resolve_canonical(conn, chat);
-            messages::delete_message_local(conn, &canon, msg_id)
-                .then(|| (canon, msg_id.clone()))
+            messages::delete_message_local(conn, &canon, msg_id).then(|| (canon, msg_id.clone()))
         }
         _ => None,
     }
@@ -312,8 +305,7 @@ pub fn intake_outcome(conn: &Connection, outcome: &IntakeOutcome) -> Option<(Str
         }
         IntakeOutcome::Revoke { chat, target_id } => {
             let canon = crate::store::chats::resolve_canonical(conn, chat);
-            messages::apply_revoke(conn, &canon, target_id)
-                .then(|| (canon, target_id.clone()))
+            messages::apply_revoke(conn, &canon, target_id).then(|| (canon, target_id.clone()))
         }
         IntakeOutcome::React {
             chat,
@@ -324,8 +316,7 @@ pub fn intake_outcome(conn: &Connection, outcome: &IntakeOutcome) -> Option<(Str
         } => {
             let canon = crate::store::chats::resolve_canonical(conn, chat);
             messages::set_reaction(conn, &canon, target_id, sender, emoji, *ts);
-            messages::message_by_id(conn, &canon, target_id)
-                .map(|_| (canon, target_id.clone()))
+            messages::message_by_id(conn, &canon, target_id).map(|_| (canon, target_id.clone()))
         }
         IntakeOutcome::Drop => None,
     }
@@ -534,7 +525,9 @@ mod tests {
         .unwrap();
         {
             let conn = db.lock().unwrap();
-            assert!(crate::store::messages::reactions_for(&conn, "c@s.whatsapp.net", "m1").is_empty());
+            assert!(
+                crate::store::messages::reactions_for(&conn, "c@s.whatsapp.net", "m1").is_empty()
+            );
         }
     }
 
@@ -547,16 +540,26 @@ mod tests {
         }
         let link = Arc::new(FakeOps::default());
         let (deps, _) = deps(&db, link);
-        execute(&deps, "c@s.whatsapp.net", "m1", MsgOp::Star { starred: true })
-            .await
-            .unwrap();
+        execute(
+            &deps,
+            "c@s.whatsapp.net",
+            "m1",
+            MsgOp::Star { starred: true },
+        )
+        .await
+        .unwrap();
         {
             let conn = db.lock().unwrap();
             assert_eq!(crate::store::messages::starred_messages(&conn, 10).len(), 1);
         }
-        execute(&deps, "c@s.whatsapp.net", "m1", MsgOp::Star { starred: false })
-            .await
-            .unwrap();
+        execute(
+            &deps,
+            "c@s.whatsapp.net",
+            "m1",
+            MsgOp::Star { starred: false },
+        )
+        .await
+        .unwrap();
         {
             let conn = db.lock().unwrap();
             assert!(crate::store::messages::starred_messages(&conn, 10).is_empty());
@@ -577,7 +580,9 @@ mod tests {
             .unwrap();
         {
             let conn = db.lock().unwrap();
-            assert!(crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "m1").is_none());
+            assert!(
+                crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "m1").is_none()
+            );
         }
         assert!(sink.0.lock().unwrap().iter().any(|ev| matches!(
             ev,
@@ -692,5 +697,43 @@ mod tests {
         // Second delivery finds nothing to do (row already gone): no delta.
         assert_eq!(intake(&conn, &del), None);
         assert!(crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "m1").is_none());
+    }
+
+    #[test]
+    fn backstop_insert_preserves_rich_row_parts() {
+        // Task 20 rich rows (poll/event/location/contact/view-once) carry
+        // `view_once` + `content_blob`; the actor backstop (direct event
+        // injection, hook did not run) must persist them, not defaults.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::chats::upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "c@s.whatsapp.net".into(),
+                kind: "dm".into(),
+                ..ChatRow::default()
+            },
+        );
+        let blob = crate::backend::structured::poll_blob(&["A".to_string(), "B".to_string()]);
+        let m = crate::backend::messages::ReceivedMessage {
+            chat: "c@s.whatsapp.net".to_string(),
+            msg_id: "poll1".to_string(),
+            sender: "a@s.whatsapp.net".to_string(),
+            from_me: false,
+            ts: 200,
+            kind: "poll".to_string(),
+            body: "Q?".to_string(),
+            media_id: None,
+            quoted_id: None,
+            push_name: String::new(),
+            view_once: true,
+            content_blob: Some(blob.clone()),
+            op: crate::backend::messages::ReceivedOp::Insert,
+        };
+        assert_eq!(intake_received(&conn, &m), None);
+        let row =
+            crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "poll1").unwrap();
+        assert!(row.view_once);
+        assert_eq!(row.content_blob, Some(blob));
     }
 }

@@ -74,6 +74,11 @@ pub const ROLE_QUOTED_BODY: i32 = 278;
 /// Chat JID of the row: the open chat in timeline mode, the message's own
 /// chat in Starred mode (Task 19).
 pub const ROLE_CHAT: i32 = 279;
+// Task 20: structured rich payload (`options`/`counts` for polls, event
+// details + RSVP counts, location coords, vCard phones, view-once state)
+// as JSON, computed at row load from `content_blob` plus the vote/response
+// tables (`backend::structured::rich_data_json`).
+pub const ROLE_RICH_DATA: i32 = 290;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +123,8 @@ pub struct MessageView {
     pub media_size: i64,
     /// Media play length in seconds from the index (P2-4).
     pub media_duration: i64,
+    /// Task 20 rich payload JSON (`richData` role; "{}" for plain rows).
+    pub rich_data: String,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -145,6 +152,7 @@ impl From<&messages::MessageRow> for MessageView {
             thumbnail: String::new(),
             media_size: 0,
             media_duration: 0,
+            rich_data: String::new(),
         }
     }
 }
@@ -175,8 +183,7 @@ impl MessageView {
         if let Some(qid) = row.quoted_id.as_deref().filter(|s| !s.is_empty()) {
             let chat_canon = chats::resolve_canonical(conn, &row.chat);
             if let Some(q) = messages::message_by_id(conn, &chat_canon, qid) {
-                v.quoted_sender =
-                    crate::store::names::resolve_sender_name(conn, &q.sender);
+                v.quoted_sender = crate::store::names::resolve_sender_name(conn, &q.sender);
                 v.quoted_body = q.body.clone();
             }
         }
@@ -184,6 +191,7 @@ impl MessageView {
             .iter()
             .map(|(emoji, count)| reaction_label(emoji, *count))
             .collect();
+        v.rich_data = crate::backend::structured::rich_data_json(conn, row);
         v
     }
 
@@ -427,9 +435,7 @@ impl MessageState {
         let idx = self.rows.iter().position(|r| r.id == msg_id)? as i32;
         let chat = self.rows[idx as usize].chat.clone();
         let canon = chats::resolve_canonical(conn, &chat);
-        let Some(row) = messages::message_by_id(conn, &canon, msg_id) else {
-            return None;
-        };
+        let row = messages::message_by_id(conn, &canon, msg_id)?;
         let view = MessageView::enrich(conn, &row);
         if self.starred_only && !view.starred {
             return None;
@@ -681,6 +687,7 @@ impl MessageState {
             ROLE_QUOTED_SENDER => Cell::Text(r.quoted_sender.clone()),
             ROLE_QUOTED_BODY => Cell::Text(r.quoted_body.clone()),
             ROLE_CHAT => Cell::Text(r.chat.clone()),
+            ROLE_RICH_DATA => Cell::Text(r.rich_data.clone()),
             _ => Cell::Text(String::new()),
         }
     }
@@ -792,7 +799,12 @@ pub mod qobject {
         /// (the store moves only after the phone accepts it).
         #[qinvokable]
         #[cxx_name = "editMessage"]
-        fn edit_message(self: &MessageModel, chat_jid: &QString, target_id: &QString, body: &QString);
+        fn edit_message(
+            self: &MessageModel,
+            chat_jid: &QString,
+            target_id: &QString,
+            body: &QString,
+        );
         #[qinvokable]
         #[cxx_name = "revokeMessage"]
         fn revoke_message(self: &MessageModel, chat_jid: &QString, target_id: &QString);
@@ -809,7 +821,12 @@ pub mod qobject {
         );
         #[qinvokable]
         #[cxx_name = "starMessage"]
-        fn star_message(self: &MessageModel, chat_jid: &QString, target_id: &QString, starred: bool);
+        fn star_message(
+            self: &MessageModel,
+            chat_jid: &QString,
+            target_id: &QString,
+            starred: bool,
+        );
         #[qinvokable]
         #[cxx_name = "forwardMessage"]
         fn forward_message(
@@ -1278,6 +1295,7 @@ impl qobject::MessageModel {
         h.insert(ROLE_QUOTED_SENDER, QByteArray::from("quotedSender"));
         h.insert(ROLE_QUOTED_BODY, QByteArray::from("quotedBody"));
         h.insert(ROLE_CHAT, QByteArray::from("chat"));
+        h.insert(ROLE_RICH_DATA, QByteArray::from("richData"));
         h
     }
 }
@@ -1723,7 +1741,14 @@ mod tests {
         assert_eq!(s.cell(idx, ROLE_STARRED), Cell::Bool(false));
         assert_eq!(s.cell(idx, ROLE_REACTIONS), Cell::List(Vec::new()));
         // Ops land in the store; the refresh re-reads them in place.
-        assert!(messages::apply_edit(&conn, CHAT, "m2", "edited body", "text", 3));
+        assert!(messages::apply_edit(
+            &conn,
+            CHAT,
+            "m2",
+            "edited body",
+            "text",
+            3
+        ));
         messages::set_reaction(&conn, CHAT, "m2", "peer@s.whatsapp.net", "👍", 4);
         messages::set_reaction(&conn, CHAT, "m2", "other@s.whatsapp.net", "👍", 5);
         assert!(messages::set_starred(&conn, CHAT, "m2", true));
@@ -1776,7 +1801,12 @@ mod tests {
         other.body = "other keep".into();
         assert!(messages::upsert_message(&conn, &other));
         assert!(messages::set_starred(&conn, CHAT, "m1", true));
-        assert!(messages::set_starred(&conn, "other@s.whatsapp.net", "x1", true));
+        assert!(messages::set_starred(
+            &conn,
+            "other@s.whatsapp.net",
+            "x1",
+            true
+        ));
         s.open_starred(&conn);
         assert!(s.is_starred_only());
         assert!(!s.has_more());
@@ -1791,13 +1821,63 @@ mod tests {
         assert_eq!(s.cell(1, ROLE_CHAT), Cell::Text(CHAT.into()));
         assert_eq!(s.cell(0, ROLE_STARRED), Cell::Bool(true));
         // Unstarring drops the row on refresh (no in-place update).
-        assert!(messages::set_starred(&conn, "other@s.whatsapp.net", "x1", false));
+        assert!(messages::set_starred(
+            &conn,
+            "other@s.whatsapp.net",
+            "x1",
+            false
+        ));
         assert_eq!(s.refresh_row(&conn, "x1"), None);
         assert_eq!(s.remove_row("x1"), Some((0, 0)));
         assert_eq!(
             s.rows().iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
             ["m1"]
         );
+    }
+
+    #[test]
+    fn rich_data_role_exposes_poll_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let blob = crate::backend::structured::poll_blob(&["A".to_string(), "B".to_string()]);
+        assert!(messages::upsert_message(
+            &conn,
+            &messages::MessageRow {
+                chat: CHAT.into(),
+                id: "poll1".into(),
+                sender: "peer@s.whatsapp.net".into(),
+                ts: 3,
+                kind: "poll".into(),
+                body: "Q?".into(),
+                content_blob: Some(blob),
+                ..Default::default()
+            }
+        ));
+        crate::store::messages::record_poll_vote(
+            &conn,
+            CHAT,
+            "poll1",
+            "peer@s.whatsapp.net",
+            &crate::backend::structured::option_hash_hex("A"),
+            3,
+        );
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert_eq!(s.rows().len(), 1);
+        let Cell::Text(json) = s.cell(0, ROLE_RICH_DATA) else {
+            panic!("richData role must be text");
+        };
+        assert!(json.contains("\"options\":[\"A\",\"B\"]"), "{json}");
+        assert!(json.contains("\"counts\":[1,0]"), "{json}");
+        // Plain rows carry an empty object, never a null or an error.
+        let mut plain = msg("plain", 4);
+        plain.kind = "text".into();
+        assert!(messages::upsert_message(&conn, &plain));
+        s.open(&conn, CHAT);
+        let Cell::Text(json) = s.cell(0, ROLE_RICH_DATA) else {
+            panic!("richData role must be text");
+        };
+        assert_eq!(json, "{\"type\":\"text\"}");
     }
 
     #[test]

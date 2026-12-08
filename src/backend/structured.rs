@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Rich-message shapes (Task 20, recon P3-3): polls, events, location,
+//! contact cards, view-once and disappearing-message timers.
+//!
+//! Pure functions only: no DB, no network. Live vote/event decryption reuses
+//! the pinned crate's pure crypto (`wacore::poll`, `wacore::event`); sending
+//! and intake live in the send/actor lots, the store writers in
+//! [`crate::store::messages`]. Never logs keys, numbers or contents.
+
+use whatsapp_rust::wacore::poll as poll_crypto;
+
+// ---------------------------------------------------------------------------
+// Polls
+// ---------------------------------------------------------------------------
+
+/// Inputs for creating a poll. Mirrors the pinned crate's
+/// `Polls::create` (`src/features/polls.rs`): `selectable_count` of 1 is a
+/// single-choice poll, higher counts allow multiple answers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PollDraft {
+    pub question: String,
+    pub options: Vec<String>,
+    pub selectable_count: u32,
+}
+
+/// Why a [`PollDraft`] cannot be sent. Mirrors the crate's
+/// `PollError::InvalidPoll` cases (`build_poll_creation_message`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PollDraftError {
+    BlankQuestion,
+    BlankOption(usize),
+    TooFewOptions,
+    TooManyOptions,
+    BadSelectableCount(u32),
+    DuplicateOption(String),
+}
+
+/// Validate a poll draft (same contract as the crate: 2..=12 options, no
+/// blanks, no duplicates, `selectable_count` in `1..=options.len()`).
+pub fn validate_poll(draft: &PollDraft) -> Result<(), PollDraftError> {
+    if draft.question.trim().is_empty() {
+        return Err(PollDraftError::BlankQuestion);
+    }
+    if draft.options.len() < 2 {
+        return Err(PollDraftError::TooFewOptions);
+    }
+    if draft.options.len() > 12 {
+        return Err(PollDraftError::TooManyOptions);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (i, opt) in draft.options.iter().enumerate() {
+        if opt.trim().is_empty() {
+            return Err(PollDraftError::BlankOption(i));
+        }
+        if !seen.insert(opt) {
+            return Err(PollDraftError::DuplicateOption(opt.clone()));
+        }
+    }
+    if draft.selectable_count < 1 || draft.selectable_count as usize > draft.options.len() {
+        return Err(PollDraftError::BadSelectableCount(draft.selectable_count));
+    }
+    Ok(())
+}
+
+/// Sealed vote for `option_names`, encrypted under the poll's message secret.
+/// Returns `(enc_payload, enc_iv)`. Addressing mirrors the crate's
+/// `Polls::vote`: the secret belongs to the creation message `poll_msg_id`
+/// sent by `poll_creator_jid`, cast by `voter_jid`.
+pub fn seal_poll_vote(
+    message_secret: &[u8],
+    poll_msg_id: &str,
+    poll_creator_jid: &str,
+    voter_jid: &str,
+    option_names: &[&str],
+) -> Result<(Vec<u8>, Vec<u8>), poll_crypto::PollVoteError> {
+    let hashes: Vec<Vec<u8>> = option_names
+        .iter()
+        .map(|name| poll_crypto::compute_option_hash(name).to_vec())
+        .collect();
+    let (payload, iv) = poll_crypto::encrypt_poll_vote_with_secret(
+        &hashes,
+        message_secret,
+        poll_msg_id,
+        poll_creator_jid,
+        voter_jid,
+    )?;
+    Ok((payload, iv.to_vec()))
+}
+
+/// Open a sealed vote: the decrypted option hashes (each 32 bytes, matching
+/// [`poll_crypto::compute_option_hash`]).
+pub fn open_poll_vote(
+    enc_payload: &[u8],
+    enc_iv: &[u8],
+    message_secret: &[u8],
+    poll_msg_id: &str,
+    poll_creator_jid: &str,
+    voter_jid: &str,
+) -> Result<Vec<Vec<u8>>, poll_crypto::PollVoteError> {
+    poll_crypto::decrypt_poll_vote_with_secret(
+        poll_crypto::PollVoteCiphertext {
+            enc_payload,
+            enc_iv,
+        },
+        message_secret,
+        poll_msg_id,
+        poll_creator_jid,
+        voter_jid,
+    )
+}
+
+/// Tally per-option vote counts. `ballots` holds each voter's latest selected
+/// option indices (oldest-first; a repeated voter replaces their earlier
+/// ballot — last-vote-wins, like the crate's `aggregate_votes`). Out-of-range
+/// indices are ignored.
+pub fn tally_ballots(option_count: usize, ballots: &[(&str, Vec<usize>)]) -> Vec<usize> {
+    let mut latest: std::collections::HashMap<&str, &Vec<usize>> = std::collections::HashMap::new();
+    for (voter, options) in ballots {
+        latest.insert(voter, options);
+    }
+    let mut counts = vec![0usize; option_count];
+    for options in latest.values() {
+        for i in options.iter() {
+            if let Some(slot) = counts.get_mut(*i) {
+                *slot += 1;
+            }
+        }
+    }
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+/// Inputs for creating an event message. Only `name` is required (mirrors
+/// the crate's `Events::create` rejecting a blank name,
+/// `src/features/events.rs`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EventDraft {
+    pub name: String,
+    pub description: Option<String>,
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+    pub location_name: Option<String>,
+    pub join_link: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventDraftError {
+    BlankName,
+}
+
+pub fn validate_event(draft: &EventDraft) -> Result<(), EventDraftError> {
+    if draft.name.trim().is_empty() {
+        return Err(EventDraftError::BlankName);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Location / contact cards
+// ---------------------------------------------------------------------------
+
+/// Static-map link for a location card (OpenStreetMap; no API key needed).
+pub fn maps_url(lat: f64, lng: f64) -> String {
+    format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=16/{lat}/{lng}")
+}
+
+/// Display name from a vCard: the first `FN:` line, trimmed. `None` when the
+/// card carries no usable name (never fabricates one from phone fields).
+pub fn vcard_display_name(vcard: &str) -> Option<String> {
+    vcard
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("FN:"))
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+/// Phone numbers from a vCard: the value after the last `:` of each `TEL`
+/// line (parameters like `TYPE=CELL` stay on the left of the colon).
+pub fn vcard_phones(vcard: &str) -> Vec<String> {
+    vcard
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("TEL"))
+        .filter_map(|line| line.rsplit(':').next())
+        .map(str::trim)
+        .filter(|number| !number.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Disappearing messages
+// ---------------------------------------------------------------------------
+
+/// Preset disappearing-timer durations in seconds: 24h, 7d, 90d (mirrors the
+/// crate's `Groups::set_ephemeral` doc values; `0` disables).
+pub const EPHEMERAL_PRESETS_SECS: &[i64] = &[86400, 604800, 7776000];
+
+/// `true` for `0` (off) or one of [`EPHEMERAL_PRESETS_SECS`].
+pub fn is_valid_ephemeral_secs(secs: i64) -> bool {
+    secs == 0 || EPHEMERAL_PRESETS_SECS.contains(&secs)
+}
+
+// ---------------------------------------------------------------------------
+// `content_blob` JSON (store <-> timeline model)
+// ---------------------------------------------------------------------------
+
+/// Encode poll options for the `poll` row's `content_blob`.
+pub fn poll_blob(options: &[String]) -> Vec<u8> {
+    serde_json::json!({ "options": options })
+        .to_string()
+        .into_bytes()
+}
+
+/// Decode poll options back; `[]` when the blob is missing or corrupt (the
+/// row still renders its question).
+pub fn parse_poll_options(blob: Option<&[u8]>) -> Vec<String> {
+    let blob = match blob {
+        Some(b) => b,
+        None => return Vec::new(),
+    };
+    let v: serde_json::Value = serde_json::from_slice(blob).unwrap_or(serde_json::Value::Null);
+    v.get("options")
+        .and_then(serde_json::Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|o| o.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Stored details of an `event` row.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EventBlob {
+    pub description: Option<String>,
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+    pub location_name: Option<String>,
+    pub join_link: Option<String>,
+}
+
+/// Encode [`EventBlob`] for the `event` row's `content_blob`.
+pub fn event_blob(details: &EventBlob) -> Vec<u8> {
+    serde_json::json!({
+        "description": details.description,
+        "start_ms": details.start_ms,
+        "end_ms": details.end_ms,
+        "location_name": details.location_name,
+        "join_link": details.join_link,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn opt_str(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key)?.as_str().map(str::to_string)
+}
+
+fn opt_i64(v: &serde_json::Value, key: &str) -> Option<i64> {
+    v.get(key)?.as_i64()
+}
+
+/// Decode event details back; default (all `None`) on corrupt blobs.
+pub fn parse_event_blob(blob: Option<&[u8]>) -> EventBlob {
+    let blob = match blob {
+        Some(b) => b,
+        None => return EventBlob::default(),
+    };
+    let v: serde_json::Value = serde_json::from_slice(blob).unwrap_or(serde_json::Value::Null);
+    EventBlob {
+        description: opt_str(&v, "description"),
+        start_ms: opt_i64(&v, "start_ms"),
+        end_ms: opt_i64(&v, "end_ms"),
+        location_name: opt_str(&v, "location_name"),
+        join_link: opt_str(&v, "join_link"),
+    }
+}
+
+/// Stored details of a `location` row (coords plus the place label, since
+/// the row `body` only keeps one of name/address).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LocationBlob {
+    pub lat: f64,
+    pub lng: f64,
+    pub name: Option<String>,
+    pub address: Option<String>,
+}
+
+/// Encode [`LocationBlob`] for the `location` row's `content_blob`.
+pub fn location_blob(loc: &LocationBlob) -> Vec<u8> {
+    serde_json::json!({
+        "lat": loc.lat,
+        "lng": loc.lng,
+        "name": loc.name,
+        "address": loc.address,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Decode location details back; `None` when missing or corrupt.
+pub fn parse_location_blob(blob: Option<&[u8]>) -> Option<LocationBlob> {
+    let blob = blob?;
+    let v: serde_json::Value = serde_json::from_slice(blob).ok()?;
+    Some(LocationBlob {
+        lat: v.get("lat")?.as_f64()?,
+        lng: v.get("lng")?.as_f64()?,
+        name: opt_str(&v, "name"),
+        address: opt_str(&v, "address"),
+    })
+}
+
+/// Encode a contact card for the `contact` row's `content_blob`.
+pub fn contact_blob(vcard: Option<&str>, count: usize) -> Vec<u8> {
+    serde_json::json!({ "vcard": vcard, "count": count })
+        .to_string()
+        .into_bytes()
+}
+
+/// Decode `(vcard, contact_count)` back; `(None, 0)` on corrupt blobs.
+pub fn parse_contact_blob(blob: Option<&[u8]>) -> (Option<String>, usize) {
+    let blob = match blob {
+        Some(b) => b,
+        None => return (None, 0),
+    };
+    let v: serde_json::Value = match serde_json::from_slice(blob) {
+        Ok(v) => v,
+        Err(_) => return (None, 0),
+    };
+    let count = v
+        .get("count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    (opt_str(&v, "vcard"), count)
+}
+
+/// Lowercase hex of a poll option hash (the addressing the crate's
+/// `compute_option_hash` defines; ballots store this form once decrypted).
+pub fn option_hash_hex(name: &str) -> String {
+    poll_crypto::compute_option_hash(name)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Timeline JSON for one rich row (the `richData` model role). Pure read:
+/// poll options from the row blob mapped onto `poll_votes` counts, event
+/// details plus RSVP counts, location coords, vCard phones, and the
+/// view-once open state merged onto any kind. `"{}"` for plain kinds and
+/// `"type"` always carries the row kind.
+pub fn rich_data_json(
+    conn: &rusqlite::Connection,
+    row: &crate::store::messages::MessageRow,
+) -> String {
+    use crate::store::messages as store;
+    let mut v = serde_json::json!({ "type": row.kind });
+    match row.kind.as_str() {
+        "poll" => {
+            let options = parse_poll_options(row.content_blob.as_deref());
+            let counts_raw = store::poll_vote_counts(conn, &row.chat, &row.id);
+            let total: i64 = counts_raw.iter().map(|(_, n)| n).sum();
+            let counts: Vec<i64> = options
+                .iter()
+                .map(|o| {
+                    let h = option_hash_hex(o);
+                    counts_raw
+                        .iter()
+                        .find(|(k, _)| *k == h)
+                        .map(|(_, n)| *n)
+                        .unwrap_or(0)
+                })
+                .collect();
+            v["options"] = serde_json::json!(options);
+            v["counts"] = serde_json::json!(counts);
+            v["total"] = serde_json::json!(total);
+        }
+        "event" => {
+            let d = parse_event_blob(row.content_blob.as_deref());
+            let counts = store::event_response_counts(conn, &row.chat, &row.id);
+            let get = |key: &str| {
+                counts
+                    .iter()
+                    .find(|(r, _)| r == key)
+                    .map(|(_, n)| *n)
+                    .unwrap_or(0)
+            };
+            v["description"] = serde_json::json!(d.description);
+            v["startMs"] = serde_json::json!(d.start_ms);
+            v["endMs"] = serde_json::json!(d.end_ms);
+            v["locationName"] = serde_json::json!(d.location_name);
+            v["joinLink"] = serde_json::json!(d.join_link);
+            v["going"] = serde_json::json!(get("going"));
+            v["maybe"] = serde_json::json!(get("maybe"));
+            v["declined"] = serde_json::json!(get("declined"));
+            v["total"] = serde_json::json!(counts.iter().map(|(_, n)| n).sum::<i64>());
+        }
+        "location" => {
+            if let Some(loc) = parse_location_blob(row.content_blob.as_deref()) {
+                v["lat"] = serde_json::json!(loc.lat);
+                v["lng"] = serde_json::json!(loc.lng);
+                v["address"] = serde_json::json!(loc.address);
+                v["mapsUrl"] = serde_json::json!(maps_url(loc.lat, loc.lng));
+            }
+        }
+        "contact" => {
+            let (vcard, count) = parse_contact_blob(row.content_blob.as_deref());
+            let phones = vcard.as_deref().map(vcard_phones).unwrap_or_default();
+            v["phones"] = serde_json::json!(phones);
+            v["count"] = serde_json::json!(count);
+        }
+        _ => {}
+    }
+    if row.view_once {
+        v["viewOnce"] = serde_json::json!(true);
+        v["opened"] = serde_json::json!(row.body.is_empty() && row.media_id.is_none());
+    }
+    v.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: [u8; 32] = [7u8; 32];
+
+    // -- poll drafts ------------------------------------------------------
+
+    #[test]
+    fn poll_draft_validates_like_the_crate() {
+        let ok = PollDraft {
+            question: "Lunch?".into(),
+            options: vec!["Sushi".into(), "Pizza".into()],
+            selectable_count: 1,
+        };
+        assert_eq!(validate_poll(&ok), Ok(()));
+        assert_eq!(
+            validate_poll(&PollDraft {
+                question: "  ".into(),
+                ..ok.clone()
+            }),
+            Err(PollDraftError::BlankQuestion)
+        );
+        assert_eq!(
+            validate_poll(&PollDraft {
+                options: vec!["Only".into()],
+                ..ok.clone()
+            }),
+            Err(PollDraftError::TooFewOptions)
+        );
+        assert_eq!(
+            validate_poll(&PollDraft {
+                options: (0..13).map(|i| format!("o{i}")).collect(),
+                ..ok.clone()
+            }),
+            Err(PollDraftError::TooManyOptions)
+        );
+        assert_eq!(
+            validate_poll(&PollDraft {
+                options: vec!["A".into(), "  ".into()],
+                ..ok.clone()
+            }),
+            Err(PollDraftError::BlankOption(1))
+        );
+        assert_eq!(
+            validate_poll(&PollDraft {
+                options: vec!["A".into(), "A".into()],
+                ..ok.clone()
+            }),
+            Err(PollDraftError::DuplicateOption("A".into()))
+        );
+        assert_eq!(
+            validate_poll(&PollDraft {
+                selectable_count: 0,
+                ..ok.clone()
+            }),
+            Err(PollDraftError::BadSelectableCount(0))
+        );
+        assert_eq!(
+            validate_poll(&PollDraft {
+                selectable_count: 3,
+                ..ok.clone()
+            }),
+            Err(PollDraftError::BadSelectableCount(3))
+        );
+    }
+
+    // -- create -> vote -> aggregate (mock: pure crypto round-trip) --------
+
+    #[test]
+    fn poll_create_vote_aggregate_round_trip() {
+        let draft = PollDraft {
+            question: "Lunch?".into(),
+            options: vec!["Sushi".into(), "Pizza".into(), "Pasta".into()],
+            selectable_count: 1,
+        };
+        assert_eq!(validate_poll(&draft), Ok(()));
+
+        let creator = "chef@s.whatsapp.net";
+        // Two voters seal their ballots under the creation secret.
+        let (payload_a, iv_a) =
+            seal_poll_vote(&SECRET, "POLL1", creator, "a@s.whatsapp.net", &["Pizza"])
+                .expect("seal a");
+        let (payload_b, iv_b) = seal_poll_vote(
+            &SECRET,
+            "POLL1",
+            creator,
+            "b@s.whatsapp.net",
+            &["Sushi", "Pasta"],
+        )
+        .expect("seal b");
+
+        // The tally side opens both votes and maps hashes back to options.
+        let hash_of = |name: &str| poll_crypto::compute_option_hash(name).to_vec();
+        let opened_a = open_poll_vote(
+            &payload_a,
+            &iv_a,
+            &SECRET,
+            "POLL1",
+            creator,
+            "a@s.whatsapp.net",
+        )
+        .expect("open a");
+        assert_eq!(opened_a, vec![hash_of("Pizza")]);
+        let opened_b = open_poll_vote(
+            &payload_b,
+            &iv_b,
+            &SECRET,
+            "POLL1",
+            creator,
+            "b@s.whatsapp.net",
+        )
+        .expect("open b");
+        assert_eq!(opened_b, vec![hash_of("Sushi"), hash_of("Pasta")]);
+
+        let to_indices = |hashes: Vec<Vec<u8>>| {
+            hashes
+                .into_iter()
+                .filter_map(|h| draft.options.iter().position(|o| hash_of(o) == h))
+                .collect::<Vec<_>>()
+        };
+        let counts = tally_ballots(
+            draft.options.len(),
+            &[
+                ("a@s.whatsapp.net", to_indices(opened_a)),
+                ("b@s.whatsapp.net", to_indices(opened_b)),
+            ],
+        );
+        assert_eq!(counts, vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn tally_last_vote_wins_per_voter() {
+        // Re-vote replaces the earlier ballot; unknown indices are ignored.
+        let counts = tally_ballots(
+            2,
+            &[
+                ("a", vec![0]),
+                ("b", vec![1]),
+                ("a", vec![1]),
+                ("c", vec![9]),
+            ],
+        );
+        assert_eq!(counts, vec![0, 2]);
+    }
+
+    #[test]
+    fn vote_with_wrong_secret_fails() {
+        let (payload, iv) = seal_poll_vote(
+            &SECRET,
+            "POLL1",
+            "c@s.whatsapp.net",
+            "a@s.whatsapp.net",
+            &["X"],
+        )
+        .expect("seal");
+        assert!(
+            open_poll_vote(
+                &payload,
+                &iv,
+                &[9u8; 32],
+                "POLL1",
+                "c@s.whatsapp.net",
+                "a@s.whatsapp.net"
+            )
+            .is_err()
+        );
+    }
+
+    // -- events ------------------------------------------------------------
+
+    #[test]
+    fn event_draft_requires_a_name() {
+        assert_eq!(
+            validate_event(&EventDraft {
+                name: "  ".into(),
+                ..Default::default()
+            }),
+            Err(EventDraftError::BlankName)
+        );
+        assert_eq!(
+            validate_event(&EventDraft {
+                name: "Launch".into(),
+                ..Default::default()
+            }),
+            Ok(())
+        );
+    }
+
+    // -- location / vcard ---------------------------------------------------
+
+    #[test]
+    fn maps_url_points_at_osm() {
+        let url = maps_url(-23.5614, -46.6559);
+        assert!(url.starts_with("https://www.openstreetmap.org/"));
+        assert!(url.contains("-23.5614"));
+        assert!(url.contains("-46.6559"));
+    }
+
+    #[test]
+    fn vcard_name_and_phones() {
+        let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada Lovelace\r\nTEL;TYPE=CELL:+55 11 90000-0000\r\nTEL;TYPE=WORK:+55 11 3000-0000\r\nEND:VCARD";
+        assert_eq!(vcard_display_name(card), Some("Ada Lovelace".to_string()));
+        assert_eq!(
+            vcard_phones(card),
+            vec![
+                "+55 11 90000-0000".to_string(),
+                "+55 11 3000-0000".to_string()
+            ]
+        );
+        assert_eq!(vcard_display_name("BEGIN:VCARD\r\nEND:VCARD"), None);
+        assert!(vcard_phones("BEGIN:VCARD\r\nEND:VCARD").is_empty());
+    }
+
+    // -- ephemeral ----------------------------------------------------------
+
+    #[test]
+    fn ephemeral_presets_validate() {
+        assert!(is_valid_ephemeral_secs(0));
+        for s in EPHEMERAL_PRESETS_SECS {
+            assert!(is_valid_ephemeral_secs(*s));
+        }
+        assert!(!is_valid_ephemeral_secs(123));
+        assert!(!is_valid_ephemeral_secs(-1));
+    }
+
+    // -- blobs --------------------------------------------------------------
+
+    #[test]
+    fn blobs_round_trip_and_tolerate_garbage() {
+        let options = vec!["A".to_string(), "B".to_string()];
+        assert_eq!(parse_poll_options(Some(&poll_blob(&options))), options);
+        assert!(parse_poll_options(Some(b"nope")).is_empty());
+        assert!(parse_poll_options(None).is_empty());
+
+        let details = EventBlob {
+            description: Some("Party".into()),
+            start_ms: Some(1_700_000_000_000),
+            end_ms: None,
+            location_name: Some("Club".into()),
+            join_link: None,
+        };
+        assert_eq!(parse_event_blob(Some(&event_blob(&details))), details);
+        assert_eq!(parse_event_blob(Some(b"nope")), EventBlob::default());
+
+        let loc = LocationBlob {
+            lat: 1.5,
+            lng: -2.5,
+            name: Some("Here".into()),
+            address: None,
+        };
+        assert_eq!(parse_location_blob(Some(&location_blob(&loc))), Some(loc));
+        assert_eq!(parse_location_blob(Some(b"nope")), None);
+
+        assert_eq!(
+            parse_contact_blob(Some(&contact_blob(Some("VCARD"), 2))),
+            (Some("VCARD".to_string()), 2)
+        );
+        assert_eq!(parse_contact_blob(Some(b"nope")), (None, 0));
+    }
+
+    // -- richData role payload --------------------------------------------
+
+    const TEST_KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn rich_row(
+        conn: &rusqlite::Connection,
+        kind: &str,
+        id: &str,
+        body: &str,
+        blob: Option<Vec<u8>>,
+    ) -> crate::store::messages::MessageRow {
+        let row = crate::store::messages::MessageRow {
+            chat: "c@s.whatsapp.net".to_string(),
+            id: id.to_string(),
+            sender: "s@s.whatsapp.net".to_string(),
+            ts: 1,
+            kind: kind.to_string(),
+            body: body.to_string(),
+            content_blob: blob,
+            ..Default::default()
+        };
+        crate::store::messages::upsert_message(conn, &row);
+        row
+    }
+
+    #[test]
+    fn rich_data_json_maps_votes_onto_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), TEST_KEY).unwrap();
+        let row = rich_row(
+            &conn,
+            "poll",
+            "p1",
+            "Q?",
+            Some(poll_blob(&["A".to_string(), "B".to_string()])),
+        );
+        crate::store::messages::record_poll_vote(
+            &conn,
+            "c@s.whatsapp.net",
+            "p1",
+            "v1",
+            &option_hash_hex("A"),
+            1,
+        );
+        crate::store::messages::record_poll_vote(&conn, "c@s.whatsapp.net", "p1", "v2", "", 2);
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json(&conn, &row)).expect("valid json");
+        assert_eq!(v["type"], "poll");
+        assert_eq!(v["options"], serde_json::json!(["A", "B"]));
+        assert_eq!(v["counts"], serde_json::json!([1, 0]));
+        assert_eq!(v["total"], 2);
+    }
+
+    #[test]
+    fn rich_data_json_event_location_contact_viewonce() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), TEST_KEY).unwrap();
+
+        let event = rich_row(
+            &conn,
+            "event",
+            "e1",
+            "Launch",
+            Some(event_blob(&EventBlob {
+                location_name: Some("Club".into()),
+                ..Default::default()
+            })),
+        );
+        crate::store::messages::record_event_response(
+            &conn,
+            "c@s.whatsapp.net",
+            "e1",
+            "a",
+            "going",
+            1,
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json(&conn, &event)).expect("valid json");
+        assert_eq!(v["locationName"], "Club");
+        assert_eq!(v["going"], 1);
+        assert_eq!(v["total"], 1);
+
+        let loc = rich_row(
+            &conn,
+            "location",
+            "l1",
+            "MASP",
+            Some(location_blob(&LocationBlob {
+                lat: -23.5614,
+                lng: -46.6559,
+                name: Some("MASP".into()),
+                address: Some("Av. Paulista".into()),
+            })),
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json(&conn, &loc)).expect("valid json");
+        assert_eq!(v["lat"], -23.5614);
+        assert!(v["mapsUrl"].as_str().unwrap().contains("openstreetmap.org"));
+        assert_eq!(v["address"], "Av. Paulista");
+
+        let card = rich_row(
+            &conn,
+            "contact",
+            "c1",
+            "Ada",
+            Some(contact_blob(
+                Some("BEGIN:VCARD\nFN:Ada\nTEL:+1\nEND:VCARD"),
+                1,
+            )),
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json(&conn, &card)).expect("valid json");
+        assert_eq!(v["phones"], serde_json::json!(["+1"]));
+        assert_eq!(v["count"], 1);
+
+        // View-once state merges onto the media kind; opened once cleared.
+        let mut vo = rich_row(&conn, "image", "vo1", "", None);
+        vo.view_once = true;
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json(&conn, &vo)).expect("valid json");
+        assert_eq!(v["viewOnce"], true);
+        assert_eq!(v["opened"], true);
+        vo.body = "caption".to_string();
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json(&conn, &vo)).expect("valid json");
+        assert_eq!(v["opened"], false);
+    }
+}

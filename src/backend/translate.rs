@@ -15,6 +15,7 @@ use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use super::{DomainEvent, ReceiptMark, ReceivedMessage};
+use crate::backend::structured as rich;
 use crate::store::chats::ChatRow;
 use crate::store::messages::MessageRow;
 
@@ -38,6 +39,47 @@ pub enum MessageContent {
     },
     Poll {
         question: String,
+        /// Option labels in creation order (stored as JSON in `content_blob`).
+        options: Vec<String>,
+    },
+    Event {
+        name: String,
+        description: Option<String>,
+        /// Epoch milliseconds, as the wire sends them.
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        location_name: Option<String>,
+        join_link: Option<String>,
+    },
+    Location {
+        lat: f64,
+        lng: f64,
+        name: Option<String>,
+        address: Option<String>,
+    },
+    /// Shared contact card(s): first card's display name plus the raw vCard;
+    /// `count` is the total bundled contacts (1 for `contact_message`).
+    Contact {
+        display_name: String,
+        vcard: Option<String>,
+        count: usize,
+    },
+    /// Sealed poll ballot: references the creation message, never renders a
+    /// bubble — the store folds it into `poll_votes` on intake.
+    PollVote {
+        poll_id: String,
+    },
+    /// Sealed event RSVP: same folding into `event_responses`.
+    EventResponse {
+        event_id: String,
+    },
+    /// View-once wrapper: `kind` is the inner timeline kind ("image",
+    /// "video", "audio", "text"); the row sets `view_once` and the bubble
+    /// renders the open-once placeholder.
+    ViewOnce {
+        kind: String,
+        body: String,
+        media_id: Option<String>,
     },
     /// Edited replacement (`protocol_message.edited_message`, `MESSAGE_EDIT`
     /// type; `key.id` names the target). Never a row: applied to the target
@@ -147,20 +189,46 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
     if let Some(ext) = msg.extended_text_message.as_option()
         && let Some(body) = ext.text.clone()
     {
+        if ext.view_once.unwrap_or(false) {
+            return MessageContent::ViewOnce {
+                kind: "text".to_string(),
+                body,
+                media_id: None,
+            };
+        }
         return MessageContent::Text { body };
     }
     // Media kinds share the same shape (content-addressed by `file_sha256`);
-    // only image/video carry a plain-string caption in v1.
+    // only image/video carry a plain-string caption in v1. A set `viewOnce`
+    // flag reroutes into the open-once placeholder instead of the media
+    // bubble (the `viewOnceMessage` wrapper itself is an opaque
+    // `FutureProofMessage` on this crate version, so only the flag survives).
     if let Some(img) = msg.image_message.as_option() {
+        let media_id = media_id_of(&img.file_sha256);
+        if img.view_once.unwrap_or(false) {
+            return MessageContent::ViewOnce {
+                kind: "image".to_string(),
+                body: img.caption.clone().unwrap_or_default(),
+                media_id,
+            };
+        }
         return MessageContent::Media {
-            media_id: media_id_of(&img.file_sha256),
+            media_id,
             kind: "image".to_string(),
             caption: img.caption.clone(),
         };
     }
     if let Some(vid) = msg.video_message.as_option() {
+        let media_id = media_id_of(&vid.file_sha256);
+        if vid.view_once.unwrap_or(false) {
+            return MessageContent::ViewOnce {
+                kind: "video".to_string(),
+                body: vid.caption.clone().unwrap_or_default(),
+                media_id,
+            };
+        }
         return MessageContent::Media {
-            media_id: media_id_of(&vid.file_sha256),
+            media_id,
             kind: "video".to_string(),
             caption: vid.caption.clone(),
         };
@@ -173,8 +241,16 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
         };
     }
     if let Some(aud) = msg.audio_message.as_option() {
+        let media_id = media_id_of(&aud.file_sha256);
+        if aud.view_once.unwrap_or(false) {
+            return MessageContent::ViewOnce {
+                kind: "audio".to_string(),
+                body: String::new(),
+                media_id,
+            };
+        }
         return MessageContent::Media {
-            media_id: media_id_of(&aud.file_sha256),
+            media_id,
             kind: "audio".to_string(),
             caption: None,
         };
@@ -205,29 +281,206 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
         &msg.poll_creation_message_v6,
     ] {
         if let Some(p) = poll.as_option() {
+            let options = p
+                .options
+                .iter()
+                .filter_map(|o| o.option_name.clone())
+                .collect();
             return MessageContent::Poll {
                 question: p.name.clone().unwrap_or_default(),
+                options,
             };
         }
+    }
+    // Sealed poll ballot: only the creation reference survives (the vote
+    // payload decrypts with the creation secret, owned by the tally lot).
+    if let Some(upd) = msg.poll_update_message.as_option() {
+        let poll_id = upd
+            .poll_creation_message_key
+            .as_option()
+            .and_then(|k| k.id.clone())
+            .unwrap_or_default();
+        return MessageContent::PollVote { poll_id };
+    }
+    // Sealed event RSVP: same sealed-payload situation as poll votes.
+    if let Some(enc) = msg.enc_event_response_message.as_option() {
+        let event_id = enc
+            .event_creation_message_key
+            .as_option()
+            .and_then(|k| k.id.clone())
+            .unwrap_or_default();
+        return MessageContent::EventResponse { event_id };
+    }
+    if let Some(ev) = msg.event_message.as_option() {
+        return MessageContent::Event {
+            name: ev.name.clone().unwrap_or_default(),
+            description: ev.description.clone(),
+            start_ms: ev.start_time,
+            end_ms: ev.end_time,
+            location_name: ev.location.as_option().and_then(|l| l.name.clone()),
+            join_link: ev.join_link.clone(),
+        };
+    }
+    if let Some(loc) = msg.location_message.as_option() {
+        return MessageContent::Location {
+            lat: loc.degrees_latitude.unwrap_or(0.0),
+            lng: loc.degrees_longitude.unwrap_or(0.0),
+            name: loc.name.clone(),
+            address: loc.address.clone(),
+        };
+    }
+    // Live locations render as the sender's latest static pin.
+    if let Some(live) = msg.live_location_message.as_option() {
+        return MessageContent::Location {
+            lat: live.degrees_latitude.unwrap_or(0.0),
+            lng: live.degrees_longitude.unwrap_or(0.0),
+            name: live.caption.clone(),
+            address: None,
+        };
+    }
+    if let Some(card) = msg.contact_message.as_option() {
+        return MessageContent::Contact {
+            display_name: card.display_name.clone().unwrap_or_default(),
+            vcard: card.vcard.clone(),
+            count: 1,
+        };
+    }
+    if let Some(arr) = msg.contacts_array_message.as_option()
+        && let Some(first) = arr.contacts.first()
+    {
+        return MessageContent::Contact {
+            display_name: first.display_name.clone().unwrap_or_default(),
+            vcard: first.vcard.clone(),
+            count: arr.contacts.len(),
+        };
     }
     MessageContent::Unsupported
 }
 
-/// Row kind/body/media/revoked for one classified payload (shared by the
-/// live and history-sync intake paths so both render the same rows).
-fn content_to_row_parts(content: MessageContent) -> (String, String, Option<String>, bool) {
+/// Row kind/body/media/revoked/view-once/blob for one classified payload
+/// (shared by the live and history-sync intake paths so both render the
+/// same rows).
+#[allow(clippy::type_complexity)]
+fn content_to_row_parts(
+    content: MessageContent,
+) -> (String, String, Option<String>, bool, bool, Option<Vec<u8>>) {
     match content {
-        MessageContent::Text { body } => ("text".to_string(), body, None, false),
+        MessageContent::Text { body } => ("text".to_string(), body, None, false, false, None),
         MessageContent::Media {
             media_id,
             kind,
             caption,
-        } => (kind, caption.unwrap_or_default(), media_id, false),
-        MessageContent::Reaction { text, .. } => ("reaction".to_string(), text, None, false),
-        MessageContent::Poll { question } => ("poll".to_string(), question, None, false),
+        } => (
+            kind,
+            caption.unwrap_or_default(),
+            media_id,
+            false,
+            false,
+            None,
+        ),
+        MessageContent::Reaction { text, .. } => {
+            ("reaction".to_string(), text, None, false, false, None)
+        }
+        // Task 19: an edit renders like its replacement when a row is
+        // needed (placeholder path); live/history intake applies the
+        // replacement in place via `edit_replacement` instead.
         MessageContent::Edited { content, .. } => content_to_row_parts(*content),
-        MessageContent::Revoked { .. } => ("revoked".to_string(), String::new(), None, true),
-        MessageContent::Unsupported => ("unsupported".to_string(), String::new(), None, false),
+        MessageContent::Poll { question, options } => (
+            "poll".to_string(),
+            question,
+            None,
+            false,
+            false,
+            Some(rich::poll_blob(&options)),
+        ),
+        MessageContent::Event {
+            name,
+            description,
+            start_ms,
+            end_ms,
+            location_name,
+            join_link,
+        } => (
+            "event".to_string(),
+            name,
+            None,
+            false,
+            false,
+            Some(rich::event_blob(&rich::EventBlob {
+                description,
+                start_ms,
+                end_ms,
+                location_name,
+                join_link,
+            })),
+        ),
+        MessageContent::Location {
+            lat,
+            lng,
+            name,
+            address,
+        } => (
+            "location".to_string(),
+            name.clone().or(address.clone()).unwrap_or_default(),
+            None,
+            false,
+            false,
+            Some(rich::location_blob(&rich::LocationBlob {
+                lat,
+                lng,
+                name,
+                address,
+            })),
+        ),
+        MessageContent::Contact {
+            display_name,
+            vcard,
+            count,
+        } => (
+            "contact".to_string(),
+            display_name,
+            None,
+            false,
+            false,
+            Some(rich::contact_blob(vcard.as_deref(), count)),
+        ),
+        // Signal rows: the parent id rides `body` so the store can fold the
+        // ballot/response into its table on intake (never rendered).
+        MessageContent::PollVote { poll_id } => {
+            ("poll_vote".to_string(), poll_id, None, false, false, None)
+        }
+        MessageContent::EventResponse { event_id } => (
+            "event_response".to_string(),
+            event_id,
+            None,
+            false,
+            false,
+            None,
+        ),
+        MessageContent::ViewOnce {
+            kind,
+            body,
+            media_id,
+        } => (kind, body, media_id, false, true, None),
+        // Task 19: `target_id` names the row revoked in place; a
+        // target-less revoke keeps the "Message deleted" placeholder row
+        // (never drops traffic).
+        MessageContent::Revoked { .. } => (
+            "revoked".to_string(),
+            String::new(),
+            None,
+            true,
+            false,
+            None,
+        ),
+        MessageContent::Unsupported => (
+            "unsupported".to_string(),
+            String::new(),
+            None,
+            false,
+            false,
+            None,
+        ),
     }
 }
 
@@ -236,9 +489,9 @@ fn content_to_row_parts(content: MessageContent) -> (String, String, Option<Stri
 fn edit_replacement(content: &MessageContent) -> Option<(String, String)> {
     match content {
         MessageContent::Text { body } => Some(("text".to_string(), body.clone())),
-        MessageContent::Media {
-            kind, caption, ..
-        } => Some((kind.clone(), caption.clone().unwrap_or_default())),
+        MessageContent::Media { kind, caption, .. } => {
+            Some((kind.clone(), caption.clone().unwrap_or_default()))
+        }
         _ => None,
     }
 }
@@ -267,23 +520,21 @@ pub fn inbound_outcome(m: &InboundMessage) -> IntakeOutcome {
     let chat = info.source.chat.to_string();
     let ts = info.timestamp.as_secs();
     match wa_to_content(&m.message) {
-        MessageContent::Edited { target_id, content } => {
-            match edit_replacement(&content) {
-                Some((kind, body)) => IntakeOutcome::Edit {
-                    chat,
-                    target_id,
-                    body,
-                    kind,
-                    ts,
-                },
-                None => IntakeOutcome::Drop,
-            }
-        }
-        MessageContent::Revoked { target_id } => match target_id {
-            Some(target_id) => IntakeOutcome::Revoke { chat, target_id },
-            // Target-less revokes keep the current placeholder-row behaviour.
-            None => IntakeOutcome::Insert(inbound_to_row(m)),
+        MessageContent::Edited { target_id, content } => match edit_replacement(&content) {
+            Some((kind, body)) => IntakeOutcome::Edit {
+                chat,
+                target_id,
+                body,
+                kind,
+                ts,
+            },
+            None => IntakeOutcome::Drop,
         },
+        MessageContent::Revoked {
+            target_id: Some(target_id),
+        } => IntakeOutcome::Revoke { chat, target_id },
+        // Target-less revokes keep the current placeholder-row behaviour.
+        MessageContent::Revoked { target_id: None } => IntakeOutcome::Insert(inbound_to_row(m)),
         MessageContent::Reaction { target_id, text } => match target_id {
             Some(target_id) => IntakeOutcome::React {
                 chat,
@@ -301,7 +552,8 @@ pub fn inbound_outcome(m: &InboundMessage) -> IntakeOutcome {
 /// Whole-row translation of one inbound message for idempotent intake.
 pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
     let info = &m.info;
-    let (kind, body, media_id, revoked) = content_to_row_parts(wa_to_content(&m.message));
+    let (kind, body, media_id, revoked, view_once, content_blob) =
+        content_to_row_parts(wa_to_content(&m.message));
     let ts = info.timestamp.as_secs();
     MessageRow {
         chat: info.source.chat.to_string(),
@@ -312,9 +564,11 @@ pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
         server_ts: ts,
         kind,
         body,
+        content_blob,
         media_id,
         quoted_id: quote_of(&m.message).map(|q| q.id),
         revoked,
+        view_once,
         status: if info.source.is_from_me {
             "sent".to_string()
         } else {
@@ -385,9 +639,16 @@ fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<Messag
     let info = msg.message.as_option()?;
     let id = info.key.as_option()?.id.clone()?;
     let (sender, from_me) = history_message_sender(chat, msg)?;
-    let (kind, body, media_id, revoked) = match info.message.as_option() {
+    let (kind, body, media_id, revoked, view_once, content_blob) = match info.message.as_option() {
         Some(payload) => content_to_row_parts(wa_to_content(payload)),
-        None => ("unsupported".to_string(), String::new(), None, false),
+        None => (
+            "unsupported".to_string(),
+            String::new(),
+            None,
+            false,
+            false,
+            None,
+        ),
     };
     let ts = info.message_timestamp.unwrap_or(0) as i64;
     Some(MessageRow {
@@ -399,13 +660,11 @@ fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<Messag
         server_ts: ts,
         kind,
         body,
+        content_blob,
         media_id,
-        quoted_id: info
-            .message
-            .as_option()
-            .and_then(quote_of)
-            .map(|q| q.id),
+        quoted_id: info.message.as_option().and_then(quote_of).map(|q| q.id),
         revoked,
+        view_once,
         status: if from_me {
             "sent".to_string()
         } else {
@@ -434,22 +693,24 @@ fn history_message_outcome(chat: &str, msg: &wa::HistorySyncMsg) -> Option<Intak
                 ts,
             })
         }
-        MessageContent::Revoked { target_id } => match target_id {
-            Some(target_id) => Some(IntakeOutcome::Revoke {
-                chat: chat.to_string(),
-                target_id,
-            }),
-            None => history_message_to_row(chat, msg).map(IntakeOutcome::Insert),
-        },
-        MessageContent::Reaction { target_id, text } => target_id.map(|target_id| {
-            IntakeOutcome::React {
+        MessageContent::Revoked {
+            target_id: Some(target_id),
+        } => Some(IntakeOutcome::Revoke {
+            chat: chat.to_string(),
+            target_id,
+        }),
+        MessageContent::Revoked { target_id: None } => {
+            history_message_to_row(chat, msg).map(IntakeOutcome::Insert)
+        }
+        MessageContent::Reaction { target_id, text } => {
+            target_id.map(|target_id| IntakeOutcome::React {
                 chat: chat.to_string(),
                 target_id,
                 sender,
                 emoji: text,
                 ts,
-            }
-        }),
+            })
+        }
         _ => history_message_to_row(chat, msg).map(IntakeOutcome::Insert),
     }
 }
@@ -620,33 +881,267 @@ fn business_to_domain(u: &BusinessStatusUpdate) -> Option<DomainEvent> {
 fn group_to_domain(g: &GroupUpdate) -> DomainEvent {
     // Only a subject-change action carries a new name; every other action
     // leaves naming to the stored subject / group-info fetch in the actor.
-    let subject = match g.action.as_ref() {
-        whatsapp_rust::wacore::stanza::groups::GroupNotificationAction::Subject {
-            subject, ..
-        } => Some(subject.clone()),
-        _ => None,
-    };
+    let parts = group_update_parts(g);
     DomainEvent::GroupChanged {
         jid: g.group_jid.to_string(),
-        subject,
+        subject: parts.subject.clone(),
+        parts,
     }
+}
+
+fn participant_role(
+    p: &whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo,
+) -> &'static str {
+    use whatsapp_rust::wacore::stanza::groups::GroupParticipantType;
+    match p.r#type {
+        Some(GroupParticipantType::SuperAdmin) => "superadmin",
+        Some(GroupParticipantType::Admin) => "admin",
+        _ => "member",
+    }
+}
+
+/// Pure translation of one `GroupUpdate` into its store artifacts (Task 21,
+/// P4-1): metadata, membership and timeline parts. No DB, no network.
+pub fn group_update_parts(g: &GroupUpdate) -> super::GroupUpdateParts {
+    use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as A;
+    let mut parts = super::GroupUpdateParts::default();
+    match g.action.as_ref() {
+        A::Subject { subject, .. } => parts.subject = Some(subject.clone()),
+        A::Description { description, .. } => parts.description = Some(description.clone()),
+        A::Locked { .. } => parts.locked = Some(true),
+        A::Unlocked => parts.locked = Some(false),
+        A::Announce => parts.announce = Some(true),
+        A::NotAnnounce => parts.announce = Some(false),
+        A::Ephemeral { .. } => {}
+        A::MembershipApprovalMode { enabled, .. } => {
+            parts.approval = Some(if *enabled {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            });
+        }
+        A::MemberAddMode { mode, .. } => parts.add_mode = Some(mode.clone()),
+        A::Add { participants, .. } => {
+            parts.upsert_members = participants
+                .iter()
+                .map(|p| (p.jid.to_string(), participant_role(p).to_string()))
+                .collect();
+        }
+        A::Remove { participants, .. } => {
+            parts.remove_members = participants.iter().map(|p| p.jid.to_string()).collect();
+        }
+        A::Promote { participants, .. } => {
+            parts.upsert_members = participants
+                .iter()
+                .map(|p| (p.jid.to_string(), "admin".to_string()))
+                .collect();
+        }
+        A::Demote { participants, .. } => {
+            parts.upsert_members = participants
+                .iter()
+                .map(|p| (p.jid.to_string(), "member".to_string()))
+                .collect();
+        }
+        _ => {}
+    }
+    if let Some(row) = group_update_to_system_row(g) {
+        parts.system = Some(super::GroupSystemRow {
+            id: row.id,
+            sender: row.sender,
+            ts: row.ts,
+            body: row.body,
+        });
+    }
+    parts
+}
+
+/// System timeline row for one `GroupUpdate` (Task 21, P4-1): joins, leaves,
+/// role changes and subject/description/settings changes render as `system`
+/// rows in the timeline; actions with no user-visible text (number changes,
+/// lifecycle noise) stay silent (`None`). Pure: no DB, no network.
+///
+/// The row id keys on the notification id plus the per-notification action
+/// index, so a redelivered notification upserts the same row (idempotent).
+pub fn group_update_to_system_row(g: &GroupUpdate) -> Option<MessageRow> {
+    let body = group_update_text(g)?;
+    let stamp = g
+        .notification_id
+        .clone()
+        .unwrap_or_else(|| g.timestamp.as_secs().to_string());
+    let ts = g.timestamp.as_secs();
+    Some(MessageRow {
+        chat: g.group_jid.to_string(),
+        id: format!("sys-{stamp}-{}", g.action_index),
+        sender: g
+            .participant
+            .as_ref()
+            .map(|p| p.to_string())
+            .unwrap_or_default(),
+        from_me: false,
+        ts,
+        server_ts: ts,
+        kind: "system".to_string(),
+        body,
+        status: "delivered".to_string(),
+        ..MessageRow::default()
+    })
+}
+
+/// Actor label for a system row: the server-supplied display name when
+/// present, else the actor's user part, else a generic fallback.
+fn group_actor_name(g: &GroupUpdate) -> String {
+    g.notify
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| g.participant.as_ref().map(|p| p.user.as_str().to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Someone".to_string())
+}
+
+/// Member label for a system row: the server-supplied display name when
+/// present, else the member's user part.
+fn group_member_name(p: &whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo) -> String {
+    p.display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| p.jid.user.as_str().to_string())
+}
+
+fn duration_label(secs: u32) -> String {
+    const DAY: u32 = 86_400;
+    const HOUR: u32 = 3_600;
+    const MINUTE: u32 = 60;
+    if secs.is_multiple_of(DAY) {
+        let d = secs / DAY;
+        format!("{d} day{}", if d == 1 { "" } else { "s" })
+    } else if secs.is_multiple_of(HOUR) {
+        let h = secs / HOUR;
+        format!("{h} hour{}", if h == 1 { "" } else { "s" })
+    } else if secs.is_multiple_of(MINUTE) {
+        let m = secs / MINUTE;
+        format!("{m} minute{}", if m == 1 { "" } else { "s" })
+    } else {
+        format!("{secs} seconds")
+    }
+}
+
+/// User-visible text for one group notification action, or `None` when the
+/// action carries nothing the timeline should show.
+fn group_update_text(g: &GroupUpdate) -> Option<String> {
+    use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as A;
+    use whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo;
+    let actor = group_actor_name(g);
+    let names = |members: &[GroupParticipantInfo]| {
+        members
+            .iter()
+            .map(group_member_name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // Own arrival/departure renders as join/leave; anything else names the
+    // actor explicitly.
+    let self_action = |members: &[GroupParticipantInfo]| {
+        members.len() == 1
+            && g.participant.as_ref().is_some_and(|p| {
+                members
+                    .first()
+                    .is_some_and(|m| m.jid.to_string() == p.to_string())
+            })
+    };
+    Some(match g.action.as_ref() {
+        A::Add { participants, .. } => {
+            if self_action(participants) {
+                format!("{} joined", names(participants))
+            } else {
+                format!("{} added {}", actor, names(participants))
+            }
+        }
+        A::Remove { participants, .. } => {
+            if self_action(participants) {
+                format!("{} left", names(participants))
+            } else {
+                format!("{} removed {}", actor, names(participants))
+            }
+        }
+        A::Promote { participants, .. } => {
+            format!("{} promoted {} to admin", actor, names(participants))
+        }
+        A::Demote { participants, .. } => format!("{} demoted {}", actor, names(participants)),
+        A::Subject { subject, .. } => {
+            format!("{} changed the subject to \u{201c}{subject}\u{201d}", actor)
+        }
+        A::Description {
+            id: _, description, ..
+        } => match description {
+            Some(_) => format!("{actor} changed the group description"),
+            None => format!("{actor} deleted the group description"),
+        },
+        A::Locked { .. } => format!("{actor} restricted group info editing to admins"),
+        A::Unlocked => format!("{actor} allowed all members to edit group info"),
+        A::Announce => format!("{actor} allowed only admins to send messages"),
+        A::NotAnnounce => format!("{actor} allowed all members to send messages"),
+        A::Ephemeral { expiration, .. } => {
+            if *expiration == 0 {
+                format!("{actor} turned off disappearing messages")
+            } else {
+                format!(
+                    "{} set disappearing messages to {}",
+                    actor,
+                    duration_label(*expiration)
+                )
+            }
+        }
+        A::MembershipApprovalMode { enabled, .. } => {
+            if *enabled {
+                format!("{actor} turned on member approval")
+            } else {
+                format!("{actor} turned off member approval")
+            }
+        }
+        A::MemberAddMode { mode, .. } => {
+            format!("{actor} changed who can add members ({mode})")
+        }
+        A::Invite { .. } => format!("{actor} joined via invite link"),
+        A::RevokeInvite => format!("{actor} reset the invite link"),
+        _ => return None,
+    })
 }
 
 fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
     let info = &m.info;
     // Task 19: the op rides with the payload so the actor backstop applies
     // the same outcome the durability hook committed (no re-classification).
-    let (kind, body, media_id, op) = match inbound_outcome(m) {
-        IntakeOutcome::Insert(row) => (row.kind, row.body, row.media_id, ReceivedOp::Insert),
+    let (kind, body, media_id, view_once, content_blob, op) = match inbound_outcome(m) {
+        IntakeOutcome::Insert(row) => (
+            row.kind,
+            row.body,
+            row.media_id,
+            row.view_once,
+            row.content_blob,
+            ReceivedOp::Insert,
+        ),
         IntakeOutcome::Edit {
             target_id,
             body,
             kind,
             ..
-        } => (kind, body, None, ReceivedOp::Edit { target_id }),
+        } => (
+            kind,
+            body,
+            None,
+            false,
+            None,
+            ReceivedOp::Edit { target_id },
+        ),
         IntakeOutcome::Revoke { target_id, .. } => (
             "revoked".to_string(),
             String::new(),
+            None,
+            false,
             None,
             ReceivedOp::Revoke { target_id },
         ),
@@ -656,11 +1151,15 @@ fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
             "reaction".to_string(),
             emoji.clone(),
             None,
+            false,
+            None,
             ReceivedOp::React { target_id, emoji },
         ),
         IntakeOutcome::Drop => (
             "unsupported".to_string(),
             String::new(),
+            None,
+            false,
             None,
             ReceivedOp::Drop,
         ),
@@ -676,6 +1175,8 @@ fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
         media_id,
         quoted_id: quote_of(&m.message).map(|q| q.id),
         push_name: info.push_name.to_string(),
+        view_once,
+        content_blob,
         op,
     }
 }
@@ -1341,12 +1842,7 @@ mod tests {
         pm.r#type = Some(wa::message::protocol_message::Type::Revoke);
         let mut payload = wa::Message::default();
         payload.protocol_message = MessageField::some(pm);
-        let m = inbound(
-            payload,
-            "c@s.whatsapp.net",
-            "a@s.whatsapp.net",
-            "R9",
-        );
+        let m = inbound(payload, "c@s.whatsapp.net", "a@s.whatsapp.net", "R9");
         match inbound_outcome(&m) {
             IntakeOutcome::Revoke { chat, target_id } => {
                 assert_eq!(chat, "c@s.whatsapp.net");
@@ -1496,5 +1992,270 @@ mod tests {
                 jid: "5511999999999@s.whatsapp.net".into()
             })
         );
+    }
+
+    // -- Task 20: rich shapes -------------------------------------------
+
+    fn poll_msg(question: &str, options: &[&str]) -> wa::Message {
+        let mut proto = wa::message::PollCreationMessage::default();
+        proto.name = Some(question.to_string());
+        proto.options = options
+            .iter()
+            .map(|o| {
+                let mut opt = wa::message::poll_creation_message::Option::default();
+                opt.option_name = Some(o.to_string());
+                opt
+            })
+            .collect();
+        let mut msg = wa::Message::default();
+        msg.poll_creation_message_v3 = MessageField::some(proto);
+        msg
+    }
+
+    #[test]
+    fn poll_keeps_question_and_options() {
+        let content = wa_to_content(&poll_msg("Lunch?", &["Sushi", "Pizza"]));
+        assert_eq!(
+            content,
+            MessageContent::Poll {
+                question: "Lunch?".to_string(),
+                options: vec!["Sushi".to_string(), "Pizza".to_string()],
+            }
+        );
+        let (kind, body, _, _, view_once, blob) = content_to_row_parts(content);
+        assert_eq!(kind, "poll");
+        assert_eq!(body, "Lunch?");
+        assert!(!view_once);
+        assert_eq!(
+            rich::parse_poll_options(blob.as_deref()),
+            vec!["Sushi".to_string(), "Pizza".to_string()]
+        );
+    }
+
+    #[test]
+    fn event_maps_fields() {
+        let mut proto = wa::message::EventMessage::default();
+        proto.name = Some("Launch".to_string());
+        proto.description = Some("Party".to_string());
+        proto.start_time = Some(1_700_000_000_000);
+        proto.join_link = Some("https://call.link".to_string());
+        let mut loc = wa::message::LocationMessage::default();
+        loc.name = Some("Club".to_string());
+        proto.location = MessageField::some(loc);
+        let mut msg = wa::Message::default();
+        msg.event_message = MessageField::some(proto);
+        let content = wa_to_content(&msg);
+        assert_eq!(
+            content,
+            MessageContent::Event {
+                name: "Launch".to_string(),
+                description: Some("Party".to_string()),
+                start_ms: Some(1_700_000_000_000),
+                end_ms: None,
+                location_name: Some("Club".to_string()),
+                join_link: Some("https://call.link".to_string()),
+            }
+        );
+        let (kind, body, _, _, _, blob) = content_to_row_parts(content);
+        assert_eq!((kind.as_str(), body.as_str()), ("event", "Launch"));
+        let details = rich::parse_event_blob(blob.as_deref());
+        assert_eq!(details.location_name.as_deref(), Some("Club"));
+        assert_eq!(details.start_ms, Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn location_maps_coords_and_name() {
+        let mut proto = wa::message::LocationMessage::default();
+        proto.degrees_latitude = Some(-23.5614);
+        proto.degrees_longitude = Some(-46.6559);
+        proto.name = Some("MASP".to_string());
+        proto.address = Some("Av. Paulista".to_string());
+        let mut msg = wa::Message::default();
+        msg.location_message = MessageField::some(proto);
+        let content = wa_to_content(&msg);
+        assert_eq!(
+            content,
+            MessageContent::Location {
+                lat: -23.5614,
+                lng: -46.6559,
+                name: Some("MASP".to_string()),
+                address: Some("Av. Paulista".to_string()),
+            }
+        );
+        let (kind, body, _, _, _, blob) = content_to_row_parts(content);
+        assert_eq!((kind.as_str(), body.as_str()), ("location", "MASP"));
+        assert_eq!(
+            rich::parse_location_blob(blob.as_deref()),
+            Some(rich::LocationBlob {
+                lat: -23.5614,
+                lng: -46.6559,
+                name: Some("MASP".to_string()),
+                address: Some("Av. Paulista".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn contact_maps_first_card() {
+        let mut proto = wa::message::ContactMessage::default();
+        proto.display_name = Some("Ada".to_string());
+        proto.vcard = Some("BEGIN:VCARD\nFN:Ada\nEND:VCARD".to_string());
+        let mut msg = wa::Message::default();
+        msg.contact_message = MessageField::some(proto);
+        let content = wa_to_content(&msg);
+        assert_eq!(
+            content,
+            MessageContent::Contact {
+                display_name: "Ada".to_string(),
+                vcard: Some("BEGIN:VCARD\nFN:Ada\nEND:VCARD".to_string()),
+                count: 1,
+            }
+        );
+        let (kind, body, _, _, _, blob) = content_to_row_parts(content);
+        assert_eq!((kind.as_str(), body.as_str()), ("contact", "Ada"));
+        let (vcard, count) = rich::parse_contact_blob(blob.as_deref());
+        assert_eq!(count, 1);
+        assert!(vcard.is_some());
+    }
+
+    #[test]
+    fn poll_vote_and_event_response_carry_parent_id() {
+        let mut key = wa::MessageKey::default();
+        key.id = Some("POLL1".to_string());
+        let mut upd = wa::message::PollUpdateMessage::default();
+        upd.poll_creation_message_key = MessageField::some(key);
+        let mut msg = wa::Message::default();
+        msg.poll_update_message = MessageField::some(upd);
+        assert_eq!(
+            wa_to_content(&msg),
+            MessageContent::PollVote {
+                poll_id: "POLL1".to_string()
+            }
+        );
+        let (kind, body, _, _, _, _) = content_to_row_parts(wa_to_content(&msg));
+        assert_eq!((kind.as_str(), body.as_str()), ("poll_vote", "POLL1"));
+
+        let mut ekey = wa::MessageKey::default();
+        ekey.id = Some("EV1".to_string());
+        let mut enc = wa::message::EncEventResponseMessage::default();
+        enc.event_creation_message_key = MessageField::some(ekey);
+        let mut msg = wa::Message::default();
+        msg.enc_event_response_message = MessageField::some(enc);
+        assert_eq!(
+            wa_to_content(&msg),
+            MessageContent::EventResponse {
+                event_id: "EV1".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn view_once_flag_sets_row_marker() {
+        let mut proto = ImageMessage::default();
+        proto.caption = Some("secret".to_string());
+        proto.view_once = Some(true);
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(proto);
+        let row = inbound_to_row(&inbound(msg, "c@s.whatsapp.net", "s@s.whatsapp.net", "m1"));
+        assert_eq!(row.kind, "image");
+        assert!(row.view_once);
+        assert_eq!(row.body, "secret");
+    }
+
+    #[test]
+    fn rich_rows_round_trip_through_inbound() {
+        let row = inbound_to_row(&inbound(
+            poll_msg("Q?", &["A", "B"]),
+            "c@s.whatsapp.net",
+            "s@s.whatsapp.net",
+            "p1",
+        ));
+        assert_eq!(row.kind, "poll");
+        assert!(!row.view_once);
+        assert!(row.content_blob.is_some());
+    }
+
+    #[test]
+    fn edited_rich_content_renders_like_its_replacement() {
+        // Tasks 19+20 union: `Edited` recurses through the Task 20 6-tuple,
+        // so an edit replacing a message with a poll yields the poll row.
+        let edited = MessageContent::Edited {
+            target_id: "T1".to_string(),
+            content: Box::new(MessageContent::Poll {
+                question: "Q?".to_string(),
+                options: vec!["A".to_string(), "B".to_string()],
+            }),
+        };
+        let (kind, body, media_id, revoked, view_once, blob) = content_to_row_parts(edited);
+        assert_eq!(kind, "poll");
+        assert_eq!(body, "Q?");
+        assert_eq!(media_id, None);
+        assert!(!revoked);
+        assert!(!view_once);
+        assert_eq!(
+            rich::parse_poll_options(blob.as_deref()),
+            vec!["A".to_string(), "B".to_string()]
+        );
+    }
+
+    use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction, GroupParticipantInfo};
+
+    fn group_update(action: GroupNotificationAction) -> GroupUpdate {
+        GroupUpdate::builder()
+            .group_jid("123@g.us".parse::<Jid>().unwrap())
+            .timestamp(ts())
+            .is_lid_addressing_mode(false)
+            .notification_id("notif-1".to_string())
+            .participant("111@s.whatsapp.net".parse::<Jid>().unwrap())
+            .action(Box::new(action))
+            .build()
+    }
+
+    fn member(jid: &str) -> GroupParticipantInfo {
+        GroupParticipantInfo::builder()
+            .jid(jid.parse::<Jid>().unwrap())
+            .build()
+    }
+
+    fn add_action() -> GroupNotificationAction {
+        GroupNotificationAction::add()
+            .participants(vec![member("222@s.whatsapp.net")])
+            .maybe_reason(None)
+            .build()
+    }
+
+    #[test]
+    fn group_add_maps_to_system_row() {
+        let row = group_update_to_system_row(&group_update(add_action()))
+            .expect("add produces a system row");
+        assert_eq!(row.chat, "123@g.us");
+        assert_eq!(row.kind, "system");
+        assert!(row.body.contains("added"), "body: {}", row.body);
+        // Redelivery converges on the same idempotent row.
+        let again = group_update_to_system_row(&group_update(add_action())).unwrap();
+        assert_eq!(row.id, again.id);
+    }
+
+    #[test]
+    fn group_subject_maps_to_system_row() {
+        let subject = GroupNotificationAction::subject()
+            .subject("Alpine club".to_string())
+            .maybe_subject_owner(None)
+            .maybe_subject_owner_pn(None)
+            .maybe_subject_owner_username(None)
+            .maybe_subject_time(None)
+            .build();
+        let row = group_update_to_system_row(&group_update(subject))
+            .expect("subject produces a system row");
+        assert_eq!(row.kind, "system");
+        assert!(row.body.contains("Alpine club"), "body: {}", row.body);
+    }
+
+    #[test]
+    fn group_modify_stays_silent() {
+        let modify = GroupNotificationAction::modify()
+            .participants(Vec::new())
+            .build();
+        assert!(group_update_to_system_row(&group_update(modify)).is_none());
     }
 }

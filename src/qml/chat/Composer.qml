@@ -17,8 +17,9 @@ ColumnLayout {
     // Editing an own message confirms here (with the target id) instead of
     // sending: ChatPage drives it through `editMessage`.
     signal editConfirmRequested(string msgId, string body)
-    // TODO(backend): media upload, polls, events and contacts land in a
-    // later lot; kinds are "file", "photos", "poll", "event", "contact".
+    // Attach intents: "file"/"photos" open their dialogs inline, "poll",
+    // "event", "contact" and "location" emit for the creation dialogs the
+    // send lot provides (Task 20).
     signal attachPicked(string kind)
     // Chosen local file for the Task 11 `UploadMedia` command (kind is
     // "file" or "photos", fileUrl is the picked `file://` URL).
@@ -178,15 +179,17 @@ ColumnLayout {
                         rowSpacing: Kirigami.Units.smallSpacing
                         columnSpacing: Kirigami.Units.largeSpacing
 
-                        // Media kinds open a file dialog straight away (P2-4);
-                        // polls, events and contacts stay disabled until P3.
+                        // Media kinds open a file dialog straight away (P2-4).
+                        // Poll/event/contact/location emit `attachPicked`;
+                        // their creation dialogs land with the send lot.
                         Repeater {
                             model: [
                                 { kind: "file", label: i18nc("@action:button", "File"), icon: "document-new", ready: true },
                                 { kind: "photos", label: i18nc("@action:button", "Photos and videos"), icon: "image-x-generic", ready: true },
-                                { kind: "poll", label: i18nc("@action:button", "Poll"), icon: "view-statistics", ready: false },
-                                { kind: "event", label: i18nc("@action:button", "Event"), icon: "appointment-new", ready: false },
-                                { kind: "contact", label: i18nc("@action:button", "Contact"), icon: "contact-new", ready: false }
+                                { kind: "poll", label: i18nc("@action:button", "Poll"), icon: "view-statistics", ready: true },
+                                { kind: "event", label: i18nc("@action:button", "Event"), icon: "appointment-new", ready: true },
+                                { kind: "contact", label: i18nc("@action:button", "Contact"), icon: "contact-new", ready: true },
+                                { kind: "location", label: i18nc("@action:button", "Location"), icon: "mark-location", ready: true }
                             ]
                             delegate: ColumnLayout {
                                 required property var modelData
