@@ -232,7 +232,10 @@ pub fn received_to_row(m: &ReceivedMessage) -> MessageRow {
 /// Outcome of one group-notification intake.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupIntakeOutcome {
-    /// A metadata or membership write landed for the group.
+    /// A metadata or membership write succeeded for the group. This means
+    /// "the store write landed", not "a row changed": upserts report
+    /// success even when the values are identical, so this stays true on
+    /// redelivery. Gate refresh decisions on `system_inserted`, not here.
     pub applied: bool,
     /// The system timeline row is newly inserted (`false` = duplicate).
     pub system_inserted: bool,
