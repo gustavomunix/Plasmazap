@@ -84,6 +84,9 @@ pub const ROLE_LAST_MESSAGE_SENDER_NAME: i32 = 269;
 /// True when the display name is a phone/raw-JID fallback rather than a
 /// real name: the delegate shows a person/group icon, never initials.
 pub const ROLE_IS_FALLBACK_NAME: i32 = 270;
+/// Cached profile picture (`file://` URL, empty when unknown) for the row's
+/// avatar (Task 5).
+pub const ROLE_AVATAR_URL: i32 = 271;
 
 /// Plain-data chat row for the model (store order: pinned first, then recency).
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +112,8 @@ pub struct ChatRowView {
     pub last_message_is_own: bool,
     /// Group sender of the latest message (resolved name; empty for DMs).
     pub last_message_sender_name: String,
+    /// Cached profile picture (`file://` URL or empty) for this row (Task 5).
+    pub avatar_url: String,
 }
 
 impl From<&ChatRow> for ChatRowView {
@@ -129,6 +134,7 @@ impl From<&ChatRow> for ChatRowView {
             last_message: String::new(),
             last_message_is_own: false,
             last_message_sender_name: String::new(),
+            avatar_url: String::new(),
         }
     }
 }
@@ -149,6 +155,11 @@ impl ChatRowView {
                     crate::store::names::resolve_sender_name(conn, &p.sender);
             }
         }
+        v.avatar_url = crate::store::avatars::avatar_url_for(
+            conn,
+            crate::store::avatars::AvatarOwner::Chat,
+            &canon,
+        );
         v
     }
 }
@@ -281,6 +292,9 @@ impl ChatListState {
                 Cell::Text(if hidden { String::new() } else { r.last_message_sender_name.clone() })
             }
             ROLE_IS_FALLBACK_NAME => Cell::Bool(!hidden && r.is_fallback_name),
+            ROLE_AVATAR_URL => {
+                Cell::Text(if hidden { String::new() } else { r.avatar_url.clone() })
+            }
             _ => Cell::Text(String::new()),
         }
     }
@@ -373,6 +387,8 @@ impl ChatListState {
     pub fn jids_for_event(ev: &DomainEvent) -> Vec<String> {
         match ev {
             DomainEvent::Delta(ModelDelta::ChatUpserted { jid }) => vec![jid.clone()],
+            // A finished picture fetch re-reads the row for the new `avatarUrl`.
+            DomainEvent::Delta(ModelDelta::AvatarChanged { jid }) => vec![jid.clone()],
             DomainEvent::ContactChanged { jid, .. } => vec![jid.clone()],
             DomainEvent::GroupChanged { jid, .. } => vec![jid.clone()],
             DomainEvent::Delta(ModelDelta::MessagesInserted { chat, .. }) => vec![chat.clone()],
@@ -703,6 +719,7 @@ impl qobject::ChatListModel {
         h.insert(ROLE_LAST_MESSAGE_IS_OWN, QByteArray::from("lastMessageIsOwn"));
         h.insert(ROLE_LAST_MESSAGE_SENDER_NAME, QByteArray::from("lastMessageSenderName"));
         h.insert(ROLE_IS_FALLBACK_NAME, QByteArray::from("isFallbackName"));
+        h.insert(ROLE_AVATAR_URL, QByteArray::from("avatarUrl"));
         h
     }
 }
@@ -1091,6 +1108,41 @@ mod tests {
         assert_eq!(s.cell(dm, ROLE_UNREAD, 0), Cell::Int(0));
         s.unlock("a@s.whatsapp.net");
         assert_eq!(s.cell(dm, ROLE_UNREAD, 0), Cell::Int(5));
+    }
+
+    #[test]
+    fn avatar_url_role_reads_cached_picture() {
+        use crate::store::avatars::{AvatarOwner, record_avatar};
+        let (_d, conn) = preview_db();
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        // No cached picture: the role is the empty fallback.
+        assert_eq!(s.cell(dm, ROLE_AVATAR_URL, 0), Cell::Text(String::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        let bytes = b"\xff\xd8fake-jpeg";
+        let path = crate::store::avatars::write_avatar(&media, "a@s.whatsapp.net", "pic7", bytes).unwrap();
+        record_avatar(&conn, AvatarOwner::Chat, "a@s.whatsapp.net", "pic7", &path);
+        // The avatar delta re-reads the row (same path as a chat upsert).
+        let jids = ChatListState::jids_for_event(&DomainEvent::Delta(ModelDelta::AvatarChanged {
+            jid: "a@s.whatsapp.net".into(),
+        }));
+        assert_eq!(jids, ["a@s.whatsapp.net".to_string()]);
+        let plan = s.plan_upsert(&conn, "a@s.whatsapp.net");
+        s.commit_upsert(plan);
+        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        let Cell::Text(url) = s.cell(dm, ROLE_AVATAR_URL, 0) else {
+            panic!("avatarUrl role must be text");
+        };
+        assert!(url.starts_with("file://"), "{url}");
+        assert!(url.ends_with(".jpg"), "{url}");
+        // Locked rows hide the avatar like every other preview role.
+        conn.execute("UPDATE chats SET locked = 1 WHERE jid = 'a@s.whatsapp.net'", []).unwrap();
+        let mut locked = ChatListState::new();
+        locked.replace(&conn);
+        let li = locked.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        assert_eq!(locked.cell(li, ROLE_AVATAR_URL, 0), Cell::Text(String::new()));
     }
 }
 

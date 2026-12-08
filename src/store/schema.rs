@@ -198,6 +198,14 @@ CREATE TABLE IF NOT EXISTS calls(
 );
 ";
 
+/// v3 delta: cached profile-picture paths beside the server picture ids
+/// (Task 5). Applied once by the migration runner; `V2_SCHEMA` stays frozen
+/// for the v2 table-shape test above.
+pub const V3_DELTA: &str = "
+ALTER TABLE chats ADD COLUMN avatar_path TEXT;
+ALTER TABLE contacts ADD COLUMN avatar_path TEXT;
+";
+
 /// Every table `V2_SCHEMA` must create (checked by `schema_v1_creates_all_tables`).
 pub const V2_TABLES: &[&str] = &[
     "account",

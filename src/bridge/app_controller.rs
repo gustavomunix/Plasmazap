@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::QString;
 
-use crate::backend::messages::{Command, DomainEvent, EventSink, PairMode, hub};
+use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, PairMode, hub};
 use crate::bridge::qr_image::qr_matrix;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +23,9 @@ pub struct ControllerState {
     /// History-sync progress (0–100); -1 while idle. Fed by the backend
     /// `SyncProgress` delta path so `ChatListPage` can show it.
     pub sync_progress: i32,
+    /// Own profile picture (`file://` URL or empty) for the rail footer
+    /// (Task 5). Refreshed from the store, never through QML.
+    pub self_avatar_url: String,
 }
 
 impl Default for ControllerState {
@@ -37,6 +40,7 @@ impl Default for ControllerState {
             error: String::new(),
             banned: false,
             sync_progress: -1,
+            self_avatar_url: String::new(),
         }
     }
 }
@@ -192,6 +196,7 @@ pub mod qobject {
         #[qproperty(QString, error_text)]
         #[qproperty(bool, banned)]
         #[qproperty(i32, sync_progress)]
+        #[qproperty(QString, self_avatar_url)]
         type AppController = super::AppControllerRust;
 
         #[qinvokable]
@@ -221,6 +226,7 @@ pub struct AppControllerRust {
     error_text: QString,
     banned: bool,
     sync_progress: i32,
+    self_avatar_url: QString,
     ctl: ControllerState,
 }
 
@@ -238,9 +244,23 @@ impl Default for AppControllerRust {
             error_text: QString::default(),
             banned: false,
             sync_progress: ctl.sync_progress,
+            self_avatar_url: QString::default(),
             ctl,
         }
     }
+}
+
+/// The paired account's own picture from the published database (`""` when
+/// no database is published yet or no picture is cached). Read on database
+/// and avatar events only — never per frame, never through QML.
+pub fn read_self_avatar_url() -> String {
+    let Some((path, key)) = crate::store::active_db::active_db() else {
+        return String::new();
+    };
+    let Ok(conn) = crate::store::open_p1(&path, &key) else {
+        return String::new();
+    };
+    crate::store::avatars::self_avatar_url(&conn)
 }
 
 impl qobject::AppController {
@@ -257,10 +277,21 @@ impl qobject::AppController {
         self.as_mut().set_error_text(QString::from(&c.error));
         self.as_mut().set_banned(c.banned);
         self.as_mut().set_sync_progress(c.sync_progress);
+        self.as_mut().set_self_avatar_url(QString::from(&c.self_avatar_url));
     }
 
     fn apply(mut self: Pin<&mut Self>, ev: &DomainEvent) {
         reduce(&mut self.as_mut().rust_mut().ctl, ev);
+        // The own picture lands after connect (bulk sweep) and on later
+        // picture changes: re-read the store copy on exactly those events.
+        if matches!(
+            ev,
+            DomainEvent::DatabaseReady
+                | DomainEvent::Connected
+                | DomainEvent::Delta(ModelDelta::AvatarChanged { .. })
+        ) {
+            self.as_mut().rust_mut().ctl.self_avatar_url = read_self_avatar_url();
+        }
         self.sync();
     }
 
@@ -481,6 +512,33 @@ mod tests {
         assert_eq!(s.sync_progress, 75);
         reduce(&mut s, &DomainEvent::Connected);
         assert_eq!(s.sync_progress, -1);
+    }
+
+    #[test]
+    fn self_avatar_url_reads_published_database() {
+        use crate::store::active_db::{
+            active_db, clear_active_db, lock_registry_for_test_blocking, set_active_db,
+        };
+        let _guard = lock_registry_for_test_blocking();
+        clear_active_db();
+        assert!(active_db().is_none());
+        assert_eq!(read_self_avatar_url(), "");
+        let dir = tempfile::tempdir().unwrap();
+        let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let db_path = dir.path().join("app.db");
+        let conn = crate::store::open_p1(&db_path, key).unwrap();
+        // No picture cached yet: empty, not a crash.
+        set_active_db(&db_path, key);
+        assert_eq!(read_self_avatar_url(), "");
+        let media = dir.path().join("media");
+        let path =
+            crate::store::avatars::write_avatar(&media, "self@s.whatsapp.net", "p", b"\xff\xd8s")
+                .unwrap();
+        crate::store::avatars::record_self_avatar(&conn, "acc1", &path);
+        drop(conn);
+        assert_eq!(read_self_avatar_url(), format!("file://{}", path.display()));
+        clear_active_db();
+        assert_eq!(read_self_avatar_url(), "");
     }
 
     #[test]

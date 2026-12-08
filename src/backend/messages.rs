@@ -96,6 +96,9 @@ pub struct ReceiptMark {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelDelta {
     ChatUpserted { jid: String },
+    /// A profile picture finished caching for `jid` (Task 5): the models
+    /// re-read the row (new `avatarUrl`) exactly like a chat upsert.
+    AvatarChanged { jid: String },
     MessagesInserted { chat: String, rows: usize },
     ReceiptChanged { chat: String },
     PresenceChanged { chat: String },

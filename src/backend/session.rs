@@ -22,6 +22,11 @@ use super::messages::translate;
 use super::messages::{DomainEvent, PairMode};
 use crate::store::open_p1;
 use whatsapp_rust::client::Client;
+use whatsapp_rust::http::{HttpClient, HttpRequest, UreqHttpClient};
+use whatsapp_rust::{
+    ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
+    Server,
+};
 use whatsapp_rust::types::events::{EventInterest, Subscription};
 use whatsapp_rust::{CallbackEventHandler, EventDelivery};
 
@@ -216,6 +221,73 @@ impl LinkDriver for WaLink {
             .ok()
             .and_then(|meta| meta.subject)
             .and_then(|s| (!s.trim().is_empty()).then_some(s))
+    }
+
+    /// Preview-size profile picture for `jid` (Task 5): `pictures().lookup`
+    /// with an explicit Contact/Group route (verified against v0.8.0
+    /// `features/pictures.rs`), then a plain HTTPS GET of the returned URL
+    /// through the crate's `UreqHttpClient`. Lookup rejections and download
+    /// failures map to `Failed` (caller keeps its cache); only an explicit
+    /// not-found/not-authorized outcome maps to `Gone` (caller clears it).
+    /// Never invents bytes, never logs the URL or the JID.
+    async fn fetch_avatar(
+        &self,
+        jid: String,
+        known_id: Option<String>,
+    ) -> super::actor::AvatarFetch {
+        use super::actor::AvatarFetch;
+        let Some(client) = self.handle.lock().await.as_ref().map(|h| h.client()) else {
+            return AvatarFetch::Failed;
+        };
+        let Ok(parsed) = jid.parse::<whatsapp_rust::Jid>() else {
+            return AvatarFetch::Failed;
+        };
+        // Groups resolve on the group route; everything else (contacts, self,
+        // LIDs) on the contact route.
+        let target = if parsed.server == Server::Group {
+            ProfilePictureTarget::Group(&parsed)
+        } else {
+            ProfilePictureTarget::Contact(&parsed)
+        };
+        let request = ProfilePictureRequest::new(target, ProfilePictureType::Preview)
+            .existing_id(known_id.as_deref());
+        let outcome = match client.pictures().lookup(request).await {
+            Err(_) => return AvatarFetch::Failed,
+            Ok(outcome) => outcome,
+        };
+        let picture = match outcome {
+            ProfilePictureLookup::Found(picture) => picture,
+            ProfilePictureLookup::Unchanged => return AvatarFetch::Unchanged,
+            ProfilePictureLookup::NotFound | ProfilePictureLookup::NotAuthorized => {
+                return AvatarFetch::Gone;
+            }
+            // `#[non_exhaustive]`: future outcomes keep the cache by default.
+            _ => return AvatarFetch::Failed,
+        };
+        if picture.url.is_empty() || picture.id.is_empty() {
+            return AvatarFetch::Failed;
+        }
+        let Ok(response) = UreqHttpClient::new().execute(HttpRequest::get(picture.url)).await
+        else {
+            return AvatarFetch::Failed;
+        };
+        let body = response.body;
+        // Previews are small JPEGs: bound the size and check the magic so an
+        // error page can never land in the avatar cache. Status and length
+        // only — never the URL, which names the account's CDN object.
+        if response.status_code != 200
+            || body.len() > 512 * 1024
+            || body.len() < 2
+            || body[..2] != [0xFF, 0xD8]
+        {
+            log::warn!(
+                "avatar download rejected: status={} len={}",
+                response.status_code,
+                body.len()
+            );
+            return AvatarFetch::Failed;
+        }
+        AvatarFetch::Fresh(body, picture.id)
     }
 
     /// Phone-number JID for a `@lid` JID from the crate's LID∼PN cache
