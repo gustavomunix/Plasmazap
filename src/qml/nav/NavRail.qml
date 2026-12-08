@@ -149,6 +149,17 @@ Kirigami.Page {
             entryIcon: "folder-pictures"
             entryLabel: i18nc("@action:button", "Media")
         }
+        // Task 22 stub sections (PlaceholderMessage pages until their lots).
+        RailEntry {
+            section: "bots"
+            entryIcon: "user-identity"
+            entryLabel: i18nc("@action:button", "Bots")
+        }
+        RailEntry {
+            section: "business"
+            entryIcon: "office-report"
+            entryLabel: i18nc("@action:button", "Business")
+        }
 
         // Collapsible "More" group (Locked, Archived, Starred): the expander
         // stays present in both shells (icon-only in narrow shells, entries

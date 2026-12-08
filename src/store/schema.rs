@@ -215,6 +215,68 @@ CREATE INDEX IF NOT EXISTS idx_messages_starred ON messages(ts DESC) WHERE starr
 CREATE INDEX IF NOT EXISTS idx_jid_alias_canonical ON jid_alias(canonical);
 ";
 
+/// v5 delta (Task 22, wave-4 core): status/newsletter/privacy/scheduled/
+/// business caches for the wave-4 domains. Newsletter messages reuse the
+/// existing `chats`/`messages` tables (chat `kind = 'newsletter'`); the
+/// `newsletters` table itself pre-dates v5, so only its new columns land
+/// here as `ALTER`s. Every statement is idempotent under the version gate.
+pub const V5_DELTA: &str = "
+CREATE TABLE IF NOT EXISTS statuses(
+  status_id TEXT PRIMARY KEY,
+  sender_jid TEXT NOT NULL DEFAULT '',
+  ts_ms INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  media_id TEXT,
+  privacy TEXT NOT NULL DEFAULT '',
+  revoked INTEGER NOT NULL DEFAULT 0,
+  expired INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS status_mutes(
+  jid TEXT PRIMARY KEY
+);
+ALTER TABLE newsletters ADD COLUMN invite_code TEXT;
+ALTER TABLE newsletters ADD COLUMN picture_id TEXT;
+CREATE TABLE IF NOT EXISTS blocked(
+  jid TEXT PRIMARY KEY,
+  ts_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS privacy_cache(
+  category TEXT PRIMARY KEY,
+  value TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS scheduled_local(
+  id TEXT PRIMARY KEY,
+  chat TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  quoted_id TEXT,
+  due_ts_ms INTEGER NOT NULL DEFAULT 0,
+  done INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS quick_replies(
+  id TEXT PRIMARY KEY,
+  shortcut TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS business_profiles(
+  jid TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  cover_id TEXT
+);
+CREATE TABLE IF NOT EXISTS catalog_products(
+  id TEXT PRIMARY KEY,
+  jid TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  price_text TEXT NOT NULL DEFAULT '',
+  image_url TEXT
+);
+CREATE TABLE IF NOT EXISTS settings_kv(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL DEFAULT ''
+);
+";
+
 /// Every table `V2_SCHEMA` must create (checked by `schema_v1_creates_all_tables`).
 pub const V2_TABLES: &[&str] = &[
     "account",

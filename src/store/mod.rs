@@ -7,6 +7,7 @@ use rusqlite::Connection;
 
 pub mod active_db;
 pub mod avatars;
+pub mod business;
 pub mod calls;
 pub mod chats;
 pub mod contacts;
@@ -16,7 +17,11 @@ pub mod media;
 pub mod messages;
 pub mod migrations;
 pub mod names;
+pub mod newsletters;
+pub mod privacy;
+pub mod scheduled;
 pub mod schema;
+pub mod status;
 
 #[derive(thiserror::Error, Debug)]
 pub enum StoreError {

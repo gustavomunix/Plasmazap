@@ -7,7 +7,9 @@ use std::sync::Arc;
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::QString;
 
-use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, PairMode, hub};
+use crate::backend::messages::{
+    Command, DomainEvent, EventSink, ModelDelta, PairMode, hub, next_req_id,
+};
 use crate::bridge::qr_image::qr_matrix;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +28,11 @@ pub struct ControllerState {
     /// Own profile picture (`file://` URL or empty) for the rail footer
     /// (Task 5). Refreshed from the store, never through QML.
     pub self_avatar_url: String,
+    /// Own profile fields (Task 22): empty until the profile lot feeds
+    /// them from the store; the setters below mirror edits optimistically.
+    pub self_name: String,
+    pub self_about: String,
+    pub self_status_text: String,
 }
 
 impl Default for ControllerState {
@@ -41,6 +48,9 @@ impl Default for ControllerState {
             banned: false,
             sync_progress: -1,
             self_avatar_url: String::new(),
+            self_name: String::new(),
+            self_about: String::new(),
+            self_status_text: String::new(),
         }
     }
 }
@@ -214,6 +224,12 @@ pub mod qobject {
         #[qproperty(bool, banned)]
         #[qproperty(i32, sync_progress)]
         #[qproperty(QString, self_avatar_url)]
+        // Custom WRITE writers: the generated property setters would be
+        // `setSelfName`/`setSelfAbout` slots, clashing with the invokables
+        // of the same QML names below (ambiguous C++ overloads).
+        #[qproperty(QString, self_name, READ, WRITE = write_self_name, NOTIFY)]
+        #[qproperty(QString, self_about, READ, WRITE = write_self_about, NOTIFY)]
+        #[qproperty(QString, self_status_text)]
         type AppController = super::AppControllerRust;
 
         #[qinvokable]
@@ -226,6 +242,39 @@ pub mod qobject {
         fn clear_error(self: Pin<&mut AppController>);
         #[qinvokable]
         fn retry(self: Pin<&mut AppController>);
+        // Task 22 (wave-4 core): each invokable sends its matching
+        // `Command`; the backend stubs answer `Unsupported` until their
+        // lots land.
+        #[qinvokable]
+        fn set_self_name(self: Pin<&mut AppController>, name: &QString);
+        #[qinvokable]
+        fn set_self_about(self: Pin<&mut AppController>, about: &QString);
+        #[qinvokable]
+        fn set_self_photo(self: Pin<&mut AppController>, url: &QString);
+        #[qinvokable]
+        fn remove_self_photo(self: Pin<&mut AppController>);
+        #[qinvokable]
+        fn security_code(self: Pin<&mut AppController>, jid: &QString);
+        #[qinvokable]
+        fn refresh_blocklist(self: Pin<&mut AppController>);
+        #[qinvokable]
+        fn refresh_privacy(self: Pin<&mut AppController>);
+        #[qinvokable]
+        fn set_privacy(self: Pin<&mut AppController>, category: &QString, value: &QString);
+        #[qinvokable]
+        fn report_spam(self: Pin<&mut AppController>, jid: &QString);
+        #[qinvokable]
+        fn refresh_bots(self: Pin<&mut AppController>);
+        #[qinvokable]
+        fn set_link_previews_disabled(self: Pin<&mut AppController>, disabled: bool);
+    }
+
+    unsafe extern "RustQt" {
+        #[cxx_name = "writeSelfName"]
+        fn write_self_name(self: Pin<&mut AppController>, value: QString);
+
+        #[cxx_name = "writeSelfAbout"]
+        fn write_self_about(self: Pin<&mut AppController>, value: QString);
     }
 
     impl cxx_qt::Threading for AppController {}
@@ -244,6 +293,9 @@ pub struct AppControllerRust {
     banned: bool,
     sync_progress: i32,
     self_avatar_url: QString,
+    self_name: QString,
+    self_about: QString,
+    self_status_text: QString,
     ctl: ControllerState,
 }
 
@@ -262,6 +314,9 @@ impl Default for AppControllerRust {
             banned: false,
             sync_progress: ctl.sync_progress,
             self_avatar_url: QString::default(),
+            self_name: QString::default(),
+            self_about: QString::default(),
+            self_status_text: QString::default(),
             ctl,
         }
     }
@@ -297,6 +352,10 @@ impl qobject::AppController {
         self.as_mut().set_sync_progress(c.sync_progress);
         self.as_mut()
             .set_self_avatar_url(QString::from(&c.self_avatar_url));
+        self.as_mut().write_self_name(QString::from(&c.self_name));
+        self.as_mut().write_self_about(QString::from(&c.self_about));
+        self.as_mut()
+            .set_self_status_text(QString::from(&c.self_status_text));
     }
 
     fn apply(mut self: Pin<&mut Self>, ev: &DomainEvent) {
@@ -352,6 +411,102 @@ impl qobject::AppController {
 
     fn clear_error(self: Pin<&mut Self>) {
         self.set_error(String::new());
+    }
+
+    // Task 22 (wave-4 core): profile/privacy/bots invokables. Each sends
+    // its matching `Command` (correlated with `next_req_id` where the
+    // command carries one); name/about edits also mirror into the
+    // QML properties optimistically — the backend ack lands with its lot.
+    fn set_self_name(mut self: Pin<&mut Self>, name: &QString) {
+        let name = name.to_string();
+        self.as_mut().rust_mut().ctl.self_name = name.clone();
+        self.sync();
+        hub().send(Command::SetSelfName {
+            req_id: next_req_id(),
+            name,
+        });
+    }
+
+    fn set_self_about(mut self: Pin<&mut Self>, about: &QString) {
+        let about = about.to_string();
+        self.as_mut().rust_mut().ctl.self_about = about.clone();
+        self.sync();
+        hub().send(Command::SetSelfAbout {
+            req_id: next_req_id(),
+            about,
+        });
+    }
+
+    fn set_self_photo(self: Pin<&mut Self>, url: &QString) {
+        let raw = url.to_string();
+        let path = raw.strip_prefix("file://").unwrap_or(&raw).to_string();
+        hub().send(Command::SetSelfPhoto {
+            req_id: next_req_id(),
+            path,
+        });
+    }
+
+    fn remove_self_photo(self: Pin<&mut Self>) {
+        hub().send(Command::RemoveSelfPhoto {
+            req_id: next_req_id(),
+        });
+    }
+
+    fn security_code(self: Pin<&mut Self>, jid: &QString) {
+        hub().send(Command::SecurityCode {
+            jid: jid.to_string(),
+        });
+    }
+
+    fn refresh_blocklist(self: Pin<&mut Self>) {
+        hub().send(Command::RefreshBlocklist {
+            req_id: next_req_id(),
+        });
+    }
+
+    fn refresh_privacy(self: Pin<&mut Self>) {
+        hub().send(Command::RefreshPrivacy {
+            req_id: next_req_id(),
+        });
+    }
+
+    fn set_privacy(self: Pin<&mut Self>, category: &QString, value: &QString) {
+        hub().send(Command::SetPrivacy {
+            req_id: next_req_id(),
+            category: category.to_string(),
+            value: value.to_string(),
+        });
+    }
+
+    fn report_spam(self: Pin<&mut Self>, jid: &QString) {
+        hub().send(Command::ReportSpam {
+            req_id: next_req_id(),
+            jid: jid.to_string(),
+        });
+    }
+
+    fn refresh_bots(self: Pin<&mut Self>) {
+        hub().send(Command::RefreshBots {
+            req_id: next_req_id(),
+        });
+    }
+
+    fn set_link_previews_disabled(self: Pin<&mut Self>, disabled: bool) {
+        hub().send(Command::SetLinkPreviewsDisabled { disabled });
+    }
+
+    // Custom property writers (see the `WRITE =` flags above): set the
+    // field and emit the notify signal; `sync()` drives them, and QML
+    // property assignment lands here without sending a command (the
+    // `setSelfName`/`setSelfAbout` invokables own the command path).
+    fn write_self_name(mut self: Pin<&mut Self>, value: QString) {
+        self.as_mut().rust_mut().self_name = value;
+        self.as_mut().self_name_changed();
+    }
+
+    fn write_self_about(mut self: Pin<&mut Self>, value: QString) {
+        self.as_mut().rust_mut().self_about = value;
+        self.as_mut().self_about_changed();
     }
 }
 

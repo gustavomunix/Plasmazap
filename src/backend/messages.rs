@@ -182,6 +182,163 @@ pub enum Command {
     JoinGroup {
         code: String,
     },
+    // Task 22 (wave-4 core): status / newsletters / contacts / profile /
+    // privacy / labels / scheduled / business / bots / settings-sync.
+    // Handled by the per-domain backend stubs until their own lots land.
+    PostStatusText {
+        req_id: u64,
+        body: String,
+        background_argb: u32,
+        font: i32,
+        privacy: String,
+    },
+    PostStatusImage {
+        req_id: u64,
+        media_id: String,
+        caption: String,
+        privacy: String,
+    },
+    PostStatusVideo {
+        req_id: u64,
+        media_id: String,
+        caption: String,
+        privacy: String,
+    },
+    RevokeStatus {
+        req_id: u64,
+        status_id: String,
+    },
+    SetStatusPrivacy {
+        req_id: u64,
+        privacy: String,
+    },
+    SetStatusMute {
+        jid: String,
+        muted: bool,
+    },
+    FollowNewsletter {
+        req_id: u64,
+        jid: String,
+    },
+    UnfollowNewsletter {
+        jid: String,
+    },
+    RefreshNewsletters {
+        req_id: u64,
+    },
+    LoadNewsletterMessages {
+        jid: String,
+        before_ts_ms: i64,
+        count: i32,
+    },
+    SendNewsletterReaction {
+        jid: String,
+        msg_id: String,
+        emoji: String,
+    },
+    CreateNewsletter {
+        req_id: u64,
+        name: String,
+        description: String,
+    },
+    UpdateNewsletter {
+        req_id: u64,
+        jid: String,
+        name: String,
+        description: String,
+    },
+    SearchContacts {
+        req_id: u64,
+        query: String,
+    },
+    SetSelfName {
+        req_id: u64,
+        name: String,
+    },
+    SetSelfAbout {
+        req_id: u64,
+        about: String,
+    },
+    SetSelfPhoto {
+        req_id: u64,
+        path: String,
+    },
+    RemoveSelfPhoto {
+        req_id: u64,
+    },
+    SecurityCode {
+        jid: String,
+    },
+    BlockUser {
+        req_id: u64,
+        jid: String,
+    },
+    UnblockUser {
+        jid: String,
+    },
+    RefreshBlocklist {
+        req_id: u64,
+    },
+    SetPrivacy {
+        req_id: u64,
+        category: String,
+        value: String,
+    },
+    RefreshPrivacy {
+        req_id: u64,
+    },
+    CreateLabel {
+        req_id: u64,
+        id: String,
+        name: String,
+        color: String,
+    },
+    DeleteLabel {
+        label_id: String,
+    },
+    ApplyChatLabels {
+        jid: String,
+        label_ids: Vec<String>,
+    },
+    SetQuickReply {
+        id: String,
+        shortcut: String,
+        body: String,
+    },
+    DeleteQuickReply {
+        id: String,
+    },
+    ScheduleMessage {
+        req_id: u64,
+        chat: String,
+        body: String,
+        quoted_id: Option<String>,
+        due_ts_ms: i64,
+    },
+    CancelScheduled {
+        id: String,
+    },
+    ReportSpam {
+        req_id: u64,
+        jid: String,
+    },
+    RefreshBots {
+        req_id: u64,
+    },
+    FetchBusinessProfile {
+        jid: String,
+    },
+    FetchCatalog {
+        jid: String,
+        after: String,
+    },
+    FetchOrder {
+        chat: String,
+        msg_id: String,
+    },
+    SetLinkPreviewsDisabled {
+        disabled: bool,
+    },
 }
 
 /// Correlated result for a `Command` that carries a `req_id` (L1f execution).
@@ -200,6 +357,9 @@ pub enum ErrorCode {
     /// Surfaced internal condition: a dropped full mailbox, or a valid
     /// command whose execution lands in a later lot (L1f). Never silent.
     Internal,
+    /// Task 22: a wave-4 command whose backend lot has not landed yet
+    /// (the per-domain stubs answer this explicitly, never silently).
+    Unsupported,
 }
 
 /// What the intake must do with one inbound payload (Task 19): fresh
@@ -333,6 +493,49 @@ pub enum ModelDelta {
     InviteLink {
         chat: String,
         link: String,
+    },
+    // Task 22 (wave-4 core): status / newsletters / contacts / profile /
+    // privacy / labels / scheduled / bots / business deltas.
+    StatusChanged {
+        sender: String,
+    },
+    StatusPosted {
+        req_id: u64,
+        status_id: Option<String>,
+        error: Option<ErrorCode>,
+    },
+    NewsletterChanged {
+        jid: String,
+    },
+    NewsletterMessagesInserted {
+        jid: String,
+        rows: usize,
+    },
+    ContactSearchDone {
+        req_id: u64,
+    },
+    SelfProfileChanged,
+    SecurityCode {
+        jid: String,
+        code: String,
+    },
+    BlocklistChanged,
+    PrivacyChanged,
+    LabelsChanged,
+    QuickRepliesChanged,
+    ScheduledChanged {
+        chat: String,
+    },
+    BotsChanged {
+        req_id: u64,
+        error: Option<ErrorCode>,
+    },
+    BusinessChanged {
+        jid: String,
+    },
+    OrderReady {
+        chat: String,
+        msg_id: String,
     },
 }
 

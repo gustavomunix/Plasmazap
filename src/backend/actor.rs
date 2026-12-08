@@ -365,6 +365,549 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 Some(Command::JoinGroup { code }) => {
                     actor.run_join_group(code).await;
                 }
+                // Task 22 (wave-4 core): dispatch to the per-domain backend
+                // stubs; each answers `Unsupported` until its lot lands.
+                Some(Command::PostStatusText {
+                    req_id,
+                    body,
+                    background_argb,
+                    font,
+                    privacy,
+                }) => {
+                    let cmd = Command::PostStatusText {
+                        req_id,
+                        body,
+                        background_argb,
+                        font,
+                        privacy,
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::status::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        move |e| {
+                            Some(ModelDelta::StatusPosted {
+                                req_id,
+                                status_id: None,
+                                error: Some(e),
+                            })
+                        },
+                    );
+                }
+                Some(Command::PostStatusImage {
+                    req_id,
+                    media_id,
+                    caption,
+                    privacy,
+                }) => {
+                    let cmd = Command::PostStatusImage {
+                        req_id,
+                        media_id,
+                        caption,
+                        privacy,
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::status::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        move |e| {
+                            Some(ModelDelta::StatusPosted {
+                                req_id,
+                                status_id: None,
+                                error: Some(e),
+                            })
+                        },
+                    );
+                }
+                Some(Command::PostStatusVideo {
+                    req_id,
+                    media_id,
+                    caption,
+                    privacy,
+                }) => {
+                    let cmd = Command::PostStatusVideo {
+                        req_id,
+                        media_id,
+                        caption,
+                        privacy,
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::status::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        move |e| {
+                            Some(ModelDelta::StatusPosted {
+                                req_id,
+                                status_id: None,
+                                error: Some(e),
+                            })
+                        },
+                    );
+                }
+                Some(Command::RevokeStatus { req_id, status_id }) => {
+                    let cmd = Command::RevokeStatus {
+                        req_id,
+                        status_id: status_id.clone(),
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::status::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        move |e| {
+                            Some(ModelDelta::StatusPosted {
+                                req_id,
+                                status_id: Some(status_id),
+                                error: Some(e),
+                            })
+                        },
+                    );
+                }
+                Some(Command::SetStatusPrivacy { req_id, privacy }) => {
+                    let cmd = Command::SetStatusPrivacy { req_id, privacy };
+                    actor.dispatch_w4(
+                        crate::backend::status::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        move |e| {
+                            Some(ModelDelta::StatusPosted {
+                                req_id,
+                                status_id: None,
+                                error: Some(e),
+                            })
+                        },
+                    );
+                }
+                Some(Command::SetStatusMute { jid, muted }) => {
+                    let cmd = Command::SetStatusMute { jid, muted };
+                    actor.dispatch_w4(
+                        crate::backend::status::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::FollowNewsletter { req_id, jid }) => {
+                    let cmd = Command::FollowNewsletter { req_id, jid };
+                    actor.dispatch_w4(
+                        crate::backend::newsletter::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::UnfollowNewsletter { jid }) => {
+                    let cmd = Command::UnfollowNewsletter { jid };
+                    actor.dispatch_w4(
+                        crate::backend::newsletter::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::RefreshNewsletters { req_id }) => {
+                    let cmd = Command::RefreshNewsletters { req_id };
+                    actor.dispatch_w4(
+                        crate::backend::newsletter::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::LoadNewsletterMessages {
+                    jid,
+                    before_ts_ms,
+                    count,
+                }) => {
+                    let cmd = Command::LoadNewsletterMessages {
+                        jid,
+                        before_ts_ms,
+                        count,
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::newsletter::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::SendNewsletterReaction { jid, msg_id, emoji }) => {
+                    let cmd = Command::SendNewsletterReaction {
+                        jid,
+                        msg_id,
+                        emoji,
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::newsletter::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::CreateNewsletter {
+                    req_id,
+                    name,
+                    description,
+                }) => {
+                    let cmd = Command::CreateNewsletter {
+                        req_id,
+                        name,
+                        description,
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::newsletter::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::UpdateNewsletter {
+                    req_id,
+                    jid,
+                    name,
+                    description,
+                }) => {
+                    let cmd = Command::UpdateNewsletter {
+                        req_id,
+                        jid,
+                        name,
+                        description,
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::newsletter::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::SearchContacts { req_id, query }) => {
+                    let cmd = Command::SearchContacts { req_id, query };
+                    actor.dispatch_w4(
+                        crate::backend::contacts::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::SetSelfName { req_id, name }) => {
+                    let cmd = Command::SetSelfName { req_id, name };
+                    actor.dispatch_w4(
+                        crate::backend::profile::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::SetSelfAbout { req_id, about }) => {
+                    let cmd = Command::SetSelfAbout { req_id, about };
+                    actor.dispatch_w4(
+                        crate::backend::profile::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::SetSelfPhoto { req_id, path }) => {
+                    let cmd = Command::SetSelfPhoto { req_id, path };
+                    actor.dispatch_w4(
+                        crate::backend::profile::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::RemoveSelfPhoto { req_id }) => {
+                    let cmd = Command::RemoveSelfPhoto { req_id };
+                    actor.dispatch_w4(
+                        crate::backend::profile::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::SecurityCode { jid }) => {
+                    let cmd = Command::SecurityCode { jid };
+                    actor.dispatch_w4(
+                        crate::backend::contacts::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::BlockUser { req_id, jid }) => {
+                    let cmd = Command::BlockUser { req_id, jid };
+                    actor.dispatch_w4(
+                        crate::backend::privacy::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::UnblockUser { jid }) => {
+                    let cmd = Command::UnblockUser { jid };
+                    actor.dispatch_w4(
+                        crate::backend::privacy::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::RefreshBlocklist { req_id }) => {
+                    let cmd = Command::RefreshBlocklist { req_id };
+                    actor.dispatch_w4(
+                        crate::backend::privacy::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::SetPrivacy {
+                    req_id,
+                    category,
+                    value,
+                }) => {
+                    let cmd = Command::SetPrivacy {
+                        req_id,
+                        category,
+                        value,
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::privacy::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::RefreshPrivacy { req_id }) => {
+                    let cmd = Command::RefreshPrivacy { req_id };
+                    actor.dispatch_w4(
+                        crate::backend::privacy::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::CreateLabel {
+                    req_id,
+                    id,
+                    name,
+                    color,
+                }) => {
+                    let cmd = Command::CreateLabel {
+                        req_id,
+                        id,
+                        name,
+                        color,
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::labels::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::DeleteLabel { label_id }) => {
+                    let cmd = Command::DeleteLabel { label_id };
+                    actor.dispatch_w4(
+                        crate::backend::labels::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::ApplyChatLabels { jid, label_ids }) => {
+                    let cmd = Command::ApplyChatLabels { jid, label_ids };
+                    actor.dispatch_w4(
+                        crate::backend::labels::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::SetQuickReply {
+                    id,
+                    shortcut,
+                    body,
+                }) => {
+                    let cmd = Command::SetQuickReply { id, shortcut, body };
+                    actor.dispatch_w4(
+                        crate::backend::labels::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::DeleteQuickReply { id }) => {
+                    let cmd = Command::DeleteQuickReply { id };
+                    actor.dispatch_w4(
+                        crate::backend::labels::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::ScheduleMessage {
+                    req_id,
+                    chat,
+                    body,
+                    quoted_id,
+                    due_ts_ms,
+                }) => {
+                    let cmd = Command::ScheduleMessage {
+                        req_id,
+                        chat,
+                        body,
+                        quoted_id,
+                        due_ts_ms,
+                    };
+                    actor.dispatch_w4(
+                        crate::backend::scheduled::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::CancelScheduled { id }) => {
+                    let cmd = Command::CancelScheduled { id };
+                    actor.dispatch_w4(
+                        crate::backend::scheduled::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::ReportSpam { req_id, jid }) => {
+                    let cmd = Command::ReportSpam { req_id, jid };
+                    actor.dispatch_w4(
+                        crate::backend::bots::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::RefreshBots { req_id }) => {
+                    let cmd = Command::RefreshBots { req_id };
+                    actor.dispatch_w4(
+                        crate::backend::bots::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        move |e| {
+                            Some(ModelDelta::BotsChanged {
+                                req_id,
+                                error: Some(e),
+                            })
+                        },
+                    );
+                }
+                Some(Command::FetchBusinessProfile { jid }) => {
+                    let cmd = Command::FetchBusinessProfile { jid };
+                    actor.dispatch_w4(
+                        crate::backend::business::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::FetchCatalog { jid, after }) => {
+                    let cmd = Command::FetchCatalog { jid, after };
+                    actor.dispatch_w4(
+                        crate::backend::business::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::FetchOrder { chat, msg_id }) => {
+                    let cmd = Command::FetchOrder { chat, msg_id };
+                    actor.dispatch_w4(
+                        crate::backend::business::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
+                Some(Command::SetLinkPreviewsDisabled { disabled }) => {
+                    let cmd = Command::SetLinkPreviewsDisabled { disabled };
+                    actor.dispatch_w4(
+                        crate::backend::settings_sync::handle_command(
+                            cmd,
+                            &actor.deps.link,
+                            &actor.db,
+                        ),
+                        |_| None,
+                    );
+                }
                 Some(Command::Logout) => actor.logout().await,
             },
             ev = recv_link(&mut actor.link_rx) => match ev {
@@ -410,6 +953,29 @@ impl Actor {
             code,
             message: message.into(),
         });
+    }
+
+    /// Task 22 dispatch for wave-4 stub commands: run the owning backend
+    /// module's `handle_command` and surface its result. `on_err` maps the
+    /// stub's `ErrorCode` onto the correlated delta for commands whose
+    /// delta carries one (`StatusPosted`, `BotsChanged`); anything else
+    /// becomes an explicit `Error` event — never silent, never a panic.
+    fn dispatch_w4(
+        &self,
+        result: Result<Option<ModelDelta>, ErrorCode>,
+        on_err: impl FnOnce(ErrorCode) -> Option<ModelDelta>,
+    ) {
+        match result {
+            Ok(Some(delta)) => self.emit(DomainEvent::Delta(delta)),
+            Ok(None) => {}
+            Err(e) => {
+                let err = e.clone();
+                match on_err(e) {
+                    Some(delta) => self.emit(DomainEvent::Delta(delta)),
+                    None => self.error(err, "wave-4 command not yet implemented"),
+                }
+            }
+        }
     }
 
     fn active_entry(&self) -> Option<&AccountEntry> {
@@ -3292,5 +3858,36 @@ mod tests {
             .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
             .unwrap();
         assert_eq!(chats, 0, "delete is the last event: the row is gone");
+    }
+
+    /// Task 22 (wave-4 core): a wave-4 command dispatches to its backend
+    /// stub, which answers `Unsupported` on the correlated delta — never a
+    /// panic, never silence.
+    #[tokio::test]
+    async fn w4_core_commands_dispatch_to_stubs() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        h.tx.send(Command::PostStatusText {
+            req_id: 42,
+            body: "hello".into(),
+            background_argb: 0,
+            font: 0,
+            privacy: "contacts".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::StatusPosted {
+                    req_id: 42,
+                    status_id: None,
+                    error: Some(ErrorCode::Unsupported),
+                }))
+        })
+        .await;
+        h.shutdown().await;
     }
 }

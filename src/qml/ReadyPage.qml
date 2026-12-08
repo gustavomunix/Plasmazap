@@ -23,6 +23,8 @@ import "communities" as Communities
 import "media" as Media
 import "settings" as Settings
 import "system" as System
+import "bots" as Bots
+import "business" as Business
 
 Kirigami.Page {
     id: ready
@@ -66,6 +68,16 @@ Kirigami.Page {
             return i18nc("@action:button", "Starred");
         case "settings":
             return i18nc("@title", "Settings");
+        case "bots":
+            return i18nc("@title", "Bots");
+        case "business":
+            return i18nc("@title", "Business");
+        case "channels":
+            return i18nc("@title", "Channels");
+        case "scheduled":
+            return i18nc("@title", "Scheduled messages");
+        case "blocklist":
+            return i18nc("@title", "Blocklist");
         default:
             return i18nc("@title", "Chats");
         }
@@ -144,6 +156,16 @@ Kirigami.Page {
             pushContent(mediaComp);
         } else if (section === "settings") {
             pushContent(settingsComp);
+        } else if (section === "bots") {
+            pushContent(botsComp);
+        } else if (section === "business") {
+            pushContent(businessComp);
+        } else if (section === "channels") {
+            pushContent(channelsComp);
+        } else if (section === "scheduled") {
+            pushContent(scheduledComp);
+        } else if (section === "blocklist") {
+            pushContent(blocklistComp);
         } else {
             // Starred messages and profile editing have no backend support
             // yet; placeholders until their lots land.
@@ -281,6 +303,38 @@ Kirigami.Page {
     Component {
         id: updatesComp
         Updates.UpdatesPage {
+        }
+    }
+
+    // Task 22 stub pages: routed sections whose content lands with
+    // their own lots (PlaceholderMessage until then).
+    Component {
+        id: botsComp
+        Bots.BotsPage {
+        }
+    }
+
+    Component {
+        id: businessComp
+        Business.BusinessPage {
+        }
+    }
+
+    Component {
+        id: channelsComp
+        Updates.ChannelsPage {
+        }
+    }
+
+    Component {
+        id: scheduledComp
+        Chat.ScheduledListPage {
+        }
+    }
+
+    Component {
+        id: blocklistComp
+        Settings.BlocklistPage {
         }
     }
 
