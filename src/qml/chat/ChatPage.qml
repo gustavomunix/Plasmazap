@@ -218,15 +218,27 @@ Kirigami.ScrollablePage {
         id: timelineModel
     }
 
-    onChatJidChanged: {
-        page.resetDays();
+    // Newest-first model (index 0 = newest) shown Kaidan-style: index 0
+    // at the visual bottom, so the chat opens at the newest message.
+    function openNewest() {
+        page._newBelow = 0;
+        page._readBaseline = 0;
         if (page.chatJid !== "")
             timelineModel.openChat(page.chatJid);
+        // The model reset returns the view to the beginning (index 0);
+        // re-assert after layout so a kept position can never strand us
+        // mid-history (Kaidan positionViewAtLatestMessage idiom).
+        Qt.callLater(() => timeline.positionViewAtBeginning());
+    }
+
+    onChatJidChanged: {
+        page.resetDays();
+        page.openNewest();
     }
 
     Component.onCompleted: {
         if (page.chatJid !== "")
-            timelineModel.openChat(page.chatJid);
+            page.openNewest();
     }
 
     ListView {
@@ -234,8 +246,12 @@ Kirigami.ScrollablePage {
         model: timelineModel
         // Tight inside sender runs; MessageDelegate adds air on groupBegin.
         spacing: Kirigami.Units.smallSpacing / 2
+        verticalLayoutDirection: ListView.BottomToTop
 
-        header: Elements.SystemNotice {
+        // End-to-end notice scrolls with the oldest messages (footer lands
+        // at the top end under BottomToTop; a header would sit below the
+        // newest message).
+        footer: Elements.SystemNotice {
             width: timeline.width
             iconName: "object-locked"
             highlighted: true
@@ -243,7 +259,7 @@ Kirigami.ScrollablePage {
             onLinkActivated: (link) => page.e2eeInfoRequested(page.chatJid)
         }
 
-        headerPositioning: ListView.InlineHeader
+        footerPositioning: ListView.InlineFooter
 
         delegate: MessageDelegate {
             width: timeline.width
@@ -258,6 +274,9 @@ Kirigami.ScrollablePage {
             onDeleteRequested: (msgId) => page.deleteRequested(page.chatJid, msgId)
         }
 
+        // Under BottomToTop the newest message sits at the visual bottom,
+        // which is the view's end: atYEnd means "at newest" (verified with
+        // a 200-row probe), so the pill bookkeeping below is unchanged.
         onAtYEndChanged: {
             if (atYEnd) {
                 page._newBelow = 0;
@@ -267,9 +286,21 @@ Kirigami.ScrollablePage {
             }
         }
 
+        // Scrolling up reaches the oldest held row (the view's beginning):
+        // page in the next window. Appending at the end keeps the viewport
+        // stable, so the reading position is preserved.
+        onAtYBeginningChanged: {
+            if (atYBeginning && timelineModel.hasMore && timeline.contentHeight > timeline.height)
+                timelineModel.loadOlder();
+        }
+
         onCountChanged: {
             if (!timeline.atYEnd && timeline.count > page._readBaseline)
                 page._newBelow = timeline.count - page._readBaseline;
+            // A short window that cannot fill the viewport would strand
+            // hasMore with nothing to scroll: keep paging until it fills.
+            if (timeline.atYBeginning && timelineModel.hasMore && timeline.contentHeight <= timeline.height)
+                timelineModel.loadOlder();
         }
 
         // Jump-to-bottom pill, centred (Kaidan ChatInfo + MessageCounter
@@ -282,7 +313,7 @@ Kirigami.ScrollablePage {
             text: page._newBelow > 0 ? i18nc("@info", "%1 new messages", page._newBelow) : i18nc("@action:button", "Jump to latest")
             Accessible.name: i18nc("@action:button", "Jump to latest messages")
             visible: !timeline.atYEnd && timeline.count > 0
-            onClicked: timeline.positionViewAtEnd()
+            onClicked: timeline.positionViewAtBeginning()
         }
     }
 
