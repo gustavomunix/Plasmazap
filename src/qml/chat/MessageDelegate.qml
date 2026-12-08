@@ -13,6 +13,7 @@ import org.kde.kirigami as Kirigami
 
 import "../elements" as Elements
 import "media" as Media
+import "content" as Rich
 
 Item {
     id: message
@@ -22,6 +23,11 @@ Item {
     // until the snippet lookup lands with its own lot.
     signal replyRequested(string msgId, string senderName)
     signal editRequested(string msgId, string body)
+    // Task 20 rich actions: the vote/respond/open send lots run behind
+    // these, like forward/star/delete above (unwired until their lot lands).
+    signal pollVoteRequested(string msgId, int index)
+    signal eventRespondRequested(string msgId, string response)
+    signal viewOnceOpenRequested(string msgId)
     // TODO(backend): forward/star/delete have no facade yet; ChatPage
     // redelivers these for the lot that wires forward_message/star_message/
     // revoke_message (backend-api.md §93-98).
@@ -66,6 +72,24 @@ Item {
     readonly property int mediaDuration: message.model.mediaDuration ?? 0
     // Kinds with a media branch below (Task 11 translate kinds).
     readonly property bool hasMedia: ["image", "video", "audio", "document", "sticker"].indexOf(message.kind) !== -1
+    // Structured payload for Task 20 rich kinds (`richData` model role:
+    // poll options/counts, event details, location coords, vCard phones,
+    // view-once state). Missing until the bridge lot lands — every read
+    // defaults so the timeline never breaks.
+    readonly property var richData: {
+        try {
+            const raw = message.model.richData ?? "";
+            if (raw === "" || raw === undefined)
+                return {};
+            return JSON.parse(raw);
+        } catch (e) {
+            return {};
+        }
+    }
+    // A view-once row renders the open-once placeholder instead of its
+    // inner content (media branches and text alike).
+    readonly property bool isViewOnce: message.richData.viewOnce === true
+    readonly property bool viewOnceOpened: message.richData.opened === true
 
     property bool showDateHeader: false
     property string dateLabel: ""
@@ -206,7 +230,7 @@ Item {
                     // kind; the body doubles as caption / file name.
                     Media.ImageContent {
                         Layout.fillWidth: true
-                        visible: !message.locked && message.kind === "image"
+                        visible: !message.locked && !message.isViewOnce && message.kind === "image"
                         mediaUrl: message.mediaUrl
                         thumbnail: message.mediaThumbnail
                         mediaProgress: message.mediaProgress
@@ -217,7 +241,7 @@ Item {
 
                     Media.VideoContent {
                         Layout.fillWidth: true
-                        visible: !message.locked && message.kind === "video"
+                        visible: !message.locked && !message.isViewOnce && message.kind === "video"
                         mediaUrl: message.mediaUrl
                         thumbnail: message.mediaThumbnail
                         mediaProgress: message.mediaProgress
@@ -229,7 +253,7 @@ Item {
 
                     Media.AudioContent {
                         Layout.fillWidth: true
-                        visible: !message.locked && message.kind === "audio"
+                        visible: !message.locked && !message.isViewOnce && message.kind === "audio"
                         mediaUrl: message.mediaUrl
                         mediaProgress: message.mediaProgress
                         mediaDuration: message.mediaDuration
@@ -238,7 +262,7 @@ Item {
 
                     Media.FileContent {
                         Layout.fillWidth: true
-                        visible: !message.locked && message.kind === "document"
+                        visible: !message.locked && !message.isViewOnce && message.kind === "document"
                         fileName: message.body
                         mediaSize: message.mediaSize
                         mediaProgress: message.mediaProgress
@@ -248,12 +272,70 @@ Item {
                     }
 
                     Media.StickerContent {
-                        visible: !message.locked && message.kind === "sticker"
+                        visible: !message.locked && !message.isViewOnce && message.kind === "sticker"
                         mediaUrl: message.mediaUrl
                         thumbnail: message.mediaThumbnail
                         mediaProgress: message.mediaProgress
                         onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
                         onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl, message.body)
+                    }
+
+                    // Task 20 rich branches: poll/event/location/contact
+                    // cards from the `richData` model role (undefined until
+                    // the bridge lot lands — every read defaults). Signal
+                    // rows (`poll_vote`/`event_response`) never reach the
+                    // timeline: the store folds them on intake.
+                    Rich.PollContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && !message.isViewOnce && message.kind === "poll"
+                        question: message.body
+                        options: message.richData.options ?? []
+                        counts: message.richData.counts ?? []
+                        totalVotes: message.richData.total ?? 0
+                        myVote: message.richData.myVote ?? -1
+                        onVoteRequested: (index) => message.pollVoteRequested(message.msgId, index)
+                    }
+
+                    Rich.EventContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && !message.isViewOnce && message.kind === "event"
+                        eventName: message.body
+                        description: message.richData.description ?? ""
+                        startMs: message.richData.startMs ?? -1
+                        endMs: message.richData.endMs ?? -1
+                        locationName: message.richData.locationName ?? ""
+                        joinLink: message.richData.joinLink ?? ""
+                        goingCount: message.richData.going ?? 0
+                        maybeCount: message.richData.maybe ?? 0
+                        declinedCount: message.richData.declined ?? 0
+                        myResponse: message.richData.myResponse ?? ""
+                        onRespondRequested: (response) => message.eventRespondRequested(message.msgId, response)
+                    }
+
+                    Rich.LocationContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && !message.isViewOnce && message.kind === "location"
+                        placeName: message.body
+                        address: message.richData.address ?? ""
+                        latitude: message.richData.lat ?? 0
+                        longitude: message.richData.lng ?? 0
+                        mapsUrl: message.richData.mapsUrl ?? ""
+                    }
+
+                    Rich.ContactCardContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && !message.isViewOnce && message.kind === "contact"
+                        displayName: message.body
+                        phones: message.richData.phones ?? []
+                        extraCount: Math.max(0, (message.richData.count ?? 1) - 1)
+                    }
+
+                    Rich.ViewOnceContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && message.isViewOnce
+                        innerKind: message.kind
+                        opened: message.viewOnceOpened
+                        onOpenRequested: message.viewOnceOpenRequested(message.msgId)
                     }
 
                     QQC2.Label {
@@ -262,6 +344,13 @@ Item {
                         visible: {
                             if (message.locked || message.kind === "revoked")
                                 return true;
+                            // Rich branches (Task 20) render the body
+                            // themselves; view-once rows show the
+                            // placeholder instead of any inner text.
+                            if (message.isViewOnce)
+                                return false;
+                            if (["poll", "event", "location", "contact"].indexOf(message.kind) !== -1)
+                                return false;
                             // Image/video/document/sticker branches render
                             // the body themselves (caption / file name).
                             if (message.hasMedia && message.kind !== "audio")
