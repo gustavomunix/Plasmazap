@@ -44,6 +44,12 @@ Lots (disjoint files): L1 list column = Tasks 1-2; L2 conversation = Tasks 3-4; 
 - Tests: unit tests in notifier/tray per recon; smoke each page.
 - Commit per item.
 
+### Task 7: Profile pictures in the UI (U2 QML part)
+- Files: src/qml/chats/ChatDelegate.qml, src/qml/chat/ChatPage.qml (header avatar only), src/qml/chat/MessageDelegate.qml (group sender avatar), src/qml/nav/NavRail.qml (footer), src/qml/elements/Avatar.qml (new or adapt Kaidan's Avatar).
+- Requirement: show the avatarUrl/selfAvatarUrl from Task 5 with Kirigami.Avatar (source = url, name = displayName for initials fallback, person/group icon fallback); round, Kaidan sizes.
+- Tests: smoke touched pages; probe rows with and without avatarUrl.
+- Commit: "ui: show profile pictures".
+
 ## Later waves (planned after wave 1 lands; IDs from recon/phases.md)
 - Wave 2: U2 QML wiring (avatars in rows/header/rail), P2 media (P2-1..P2-4), P3-1 app-state chat actions.
 - Wave 3: P3-2..P3-5 message ops/rich messages, P4 groups/communities.
