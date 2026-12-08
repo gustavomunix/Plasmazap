@@ -145,10 +145,17 @@ ColumnLayout {
             }
         }
 
+        // Kaidan ChatPageSendingPane anchors its content column to fill
+        // the Pane (ColumnLayout { anchors.fill: parent }); here the
+        // single input row is that content, so it anchors directly. A
+        // Pane is not a layout: without the anchor the row keeps its
+        // implicit width (emoji + placeholder-sized field + buttons)
+        // and the field's Layout.fillWidth has nothing to distribute.
         // Kaidan ChatPageSendingPane order: emoji left of the field,
         // attach + mic/send right of it.
         RowLayout {
             id: row
+            anchors.fill: parent
             spacing: Kirigami.Units.smallSpacing
 
             QQC2.ToolButton {
