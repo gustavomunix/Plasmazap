@@ -127,131 +127,151 @@ Kirigami.ScrollablePage {
         return prev.day !== day || prev.sender !== sender || prev.fromMe !== fromMe;
     }
 
-    header: RowLayout {
-        spacing: Kirigami.Units.smallSpacing
-        Layout.topMargin: Kirigami.Units.smallSpacing
-        Layout.bottomMargin: Kirigami.Units.smallSpacing
+    // Padded header row (Kaidan SearchBarPage toolbar idiom): avatar + name
+    // are ONE hoverable button opening the chat details, with an ElideMiddle
+    // heading; voice, video and search actions sit at the right edge before
+    // the overflow menu. The old Layout.* margins were dead (a page header
+    // is not in a layout), so the avatar touched the header edges; real
+    // Control padding gives every side breathing room.
+    header: QQC2.Control {
+        topPadding: Kirigami.Units.smallSpacing
+        bottomPadding: Kirigami.Units.smallSpacing
+        leftPadding: Kirigami.Units.largeSpacing
+        rightPadding: Kirigami.Units.largeSpacing
 
-        // Kaidan avatarActionButton idiom: avatar + name are ONE hoverable
-        // button opening the chat details, with opacity feedback, an
-        // ElideMiddle heading and the tightening negative top margin.
-        QQC2.AbstractButton {
-            id: avatarActionButton
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            Layout.topMargin: -Kirigami.Units.mediumSpacing
-            Layout.leftMargin: -Kirigami.Units.smallSpacing
-            hoverEnabled: true
-            Accessible.name: page.chatName !== "" ? i18nc("@info:accessibility", "Open details for %1", page.chatName) : i18nc("@info:accessibility", "Open chat details")
-            onClicked: page.infoRequested(page.chatJid)
+        contentItem: RowLayout {
+            spacing: Kirigami.Units.smallSpacing
 
-            contentItem: RowLayout {
-                spacing: Kirigami.Units.smallSpacing
+            // Kaidan avatarActionButton idiom: avatar + name are ONE hoverable
+            // button opening the chat details, with opacity feedback, an
+            // ElideMiddle heading and the tightening negative top margin.
+            QQC2.AbstractButton {
+                id: avatarActionButton
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.topMargin: -Kirigami.Units.mediumSpacing
+                Layout.leftMargin: -Kirigami.Units.smallSpacing
+                hoverEnabled: true
+                Accessible.name: page.chatName !== "" ? i18nc("@info:accessibility", "Open details for %1", page.chatName) : i18nc("@info:accessibility", "Open chat details")
+                onClicked: page.infoRequested(page.chatJid)
 
-                Elements.Avatar {
-                    Layout.preferredWidth: Kirigami.Units.gridUnit * 2
-                    Layout.preferredHeight: Kirigami.Units.gridUnit * 2
-                    avatarUrl: page.chatAvatarUrl
-                    displayName: page.chatName
-                    isGroup: page.chatIsGroup
-                    opacity: avatarActionButton.hovered ? 0.7 : 1
+                contentItem: RowLayout {
+                    spacing: Kirigami.Units.smallSpacing
 
-                    Behavior on opacity {
-                        NumberAnimation {
-                        }
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 0
-
-                    Kirigami.Heading {
-                        Layout.fillWidth: true
-                        level: 2
-                        elide: Text.ElideMiddle
-                        text: page.chatName !== "" ? page.chatName : i18nc("@info", "Chat")
+                    Elements.Avatar {
+                        Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
+                        Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
+                        avatarUrl: page.chatAvatarUrl
+                        displayName: page.chatName
+                        isGroup: page.chatIsGroup
                         opacity: avatarActionButton.hovered ? 0.7 : 1
 
                         Behavior on opacity {
-                            NumberAnimation {
-                            }
+                            NumberAnimation {}
                         }
                     }
 
-                    QQC2.Label {
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        elide: Text.ElideRight
-                        font: Kirigami.Theme.smallFont
-                        color: (page.peerTyping || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
-                        text: page.subtitleText
-                        visible: page.subtitleText !== ""
+                        spacing: 0
+
+                        Kirigami.Heading {
+                            Layout.fillWidth: true
+                            level: 2
+                            elide: Text.ElideMiddle
+                            text: page.chatName !== "" ? page.chatName : i18nc("@info", "Chat")
+                            opacity: avatarActionButton.hovered ? 0.7 : 1
+
+                            Behavior on opacity {
+                                NumberAnimation {}
+                            }
+                        }
+
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            font: Kirigami.Theme.smallFont
+                            color: (page.peerTyping || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
+                            text: page.subtitleText
+                            visible: page.subtitleText !== ""
+                        }
                     }
                 }
             }
-        }
 
-        // TODO(backend): voice/video calls need the voip facade; the
-        // buttons stay disabled with an explanatory tooltip until then.
-        QQC2.ToolButton {
-            icon.name: "video-symbolic"
-            text: i18nc("@action:button", "Video call")
-            display: QQC2.AbstractButton.IconOnly
-            enabled: false
-            Accessible.name: i18nc("@info:accessibility", "Video call (not yet supported)")
-            QQC2.ToolTip.text: i18nc("@info:tooltip", "Video calls are not yet supported")
-            QQC2.ToolTip.visible: hovered
-        }
+            // TODO(backend): voice/video calls need the voip facade; the
+            // buttons stay disabled with an explanatory tooltip until then.
+            QQC2.ToolButton {
+                icon.name: "call-start"
+                text: i18nc("@action:button", "Voice call")
+                display: QQC2.AbstractButton.IconOnly
+                enabled: false
+                Accessible.name: i18nc("@info:accessibility", "Voice call (not yet supported)")
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Voice calls are not yet supported")
+                QQC2.ToolTip.visible: hovered
+            }
 
-        QQC2.ToolButton {
-            icon.name: "call-start"
-            text: i18nc("@action:button", "Voice call")
-            display: QQC2.AbstractButton.IconOnly
-            enabled: false
-            Accessible.name: i18nc("@info:accessibility", "Voice call (not yet supported)")
-            QQC2.ToolTip.text: i18nc("@info:tooltip", "Voice calls are not yet supported")
-            QQC2.ToolTip.visible: hovered
-        }
+            QQC2.ToolButton {
+                icon.name: "camera-video"
+                text: i18nc("@action:button", "Video call")
+                display: QQC2.AbstractButton.IconOnly
+                enabled: false
+                Accessible.name: i18nc("@info:accessibility", "Video call (not yet supported)")
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Video calls are not yet supported")
+                QQC2.ToolTip.visible: hovered
+            }
 
-        QQC2.ToolButton {
-            id: headerMenuButton
-            icon.name: "overflow-menu"
-            text: i18nc("@action:button", "Conversation options")
-            display: QQC2.AbstractButton.IconOnly
-            Accessible.name: i18nc("@info:accessibility", "Conversation options")
-            onClicked: headerMenu.popup(headerMenuButton, 0, headerMenuButton.height)
+            // TODO(backend): in-chat search has no backend support; the
+            // button stays disabled with an explanatory tooltip until then.
+            QQC2.ToolButton {
+                icon.name: "system-search"
+                text: i18nc("@action:button", "Search in conversation")
+                display: QQC2.AbstractButton.IconOnly
+                enabled: false
+                Accessible.name: i18nc("@info:accessibility", "Search in conversation (not yet supported)")
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Searching in conversations is not yet supported")
+                QQC2.ToolTip.visible: hovered
+            }
 
-            QQC2.Menu {
-                id: headerMenu
-                // TODO(backend/info-drawers): every entry below awaits its
-                // target (contact/group info, media overview, in-chat
-                // search, mute, clear-chat); disabled until those land.
-                QQC2.MenuItem {
-                    icon.name: "user"
-                    text: i18nc("@action:button", "View contact")
-                    enabled: false
-                }
-                QQC2.MenuItem {
-                    icon.name: "image-x-generic"
-                    text: i18nc("@action:button", "Media, links and docs")
-                    enabled: false
-                }
-                QQC2.MenuItem {
-                    icon.name: "system-search"
-                    text: i18nc("@action:button", "Search")
-                    enabled: false
-                }
-                QQC2.MenuItem {
-                    icon.name: "audio-volume-muted"
-                    text: i18nc("@action:button", "Mute notifications")
-                    enabled: false
-                }
-                QQC2.MenuSeparator {
-                }
-                QQC2.MenuItem {
-                    icon.name: "edit-delete"
-                    text: i18nc("@action:button", "Clear chat")
-                    enabled: false
+            QQC2.ToolButton {
+                id: headerMenuButton
+                icon.name: "overflow-menu"
+                text: i18nc("@action:button", "Conversation options")
+                display: QQC2.AbstractButton.IconOnly
+                Accessible.name: i18nc("@info:accessibility", "Conversation options")
+                onClicked: headerMenu.popup(headerMenuButton, 0, headerMenuButton.height)
+
+                QQC2.Menu {
+                    id: headerMenu
+                    // TODO(backend/info-drawers): every entry below awaits its
+                    // target (contact/group info, media overview, in-chat
+                    // search, mute, clear-chat); disabled until those land.
+                    QQC2.MenuItem {
+                        icon.name: "user"
+                        text: i18nc("@action:button", "View contact")
+                        enabled: false
+                    }
+                    QQC2.MenuItem {
+                        icon.name: "image-x-generic"
+                        text: i18nc("@action:button", "Media, links and docs")
+                        enabled: false
+                    }
+                    QQC2.MenuItem {
+                        icon.name: "system-search"
+                        text: i18nc("@action:button", "Search")
+                        enabled: false
+                    }
+                    QQC2.MenuItem {
+                        icon.name: "audio-volume-muted"
+                        text: i18nc("@action:button", "Mute notifications")
+                        enabled: false
+                    }
+                    QQC2.MenuSeparator {}
+                    QQC2.MenuItem {
+                        icon.name: "edit-delete"
+                        text: i18nc("@action:button", "Clear chat")
+                        enabled: false
+                    }
                 }
             }
         }
