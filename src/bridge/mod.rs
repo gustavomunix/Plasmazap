@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 pub mod app_controller;
+pub mod bots_model;
+pub mod business_model;
 pub mod chat_list_model;
 pub mod contact_model;
 pub mod desktop;
 pub mod message_model;
+pub mod newsletter_model;
 pub mod notifier;
+pub mod privacy_model;
 pub mod qr_image;
+pub mod scheduled_model;
+pub mod status_model;

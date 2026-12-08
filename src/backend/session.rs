@@ -19,7 +19,7 @@ use super::actor::LinkDriver;
 use super::keystore::DbKey;
 use super::messages::history::{IntakeHooks, SharedDb};
 use super::messages::translate;
-use super::messages::{DomainEvent, PairMode};
+use super::messages::{DomainEvent, ModelDelta, PairMode};
 use crate::store::open_p1;
 use whatsapp_rust::client::Client;
 use whatsapp_rust::http::{HttpClient, HttpRequest, UreqHttpClient};
@@ -127,6 +127,9 @@ impl LinkDriver for WaLink {
         let app_db =
             open_p1(&paths.app_db, &key.to_hex()).map_err(|e| format!("opening app.db: {e}"))?;
         let shared: SharedDb = Arc::new(std::sync::Mutex::new(app_db));
+        // Task 22: clone for the crate-event consumer below (the wave-4
+        // `on_<event>` stubs read the same store the hooks write).
+        let shared_events = shared.clone();
         let hooks = Arc::new(IntakeHooks::new());
         hooks.set_db(shared).await;
         let mut builder = Bot::builder()
@@ -171,6 +174,60 @@ impl LinkDriver for WaLink {
                 max_concurrency: 16,
             },
             move |event: Arc<Event>, client: Arc<Client>| {
+                // Task 22 (wave-4 core): crate-event intake stubs. Each
+                // owning backend module answers `None` until its lot
+                // lands; a future `Some(delta)` rides the ordinary delta
+                // path. (`ContactUpdated`/`BusinessStatusUpdate` also
+                // translate in `translate` today — their stubs stay
+                // inert so nothing double-applies.)
+                let w4_delta: Option<ModelDelta> = match &*event {
+                    Event::StatusPrivacyUpdate(ev) => {
+                        crate::backend::status::on_status_privacy_update(ev, &shared_events)
+                    }
+                    Event::UserStatusMuteUpdate(ev) => {
+                        crate::backend::status::on_user_status_mute_update(ev, &shared_events)
+                    }
+                    Event::NewsletterLiveUpdate(ev) => {
+                        crate::backend::newsletter::on_newsletter_live_update(ev, &shared_events)
+                    }
+                    Event::IdentityChange(ev) => {
+                        crate::backend::contacts::on_identity_change(ev, &shared_events)
+                    }
+                    Event::ContactUpdated(ev) => {
+                        crate::backend::contacts::on_contact_updated(ev, &shared_events)
+                    }
+                    Event::BusinessStatusUpdate(ev) => {
+                        crate::backend::business::on_business_status_update(ev, &shared_events)
+                    }
+                    Event::LabelEditUpdate(ev) => {
+                        crate::backend::labels::on_label_edit_update(ev, &shared_events)
+                    }
+                    Event::LabelAssociationUpdate(ev) => {
+                        crate::backend::labels::on_label_association_update(ev, &shared_events)
+                    }
+                    Event::MessageLabelAssociationUpdate(ev) => {
+                        crate::backend::labels::on_message_label_association_update(
+                            ev,
+                            &shared_events,
+                        )
+                    }
+                    Event::QuickReplyUpdate(ev) => {
+                        crate::backend::labels::on_quick_reply_update(ev, &shared_events)
+                    }
+                    Event::FavoritesUpdate(ev) => {
+                        crate::backend::settings_sync::on_favorites_update(ev, &shared_events)
+                    }
+                    Event::UnarchiveChatsSettingUpdate(ev) => {
+                        crate::backend::settings_sync::on_unarchive_chats_setting_update(
+                            ev,
+                            &shared_events,
+                        )
+                    }
+                    _ => None,
+                };
+                if let Some(delta) = w4_delta {
+                    let _ = events.send(DomainEvent::Delta(delta));
+                }
                 if let Some(ev) = map_event(&event) {
                     let _ = events.send(ev);
                 }
