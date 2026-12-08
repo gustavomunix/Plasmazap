@@ -46,6 +46,22 @@ pub enum Command {
     MarkRead { chat: String, up_to_ts: i64 },
     /// L1b: subscribe presence for `chat` (executed by the L1f send path).
     SubscribePresence { chat: String },
+    /// P2-1: fetch `media_id` into the encrypted cache (auto or on-demand).
+    /// Reuploads via the phone when the CDN copy expired; progress arrives
+    /// as `ModelDelta::MediaProgress`, completion as `MediaReady`.
+    DownloadMedia {
+        media_id: String,
+    },
+    /// P2-1: upload a local file for sending. `path` is a filesystem path
+    /// (picked in QML), `kind` the timeline kind, `mime` its content type.
+    /// Indexes the CDN coordinates + an encrypted local copy; the actual
+    /// message send lands with the send path. Correlated by `req_id`.
+    UploadMedia {
+        req_id: u64,
+        path: String,
+        kind: String,
+        mime: String,
+    },
 }
 
 /// Correlated result for a `Command` that carries a `req_id` (L1f execution).
@@ -103,6 +119,11 @@ pub enum ModelDelta {
     ReceiptChanged { chat: String },
     PresenceChanged { chat: String },
     SendResult { req_id: u64, error: Option<ErrorCode> },
+    /// P2-1: `received`/`total` plaintext bytes for `media_id` (in-flight).
+    MediaProgress { media_id: String, received: u64, total: u64 },
+    /// P2-1: `media_id` finished caching; models re-read the row (new
+    /// `mediaUrl`/thumbnail) exactly like a chat upsert.
+    MediaReady { media_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
