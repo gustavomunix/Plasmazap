@@ -140,6 +140,9 @@ pub enum DomainEvent {
     /// actions; otherwise the actor falls back to the stored subject or a
     /// one-time group-info fetch.
     GroupChanged { jid: String, subject: Option<String> },
+    /// Verified business name (`BusinessStatusUpdate.verified_name`): the
+    /// actor records it through the ranked name chain and re-emits.
+    BusinessNameChanged { jid: String, verified_name: String },
     /// History-sync intake progress (Task 5).
     SyncProgress { done: u64, total: u64 },
     /// A history-sync chunk arrived; full decode lands with history import.

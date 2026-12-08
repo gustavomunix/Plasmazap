@@ -5,8 +5,8 @@
 //! durability hook / actor intake (`history.rs`), never here.
 
 use whatsapp_rust::types::events::{
-    ChatPresenceUpdate, ContactUpdate, ContactUpdated, Event, GroupUpdate, InboundMessage,
-    PresenceUpdate, Receipt,
+    BusinessStatusUpdate, ChatPresenceUpdate, ContactUpdate, ContactUpdated, Event, GroupUpdate,
+    InboundMessage, PresenceUpdate, Receipt,
 };
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus};
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -301,6 +301,17 @@ fn contact_updated_to_domain(u: &ContactUpdated) -> DomainEvent {
     }
 }
 
+/// Verified business name, or `None` when the update carries no naming:
+/// every other business update (profile/products/collections/…) names
+/// nobody, and an empty verified name is not a name.
+fn business_to_domain(u: &BusinessStatusUpdate) -> Option<DomainEvent> {
+    let name = u.verified_name.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    Some(DomainEvent::BusinessNameChanged {
+        jid: u.jid.to_string(),
+        verified_name: name.to_string(),
+    })
+}
+
 fn group_to_domain(g: &GroupUpdate) -> DomainEvent {
     // Only a subject-change action carries a new name; every other action
     // leaves naming to the stored subject / group-info fetch in the actor.
@@ -361,6 +372,11 @@ pub fn event_to_domain(ev: &Event) -> Option<DomainEvent> {
         Event::ChatPresence(c) => chat_presence_to_domain(c),
         Event::ContactUpdate(u) => contact_to_domain(u),
         Event::ContactUpdated(u) => contact_updated_to_domain(u),
+        Event::BusinessStatusUpdate(u) => return business_to_domain(u),
+        // Own push-name changes and the retired push-name slot never name a
+        // peer: a peer's push name arrives only via `MessageInfo.push_name`
+        // (live) and history-sync `pushnames`.
+        Event::SelfPushNameUpdated(_) | Event::RetiredPushNameUpdate(_) => return None,
         Event::GroupUpdate(g) => group_to_domain(g),
         Event::HistorySync(sync) => DomainEvent::HistorySynced {
             sync_type: sync.sync_type(),
@@ -476,6 +492,94 @@ mod tests {
         assert_eq!(row.kind, "unsupported");
         assert_eq!(row.chat, "a@s.whatsapp.net");
         assert_eq!(row.id, "M1");
+    }
+
+    #[test]
+    fn contact_action_maps_names_and_alias_pair() {
+        use whatsapp_rust::types::events::ContactUpdate;
+        let mut action = wa::sync_action_value::ContactAction::default();
+        action.full_name = Some("Ann Doe".to_string());
+        action.first_name = Some("Ann".to_string());
+        action.lid_jid = Some("12345@lid".to_string());
+        action.pn_jid = Some("5511917765309@s.whatsapp.net".to_string());
+        let ev = Event::ContactUpdate(
+            ContactUpdate::builder()
+                .jid(Jid::pn("5511917765309"))
+                .timestamp(ts())
+                .action(Box::new(action))
+                .from_full_sync(true)
+                .build(),
+        );
+        assert_eq!(
+            event_to_domain(&ev),
+            Some(DomainEvent::ContactChanged {
+                jid: "5511917765309@s.whatsapp.net".into(),
+                full_name: Some("Ann Doe".into()),
+                first_name: Some("Ann".into()),
+                lid_jid: Some("12345@lid".into()),
+                pn_jid: Some("5511917765309@s.whatsapp.net".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn business_status_verified_name_maps_to_domain() {
+        use whatsapp_rust::types::events::{BusinessStatusUpdate, BusinessUpdateType};
+        let named = Event::BusinessStatusUpdate(
+            BusinessStatusUpdate::builder()
+                .jid(Jid::pn("5511917765309"))
+                .update_type(BusinessUpdateType::VerifiedNameChanged)
+                .timestamp(ts())
+                .verified_name("Acme Inc".to_string())
+                .product_ids(Vec::new())
+                .collection_ids(Vec::new())
+                .subscriptions(Vec::new())
+                .build(),
+        );
+        assert_eq!(
+            event_to_domain(&named),
+            Some(DomainEvent::BusinessNameChanged {
+                jid: "5511917765309@s.whatsapp.net".into(),
+                verified_name: "Acme Inc".into(),
+            })
+        );
+        // Name-less business updates (profile/products/…) carry no naming.
+        let nameless = Event::BusinessStatusUpdate(
+            BusinessStatusUpdate::builder()
+                .jid(Jid::pn("5511917765309"))
+                .update_type(BusinessUpdateType::ProfileUpdated)
+                .timestamp(ts())
+                .product_ids(Vec::new())
+                .collection_ids(Vec::new())
+                .subscriptions(Vec::new())
+                .build(),
+        );
+        assert_eq!(event_to_domain(&nameless), None);
+    }
+
+    #[test]
+    fn own_and_retired_push_name_events_carry_no_peer_name() {
+        use whatsapp_rust::types::events::{RetiredPushNameUpdate, SelfPushNameUpdated};
+        // Retired: v0.8.0 dispatches nothing for this variant; a peer's push
+        // name only ever arrives via `MessageInfo.push_name` (live) and
+        // history-sync `pushnames`.
+        assert_eq!(
+            event_to_domain(&Event::RetiredPushNameUpdate(
+                RetiredPushNameUpdate::builder().build()
+            )),
+            None
+        );
+        // Our own push name must never fill a peer's row.
+        assert_eq!(
+            event_to_domain(&Event::SelfPushNameUpdated(
+                SelfPushNameUpdated::builder()
+                    .from_server(true)
+                    .old_name("Old".to_string())
+                    .new_name("New".to_string())
+                    .build()
+            )),
+            None
+        );
     }
 
     #[test]

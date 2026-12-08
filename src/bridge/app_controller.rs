@@ -132,6 +132,7 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
         | DomainEvent::PresenceChanged { .. }
         | DomainEvent::ChatPresenceChanged { .. }
         | DomainEvent::ContactChanged { .. }
+        | DomainEvent::BusinessNameChanged { .. }
         | DomainEvent::GroupChanged { .. }
         // The models consume `DatabaseReady` directly; the pairing state
         // machine does not move on it.
