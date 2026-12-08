@@ -8,7 +8,6 @@
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cxx_qt::Threading;
 use cxx_qt_lib::QString;
 
 use crate::backend::messages::{Command, hub};

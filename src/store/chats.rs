@@ -620,8 +620,10 @@ pub fn list_chats(conn: &Connection, filter: ChatFilter, limit: i64, offset: i64
 /// Global unread sum across every chat row, ignoring list filters: the tray
 /// badge (P1-2) must not drop when the user filters the list.
 pub fn total_unread(conn: &Connection) -> i64 {
-    conn.query_row("SELECT COALESCE(SUM(unread), 0) FROM chats", [], |r| r.get(0))
-        .unwrap_or(0)
+    conn.query_row("SELECT COALESCE(SUM(unread), 0) FROM chats", [], |r| {
+        r.get(0)
+    })
+    .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -637,7 +639,14 @@ mod tests {
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         assert_eq!(total_unread(&conn), 0);
         for (jid, unread) in [("a@x", 3), ("b@x", 0), ("c@x", 7)] {
-            upsert_chat(&conn, &ChatRow { jid: jid.into(), unread, ..ChatRow::default() });
+            upsert_chat(
+                &conn,
+                &ChatRow {
+                    jid: jid.into(),
+                    unread,
+                    ..ChatRow::default()
+                },
+            );
         }
         assert_eq!(total_unread(&conn), 10);
     }
