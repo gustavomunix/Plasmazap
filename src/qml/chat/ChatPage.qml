@@ -260,12 +260,13 @@ Kirigami.ScrollablePage {
                 QQC2.Menu {
                     id: headerMenu
                     // TODO(backend/info-drawers): every entry below awaits its
-                    // target (contact/group info, media overview, in-chat
-                    // search, mute, clear-chat); disabled until those land.
+                    // target (media overview, in-chat search, mute,
+                    // clear-chat); disabled until those land. View contact
+                    // opens the info page (F2b wiring + F2a payload).
                     QQC2.MenuItem {
                         icon.name: "user"
                         text: i18nc("@action:button", "View contact")
-                        enabled: false
+                        onTriggered: page.infoRequested(page.chatJid)
                     }
                     QQC2.MenuItem {
                         icon.name: "image-x-generic"

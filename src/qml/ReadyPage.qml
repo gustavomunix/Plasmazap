@@ -14,6 +14,7 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 import "nav" as Nav
 import "chats" as Chats
 import "chat" as Chat
+import "info" as Info
 import "starred" as Starred
 import "calls" as Calls
 import "updates" as Updates
@@ -169,6 +170,15 @@ Kirigami.Page {
         });
     }
 
+    // Row "View contact" and chat header info button land here: the info
+    // page reads its payload from ChatListModel.contactInfo (F2a
+    // contract), degrading to a placeholder until that invokable lands.
+    function openContactInfo(jid) {
+        pushContent(contactInfoComp, {
+            "contactJid": jid
+        });
+    }
+
     // Closes the open conversation in ALL widths (wide: back to the
     // empty-chat pane; narrow: back to the list). No-op unless a real
     // conversation is on top.
@@ -200,6 +210,7 @@ Kirigami.Page {
         Chats.ChatListPage {
             onChatSelected: (jid, name, avatarUrl, isGroup, unread) => ready.openChat(jid, name, avatarUrl, isGroup, unread)
             onShowStarredRequested: ready.showStarred()
+            onContactInfoRequested: (jid) => ready.openContactInfo(jid)
         }
     }
 
@@ -212,6 +223,13 @@ Kirigami.Page {
     Component {
         id: chatPageComp
         Chat.ChatPage {
+            onInfoRequested: (jid) => ready.openContactInfo(jid)
+        }
+    }
+
+    Component {
+        id: contactInfoComp
+        Info.ContactInfoDrawer {
         }
     }
 

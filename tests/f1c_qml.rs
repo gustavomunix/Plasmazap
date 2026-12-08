@@ -147,6 +147,74 @@ fn ready_page_show_starred_keeps_list_alive() {
 }
 
 #[test]
+fn chat_list_contact_options_reach_ready_page() {
+    let list = include_str!("../src/qml/chats/ChatListPage.qml");
+    assert!(
+        list.contains("signal contactInfoRequested(string jid)"),
+        "ChatListPage must expose contactInfoRequested(jid)"
+    );
+    // Favorite wiring follows the F2a contract (ChatListModel.favoriteChat);
+    // the typeof guard keeps clicks warning-free until that invokable lands.
+    assert!(
+        list.contains("chatModel.favoriteChat(jid, true)"),
+        "favorite requests must reach chatModel.favoriteChat(jid, true)"
+    );
+    assert!(
+        list.contains("chatModel.favoriteChat(jid, false)"),
+        "unfavorite requests must reach chatModel.favoriteChat(jid, false)"
+    );
+    assert!(
+        list.contains("page.contactInfoRequested(jid)"),
+        "view-contact requests must emit page.contactInfoRequested"
+    );
+    let ready = include_str!("../src/qml/ReadyPage.qml");
+    assert!(
+        ready.contains("function openContactInfo(jid)"),
+        "ReadyPage must push the contact info page via openContactInfo"
+    );
+    assert!(
+        ready.contains("contactInfoComp"),
+        "ReadyPage must own a contact info component"
+    );
+    let chat_list_comp = block_after(ready, "id: chatListComp", 500);
+    assert!(
+        chat_list_comp.contains("onContactInfoRequested:"),
+        "list page must forward contactInfoRequested to ReadyPage"
+    );
+    let chat_comp = block_after(ready, "id: chatPageComp", 500);
+    assert!(
+        chat_comp.contains("onInfoRequested:"),
+        "chat page header info button must open the contact info page"
+    );
+}
+
+#[test]
+fn contact_info_page_reads_backend_json_when_present() {
+    let qml = include_str!("../src/qml/info/ContactInfoDrawer.qml");
+    // Until F2a lands ChatListModel.contactInfo, the page must still load.
+    assert!(
+        qml.contains("typeof chatModel.contactInfo")
+            && qml.contains("\"function\""),
+        "contact info page must typeof-guard the F2a contactInfo invokable"
+    );
+    for key in [
+        "displayName",
+        "phone",
+        "about",
+        "avatarUrl",
+        "isGroup",
+        "blocked",
+        "isBusiness",
+        "participantCount",
+    ] {
+        assert!(
+            qml.contains(key),
+            "contact info page must render the F2a JSON key '{key}'"
+        );
+    }
+}
+
+#[test]
 fn chat_page_guards_double_open_newest() {
     let qml = include_str!("../src/qml/chat/ChatPage.qml");
     assert!(
