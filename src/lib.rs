@@ -24,6 +24,17 @@ pub const BIN_NAME: &str = "whatsapp-plasma";
 /// intentionally keep their own values and never use this.
 pub const DISPLAY_NAME: &str = "Plasmazap";
 
+pub fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .thread_name("wap-tokio")
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34,15 +45,4 @@ mod tests {
     fn display_name_is_plasmazap() {
         assert_eq!(DISPLAY_NAME, "Plasmazap");
     }
-}
-
-pub fn runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .thread_name("wap-tokio")
-            .enable_all()
-            .build()
-            .expect("tokio runtime")
-    })
 }

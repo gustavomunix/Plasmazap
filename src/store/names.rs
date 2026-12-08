@@ -168,11 +168,11 @@ pub fn contact_names_for_canon(conn: &Connection, canon: &str) -> (String, Strin
         .and_then(|mut q| q.query_row([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))
         .unwrap_or_default()
     };
-    let (mut saved, mut push, mut business) = one(&canon);
+    let (mut saved, mut push, mut business) = one(canon);
     if saved.trim().is_empty() && push.trim().is_empty() && business.trim().is_empty() {
-        let counterpart = match domain_part(&canon) {
-            "lid" => super::chats::pn_for_lid(conn, &canon),
-            "s.whatsapp.net" => super::chats::lid_for_pn(conn, &canon),
+        let counterpart = match domain_part(canon) {
+            "lid" => super::chats::pn_for_lid(conn, canon),
+            "s.whatsapp.net" => super::chats::lid_for_pn(conn, canon),
             _ => None,
         };
         if let Some(other) = counterpart {
@@ -248,12 +248,12 @@ pub fn resolve_sender_name_canon(conn: &Connection, canon: &str) -> String {
     if !business.trim().is_empty() {
         return business;
     }
-    match domain_part(&canon) {
-        "lid" => super::chats::pn_for_lid(conn, &canon)
+    match domain_part(canon) {
+        "lid" => super::chats::pn_for_lid(conn, canon)
             .map(|pn| format_phone(user_part(&pn)))
-            .unwrap_or_else(|| user_part(&canon).to_string()),
-        "s.whatsapp.net" => format_phone(user_part(&canon)),
-        _ => user_part(&canon).to_string(),
+            .unwrap_or_else(|| user_part(canon).to_string()),
+        "s.whatsapp.net" => format_phone(user_part(canon)),
+        _ => user_part(canon).to_string(),
     }
 }
 

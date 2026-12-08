@@ -100,7 +100,7 @@ pub fn open_app_db(path: &Path, key_hex: &str) -> Result<Connection, StoreError>
 // `CachedConn::ptr` is unchanged.
 thread_local! {
     static SHARED_CONN: std::cell::RefCell<Option<(String, String, Connection)>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Borrow the shared GUI-thread handle for `(path, key)`, opening it on
@@ -309,7 +309,9 @@ mod tests {
     }
 
     /// F2a item 4: two models on the same thread opening the same database
-    /// share one handle (one KDF, one warm page cache).
+    /// share one handle (one KDF, one warm page cache). Proven through
+    /// transaction visibility: an uncommitted write through one handle is
+    /// visible through the other only when both are the same `Connection`.
     #[test]
     fn shared_slot_serves_two_models_with_one_handle() {
         let d = tempfile::tempdir().unwrap();
@@ -320,18 +322,33 @@ mod tests {
         b.set(&path, KEY);
         assert!(a.ensure());
         assert!(b.ensure());
-        assert_eq!(
-            a.ptr().unwrap() as usize,
-            b.ptr().unwrap() as usize,
-            "same (path, key) must share one handle"
-        );
-        // A re-point to another database drops the shared slot entry.
+        unsafe { &*a.ptr().unwrap() }
+            .execute_batch("BEGIN; INSERT INTO settings VALUES ('tx', '1')")
+            .unwrap();
+        let v: String = unsafe { &*b.ptr().unwrap() }
+            .query_row("SELECT value FROM settings WHERE key = 'tx'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(v, "1", "same (path, key) must share one handle");
+        unsafe { &*a.ptr().unwrap() }
+            .execute_batch("ROLLBACK")
+            .unwrap();
+        // A re-point to another database serves a different handle: the
+        // uncommitted write there stays invisible here.
         let other = d.path().join("other.db").to_string_lossy().into_owned();
         b.set(&other, KEY);
         assert!(b.ensure());
-        assert_ne!(
-            a.ptr().unwrap() as usize,
-            b.ptr().unwrap() as usize,
+        unsafe { &*b.ptr().unwrap() }
+            .execute_batch("BEGIN; INSERT INTO settings VALUES ('tx2', '1'); COMMIT")
+            .unwrap();
+        let missing: Result<String, _> = unsafe { &*a.ptr().unwrap() }.query_row(
+            "SELECT value FROM settings WHERE key = 'tx2'",
+            [],
+            |r| r.get(0),
+        );
+        assert!(
+            missing.is_err(),
             "different databases must not share a handle"
         );
         a.clear();
