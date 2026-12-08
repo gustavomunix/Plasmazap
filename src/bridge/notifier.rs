@@ -72,7 +72,14 @@ pub fn notification_for_message(
         return None;
     }
     let (muted, locked) = chats::notify_flags(conn, &msg.chat, now_secs);
-    if !should_notify(&ChatNotifyState { muted, open_focused: false, locked }, false) {
+    if !should_notify(
+        &ChatNotifyState {
+            muted,
+            open_focused: false,
+            locked,
+        },
+        false,
+    ) {
         return None;
     }
     let title = names::resolve_display_name(conn, &msg.chat);
@@ -87,7 +94,13 @@ pub fn notification_for_message(
     if names::is_group_jid(&msg.chat) {
         body = format!("{}: {body}", names::resolve_sender_name(conn, &msg.sender));
     }
-    Some(NotificationPayload { chat: msg.chat.clone(), title, body, muted, locked })
+    Some(NotificationPayload {
+        chat: msg.chat.clone(),
+        title,
+        body,
+        muted,
+        locked,
+    })
 }
 
 // notes §E (QML singleton, auto_cxx_name on the block).
@@ -285,13 +298,11 @@ mod tests {
         );
     }
 
-    const NOTIFY_KEY: &str =
-        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const NOTIFY_KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
     fn notify_db() -> (tempfile::TempDir, rusqlite::Connection) {
         let dir = tempfile::tempdir().unwrap();
-        let conn =
-            crate::store::open_p1(&dir.path().join("app.db"), NOTIFY_KEY).unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), NOTIFY_KEY).unwrap();
         (dir, conn)
     }
 
@@ -299,11 +310,19 @@ mod tests {
         use crate::store::{chats::ChatRow, contacts::ContactRow};
         crate::store::chats::upsert_chat(
             conn,
-            &ChatRow { jid: jid.into(), kind: "dm".into(), ..ChatRow::default() },
+            &ChatRow {
+                jid: jid.into(),
+                kind: "dm".into(),
+                ..ChatRow::default()
+            },
         );
         crate::store::contacts::upsert_contact(
             conn,
-            &ContactRow { jid: jid.into(), saved_name: peer_name.into(), ..ContactRow::default() },
+            &ContactRow {
+                jid: jid.into(),
+                saved_name: peer_name.into(),
+                ..ContactRow::default()
+            },
         );
     }
 
@@ -325,9 +344,12 @@ mod tests {
     fn notification_fires_with_display_name_and_preview() {
         let (_dir, conn) = notify_db();
         dm_chat(&conn, "peer@s.whatsapp.net", "Alice");
-        let payload =
-            super::notification_for_message(&conn, &inbound("peer@s.whatsapp.net", "hi\nho"), 1_700_000_001)
-                .expect("plain inbound message must notify");
+        let payload = super::notification_for_message(
+            &conn,
+            &inbound("peer@s.whatsapp.net", "hi\nho"),
+            1_700_000_001,
+        )
+        .expect("plain inbound message must notify");
         assert_eq!(payload.chat, "peer@s.whatsapp.net");
         assert_eq!(payload.title, "Alice");
         assert_eq!(payload.body, "hi ho");
@@ -353,22 +375,30 @@ mod tests {
             rusqlite::params![9_999_999_999i64, "muted@s.whatsapp.net"],
         )
         .unwrap();
-        assert!(super::notification_for_message(
-            &conn,
-            &inbound("muted@s.whatsapp.net", "hi"),
-            1_700_000_001
-        )
-        .is_none());
+        assert!(
+            super::notification_for_message(
+                &conn,
+                &inbound("muted@s.whatsapp.net", "hi"),
+                1_700_000_001,
+            )
+            .is_none()
+        );
         crate::store::chats::upsert_chat(
             &conn,
-            &ChatRow { jid: "locked@s.whatsapp.net".into(), locked: true, ..ChatRow::default() },
+            &ChatRow {
+                jid: "locked@s.whatsapp.net".into(),
+                locked: true,
+                ..ChatRow::default()
+            },
         );
-        assert!(super::notification_for_message(
-            &conn,
-            &inbound("locked@s.whatsapp.net", "hi"),
-            1_700_000_001
-        )
-        .is_none());
+        assert!(
+            super::notification_for_message(
+                &conn,
+                &inbound("locked@s.whatsapp.net", "hi"),
+                1_700_000_001,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -377,9 +407,8 @@ mod tests {
         dm_chat(&conn, "peer@s.whatsapp.net", "Alice");
         let mut msg = inbound("peer@s.whatsapp.net", "");
         msg.kind = "image".into();
-        let payload =
-            super::notification_for_message(&conn, &msg, 1_700_000_001)
-                .expect("media message must notify");
+        let payload = super::notification_for_message(&conn, &msg, 1_700_000_001)
+            .expect("media message must notify");
         assert_eq!(payload.body, "Photo");
     }
 
@@ -389,17 +418,25 @@ mod tests {
         let (_dir, conn) = notify_db();
         crate::store::chats::upsert_chat(
             &conn,
-            &ChatRow { jid: "123@g.us".into(), kind: "group".into(), name: "Family".into(), ..ChatRow::default() },
+            &ChatRow {
+                jid: "123@g.us".into(),
+                kind: "group".into(),
+                name: "Family".into(),
+                ..ChatRow::default()
+            },
         );
         crate::store::contacts::upsert_contact(
             &conn,
-            &ContactRow { jid: "bob@s.whatsapp.net".into(), saved_name: "Bob".into(), ..ContactRow::default() },
+            &ContactRow {
+                jid: "bob@s.whatsapp.net".into(),
+                saved_name: "Bob".into(),
+                ..ContactRow::default()
+            },
         );
         let mut msg = inbound("123@g.us", "dinner?");
         msg.sender = "bob@s.whatsapp.net".into();
-        let payload =
-            super::notification_for_message(&conn, &msg, 1_700_000_001)
-                .expect("group message must notify");
+        let payload = super::notification_for_message(&conn, &msg, 1_700_000_001)
+            .expect("group message must notify");
         assert_eq!(payload.title, "Family");
         assert_eq!(payload.body, "Bob: dinner?");
     }
@@ -407,7 +444,13 @@ mod tests {
     #[test]
     fn ready_page_wires_bridge_signal_to_notifier() {
         let qml = include_str!("../qml/ReadyPage.qml");
-        assert!(qml.contains("onMessageArrived"), "ReadyPage must handle NotifierBridge.messageArrived");
-        assert!(qml.contains("notifyMessage"), "handler must fire Notifier.notifyMessage");
+        assert!(
+            qml.contains("onMessageArrived"),
+            "ReadyPage must handle NotifierBridge.messageArrived"
+        );
+        assert!(
+            qml.contains("notifyMessage"),
+            "handler must fire Notifier.notifyMessage"
+        );
     }
 }
