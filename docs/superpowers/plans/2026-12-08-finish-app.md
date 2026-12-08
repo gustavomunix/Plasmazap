@@ -122,6 +122,33 @@ Lots: L9 media = Tasks 11-12; L10 chat actions = Task 13; L8 names = Task 10 (af
 - Requirement: port Kaidan's jump-to-latest exactly (/home/gusmunix/Developer/WhatsApp-Plasma/labs/kaidan/src/qml/ChatPage.qml:525-575 and 700-770): round button with shadow floating bottom-right over the timeline, slides out of view when atYEnd (anchors.bottomMargin trick at :562), shows the unread counter badge (MessageCounter) on it, click = positionViewAtLatestMessage(); on open with unread messages, position at the first unread like :717-721. Scrollbars: use the Kaidan/Kirigami pattern — timeline and list inside QQC2.ScrollView / Kirigami.ScrollablePage so the Breeze overlay scrollbar is used (thin, auto-hiding, not covering bubbles or the row dates; no custom ScrollBar styling, no always-visible gutter like the current list). Keep Task 3 behaviour (opens at newest) and Task 15 (Esc, resizable list).
 - Tests: smoke chat/ChatPage and chats/ChatListPage with 200 probe rows; probe asserting the button is hidden at end and visible after scrolling up. Commit per item.
 
+### Task 18: Shell leftovers after Task 16 (live screenshot w4)
+- Files: src/qml/nav/NavRail.qml (More row only), src/qml/chats/ChatDelegate.qml (date only), src/qml/chats/ChatListPage.qml (scroll container only), and wherever the row date string is produced (QML helper or src/store/names.rs / src/bridge/chat_list_model.rs) — find it first.
+- Evidence: /home/gusmunix/Developer/WhatsApp-Plasma/labs/recon/screens/plasmazap-2026-12-08-w4.png.
+  1. "> More" row is horizontally centred; it must be left-aligned exactly like Chats/Updates rows (same icon column, same label x, same height).
+  2. The first row still shows "domingo, 6 de dezembro d…" — Task 16's short date did not reach the live app. Trace where that string is built (likely a Rust-side or a second QML formatter path used for rows within the last week) and make every row use: time for today, "Ontem" (i18n "Yesterday") for yesterday, short weekday within 7 days, short locale date otherwise. Add a test that covers the exact case "2 days ago".
+  3. The chat list shows a permanent scrollbar gutter on the right; use the Kirigami/Breeze overlay scrollbar (ScrollablePage or QQC2.ScrollView with the default ScrollBar policy), like Kaidan RosterPage, so rows use full width.
+- Tests: smoke + probe; date unit test. Commit per item.
+
+## Wave 3 — message ops, rich messages, groups
+
+Same enum rule as wave 2: new Command/ModelDelta/DomainEvent variants and actor match arms go in one contiguous block at the END.
+
+### Task 19: Message operations (P3-2 + P3-4)
+- Files: src/backend/message_ops.rs (new), src/backend/translate.rs (edit/revoke/reaction shapes), src/store/messages.rs (edits/reactions writers), src/backend/messages.rs + actor.rs (end blocks), src/bridge/message_model.rs (roles: edited, revoked, reactions, quoted*), src/qml/chat/MessageContextMenu.qml, src/qml/chat/Composer.qml (reply/edit modes), src/qml/chat/MessageDelegate.qml (edited marker, revoked placeholder, reactions row), src/qml/starred/StarredPage.qml.
+- Requirement: recon P3-2 and P3-4 — edit (with "edited" marker), revoke for everyone ("This message was deleted"), delete for me, react (Kaidan reaction row/picker), reply/quote with quoted preview, forward to chats, star/unstar + Starred page, copy; incoming edits/revokes/reactions applied idempotently. Use crate APIs only as cited in recon. Kaidan visuals via the presentation map (04-CHAT.md).
+- Tests: translate fixtures for edit/revoke/reaction; idempotent re-delivery; mock-link per op; smoke chat page.
+
+### Task 20: Rich messages (P3-3)
+- Files: src/backend/structured.rs (new), src/backend/translate.rs (poll/event/location/vcard/view-once shapes only — coordinate by appending), src/store/messages.rs (votes/responses writers + expiry sweep), src/qml/chat/content/{Poll,Event,Location,ContactCard,ViewOnce}Content.qml (new), src/qml/chat/AttachPopup entries.
+- Requirement: recon P3-3 — render and create polls (vote, tally), events, location (static card + open in maps), contact cards, view-once (open once, then placeholder), disappearing-message timers (chat setting + expiry sweep). Replace "Unsupported message" previews for these types.
+- Tests: poll create→vote→aggregate mock; view-once purge; expiry sweep unit test; smoke.
+
+### Task 21: Groups (P4-1 + P4-2)
+- Files: src/backend/groups.rs (new), src/store/groups.rs (new) + schema migration, src/backend/translate.rs (GroupUpdate → system rows, appended), src/backend/history.rs (intake), src/qml/info/GroupInfoDrawer.qml, src/qml/groups/*.qml (new: create, participants, invite, settings).
+- Requirement: recon P4-1/P4-2 — group metadata + participants persisted, system messages for joins/leaves/subject changes, group info page (Kaidan details/GroupChatDetails visuals), create group, add/remove/promote/demote, invite link, settings (announce/locked), leave.
+- Tests: create→invite→join mock; GroupUpdate idempotency; smoke group pages.
+
 ## Later waves (planned after wave 1 lands; IDs from recon/phases.md)
 - Wave 2: U2 QML wiring (avatars in rows/header/rail), P2 media (P2-1..P2-4), P3-1 app-state chat actions.
 - Wave 3: P3-2..P3-5 message ops/rich messages, P4 groups/communities.
