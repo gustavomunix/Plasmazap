@@ -10,14 +10,15 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::accounts::{
-    AccountEntry, AccountPaths, Registry, account_paths, create_account_dir, load_registry, new_account_id,
-    remove_account, save_registry,
+    AccountEntry, AccountPaths, Registry, account_paths, create_account_dir, load_registry,
+    new_account_id, remove_account, save_registry,
 };
 use super::keystore::{DbKey, SecretStore, get_or_create_key};
+use super::messages::chat_actions::ChatAction;
+use super::messages::history::{SharedDb, persist_receipts, received_to_row};
 use super::messages::{
     Command, DomainEvent, ErrorCode, EventSink, ModelDelta, PairMode, ReceiptMark, ReceivedMessage,
 };
-use super::messages::history::{SharedDb, persist_receipts, received_to_row};
 use crate::store::active_db::{clear_active_db, set_active_db};
 use crate::store::messages::{ensure_chat_name, upsert_message};
 use crate::store::open_p1;
@@ -86,6 +87,12 @@ pub trait LinkDriver: Send + Sync {
     async fn fetch_avatar(&self, _jid: String, _known_id: Option<String>) -> AvatarFetch {
         AvatarFetch::Failed
     }
+    /// One outgoing app-state chat action (Task 13): archive/pin/mute/lock/
+    /// read/delete/clear. The default keeps fakes offline-capable; `WaLink`
+    /// drives `client.chat_actions()`.
+    async fn chat_action(&self, _chat: String, _action: ChatAction) -> Result<(), String> {
+        Err("chat actions need a live link".to_string())
+    }
 }
 
 pub struct ActorDeps {
@@ -118,7 +125,10 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
     let reg = match load_registry(&deps.root) {
         Ok(r) => r,
         Err(e) => {
-            deps.sink.emit(DomainEvent::Error { code: ErrorCode::Storage, message: e.to_string() });
+            deps.sink.emit(DomainEvent::Error {
+                code: ErrorCode::Storage,
+                message: e.to_string(),
+            });
             Registry::default()
         }
     };
@@ -164,6 +174,30 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 Some(Command::FetchOlderHistory { chat, oldest_msg_id, from_me, ts_ms, count }) => {
                     actor.fetch_older_history(chat, oldest_msg_id, from_me, ts_ms, count).await;
                 }
+                Some(Command::ArchiveChat { chat, archived }) => {
+                    actor.run_chat_action(chat, ChatAction::Archive(archived)).await;
+                }
+                Some(Command::PinChat { chat, pinned }) => {
+                    actor.run_chat_action(chat, ChatAction::Pin(pinned)).await;
+                }
+                Some(Command::MuteChat { chat, until_secs }) => {
+                    actor.run_chat_action(chat, ChatAction::Mute { until_secs }).await;
+                }
+                Some(Command::UnmuteChat { chat }) => {
+                    actor.run_chat_action(chat, ChatAction::Unmute).await;
+                }
+                Some(Command::LockChat { chat, locked }) => {
+                    actor.run_chat_action(chat, ChatAction::Lock(locked)).await;
+                }
+                Some(Command::MarkChatRead { chat, read }) => {
+                    actor.run_chat_action(chat, ChatAction::MarkRead(read)).await;
+                }
+                Some(Command::DeleteChat { chat }) => {
+                    actor.run_chat_action(chat, ChatAction::Delete).await;
+                }
+                Some(Command::ClearChat { chat }) => {
+                    actor.run_chat_action(chat, ChatAction::Clear).await;
+                }
                 Some(Command::Logout) => actor.logout().await,
             },
             ev = recv_link(&mut actor.link_rx) => match ev {
@@ -187,7 +221,10 @@ impl Actor {
     }
 
     fn error(&self, code: ErrorCode, message: impl Into<String>) {
-        self.emit(DomainEvent::Error { code, message: message.into() });
+        self.emit(DomainEvent::Error {
+            code,
+            message: message.into(),
+        });
     }
 
     fn active_entry(&self) -> Option<&AccountEntry> {
@@ -202,12 +239,18 @@ impl Actor {
     }
 
     async fn startup(&mut self) {
-        let Some(id) = self.active_entry().filter(|a| a.paired).map(|a| a.id.clone()) else {
+        let Some(id) = self
+            .active_entry()
+            .filter(|a| a.paired)
+            .map(|a| a.id.clone())
+        else {
             self.emit(DomainEvent::NeedsOnboarding);
             return;
         };
         let paths = account_paths(&self.deps.root, &id);
-        let Some((key, db)) = self.prepare(&paths, &id).await else { return };
+        let Some((key, db)) = self.prepare(&paths, &id).await else {
+            return;
+        };
         self.db = Some(db);
         self.publish_db(&paths.app_db, &key);
         self.emit(DomainEvent::Connecting);
@@ -267,7 +310,9 @@ impl Actor {
         {
             let id = entry.id.clone();
             let paths = account_paths(&self.deps.root, &id);
-            let Some((key, db)) = self.prepare(&paths, &id).await else { return };
+            let Some((key, db)) = self.prepare(&paths, &id).await else {
+                return;
+            };
             self.db = Some(db);
             self.publish_db(&paths.app_db, &key);
             self.deps.link.stop().await;
@@ -276,7 +321,10 @@ impl Actor {
             self.start_link(&paths, &key, None).await;
             return;
         }
-        let reuse = self.active_entry().filter(|a| !a.paired).map(|a| a.id.clone());
+        let reuse = self
+            .active_entry()
+            .filter(|a| !a.paired)
+            .map(|a| a.id.clone());
         let created = reuse.is_none();
         let id = match reuse {
             Some(id) => id,
@@ -286,8 +334,16 @@ impl Actor {
                     self.error(ErrorCode::Storage, e.to_string());
                     return;
                 }
-                let created_unix = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                self.reg.accounts.push(AccountEntry { id: id.clone(), pn: None, paired: false, created_unix });
+                let created_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                self.reg.accounts.push(AccountEntry {
+                    id: id.clone(),
+                    pn: None,
+                    paired: false,
+                    created_unix,
+                });
                 self.reg.active = Some(id.clone());
                 self.save();
                 id
@@ -311,7 +367,9 @@ impl Actor {
         self.check_dropped();
         match ev {
             DomainEvent::Paired { pn, .. } => {
-                let Some(id) = self.reg.active.clone() else { return };
+                let Some(id) = self.reg.active.clone() else {
+                    return;
+                };
                 if let Some(a) = self.reg.accounts.iter_mut().find(|a| a.id == id) {
                     a.paired = true;
                     a.pn = pn.clone();
@@ -322,8 +380,15 @@ impl Actor {
             DomainEvent::LoggedOut { .. } => self.wipe_active().await,
             DomainEvent::MessageReceived { messages } => self.intake_messages(messages).await,
             DomainEvent::ReceiptChanged { receipts } => self.intake_receipts(receipts),
-            DomainEvent::ContactChanged { jid, full_name, first_name, lid_jid, pn_jid } => {
-                self.intake_contact(jid, full_name, first_name, lid_jid, pn_jid).await;
+            DomainEvent::ContactChanged {
+                jid,
+                full_name,
+                first_name,
+                lid_jid,
+                pn_jid,
+            } => {
+                self.intake_contact(jid, full_name, first_name, lid_jid, pn_jid)
+                    .await;
             }
             DomainEvent::GroupChanged { jid, subject } => self.intake_group(jid, subject).await,
             DomainEvent::Connected => {
@@ -336,20 +401,36 @@ impl Actor {
                 // the most recent chats; the link can serve picture IQs now.
                 self.sync_avatars_bulk();
             }
-            DomainEvent::HistorySynced { sync_type, progress } => {
+            DomainEvent::HistorySynced {
+                sync_type,
+                progress,
+            } => {
                 // F4: surface sync progress for the history import (0-100, when
                 // the crate reports it) so the UI can replace the idle
                 // empty-state text; the metadata event still forwards.
                 if let Some(p) = progress {
-                    self.emit(DomainEvent::SyncProgress { done: p as u64, total: 100 });
+                    self.emit(DomainEvent::SyncProgress {
+                        done: p as u64,
+                        total: 100,
+                    });
                 }
-                self.emit(DomainEvent::HistorySynced { sync_type, progress });
+                self.emit(DomainEvent::HistorySynced {
+                    sync_type,
+                    progress,
+                });
                 // Terminal notification: the chunk import above already ran,
                 // so name sources that landed late resolve now.
                 if progress.is_none() {
                     self.refresh_names().await;
                 }
             }
+            ev @ (DomainEvent::PinChanged { .. }
+            | DomainEvent::MuteChanged { .. }
+            | DomainEvent::ArchiveChanged { .. }
+            | DomainEvent::LockChanged { .. }
+            | DomainEvent::ChatReadChanged { .. }
+            | DomainEvent::ChatDeleted { .. }
+            | DomainEvent::ChatCleared { .. }) => self.intake_chat_action(ev).await,
             other => self.emit(other),
         }
     }
@@ -429,7 +510,9 @@ impl Actor {
         if !self.looked_up_lids.insert(lid.to_string()) {
             return;
         }
-        let Some(pn) = self.deps.link.lid_to_pn(lid.to_string()).await else { return };
+        let Some(pn) = self.deps.link.lid_to_pn(lid.to_string()).await else {
+            return;
+        };
         let Some(db) = self.db.as_ref() else { return };
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
         crate::store::chats::link_alias(&conn, lid, &pn);
@@ -461,7 +544,13 @@ impl Actor {
         self.maybe_learn_lid_for(&jid).await;
         // Profile notifications (incl. picture changes) revalidate the avatar.
         self.refresh_avatar_for(&jid);
-        self.emit(DomainEvent::ContactChanged { jid: jid.clone(), full_name, first_name, lid_jid, pn_jid });
+        self.emit(DomainEvent::ContactChanged {
+            jid: jid.clone(),
+            full_name,
+            first_name,
+            lid_jid,
+            pn_jid,
+        });
         self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
     }
 
@@ -503,7 +592,8 @@ impl Actor {
                      UNION SELECT jid FROM contacts WHERE jid LIKE '%@lid'",
                 )
                 .and_then(|mut q| {
-                    q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()
+                    q.query_map([], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()
                 })
                 .unwrap_or_default();
             for jid in candidates {
@@ -518,13 +608,16 @@ impl Actor {
             let chats: Vec<String> = conn
                 .prepare("SELECT jid FROM chats WHERE kind IN ('group', 'community')")
                 .and_then(|mut q| {
-                    q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()
+                    q.query_map([], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()
                 })
                 .unwrap_or_default();
             let groups: Vec<String> = chats
                 .into_iter()
                 .filter(|j| {
-                    crate::store::names::group_subject(&conn, j).trim().is_empty()
+                    crate::store::names::group_subject(&conn, j)
+                        .trim()
+                        .is_empty()
                 })
                 .collect();
             (lids, groups)
@@ -567,7 +660,11 @@ impl Actor {
     async fn intake_group(&mut self, jid: String, subject: Option<String>) {
         let mut applied: Option<String> = None;
         if let Some(db) = self.db.as_ref() {
-            let clean = subject.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let clean = subject
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if let Some(s) = clean {
                 let conn = db.lock().unwrap_or_else(|e| e.into_inner());
                 crate::store::names::note_group_subject(&conn, &jid, &s);
@@ -579,10 +676,13 @@ impl Actor {
                 };
                 let need = {
                     let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-                    crate::store::names::group_subject(&conn, &canon).trim().is_empty()
+                    crate::store::names::group_subject(&conn, &canon)
+                        .trim()
+                        .is_empty()
                         && self.fetched_groups.insert(canon.clone())
                 };
-                if need && let Some(s) = self.deps.link.group_subject(canon).await
+                if need
+                    && let Some(s) = self.deps.link.group_subject(canon).await
                     && !s.trim().is_empty()
                 {
                     let conn = db.lock().unwrap_or_else(|e| e.into_inner());
@@ -594,7 +694,10 @@ impl Actor {
         let subject = applied.or(subject);
         // Group notifications (incl. picture changes) revalidate the avatar.
         self.refresh_avatar_for(&jid);
-        self.emit(DomainEvent::GroupChanged { jid: jid.clone(), subject });
+        self.emit(DomainEvent::GroupChanged {
+            jid: jid.clone(),
+            subject,
+        });
         self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
     }
 
@@ -612,13 +715,20 @@ impl Actor {
     /// task writes the DB cache and emits `AvatarChanged` through the sink.
     fn spawn_avatar_sync(&self, jids: Vec<String>) {
         let Some(db) = self.db.clone() else { return };
-        let Some(entry) = self.active_entry() else { return };
+        let Some(entry) = self.active_entry() else {
+            return;
+        };
         let account_id = entry.id.clone();
         let own_jid = entry.pn.clone().map(|pn| format!("{pn}@s.whatsapp.net"));
         let media_dir = account_paths(&self.deps.root, &account_id).media;
         let pending: Vec<String> = {
-            let mut inflight = self.avatar_inflight.lock().unwrap_or_else(|e| e.into_inner());
-            jids.into_iter().filter(|j| !j.is_empty() && inflight.insert(j.clone())).collect()
+            let mut inflight = self
+                .avatar_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            jids.into_iter()
+                .filter(|j| !j.is_empty() && inflight.insert(j.clone()))
+                .collect()
         };
         if pending.is_empty() {
             return;
@@ -641,7 +751,10 @@ impl Actor {
                     sink.clone(),
                 )
                 .await;
-                inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(jid);
+                inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(jid);
             }
         });
     }
@@ -684,10 +797,56 @@ impl Actor {
         ts_ms: i64,
         count: i32,
     ) {
-        if let Err(e) =
-            self.deps.link.fetch_history(chat, oldest_msg_id, from_me, ts_ms, count).await
+        if let Err(e) = self
+            .deps
+            .link
+            .fetch_history(chat, oldest_msg_id, from_me, ts_ms, count)
+            .await
         {
             self.error(ErrorCode::Link, e);
+        }
+    }
+
+    /// Run one outgoing app-state chat action (Task 13): the link accepts
+    /// the mutation first, then the store moves (`chat_actions::execute`);
+    /// failures surface as explicit `Link` errors, never silently.
+    async fn run_chat_action(&self, chat: String, action: ChatAction) {
+        let Some(db) = self.db.clone() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let deps = super::messages::chat_actions::ActionDeps {
+            db,
+            link: self.deps.link.clone(),
+            sink: self.deps.sink.clone(),
+        };
+        if let Err(e) = super::messages::chat_actions::execute(&deps, &chat, action).await {
+            self.error(ErrorCode::Link, e);
+        }
+    }
+
+    /// Apply one incoming app-state chat action to the store (Task 13) and
+    /// refresh the list off it: upserts like any `ChatUpserted`, deletes as
+    /// `ChatDeleted` (the row is gone, so the list reloads instead of
+    /// planning an upsert for a missing row).
+    async fn intake_chat_action(&self, ev: DomainEvent) {
+        let Some(db) = self.db.as_ref() else { return };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let outcome = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            super::messages::chat_actions::intake(&conn, &ev, now)
+        };
+        match outcome {
+            super::messages::chat_actions::IncomingResult::Upserted(jid) => {
+                self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
+            }
+            super::messages::chat_actions::IncomingResult::Deleted(jid) => {
+                self.emit(DomainEvent::ChatDeleted { jid });
+            }
+            super::messages::chat_actions::IncomingResult::Ignored => {}
         }
     }
 
@@ -704,7 +863,9 @@ impl Actor {
             chats.insert(r.chat.as_str());
         }
         for chat in chats {
-            self.emit(DomainEvent::Delta(ModelDelta::ReceiptChanged { chat: chat.to_string() }));
+            self.emit(DomainEvent::Delta(ModelDelta::ReceiptChanged {
+                chat: chat.to_string(),
+            }));
         }
     }
 
@@ -866,6 +1027,7 @@ mod tests {
         logouts: Mutex<usize>,
         fetches: Mutex<Vec<FetchCall>>,
         avatar_fetches: Mutex<Vec<(String, Option<String>)>>,
+        chat_actions: Mutex<Vec<(String, ChatAction)>>,
         drops: Mutex<u64>,
         tx: Mutex<Option<mpsc::UnboundedSender<DomainEvent>>>,
         lid_map: Mutex<HashMap<String, String>>,
@@ -894,7 +1056,10 @@ mod tests {
             ts_ms: i64,
             count: i32,
         ) -> Result<(), String> {
-            self.fetches.lock().unwrap().push((chat, oldest_msg_id, from_me, ts_ms, count));
+            self.fetches
+                .lock()
+                .unwrap()
+                .push((chat, oldest_msg_id, from_me, ts_ms, count));
             Ok(())
         }
         async fn logout(&self) -> Result<(), String> {
@@ -911,19 +1076,33 @@ mod tests {
         async fn group_subject(&self, jid: String) -> Option<String> {
             self.group_subjects.lock().unwrap().get(&jid).cloned()
         }
-        async fn fetch_avatar(
-            &self,
-            jid: String,
-            known_id: Option<String>,
-        ) -> AvatarFetch {
-            self.avatar_fetches.lock().unwrap().push((jid.clone(), known_id));
-            self.avatars.lock().unwrap().get(&jid).cloned().unwrap_or(AvatarFetch::Failed)
+        async fn fetch_avatar(&self, jid: String, known_id: Option<String>) -> AvatarFetch {
+            self.avatar_fetches
+                .lock()
+                .unwrap()
+                .push((jid.clone(), known_id));
+            self.avatars
+                .lock()
+                .unwrap()
+                .get(&jid)
+                .cloned()
+                .unwrap_or(AvatarFetch::Failed)
+        }
+        async fn chat_action(&self, chat: String, action: ChatAction) -> Result<(), String> {
+            self.chat_actions.lock().unwrap().push((chat, action));
+            Ok(())
         }
     }
 
     impl FakeLink {
         fn inject(&self, ev: DomainEvent) {
-            self.tx.lock().unwrap().as_ref().expect("link started").send(ev).unwrap();
+            self.tx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("link started")
+                .send(ev)
+                .unwrap();
         }
 
         fn set_dropped(&self, n: u64) {
@@ -968,7 +1147,14 @@ mod tests {
             sink: sink.clone(),
         };
         let task = tokio::spawn(run_actor(deps, rx));
-        Harness { root, link, keys, sink, tx, task }
+        Harness {
+            root,
+            link,
+            keys,
+            sink,
+            tx,
+            task,
+        }
     }
 
     async fn until(mut cond: impl FnMut() -> bool) {
@@ -1013,10 +1199,23 @@ mod tests {
             .iter()
             .map(|(id, paired)| {
                 create_account_dir(root, id).unwrap();
-                AccountEntry { id: (*id).into(), pn: None, paired: *paired, created_unix: 1 }
+                AccountEntry {
+                    id: (*id).into(),
+                    pn: None,
+                    paired: *paired,
+                    created_unix: 1,
+                }
             })
             .collect();
-        save_registry(root, &Registry { version: 1, active: Some(active.into()), accounts }).unwrap();
+        save_registry(
+            root,
+            &Registry {
+                version: 1,
+                active: Some(active.into()),
+                accounts,
+            },
+        )
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1052,7 +1251,10 @@ mod tests {
         h.wait_events(1).await;
         h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
-        h.link.inject(DomainEvent::Paired { account_id: "".into(), pn: Some("5511987654321".into()) });
+        h.link.inject(DomainEvent::Paired {
+            account_id: "".into(),
+            pn: Some("5511987654321".into()),
+        });
         // Startup publishes the database before connecting, so the pairing
         // completion is the third event.
         let events = h.wait_events(3).await;
@@ -1061,7 +1263,10 @@ mod tests {
         assert_eq!(reg.accounts[0].pn.as_deref(), Some("5511987654321"));
         assert_eq!(
             events[2],
-            DomainEvent::Paired { account_id: reg.accounts[0].id.clone(), pn: Some("5511987654321".into()) }
+            DomainEvent::Paired {
+                account_id: reg.accounts[0].id.clone(),
+                pn: Some("5511987654321".into())
+            }
         );
         h.shutdown().await;
     }
@@ -1075,7 +1280,10 @@ mod tests {
         // Startup publishes the database (`DatabaseReady`) before the link
         // starts (`Connecting`).
         let started = h.wait_events(2).await;
-        assert_eq!((&started[0], &started[1]), (&DomainEvent::DatabaseReady, &DomainEvent::Connecting));
+        assert_eq!(
+            (&started[0], &started[1]),
+            (&DomainEvent::DatabaseReady, &DomainEvent::Connecting)
+        );
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
         assert_eq!(*h.link.starts.lock().unwrap(), vec![None]);
         h.link.inject(DomainEvent::Connected);
@@ -1101,8 +1309,11 @@ mod tests {
                 [],
             )
             .unwrap();
-            conn.execute("INSERT INTO chats(jid, kind, last_ts) VALUES ('g@g.us','group',20)", [])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, last_ts) VALUES ('g@g.us','group',20)",
+                [],
+            )
+            .unwrap();
         }
         let h = spawn_with(root, keys);
         h.link
@@ -1110,15 +1321,22 @@ mod tests {
             .lock()
             .unwrap()
             .insert("12345@lid".into(), "5511917765309@s.whatsapp.net".into());
-        h.link.group_subjects.lock().unwrap().insert("g@g.us".into(), "Family".into());
+        h.link
+            .group_subjects
+            .lock()
+            .unwrap()
+            .insert("g@g.us".into(), "Family".into());
         h.wait_events(2).await;
         h.link.inject(DomainEvent::Connected);
         // Both chats refresh through deltas: the mapped LID chat and the
         // group that gained its subject.
         until(|| {
-            h.sink.events().iter().filter(|e| {
-                matches!(e, DomainEvent::Delta(ModelDelta::ChatUpserted { .. }))
-            }).count() >= 2
+            h.sink
+                .events()
+                .iter()
+                .filter(|e| matches!(e, DomainEvent::Delta(ModelDelta::ChatUpserted { .. })))
+                .count()
+                >= 2
         })
         .await;
         let got: Vec<String> = h
@@ -1130,7 +1348,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(got.contains(&"5511917765309@s.whatsapp.net".to_string()), "{got:?}");
+        assert!(
+            got.contains(&"5511917765309@s.whatsapp.net".to_string()),
+            "{got:?}"
+        );
         assert!(got.contains(&"g@g.us".to_string()), "{got:?}");
         let root = h.shutdown().await;
         // The mapping is durable and the names converged: the LID chat now
@@ -1173,8 +1394,11 @@ mod tests {
                 [],
             )
             .unwrap();
-            conn.execute("INSERT INTO contacts(jid, saved_name) VALUES ('c@s.whatsapp.net','Cee')", [])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO contacts(jid, saved_name) VALUES ('c@s.whatsapp.net','Cee')",
+                [],
+            )
+            .unwrap();
         }
         let h = spawn_with(root, keys);
         h.link.avatars.lock().unwrap().insert(
@@ -1203,7 +1427,12 @@ mod tests {
         .await;
         // Conditional lookups carry the (empty) known picture id.
         assert!(
-            h.link.avatar_fetches.lock().unwrap().iter().all(|(_, known)| known.is_none()),
+            h.link
+                .avatar_fetches
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, known)| known.is_none()),
             "{:?}",
             h.link.avatar_fetches.lock().unwrap()
         );
@@ -1211,8 +1440,16 @@ mod tests {
         // Files land under media/avatars keyed by jid + picture id.
         let avatars = account_paths(root.path(), "a").media.join("avatars");
         assert!(avatars.join("g_g.us__gpic1.jpg").exists(), "{avatars:?}");
-        assert!(avatars.join("c_s.whatsapp.net__cpic1.jpg").exists(), "{avatars:?}");
-        assert!(avatars.join("5511000000000_s.whatsapp.net__spic1.jpg").exists(), "{avatars:?}");
+        assert!(
+            avatars.join("c_s.whatsapp.net__cpic1.jpg").exists(),
+            "{avatars:?}"
+        );
+        assert!(
+            avatars
+                .join("5511000000000_s.whatsapp.net__spic1.jpg")
+                .exists(),
+            "{avatars:?}"
+        );
         // The DB records picture ids, paths and the self picture.
         let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
         let (id, path): (Option<String>, Option<String>) = conn
@@ -1223,7 +1460,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(id.as_deref(), Some("gpic1"));
-        assert!(path.is_some_and(|p| p.ends_with("g_g.us__gpic1.jpg")), "{id:?}");
+        assert!(
+            path.is_some_and(|p| p.ends_with("g_g.us__gpic1.jpg")),
+            "{id:?}"
+        );
         let (cid, _): (Option<String>, Option<String>) = conn
             .query_row(
                 "SELECT avatar_id, avatar_path FROM contacts WHERE jid = 'c@s.whatsapp.net'",
@@ -1269,29 +1509,42 @@ mod tests {
             }
         }
         let h = spawn_with(root, keys);
-        h.link.avatars.lock().unwrap().insert("gone@g.us".into(), AvatarFetch::Gone);
+        h.link
+            .avatars
+            .lock()
+            .unwrap()
+            .insert("gone@g.us".into(), AvatarFetch::Gone);
         // No fake entry for kept@g.us: the fake reports Failed (transient).
         h.wait_events(2).await;
-        h.link.inject(DomainEvent::GroupChanged { jid: "gone@g.us".into(), subject: None });
+        h.link.inject(DomainEvent::GroupChanged {
+            jid: "gone@g.us".into(),
+            subject: None,
+        });
         until(|| {
             h.sink.events().iter().any(|e| {
                 matches!(e, DomainEvent::Delta(ModelDelta::AvatarChanged { jid }) if jid == "gone@g.us")
             })
         })
         .await;
-        h.link.inject(DomainEvent::GroupChanged { jid: "kept@g.us".into(), subject: None });
+        h.link.inject(DomainEvent::GroupChanged {
+            jid: "kept@g.us".into(),
+            subject: None,
+        });
         until(|| {
-            h.link.avatar_fetches.lock().unwrap().iter().any(|(j, _)| j == "kept@g.us")
+            h.link
+                .avatar_fetches
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(j, _)| j == "kept@g.us")
         })
         .await;
         // Let the keep-path task finish past the fetch recording, then assert
         // silence for it before the harness (and its sink) is consumed.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(
-            !h.sink.events().iter().any(|e| {
-                matches!(e, DomainEvent::Delta(ModelDelta::AvatarChanged { jid }) if jid == "kept@g.us")
-            })
-        );
+        assert!(!h.sink.events().iter().any(|e| {
+            matches!(e, DomainEvent::Delta(ModelDelta::AvatarChanged { jid }) if jid == "kept@g.us")
+        }));
         let root = h.shutdown().await;
         let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
         // Gone: columns cleared and the cached file deleted.
@@ -1329,7 +1582,16 @@ mod tests {
         seed(root.path(), &[("a", true)], "a");
         let h = spawn_with(root, MemoryStore::failing());
         let events = h.wait_events(1).await;
-        assert!(matches!(events[0], DomainEvent::Error { code: ErrorCode::Keystore, .. }), "{events:?}");
+        assert!(
+            matches!(
+                events[0],
+                DomainEvent::Error {
+                    code: ErrorCode::Keystore,
+                    ..
+                }
+            ),
+            "{events:?}"
+        );
         assert!(h.link.starts.lock().unwrap().is_empty());
         assert_eq!(registry(h.root.path()).active.as_deref(), Some("a"));
         h.keys.set_failing(false);
@@ -1349,7 +1611,13 @@ mod tests {
         h.wait_events(1).await;
         h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
         let events = h.wait_events(2).await;
-        assert!(matches!(events[1], DomainEvent::Error { code: ErrorCode::Keystore, .. }));
+        assert!(matches!(
+            events[1],
+            DomainEvent::Error {
+                code: ErrorCode::Keystore,
+                ..
+            }
+        ));
         let root = h.shutdown().await;
         let mut found = Vec::new();
         find_files(root.path(), "app.db", &mut found);
@@ -1361,7 +1629,12 @@ mod tests {
         let events = h.wait_events(n).await;
         assert_eq!(
             events[n - 2..],
-            [DomainEvent::LoggedOut { account_id: "a".into() }, DomainEvent::NeedsOnboarding]
+            [
+                DomainEvent::LoggedOut {
+                    account_id: "a".into()
+                },
+                DomainEvent::NeedsOnboarding
+            ]
         );
         assert!(h.keys.get("a").await.unwrap().is_none());
         let root = h.shutdown().await;
@@ -1369,7 +1642,13 @@ mod tests {
         assert!(account_paths(root.path(), "b").dir.exists());
         let reg = registry(root.path());
         assert_eq!(reg.active, None);
-        assert_eq!(reg.accounts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(
+            reg.accounts
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
     }
 
     #[tokio::test]
@@ -1424,7 +1703,13 @@ mod tests {
         seed(root.path(), &[("a", true)], "a");
         let h = spawn_with(root, MemoryStore::failing());
         let events = h.wait_events(1).await;
-        assert!(matches!(events[0], DomainEvent::Error { code: ErrorCode::Keystore, .. }));
+        assert!(matches!(
+            events[0],
+            DomainEvent::Error {
+                code: ErrorCode::Keystore,
+                ..
+            }
+        ));
         assert!(h.link.starts.lock().unwrap().is_empty());
         h.keys.set_failing(false);
         // Pairing UI retry with a paired active entry resumes it instead of
@@ -1448,7 +1733,9 @@ mod tests {
         let h = spawn_with(root, MemoryStore::default());
         h.wait_events(1).await;
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
-        h.link.inject(DomainEvent::LoggedOut { account_id: String::new() });
+        h.link.inject(DomainEvent::LoggedOut {
+            account_id: String::new(),
+        });
         // Four events now: DatabaseReady + Connecting precede the wipe pair.
         assert_wiped_only_a(h, 4).await;
     }
@@ -1461,11 +1748,23 @@ mod tests {
         let h = spawn_with(root, MemoryStore::default());
         h.wait_events(1).await;
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
-        h.link.inject(DomainEvent::HistorySynced { sync_type: 0, progress: Some(42) });
+        h.link.inject(DomainEvent::HistorySynced {
+            sync_type: 0,
+            progress: Some(42),
+        });
         let events = h.wait_events(3).await;
-        assert!(events.contains(&DomainEvent::SyncProgress { done: 42, total: 100 }), "{events:?}");
         assert!(
-            events.contains(&DomainEvent::HistorySynced { sync_type: 0, progress: Some(42) }),
+            events.contains(&DomainEvent::SyncProgress {
+                done: 42,
+                total: 100
+            }),
+            "{events:?}"
+        );
+        assert!(
+            events.contains(&DomainEvent::HistorySynced {
+                sync_type: 0,
+                progress: Some(42)
+            }),
             "{events:?}"
         );
         h.shutdown().await;
@@ -1499,14 +1798,29 @@ mod tests {
         // Simulate the hook path: rows already durable before the event.
         {
             let paths = account_paths(h.root.path(), &registry(h.root.path()).accounts[0].id);
-            let key = h.keys.get("a").await.unwrap().expect("key created at startup").to_hex();
+            let key = h
+                .keys
+                .get("a")
+                .await
+                .unwrap()
+                .expect("key created at startup")
+                .to_hex();
             let conn = open_p1(&paths.app_db, &key).unwrap();
-            for m in [received("c@s.whatsapp.net", "M1"), received("c@s.whatsapp.net", "M2")] {
-                assert!(upsert_message(&conn, &crate::backend::messages::history::received_to_row(&m)));
+            for m in [
+                received("c@s.whatsapp.net", "M1"),
+                received("c@s.whatsapp.net", "M2"),
+            ] {
+                assert!(upsert_message(
+                    &conn,
+                    &crate::backend::messages::history::received_to_row(&m)
+                ));
             }
         }
         h.link.inject(DomainEvent::MessageReceived {
-            messages: vec![received("c@s.whatsapp.net", "M1"), received("c@s.whatsapp.net", "M2")],
+            messages: vec![
+                received("c@s.whatsapp.net", "M1"),
+                received("c@s.whatsapp.net", "M2"),
+            ],
         });
         // DatabaseReady + Connecting precede the intake delta.
         let events = h.wait_events(3).await;
@@ -1519,7 +1833,13 @@ mod tests {
         );
         // Intake backstop converged: still exactly the two rows, unread counted once.
         let paths = account_paths(h.root.path(), &registry(h.root.path()).accounts[0].id);
-        let key = h.keys.get("a").await.unwrap().expect("key created at startup").to_hex();
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("key created at startup")
+            .to_hex();
         let conn = open_p1(&paths.app_db, &key).unwrap();
         let (n, unread): (i64, i64) = conn
             .query_row(
@@ -1551,8 +1871,209 @@ mod tests {
         until(|| !h.link.fetches.lock().unwrap().is_empty()).await;
         assert_eq!(
             *h.link.fetches.lock().unwrap(),
-            [("c@s.whatsapp.net".to_string(), "M9".to_string(), false, 1_700_000_000_000, 20)]
+            [(
+                "c@s.whatsapp.net".to_string(),
+                "M9".to_string(),
+                false,
+                1_700_000_000_000,
+                20
+            )]
         );
         h.shutdown().await;
+    }
+
+    /// Task 13: every chat-action `Command` reaches the link as the matching
+    /// `ChatAction` and moves the store; deletes forward as `ChatDeleted`
+    /// (not an upsert for a missing row).
+    #[tokio::test]
+    async fn chat_action_commands_drive_link_and_store() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("key created at startup")
+            .to_hex();
+        {
+            let conn = open_p1(&paths.app_db, &key).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, unread) VALUES ('c@s.whatsapp.net','dm','Cee',3)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages(chat, id, sender, ts, server_ts, kind, body, status)
+                 VALUES ('c@s.whatsapp.net','m1','c@s.whatsapp.net',1,1,'text','hi','delivered')",
+                [],
+            )
+            .unwrap();
+        }
+        for cmd in [
+            Command::ArchiveChat {
+                chat: "c@s.whatsapp.net".into(),
+                archived: true,
+            },
+            Command::PinChat {
+                chat: "c@s.whatsapp.net".into(),
+                pinned: true,
+            },
+            Command::MuteChat {
+                chat: "c@s.whatsapp.net".into(),
+                until_secs: Some(1_800_000_000),
+            },
+            Command::LockChat {
+                chat: "c@s.whatsapp.net".into(),
+                locked: true,
+            },
+            Command::MarkChatRead {
+                chat: "c@s.whatsapp.net".into(),
+                read: true,
+            },
+            Command::UnmuteChat {
+                chat: "c@s.whatsapp.net".into(),
+            },
+            Command::MarkChatRead {
+                chat: "c@s.whatsapp.net".into(),
+                read: false,
+            },
+            Command::MuteChat {
+                chat: "c@s.whatsapp.net".into(),
+                until_secs: None,
+            },
+            Command::ClearChat {
+                chat: "c@s.whatsapp.net".into(),
+            },
+            Command::DeleteChat {
+                chat: "c@s.whatsapp.net".into(),
+            },
+        ] {
+            h.tx.send(cmd).unwrap();
+        }
+        until(|| h.link.chat_actions.lock().unwrap().len() >= 10).await;
+        assert_eq!(
+            *h.link.chat_actions.lock().unwrap(),
+            [
+                ("c@s.whatsapp.net".to_string(), ChatAction::Archive(true)),
+                ("c@s.whatsapp.net".to_string(), ChatAction::Pin(true)),
+                (
+                    "c@s.whatsapp.net".to_string(),
+                    ChatAction::Mute {
+                        until_secs: Some(1_800_000_000)
+                    }
+                ),
+                ("c@s.whatsapp.net".to_string(), ChatAction::Lock(true)),
+                ("c@s.whatsapp.net".to_string(), ChatAction::MarkRead(true)),
+                ("c@s.whatsapp.net".to_string(), ChatAction::Unmute),
+                ("c@s.whatsapp.net".to_string(), ChatAction::MarkRead(false)),
+                (
+                    "c@s.whatsapp.net".to_string(),
+                    ChatAction::Mute { until_secs: None }
+                ),
+                ("c@s.whatsapp.net".to_string(), ChatAction::Clear),
+                ("c@s.whatsapp.net".to_string(), ChatAction::Delete),
+            ]
+        );
+        until(|| {
+            h.sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, DomainEvent::ChatDeleted { .. }))
+        })
+        .await;
+        let root = h.shutdown().await;
+        let paths = account_paths(root.path(), "a");
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chats, 0, "delete is the last action: the row is gone");
+    }
+
+    /// Task 13: incoming app-state events apply to the store and refresh the
+    /// list (`ChatUpserted`; `ChatDeleted` for deletes).
+    #[tokio::test]
+    async fn incoming_chat_action_events_refresh_the_list() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("key created at startup")
+            .to_hex();
+        {
+            let conn = open_p1(&paths.app_db, &key).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name) VALUES ('c@s.whatsapp.net','dm','Cee')",
+                [],
+            )
+            .unwrap();
+        }
+        h.link.inject(DomainEvent::ArchiveChanged {
+            jid: "c@s.whatsapp.net".into(),
+            archived: true,
+        });
+        h.link.inject(DomainEvent::PinChanged {
+            jid: "c@s.whatsapp.net".into(),
+            pinned: true,
+            ts: 100,
+        });
+        h.link.inject(DomainEvent::MuteChanged {
+            jid: "c@s.whatsapp.net".into(),
+            muted: true,
+            until_secs: 200,
+        });
+        h.link.inject(DomainEvent::LockChanged {
+            jid: "c@s.whatsapp.net".into(),
+            locked: true,
+        });
+        h.link.inject(DomainEvent::ChatReadChanged {
+            jid: "c@s.whatsapp.net".into(),
+            read: false,
+        });
+        until(|| {
+            h.sink
+                .events()
+                .iter()
+                .filter(|e| matches!(e, DomainEvent::Delta(ModelDelta::ChatUpserted { .. })))
+                .count()
+                >= 5
+        })
+        .await;
+        h.link.inject(DomainEvent::ChatCleared {
+            jid: "c@s.whatsapp.net".into(),
+        });
+        h.link.inject(DomainEvent::ChatDeleted {
+            jid: "c@s.whatsapp.net".into(),
+        });
+        until(|| {
+            h.sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, DomainEvent::ChatDeleted { .. }))
+        })
+        .await;
+        let root = h.shutdown().await;
+        let paths = account_paths(root.path(), "a");
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chats, 0, "delete is the last event: the row is gone");
     }
 }

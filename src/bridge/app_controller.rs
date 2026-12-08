@@ -133,6 +133,15 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
         | DomainEvent::ChatPresenceChanged { .. }
         | DomainEvent::ContactChanged { .. }
         | DomainEvent::GroupChanged { .. }
+        // Task 13 chat-action traffic: the chat list models consume it;
+        // the pairing state machine does not move on it.
+        | DomainEvent::PinChanged { .. }
+        | DomainEvent::MuteChanged { .. }
+        | DomainEvent::ArchiveChanged { .. }
+        | DomainEvent::LockChanged { .. }
+        | DomainEvent::ChatReadChanged { .. }
+        | DomainEvent::ChatDeleted { .. }
+        | DomainEvent::ChatCleared { .. }
         // The models consume `DatabaseReady` directly; the pairing state
         // machine does not move on it.
         | DomainEvent::DatabaseReady
@@ -157,7 +166,10 @@ pub fn normalize_phone(input: &str) -> Option<String> {
             _ => return None,
         }
     }
-    let digits = digits.strip_prefix("00").map(str::to_owned).unwrap_or(digits);
+    let digits = digits
+        .strip_prefix("00")
+        .map(str::to_owned)
+        .unwrap_or(digits);
     (7..=15).contains(&digits.len()).then_some(digits)
 }
 
@@ -270,14 +282,16 @@ impl qobject::AppController {
         self.as_mut().set_state(QString::from(c.state));
         self.as_mut().set_qr_side(i32::try_from(side).unwrap_or(0));
         self.as_mut().set_qr_modules(QString::from(&modules));
-        self.as_mut().set_qr_timeout_secs(i32::try_from(c.qr_timeout_secs).unwrap_or(i32::MAX));
+        self.as_mut()
+            .set_qr_timeout_secs(i32::try_from(c.qr_timeout_secs).unwrap_or(i32::MAX));
         self.as_mut().set_qr_exhausted(c.qr_exhausted);
         self.as_mut().set_pair_code(QString::from(&c.pair_code));
         self.as_mut().set_phone_number(QString::from(&c.phone));
         self.as_mut().set_error_text(QString::from(&c.error));
         self.as_mut().set_banned(c.banned);
         self.as_mut().set_sync_progress(c.sync_progress);
-        self.as_mut().set_self_avatar_url(QString::from(&c.self_avatar_url));
+        self.as_mut()
+            .set_self_avatar_url(QString::from(&c.self_avatar_url));
     }
 
     fn apply(mut self: Pin<&mut Self>, ev: &DomainEvent) {
@@ -356,8 +370,14 @@ mod tests {
 
     #[test]
     fn normalize_phone_cases() {
-        assert_eq!(normalize_phone("+55 (11) 98765-4321").as_deref(), Some("5511987654321"));
-        assert_eq!(normalize_phone("0055 11 98765 4321").as_deref(), Some("5511987654321"));
+        assert_eq!(
+            normalize_phone("+55 (11) 98765-4321").as_deref(),
+            Some("5511987654321")
+        );
+        assert_eq!(
+            normalize_phone("0055 11 98765 4321").as_deref(),
+            Some("5511987654321")
+        );
         assert_eq!(normalize_phone("123456"), None);
         assert_eq!(normalize_phone("1234567890123456"), None);
         assert_eq!(normalize_phone("55abc11"), None);
@@ -373,11 +393,23 @@ mod tests {
         let mut s = ControllerState::default();
         reduce(&mut s, &DomainEvent::NeedsOnboarding);
         assert_eq!(s.state, "onboarding");
-        reduce(&mut s, &DomainEvent::QrCode { code: "2@abc,def,ghi,jkl".into(), timeout_secs: 60 });
+        reduce(
+            &mut s,
+            &DomainEvent::QrCode {
+                code: "2@abc,def,ghi,jkl".into(),
+                timeout_secs: 60,
+            },
+        );
         assert_eq!(s.state, "pairing");
         assert!(s.qr.is_some());
         assert_eq!(s.qr_timeout_secs, 60);
-        reduce(&mut s, &DomainEvent::Paired { account_id: "a".into(), pn: Some("5511987654321".into()) });
+        reduce(
+            &mut s,
+            &DomainEvent::Paired {
+                account_id: "a".into(),
+                pn: Some("5511987654321".into()),
+            },
+        );
         assert_eq!(s.state, "syncing");
         reduce(&mut s, &DomainEvent::Connected);
         assert_eq!(s.state, "ready");
@@ -387,10 +419,33 @@ mod tests {
     #[test]
     fn reduce_logout_clears() {
         let mut s = ControllerState::default();
-        reduce(&mut s, &DomainEvent::QrCode { code: "x".into(), timeout_secs: 20 });
-        reduce(&mut s, &DomainEvent::PairCode { code: "ABCDEFGH".into(), timeout_secs: 60 });
-        reduce(&mut s, &DomainEvent::Paired { account_id: "a".into(), pn: Some("551199".into()) });
-        reduce(&mut s, &DomainEvent::LoggedOut { account_id: "a".into() });
+        reduce(
+            &mut s,
+            &DomainEvent::QrCode {
+                code: "x".into(),
+                timeout_secs: 20,
+            },
+        );
+        reduce(
+            &mut s,
+            &DomainEvent::PairCode {
+                code: "ABCDEFGH".into(),
+                timeout_secs: 60,
+            },
+        );
+        reduce(
+            &mut s,
+            &DomainEvent::Paired {
+                account_id: "a".into(),
+                pn: Some("551199".into()),
+            },
+        );
+        reduce(
+            &mut s,
+            &DomainEvent::LoggedOut {
+                account_id: "a".into(),
+            },
+        );
         assert_eq!(s.state, "onboarding");
         assert!(s.qr.is_none());
         assert!(s.pair_code.is_empty());
@@ -408,7 +463,12 @@ mod tests {
     #[test]
     fn reduce_ban_sets_flag() {
         let mut s = ControllerState::default();
-        reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
+        reduce(
+            &mut s,
+            &DomainEvent::TemporaryBan {
+                message: "banned".into(),
+            },
+        );
         assert!(s.banned);
         assert_eq!(s.error, "banned");
     }
@@ -422,17 +482,58 @@ mod tests {
     #[test]
     fn reduce_clears_stale_error_on_success() {
         let mut s = ControllerState::default();
-        reduce(&mut s, &DomainEvent::Error { code: crate::backend::messages::ErrorCode::Link, message: "boom".into() });
+        reduce(
+            &mut s,
+            &DomainEvent::Error {
+                code: crate::backend::messages::ErrorCode::Link,
+                message: "boom".into(),
+            },
+        );
         assert_eq!(s.error, "boom");
-        reduce(&mut s, &DomainEvent::QrCode { code: "2@abc,def,ghi,jkl".into(), timeout_secs: 60 });
+        reduce(
+            &mut s,
+            &DomainEvent::QrCode {
+                code: "2@abc,def,ghi,jkl".into(),
+                timeout_secs: 60,
+            },
+        );
         assert!(s.error.is_empty());
-        reduce(&mut s, &DomainEvent::PairCodeError { message: "bad code".into() });
-        reduce(&mut s, &DomainEvent::PairCode { code: "ABCDEFGH".into(), timeout_secs: 60 });
+        reduce(
+            &mut s,
+            &DomainEvent::PairCodeError {
+                message: "bad code".into(),
+            },
+        );
+        reduce(
+            &mut s,
+            &DomainEvent::PairCode {
+                code: "ABCDEFGH".into(),
+                timeout_secs: 60,
+            },
+        );
         assert!(s.error.is_empty());
-        reduce(&mut s, &DomainEvent::Error { code: crate::backend::messages::ErrorCode::Link, message: "again".into() });
-        reduce(&mut s, &DomainEvent::Paired { account_id: "a".into(), pn: Some("551199".into()) });
+        reduce(
+            &mut s,
+            &DomainEvent::Error {
+                code: crate::backend::messages::ErrorCode::Link,
+                message: "again".into(),
+            },
+        );
+        reduce(
+            &mut s,
+            &DomainEvent::Paired {
+                account_id: "a".into(),
+                pn: Some("551199".into()),
+            },
+        );
         assert!(s.error.is_empty());
-        reduce(&mut s, &DomainEvent::Error { code: crate::backend::messages::ErrorCode::Link, message: "once more".into() });
+        reduce(
+            &mut s,
+            &DomainEvent::Error {
+                code: crate::backend::messages::ErrorCode::Link,
+                message: "once more".into(),
+            },
+        );
         reduce(&mut s, &DomainEvent::Connected);
         assert!(s.error.is_empty());
     }
@@ -440,12 +541,27 @@ mod tests {
     #[test]
     fn reduce_logout_resets_error_and_banned() {
         let mut s = ControllerState::default();
-        reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
+        reduce(
+            &mut s,
+            &DomainEvent::TemporaryBan {
+                message: "banned".into(),
+            },
+        );
         assert!(s.banned);
-        reduce(&mut s, &DomainEvent::LoggedOut { account_id: "a".into() });
+        reduce(
+            &mut s,
+            &DomainEvent::LoggedOut {
+                account_id: "a".into(),
+            },
+        );
         assert!(!s.banned);
         assert!(s.error.is_empty());
-        reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
+        reduce(
+            &mut s,
+            &DomainEvent::TemporaryBan {
+                message: "banned".into(),
+            },
+        );
         reduce(&mut s, &DomainEvent::NeedsOnboarding);
         assert!(!s.banned);
         assert!(s.error.is_empty());
@@ -454,7 +570,10 @@ mod tests {
     #[test]
     fn retry_clears_error_and_resends() {
         use crate::backend::messages::Hub;
-        let mut s = ControllerState { error: "boom".into(), ..ControllerState::default() };
+        let mut s = ControllerState {
+            error: "boom".into(),
+            ..ControllerState::default()
+        };
         retry_reset(&mut s);
         assert!(s.error.is_empty());
         // The resend half of `retry()`: `Command::Retry` must reach the hub.
@@ -468,12 +587,28 @@ mod tests {
     #[test]
     fn paired_clears_ban() {
         let mut s = ControllerState::default();
-        reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
+        reduce(
+            &mut s,
+            &DomainEvent::TemporaryBan {
+                message: "banned".into(),
+            },
+        );
         assert!(s.banned);
-        reduce(&mut s, &DomainEvent::Paired { account_id: "a".into(), pn: None });
+        reduce(
+            &mut s,
+            &DomainEvent::Paired {
+                account_id: "a".into(),
+                pn: None,
+            },
+        );
         assert!(!s.banned);
         assert!(s.error.is_empty());
-        reduce(&mut s, &DomainEvent::TemporaryBan { message: "banned".into() });
+        reduce(
+            &mut s,
+            &DomainEvent::TemporaryBan {
+                message: "banned".into(),
+            },
+        );
         assert!(s.banned);
         reduce(&mut s, &DomainEvent::Connected);
         assert!(!s.banned);
@@ -489,24 +624,54 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
         let conn = crate::store::open_p1(&dir.path().join("app.db"), key).unwrap();
-        upsert_chat(&conn, &ChatRow { jid: "locked@x".into(), name: "Secret".into(), locked: true, ..ChatRow::default() });
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "locked@x".into(),
+                name: "Secret".into(),
+                locked: true,
+                ..ChatRow::default()
+            },
+        );
         let mut st = ChatListState::new();
         st.replace(&conn);
         assert_eq!(st.rows().len(), 1);
-        assert!(matches!(st.cell(0, ROLE_LOCKED, 0), crate::bridge::chat_list_model::Cell::Bool(true)));
-        assert!(matches!(st.cell(0, ROLE_NAME, 0), crate::bridge::chat_list_model::Cell::Text(ref n) if n.is_empty()));
+        assert!(matches!(
+            st.cell(0, ROLE_LOCKED, 0),
+            crate::bridge::chat_list_model::Cell::Bool(true)
+        ));
+        assert!(
+            matches!(st.cell(0, ROLE_NAME, 0), crate::bridge::chat_list_model::Cell::Text(ref n) if n.is_empty())
+        );
         st.unlock("locked@x");
-        assert!(matches!(st.cell(0, ROLE_LOCKED, 0), crate::bridge::chat_list_model::Cell::Bool(false)));
-        assert!(matches!(st.cell(0, ROLE_NAME, 0), crate::bridge::chat_list_model::Cell::Text(ref n) if n == "Secret"));
+        assert!(matches!(
+            st.cell(0, ROLE_LOCKED, 0),
+            crate::bridge::chat_list_model::Cell::Bool(false)
+        ));
+        assert!(
+            matches!(st.cell(0, ROLE_NAME, 0), crate::bridge::chat_list_model::Cell::Text(ref n) if n == "Secret")
+        );
     }
 
     #[test]
     fn sync_progress_reaches_qml_state() {
         let mut s = ControllerState::default();
         assert_eq!(s.sync_progress, -1);
-        reduce(&mut s, &DomainEvent::SyncProgress { done: 50, total: 100 });
+        reduce(
+            &mut s,
+            &DomainEvent::SyncProgress {
+                done: 50,
+                total: 100,
+            },
+        );
         assert_eq!(s.sync_progress, 50);
-        reduce(&mut s, &DomainEvent::HistorySynced { sync_type: 0, progress: None });
+        reduce(
+            &mut s,
+            &DomainEvent::HistorySynced {
+                sync_type: 0,
+                progress: None,
+            },
+        );
         assert_eq!(s.sync_progress, -1);
         reduce(&mut s, &DomainEvent::SyncProgress { done: 3, total: 4 });
         assert_eq!(s.sync_progress, 75);
@@ -544,9 +709,21 @@ mod tests {
     #[test]
     fn reduce_unencodable_qr_keeps_previous_code() {
         let mut s = ControllerState::default();
-        reduce(&mut s, &DomainEvent::QrCode { code: "2@abc,def,ghi,jkl".into(), timeout_secs: 60 });
+        reduce(
+            &mut s,
+            &DomainEvent::QrCode {
+                code: "2@abc,def,ghi,jkl".into(),
+                timeout_secs: 60,
+            },
+        );
         assert!(s.qr.is_some());
-        reduce(&mut s, &DomainEvent::QrCode { code: String::new(), timeout_secs: 30 });
+        reduce(
+            &mut s,
+            &DomainEvent::QrCode {
+                code: String::new(),
+                timeout_secs: 30,
+            },
+        );
         assert!(s.qr.is_some());
         assert_eq!(s.qr_timeout_secs, 60);
     }

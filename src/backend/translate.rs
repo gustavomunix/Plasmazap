@@ -5,8 +5,9 @@
 //! durability hook / actor intake (`history.rs`), never here.
 
 use whatsapp_rust::types::events::{
-    ChatPresenceUpdate, ContactUpdate, ContactUpdated, Event, GroupUpdate, InboundMessage,
-    PresenceUpdate, Receipt,
+    ArchiveUpdate, ChatPresenceUpdate, ClearChatUpdate, ContactUpdate, ContactUpdated,
+    DeleteChatUpdate, Event, GroupUpdate, InboundMessage, LockChatUpdate, MarkChatAsReadUpdate,
+    MuteUpdate, PinUpdate, PresenceUpdate, Receipt,
 };
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus};
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -18,10 +19,20 @@ use crate::store::messages::MessageRow;
 /// Translated message payload.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageContent {
-    Text { body: String },
-    Media { media_id: Option<String>, kind: String, caption: Option<String> },
-    Reaction { text: String },
-    Poll { question: String },
+    Text {
+        body: String,
+    },
+    Media {
+        media_id: Option<String>,
+        kind: String,
+        caption: Option<String>,
+    },
+    Reaction {
+        text: String,
+    },
+    Poll {
+        question: String,
+    },
     /// Deleted message (`ProtocolMessage` revoke): renders a "Message
     /// deleted" placeholder row (never drops traffic).
     Revoked,
@@ -98,7 +109,9 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
         };
     }
     if let Some(re) = msg.reaction_message.as_option() {
-        return MessageContent::Reaction { text: re.text.clone().unwrap_or_default() };
+        return MessageContent::Reaction {
+            text: re.text.clone().unwrap_or_default(),
+        };
     }
     // v4 is an opaque `FutureProofMessage` on this crate version: not decoded.
     for poll in [
@@ -109,7 +122,9 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
         &msg.poll_creation_message_v6,
     ] {
         if let Some(p) = poll.as_option() {
-            return MessageContent::Poll { question: p.name.clone().unwrap_or_default() };
+            return MessageContent::Poll {
+                question: p.name.clone().unwrap_or_default(),
+            };
         }
     }
     MessageContent::Unsupported
@@ -120,9 +135,11 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
 fn content_to_row_parts(content: MessageContent) -> (String, String, Option<String>, bool) {
     match content {
         MessageContent::Text { body } => ("text".to_string(), body, None, false),
-        MessageContent::Media { media_id, kind, caption } => {
-            (kind, caption.unwrap_or_default(), media_id, false)
-        }
+        MessageContent::Media {
+            media_id,
+            kind,
+            caption,
+        } => (kind, caption.unwrap_or_default(), media_id, false),
         MessageContent::Reaction { text } => ("reaction".to_string(), text, None, false),
         MessageContent::Poll { question } => ("poll".to_string(), question, None, false),
         MessageContent::Revoked => ("revoked".to_string(), String::new(), None, true),
@@ -146,7 +163,11 @@ pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
         body,
         media_id,
         revoked,
-        status: if info.source.is_from_me { "sent".to_string() } else { "delivered".to_string() },
+        status: if info.source.is_from_me {
+            "sent".to_string()
+        } else {
+            "delivered".to_string()
+        },
         ..MessageRow::default()
     }
 }
@@ -170,7 +191,11 @@ fn history_conversation_to_chat(conv: &wa::Conversation) -> ChatRow {
     };
     ChatRow {
         jid: conv.id.clone(),
-        kind: if is_group { "group".to_string() } else { "dm".to_string() },
+        kind: if is_group {
+            "group".to_string()
+        } else {
+            "dm".to_string()
+        },
         name: name.unwrap_or_default(),
         last_ts: conv
             .last_msg_timestamp
@@ -224,7 +249,11 @@ fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<Messag
         body,
         media_id,
         revoked,
-        status: if from_me { "sent".to_string() } else { "delivered".to_string() },
+        status: if from_me {
+            "sent".to_string()
+        } else {
+            "delivered".to_string()
+        },
         ..MessageRow::default()
     })
 }
@@ -301,16 +330,84 @@ fn contact_updated_to_domain(u: &ContactUpdated) -> DomainEvent {
     }
 }
 
+/// Task 13: app-state chat actions map onto plain domain events. A payload
+/// whose flag is absent maps to `None`: the arm never fabricates a state
+/// the phone did not send (e.g. an unflagged lock is not an unlock).
+fn pin_to_domain(u: &PinUpdate) -> Option<DomainEvent> {
+    u.action.pinned.map(|pinned| DomainEvent::PinChanged {
+        jid: u.jid.to_string(),
+        pinned,
+        ts: u.timestamp.as_secs(),
+    })
+}
+
+fn mute_to_domain(u: &MuteUpdate) -> Option<DomainEvent> {
+    let muted = u.action.muted?;
+    // Wire milliseconds (`-1` = indefinite, `0` = unmuted) onto the
+    // store's epoch-seconds `muted_until` (`i64::MAX` = indefinite).
+    let until_secs = if !muted {
+        0
+    } else {
+        match u.action.mute_end_timestamp {
+            Some(ms) if ms > 0 => ms / 1000,
+            _ => i64::MAX,
+        }
+    };
+    Some(DomainEvent::MuteChanged {
+        jid: u.jid.to_string(),
+        muted,
+        until_secs,
+    })
+}
+
+fn archive_to_domain(u: &ArchiveUpdate) -> Option<DomainEvent> {
+    u.action
+        .archived
+        .map(|archived| DomainEvent::ArchiveChanged {
+            jid: u.jid.to_string(),
+            archived,
+        })
+}
+
+fn lock_to_domain(u: &LockChatUpdate) -> Option<DomainEvent> {
+    u.action.locked.map(|locked| DomainEvent::LockChanged {
+        jid: u.jid.to_string(),
+        locked,
+    })
+}
+
+fn mark_read_to_domain(u: &MarkChatAsReadUpdate) -> Option<DomainEvent> {
+    u.action.read.map(|read| DomainEvent::ChatReadChanged {
+        jid: u.jid.to_string(),
+        read,
+    })
+}
+
+fn delete_to_domain(u: &DeleteChatUpdate) -> Option<DomainEvent> {
+    Some(DomainEvent::ChatDeleted {
+        jid: u.jid.to_string(),
+    })
+}
+
+fn clear_to_domain(u: &ClearChatUpdate) -> Option<DomainEvent> {
+    Some(DomainEvent::ChatCleared {
+        jid: u.jid.to_string(),
+    })
+}
+
 fn group_to_domain(g: &GroupUpdate) -> DomainEvent {
     // Only a subject-change action carries a new name; every other action
     // leaves naming to the stored subject / group-info fetch in the actor.
     let subject = match g.action.as_ref() {
-        whatsapp_rust::wacore::stanza::groups::GroupNotificationAction::Subject { subject, .. } => {
-            Some(subject.clone())
-        }
+        whatsapp_rust::wacore::stanza::groups::GroupNotificationAction::Subject {
+            subject, ..
+        } => Some(subject.clone()),
         _ => None,
     };
-    DomainEvent::GroupChanged { jid: g.group_jid.to_string(), subject }
+    DomainEvent::GroupChanged {
+        jid: g.group_jid.to_string(),
+        subject,
+    }
 }
 
 fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
@@ -333,20 +430,27 @@ fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
 /// connection lifecycle arms are preserved verbatim.
 pub fn event_to_domain(ev: &Event) -> Option<DomainEvent> {
     Some(match ev {
-        Event::PairingQrCode(qr) => {
-            DomainEvent::QrCode { code: qr.code.clone(), timeout_secs: qr.timeout.as_secs() }
-        }
-        Event::PairingCode(pc) => {
-            DomainEvent::PairCode { code: pc.code.clone(), timeout_secs: pc.timeout.as_secs() }
-        }
-        Event::PairingCodeError(e) => DomainEvent::PairCodeError { message: format!("{e:?}") },
+        Event::PairingQrCode(qr) => DomainEvent::QrCode {
+            code: qr.code.clone(),
+            timeout_secs: qr.timeout.as_secs(),
+        },
+        Event::PairingCode(pc) => DomainEvent::PairCode {
+            code: pc.code.clone(),
+            timeout_secs: pc.timeout.as_secs(),
+        },
+        Event::PairingCodeError(e) => DomainEvent::PairCodeError {
+            message: format!("{e:?}"),
+        },
         Event::PairingQrCodesExhausted(_) => DomainEvent::QrExhausted,
-        Event::PairSuccess(p) => {
-            DomainEvent::Paired { account_id: String::new(), pn: Some(p.id.user.to_string()) }
-        }
+        Event::PairSuccess(p) => DomainEvent::Paired {
+            account_id: String::new(),
+            pn: Some(p.id.user.to_string()),
+        },
         Event::Connected(_) => DomainEvent::Connected,
         Event::Disconnected(_) => DomainEvent::Disconnected,
-        Event::LoggedOut(_) => DomainEvent::LoggedOut { account_id: String::new() },
+        Event::LoggedOut(_) => DomainEvent::LoggedOut {
+            account_id: String::new(),
+        },
         Event::TemporaryBan(ban) => DomainEvent::TemporaryBan {
             message: ban
                 .message
@@ -356,12 +460,21 @@ pub fn event_to_domain(ev: &Event) -> Option<DomainEvent> {
         Event::Messages(batch) => DomainEvent::MessageReceived {
             messages: batch.iter().map(received_from_inbound).collect(),
         },
-        Event::Receipt(r) => DomainEvent::ReceiptChanged { receipts: receipt_to_store(r) },
+        Event::Receipt(r) => DomainEvent::ReceiptChanged {
+            receipts: receipt_to_store(r),
+        },
         Event::Presence(p) => presence_to_domain(p),
         Event::ChatPresence(c) => chat_presence_to_domain(c),
         Event::ContactUpdate(u) => contact_to_domain(u),
         Event::ContactUpdated(u) => contact_updated_to_domain(u),
         Event::GroupUpdate(g) => group_to_domain(g),
+        Event::PinUpdate(u) => pin_to_domain(u)?,
+        Event::MuteUpdate(u) => mute_to_domain(u)?,
+        Event::ArchiveUpdate(u) => archive_to_domain(u)?,
+        Event::LockChatUpdate(u) => lock_to_domain(u)?,
+        Event::MarkChatAsReadUpdate(u) => mark_read_to_domain(u)?,
+        Event::DeleteChatUpdate(u) => delete_to_domain(u)?,
+        Event::ClearChatUpdate(u) => clear_to_domain(u)?,
         Event::HistorySync(sync) => DomainEvent::HistorySynced {
             sync_type: sync.sync_type(),
             progress: sync.progress(),
@@ -374,14 +487,14 @@ pub fn event_to_domain(ev: &Event) -> Option<DomainEvent> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use wa::message::{ExtendedTextMessage, ImageMessage, ReactionMessage};
+    use whatsapp_rust::types::events::{ConnectFailureReason, MessageBatch};
     use whatsapp_rust::types::events::{
         Connected, LoggedOut, PairSuccess, PairingQrCode, PairingQrCodesExhausted,
     };
-    use whatsapp_rust::types::events::{ConnectFailureReason, MessageBatch};
     use whatsapp_rust::types::message::{MessageInfo, MessageSource};
     use whatsapp_rust::waproto::protobuf::MessageField;
     use whatsapp_rust::{Jid, Timestamp};
-    use wa::message::{ExtendedTextMessage, ImageMessage, ReactionMessage};
 
     const TS_MILLIS: i64 = 1_700_000_000_000;
 
@@ -410,7 +523,10 @@ mod tests {
     }
 
     fn inbound(msg: wa::Message, chat: &str, sender: &str, id: &str) -> InboundMessage {
-        InboundMessage::builder().message(Arc::new(msg)).info(info(chat, sender, id, false)).build()
+        InboundMessage::builder()
+            .message(Arc::new(msg))
+            .info(info(chat, sender, id, false))
+            .build()
     }
 
     fn text_msg(body: &str) -> wa::Message {
@@ -423,7 +539,9 @@ mod tests {
     fn text_maps_to_body() {
         assert_eq!(
             wa_to_content(&text_msg("hello")),
-            MessageContent::Text { body: "hello".to_string() }
+            MessageContent::Text {
+                body: "hello".to_string()
+            }
         );
         let mut msg = wa::Message::default();
         let mut ext = ExtendedTextMessage::default();
@@ -431,7 +549,9 @@ mod tests {
         msg.extended_text_message = MessageField::some(ext);
         assert_eq!(
             wa_to_content(&msg),
-            MessageContent::Text { body: "rich hello".to_string() }
+            MessageContent::Text {
+                body: "rich hello".to_string()
+            }
         );
     }
 
@@ -459,14 +579,22 @@ mod tests {
         let mut payload = wa::Message::default();
         payload.protocol_message = MessageField::some(pm);
         assert_eq!(wa_to_content(&payload), MessageContent::Revoked);
-        let row = inbound_to_row(&inbound(payload, "a@s.whatsapp.net", "a@s.whatsapp.net", "M1"));
+        let row = inbound_to_row(&inbound(
+            payload,
+            "a@s.whatsapp.net",
+            "a@s.whatsapp.net",
+            "M1",
+        ));
         assert_eq!(row.kind, "revoked");
         assert!(row.revoked);
     }
 
     #[test]
     fn unknown_type_maps_to_unsupported_row() {
-        assert_eq!(wa_to_content(&wa::Message::default()), MessageContent::Unsupported);
+        assert_eq!(
+            wa_to_content(&wa::Message::default()),
+            MessageContent::Unsupported
+        );
         let row = inbound_to_row(&inbound(
             wa::Message::default(),
             "a@s.whatsapp.net",
@@ -507,7 +635,10 @@ mod tests {
         };
         assert_eq!(
             event_to_domain(&Event::Presence(mk(PresenceStatus::Available))),
-            Some(DomainEvent::PresenceChanged { jid: "5511987654321@s.whatsapp.net".into(), online: true })
+            Some(DomainEvent::PresenceChanged {
+                jid: "5511987654321@s.whatsapp.net".into(),
+                online: true
+            })
         );
         assert_eq!(
             event_to_domain(&Event::Presence(mk(PresenceStatus::Unavailable))),
@@ -522,8 +653,18 @@ mod tests {
     fn messages_batch_maps_all_rows() {
         let batch = MessageBatch::builder()
             .messages(Arc::from(vec![
-                inbound(text_msg("one"), "c@s.whatsapp.net", "a@s.whatsapp.net", "M1"),
-                inbound(text_msg("two"), "c@s.whatsapp.net", "a@s.whatsapp.net", "M2"),
+                inbound(
+                    text_msg("one"),
+                    "c@s.whatsapp.net",
+                    "a@s.whatsapp.net",
+                    "M1",
+                ),
+                inbound(
+                    text_msg("two"),
+                    "c@s.whatsapp.net",
+                    "a@s.whatsapp.net",
+                    "M2",
+                ),
             ]))
             .origin(whatsapp_rust::types::events::BatchOrigin::Live)
             .build();
@@ -543,8 +684,7 @@ mod tests {
         re.text = Some("👍".to_string());
         let mut msg = wa::Message::default();
         msg.reaction_message = MessageField::some(re);
-        let row =
-            inbound_to_row(&inbound(msg, "c@s.whatsapp.net", "a@s.whatsapp.net", "R1"));
+        let row = inbound_to_row(&inbound(msg, "c@s.whatsapp.net", "a@s.whatsapp.net", "R1"));
         assert_eq!((row.kind.as_str(), row.body.as_str()), ("reaction", "👍"));
     }
 
@@ -555,13 +695,24 @@ mod tests {
             event_to_domain(&Event::Connected(Connected::builder().build())),
             Some(DomainEvent::Connected)
         );
-        let qr = PairingQrCode::builder().code("2@x".into()).timeout(Duration::from_secs(60)).build();
+        let qr = PairingQrCode::builder()
+            .code("2@x".into())
+            .timeout(Duration::from_secs(60))
+            .build();
         assert_eq!(
             event_to_domain(&Event::PairingQrCode(qr)),
-            Some(DomainEvent::QrCode { code: "2@x".into(), timeout_secs: 60 })
+            Some(DomainEvent::QrCode {
+                code: "2@x".into(),
+                timeout_secs: 60
+            })
         );
-        let ex = PairingQrCodesExhausted::builder().disconnected(true).build();
-        assert_eq!(event_to_domain(&Event::PairingQrCodesExhausted(ex)), Some(DomainEvent::QrExhausted));
+        let ex = PairingQrCodesExhausted::builder()
+            .disconnected(true)
+            .build();
+        assert_eq!(
+            event_to_domain(&Event::PairingQrCodesExhausted(ex)),
+            Some(DomainEvent::QrExhausted)
+        );
         let ps = PairSuccess::builder()
             .id(Jid::pn("5511987654321"))
             .lid(Jid::lid("987654321"))
@@ -570,12 +721,228 @@ mod tests {
             .build();
         assert_eq!(
             event_to_domain(&Event::PairSuccess(ps)),
-            Some(DomainEvent::Paired { account_id: String::new(), pn: Some("5511987654321".into()) })
+            Some(DomainEvent::Paired {
+                account_id: String::new(),
+                pn: Some("5511987654321".into())
+            })
         );
-        let lo = LoggedOut::builder().on_connect(false).reason(ConnectFailureReason::LoggedOut).build();
+        let lo = LoggedOut::builder()
+            .on_connect(false)
+            .reason(ConnectFailureReason::LoggedOut)
+            .build();
         assert_eq!(
             event_to_domain(&Event::LoggedOut(Box::new(lo))),
-            Some(DomainEvent::LoggedOut { account_id: String::new() })
+            Some(DomainEvent::LoggedOut {
+                account_id: String::new()
+            })
+        );
+    }
+
+    // Task 13: incoming app-state chat actions map onto domain events; a
+    // payload without its flag maps to `None` (never a fabricated state).
+    use whatsapp_rust::types::events::{
+        ArchiveUpdate, ClearChatUpdate, DeleteChatUpdate, LockChatUpdate, MarkChatAsReadUpdate,
+        MuteUpdate, PinUpdate,
+    };
+
+    fn pin_ev(pinned: Option<bool>) -> Event {
+        let mut action = wa::sync_action_value::PinAction::default();
+        action.pinned = pinned;
+        Event::PinUpdate(
+            PinUpdate::builder()
+                .jid(Jid::pn("5511999999999"))
+                .timestamp(ts())
+                .maybe_action_timestamp(None)
+                .action(Box::new(action))
+                .from_full_sync(false)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn pin_update_maps_and_absent_flag_maps_to_none() {
+        assert_eq!(
+            event_to_domain(&pin_ev(Some(true))),
+            Some(DomainEvent::PinChanged {
+                jid: "5511999999999@s.whatsapp.net".into(),
+                pinned: true,
+                ts: TS_MILLIS / 1000,
+            })
+        );
+        assert_eq!(
+            event_to_domain(&pin_ev(Some(false))),
+            Some(DomainEvent::PinChanged {
+                jid: "5511999999999@s.whatsapp.net".into(),
+                pinned: false,
+                ts: TS_MILLIS / 1000,
+            })
+        );
+        assert_eq!(event_to_domain(&pin_ev(None)), None);
+    }
+
+    fn mute_ev(muted: Option<bool>, end_ms: Option<i64>) -> Event {
+        let mut action = wa::sync_action_value::MuteAction::default();
+        action.muted = muted;
+        action.mute_end_timestamp = end_ms;
+        Event::MuteUpdate(
+            MuteUpdate::builder()
+                .jid(Jid::pn("5511999999999"))
+                .timestamp(ts())
+                .maybe_action_timestamp(None)
+                .action(Box::new(action))
+                .from_full_sync(false)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn mute_update_maps_expiry_and_indefinite() {
+        assert_eq!(
+            event_to_domain(&mute_ev(Some(true), Some(1_800_000_000_000))),
+            Some(DomainEvent::MuteChanged {
+                jid: "5511999999999@s.whatsapp.net".into(),
+                muted: true,
+                until_secs: 1_800_000_000,
+            })
+        );
+        // Indefinite (`-1`, like `mute_chat`) and missing expiries never
+        // expire: far-future sentinel, matching the store writer.
+        for end in [None, Some(-1), Some(0)] {
+            assert_eq!(
+                event_to_domain(&mute_ev(Some(true), end)),
+                Some(DomainEvent::MuteChanged {
+                    jid: "5511999999999@s.whatsapp.net".into(),
+                    muted: true,
+                    until_secs: i64::MAX,
+                })
+            );
+        }
+        assert_eq!(
+            event_to_domain(&mute_ev(Some(false), Some(0))),
+            Some(DomainEvent::MuteChanged {
+                jid: "5511999999999@s.whatsapp.net".into(),
+                muted: false,
+                until_secs: 0,
+            })
+        );
+        assert_eq!(event_to_domain(&mute_ev(None, None)), None);
+    }
+
+    fn archive_ev(archived: Option<bool>) -> Event {
+        let mut action = wa::sync_action_value::ArchiveChatAction::default();
+        action.archived = archived;
+        Event::ArchiveUpdate(
+            ArchiveUpdate::builder()
+                .jid(Jid::pn("5511999999999"))
+                .timestamp(ts())
+                .maybe_action_timestamp(None)
+                .action(Box::new(action))
+                .from_full_sync(false)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn archive_update_maps_and_absent_flag_maps_to_none() {
+        assert_eq!(
+            event_to_domain(&archive_ev(Some(true))),
+            Some(DomainEvent::ArchiveChanged {
+                jid: "5511999999999@s.whatsapp.net".into(),
+                archived: true,
+            })
+        );
+        assert_eq!(event_to_domain(&archive_ev(None)), None);
+    }
+
+    fn lock_ev(locked: Option<bool>) -> Event {
+        let mut action = wa::sync_action_value::LockChatAction::default();
+        action.locked = locked;
+        Event::LockChatUpdate(
+            LockChatUpdate::builder()
+                .jid(Jid::pn("5511999999999"))
+                .timestamp(ts())
+                .maybe_action_timestamp(None)
+                .action(Box::new(action))
+                .from_full_sync(false)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn lock_update_maps_and_absent_flag_maps_to_none() {
+        assert_eq!(
+            event_to_domain(&lock_ev(Some(true))),
+            Some(DomainEvent::LockChanged {
+                jid: "5511999999999@s.whatsapp.net".into(),
+                locked: true,
+            })
+        );
+        assert_eq!(event_to_domain(&lock_ev(None)), None);
+    }
+
+    fn mark_read_ev(read: Option<bool>) -> Event {
+        let mut action = wa::sync_action_value::MarkChatAsReadAction::default();
+        action.read = read;
+        Event::MarkChatAsReadUpdate(
+            MarkChatAsReadUpdate::builder()
+                .jid(Jid::pn("5511999999999"))
+                .timestamp(ts())
+                .maybe_action_timestamp(None)
+                .action(Box::new(action))
+                .from_full_sync(false)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn mark_chat_as_read_update_maps_both_directions() {
+        assert_eq!(
+            event_to_domain(&mark_read_ev(Some(true))),
+            Some(DomainEvent::ChatReadChanged {
+                jid: "5511999999999@s.whatsapp.net".into(),
+                read: true,
+            })
+        );
+        assert_eq!(
+            event_to_domain(&mark_read_ev(Some(false))),
+            Some(DomainEvent::ChatReadChanged {
+                jid: "5511999999999@s.whatsapp.net".into(),
+                read: false,
+            })
+        );
+        assert_eq!(event_to_domain(&mark_read_ev(None)), None);
+    }
+
+    #[test]
+    fn delete_and_clear_updates_map_to_row_events() {
+        let del = DeleteChatUpdate::builder()
+            .jid(Jid::pn("5511999999999"))
+            .delete_media(false)
+            .timestamp(ts())
+            .maybe_action_timestamp(None)
+            .action(Box::new(wa::sync_action_value::DeleteChatAction::default()))
+            .from_full_sync(false)
+            .build();
+        assert_eq!(
+            event_to_domain(&Event::DeleteChatUpdate(del)),
+            Some(DomainEvent::ChatDeleted {
+                jid: "5511999999999@s.whatsapp.net".into()
+            })
+        );
+        let clear = ClearChatUpdate::builder()
+            .jid(Jid::pn("5511999999999"))
+            .delete_starred(false)
+            .delete_media(false)
+            .timestamp(ts())
+            .maybe_action_timestamp(None)
+            .action(Box::new(wa::sync_action_value::ClearChatAction::default()))
+            .from_full_sync(false)
+            .build();
+        assert_eq!(
+            event_to_domain(&Event::ClearChatUpdate(clear)),
+            Some(DomainEvent::ChatCleared {
+                jid: "5511999999999@s.whatsapp.net".into()
+            })
         );
     }
 }

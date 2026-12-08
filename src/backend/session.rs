@@ -23,12 +23,11 @@ use super::messages::{DomainEvent, PairMode};
 use crate::store::open_p1;
 use whatsapp_rust::client::Client;
 use whatsapp_rust::http::{HttpClient, HttpRequest, UreqHttpClient};
-use whatsapp_rust::{
-    ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
-    Server,
-};
 use whatsapp_rust::types::events::{EventInterest, Subscription};
 use whatsapp_rust::{CallbackEventHandler, EventDelivery};
+use whatsapp_rust::{
+    ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, Server,
+};
 
 /// Notes §H, ruling 2: `whatsapp.db` is encrypted through `SqliteDatabaseConfig::with_connection_init`,
 /// so the URL is the plain path and never carries the key.
@@ -39,7 +38,9 @@ pub fn whatsapp_db_url(paths: &AccountPaths, _key: &DbKey) -> String {
 fn db_config(key: &DbKey) -> SqliteDatabaseConfig {
     let hex = key.to_hex();
     SqliteDatabaseConfig::default().with_connection_init(move |conn| {
-        diesel::sql_query("PRAGMA cipher_log_level = NONE;").execute(conn).ok();
+        diesel::sql_query("PRAGMA cipher_log_level = NONE;")
+            .execute(conn)
+            .ok();
         diesel::sql_query(format!("PRAGMA key = \"x'{hex}'\";")).execute(conn)?;
         diesel::sql_query("SELECT count(*) FROM sqlite_master;").execute(conn)?;
         Ok(())
@@ -122,8 +123,8 @@ impl LinkDriver for WaLink {
             .await
             .map_err(|e| format!("opening whatsapp.db: {e}"))?;
         // L1b: `app.db` at schema v1, shared by every durability hook below.
-        let app_db = open_p1(&paths.app_db, &key.to_hex())
-            .map_err(|e| format!("opening app.db: {e}"))?;
+        let app_db =
+            open_p1(&paths.app_db, &key.to_hex()).map_err(|e| format!("opening app.db: {e}"))?;
         let shared: SharedDb = Arc::new(std::sync::Mutex::new(app_db));
         let hooks = Arc::new(IntakeHooks::new());
         hooks.set_db(shared).await;
@@ -146,9 +147,15 @@ impl LinkDriver for WaLink {
             .with_history_sync_capture_hook_arc(hooks.clone())
             .with_history_sync_admission_arc(hooks);
         if let Some(PairMode::Code { phone }) = mode {
-            builder = builder.with_pair_code(PairCodeOptions { phone_number: phone, ..Default::default() });
+            builder = builder.with_pair_code(PairCodeOptions {
+                phone_number: phone,
+                ..Default::default()
+            });
         }
-        let bot = builder.build().await.map_err(|e| format!("building the WhatsApp client: {e}"))?;
+        let bot = builder
+            .build()
+            .await
+            .map_err(|e| format!("building the WhatsApp client: {e}"))?;
         // L1b: subscribe the consumer post-spawn instead of `Bot::on_event`
         // so the delivery adapter stays observable for the `dropped_full`
         // monitor. Same interest (ALL) and bounds (256 queued, 16 workers)
@@ -158,7 +165,10 @@ impl LinkDriver for WaLink {
         let consumer = CallbackEventHandler::from_callback(
             &client,
             EventInterest::ALL,
-            EventDelivery::BoundedConcurrent { capacity: 256, max_concurrency: 16 },
+            EventDelivery::BoundedConcurrent {
+                capacity: 256,
+                max_concurrency: 16,
+            },
             move |event: Arc<Event>, client: Arc<Client>| {
                 if let Some(ev) = map_event(&event) {
                     let _ = events.send(ev);
@@ -176,8 +186,10 @@ impl LinkDriver for WaLink {
             },
         );
         let subscription = client.subscribe_handler(consumer.clone());
-        *self.events.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(ActiveEvents { _subscription: subscription, handler: consumer });
+        *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveEvents {
+            _subscription: subscription,
+            handler: consumer,
+        });
         *self.handle.lock().await = Some(handle);
         Ok(())
     }
@@ -190,7 +202,13 @@ impl LinkDriver for WaLink {
         ts_ms: i64,
         count: i32,
     ) -> Result<(), String> {
-        let client = self.handle.lock().await.as_ref().map(|h| h.client()).ok_or("not connected")?;
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
         let jid: whatsapp_rust::Jid = chat.parse().map_err(|e| format!("invalid chat JID: {e}"))?;
         client
             .fetch_message_history(&jid, &oldest_msg_id, from_me, ts_ms, count)
@@ -200,10 +218,18 @@ impl LinkDriver for WaLink {
     }
 
     async fn logout(&self) -> Result<(), String> {
-        let client = self.handle.lock().await.as_ref().map(|h| h.client()).ok_or("not connected")?;
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
         let report = client.logout().await;
         match report.deregistration {
-            whatsapp_rust::client::DeregistrationOutcome::Failed { source } => Err(source.to_string()),
+            whatsapp_rust::client::DeregistrationOutcome::Failed { source } => {
+                Err(source.to_string())
+            }
             _ => Ok(()),
         }
     }
@@ -267,7 +293,9 @@ impl LinkDriver for WaLink {
         if picture.url.is_empty() || picture.id.is_empty() {
             return AvatarFetch::Failed;
         }
-        let Ok(response) = UreqHttpClient::new().execute(HttpRequest::get(picture.url)).await
+        let Ok(response) = UreqHttpClient::new()
+            .execute(HttpRequest::get(picture.url))
+            .await
         else {
             return AvatarFetch::Failed;
         };
@@ -288,6 +316,50 @@ impl LinkDriver for WaLink {
             return AvatarFetch::Failed;
         }
         AvatarFetch::Fresh(body, picture.id)
+    }
+
+    /// One outgoing app-state chat action (Task 13) over
+    /// `Client::chat_actions()` (verified against v0.8.0
+    /// `src/features/chat_actions.rs`). `delete_media` is `false`: the local
+    /// row and its messages go regardless, and the flag only governs
+    /// server-side media; `clear` keeps starred messages and media
+    /// (`ClearChatOptions::default()`), matching the local clear semantics.
+    async fn chat_action(
+        &self,
+        chat: String,
+        action: crate::backend::messages::chat_actions::ChatAction,
+    ) -> Result<(), String> {
+        use crate::backend::messages::chat_actions::ChatAction;
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let jid: whatsapp_rust::Jid = chat.parse().map_err(|e| format!("invalid chat JID: {e}"))?;
+        let actions = client.chat_actions();
+        match action {
+            ChatAction::Archive(true) => actions.archive_chat(&jid, None).await,
+            ChatAction::Archive(false) => actions.unarchive_chat(&jid, None).await,
+            ChatAction::Pin(true) => actions.pin_chat(&jid).await,
+            ChatAction::Pin(false) => actions.unpin_chat(&jid).await,
+            ChatAction::Mute { until_secs: None } => actions.mute_chat(&jid).await,
+            ChatAction::Mute {
+                until_secs: Some(secs),
+            } => actions.mute_chat_until(&jid, secs * 1000).await,
+            ChatAction::Unmute => actions.unmute_chat(&jid).await,
+            ChatAction::Lock(true) => actions.lock_chat(&jid).await,
+            ChatAction::Lock(false) => actions.unlock_chat(&jid).await,
+            ChatAction::MarkRead(read) => actions.mark_chat_as_read(&jid, read, None).await,
+            ChatAction::Delete => actions.delete_chat(&jid, false, None).await,
+            ChatAction::Clear => {
+                actions
+                    .clear_chat_with_options(&jid, whatsapp_rust::ClearChatOptions::default(), None)
+                    .await
+            }
+        }
+        .map_err(|e| e.to_string())
     }
 
     /// Phone-number JID for a `@lid` JID from the crate's LID∼PN cache
@@ -332,7 +404,10 @@ mod tests {
 
     #[test]
     fn device_os_name_includes_hostname() {
-        assert_eq!(device_os_name("plasma-laptop"), "WhatsApp-Plasma (plasma-laptop)");
+        assert_eq!(
+            device_os_name("plasma-laptop"),
+            "WhatsApp-Plasma (plasma-laptop)"
+        );
     }
 
     #[test]
@@ -370,7 +445,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let paths = crate::backend::accounts::create_account_dir(d.path(), "abc").unwrap();
         let key = DbKey([7; 32]);
-        drop(SqliteDatabase::open(&whatsapp_db_url(&paths, &key), db_config(&key)).await.unwrap());
+        drop(
+            SqliteDatabase::open(&whatsapp_db_url(&paths, &key), db_config(&key))
+                .await
+                .unwrap(),
+        );
         let bytes = std::fs::read(&paths.whatsapp_db).unwrap();
         assert_ne!(&bytes[..16], b"SQLite format 3\0");
     }
@@ -378,18 +457,33 @@ mod tests {
     #[test]
     fn crate_events_map_to_domain_events() {
         use std::time::Duration;
-        use whatsapp_rust::types::events::{
-            ConnectFailureReason, Connected, LoggedOut, PairSuccess, PairingQrCode, PairingQrCodesExhausted,
-        };
         use whatsapp_rust::Jid;
-        assert_eq!(map_event(&Event::Connected(Connected::builder().build())), Some(DomainEvent::Connected));
-        let qr = PairingQrCode::builder().code("2@x".into()).timeout(Duration::from_secs(60)).build();
+        use whatsapp_rust::types::events::{
+            ConnectFailureReason, Connected, LoggedOut, PairSuccess, PairingQrCode,
+            PairingQrCodesExhausted,
+        };
+        assert_eq!(
+            map_event(&Event::Connected(Connected::builder().build())),
+            Some(DomainEvent::Connected)
+        );
+        let qr = PairingQrCode::builder()
+            .code("2@x".into())
+            .timeout(Duration::from_secs(60))
+            .build();
         assert_eq!(
             map_event(&Event::PairingQrCode(qr)),
-            Some(DomainEvent::QrCode { code: "2@x".into(), timeout_secs: 60 })
+            Some(DomainEvent::QrCode {
+                code: "2@x".into(),
+                timeout_secs: 60
+            })
         );
-        let ex = PairingQrCodesExhausted::builder().disconnected(true).build();
-        assert_eq!(map_event(&Event::PairingQrCodesExhausted(ex)), Some(DomainEvent::QrExhausted));
+        let ex = PairingQrCodesExhausted::builder()
+            .disconnected(true)
+            .build();
+        assert_eq!(
+            map_event(&Event::PairingQrCodesExhausted(ex)),
+            Some(DomainEvent::QrExhausted)
+        );
         // `pn` must come from the phone-number JID (`id.user`), not the LID.
         let ps = PairSuccess::builder()
             .id(Jid::pn("5511987654321"))
@@ -399,12 +493,20 @@ mod tests {
             .build();
         assert_eq!(
             map_event(&Event::PairSuccess(ps)),
-            Some(DomainEvent::Paired { account_id: String::new(), pn: Some("5511987654321".into()) })
+            Some(DomainEvent::Paired {
+                account_id: String::new(),
+                pn: Some("5511987654321".into())
+            })
         );
-        let lo = LoggedOut::builder().on_connect(false).reason(ConnectFailureReason::LoggedOut).build();
+        let lo = LoggedOut::builder()
+            .on_connect(false)
+            .reason(ConnectFailureReason::LoggedOut)
+            .build();
         assert_eq!(
             map_event(&Event::LoggedOut(Box::new(lo))),
-            Some(DomainEvent::LoggedOut { account_id: String::new() })
+            Some(DomainEvent::LoggedOut {
+                account_id: String::new()
+            })
         );
     }
 }
