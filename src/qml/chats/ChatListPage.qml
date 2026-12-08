@@ -19,6 +19,7 @@
 // end-to-end-encrypted footer. The Locked and Archived sidebar entries reuse
 // this page with `listMode` filtering the rows; the model exposes no text
 // filter, so search stays delegate-local.
+import QtCore
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -27,6 +28,29 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 
 Kirigami.ScrollablePage {
     id: page
+
+    // Resizable list column (NeoChat RoomListPage idiom): the shell's PageRow
+    // honours these ColumnView hints, so dragging the column's right edge
+    // resizes the list and the conversation takes the remaining width. The
+    // rail keeps a fixed width (it sets no such hints).
+    Kirigami.ColumnView.interactiveResizeEnabled: true
+    Kirigami.ColumnView.minimumWidth: Kirigami.Units.gridUnit * 14
+    Kirigami.ColumnView.maximumWidth: Kirigami.Units.gridUnit * 30
+    Kirigami.ColumnView.preferredWidth: listWidthStore.listWidth
+    Kirigami.ColumnView.onInteractiveResizingChanged: {
+        // Persist the dragged width when the drag ends (Kaidan/NeoChat keep
+        // their widths the same way); programmatic changes never write.
+        if (!Kirigami.ColumnView.interactiveResizing)
+            listWidthStore.listWidth = Kirigami.ColumnView.preferredWidth;
+    }
+
+    // Chosen list width, kept across restarts (QSettings via the app's
+    // organization/application name).
+    Settings {
+        id: listWidthStore
+        category: "ChatList"
+        property int listWidth: Kirigami.Units.gridUnit * 20
+    }
 
     signal chatSelected(string jid, string name, string avatarUrl, bool isGroup)
     signal newChatRequested

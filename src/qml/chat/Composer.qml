@@ -133,6 +133,10 @@ ColumnLayout {
                 Accessible.name: i18nc("@info:accessibility", "Message text")
                 Keys.onReturnPressed: (event) => composer.handleReturn(event)
                 Keys.onEnterPressed: (event) => composer.handleReturn(event)
+                // Esc drops the field's focus (and is consumed here), so the
+                // shell's Esc-to-close-chat never fires while typing; a
+                // second Esc then closes the conversation.
+                Keys.onEscapePressed: focus = false
             }
             QQC2.ToolButton {
                 id: attachButton

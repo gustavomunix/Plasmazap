@@ -34,6 +34,15 @@ Kirigami.Page {
     // Edge-to-edge columns like the macOS app.
     padding: 0
 
+    // Kaidan pageStack.currentItem idiom: the visible top page.
+    readonly property var currentPage: contentRow.currentItem
+    // True while a real conversation is on top (not the list, the empty
+    // pane, or a settings page). Drives the Esc/back shortcut in all widths.
+    readonly property bool chatOpen: {
+        const top = contentRow.currentItem;
+        return top !== null && top !== undefined && top.chatJid !== undefined && top.isEmptyChat !== true;
+    }
+
     // Sections that show the chat list (possibly filtered) instead of a
     // dedicated page. Locked/Archived come from the sidebar More group.
     readonly property var listSections: ["chats", "locked", "archived"]
@@ -75,6 +84,13 @@ Kirigami.Page {
     }
 
     // Kaidan MainController.openChatView idiom: reset to the list, then push.
+    // The empty pane is pushed eagerly whenever the row is physically wide
+    // (Kaidan resetChatView idiom): PageRow.wideMode also needs depth >= 2,
+    // so it can never turn true while only the list is pushed.
+    function isPhysicallyWide() {
+        return contentRow.width >= contentRow.defaultColumnWidth * 2;
+    }
+
     function selectSection(section) {
         ready.currentSection = section;
         ready.listPage = null;
@@ -85,7 +101,7 @@ Kirigami.Page {
                 "listMode": section
             };
             ready.listPage = pushContent(chatListComp, props);
-            if (contentRow.wideMode)
+            if (ready.isPhysicallyWide())
                 pushContent(emptyChatComp);
         } else if (section === "updates") {
             pushContent(updatesComp);
@@ -119,13 +135,25 @@ Kirigami.Page {
         });
     }
 
+    // Closes the open conversation in ALL widths (wide: back to the
+    // empty-chat pane; narrow: back to the list). No-op unless a real
+    // conversation is on top.
+    function closeChat() {
+        if (!ready.chatOpen)
+            return;
+        contentRow.pop();
+        ready.adaptToWidth();
+    }
+
     // Kaidan showProperPageForNarrorWindow idiom: in narrow shells the empty
     // pane steps aside for the list; widening restores it behind the list.
+    // Width-based, not wideMode-based: PageRow.wideMode needs depth >= 2,
+    // so it stays false while only the list is pushed even in a wide window.
     function adaptToWidth() {
         if (ready.listSections.indexOf(ready.currentSection) === -1 || contentRow.depth === 0)
             return;
         const top = contentRow.currentItem;
-        if (!contentRow.wideMode) {
+        if (!ready.isPhysicallyWide()) {
             if (top && top.isEmptyChat === true)
                 contentRow.pop();
         } else if (contentRow.depth === 1) {
@@ -270,15 +298,30 @@ Kirigami.Page {
         function onWideModeChanged() {
             ready.adaptToWidth();
         }
+        function onWidthChanged() {
+            ready.adaptToWidth();
+        }
     }
 
-    // Narrow-shell back: Esc or Alt+Left pops the pushed chat page. Disabled
-    // in wide shells, where both columns stay visible.
+    // Esc or Alt+Left closes the open conversation in ALL widths (wide: back
+    // to the empty-chat pane; narrow: back to the list). Focused fields and
+    // popups/menus consume their keys first: the list search and the composer
+    // take Esc via their own Keys handlers (bubble-up stops there), and
+    // popups/menus live in separate windows whose keys never reach this page.
+    // So this bubble-up handler only fires when nothing consumed the key. The
+    // Shortcut below covers the no-focus case only, when no item could have
+    // consumed the key.
+    Keys.onPressed: (event) => {
+        if ((event.key === Qt.Key_Escape || (event.key === Qt.Key_Left && (event.modifiers & Qt.AltModifier))) && ready.chatOpen) {
+            ready.closeChat();
+            event.accepted = true;
+        }
+    }
     Shortcut {
         sequences: ["Escape", "Alt+Left"]
         context: Qt.WindowShortcut
-        enabled: ready.listSections.indexOf(ready.currentSection) !== -1 && contentRow.depth > 1 && !contentRow.wideMode
-        onActivated: contentRow.pop()
+        enabled: ready.chatOpen && ready.Window.window !== null && ready.Window.window.activeFocusItem === null
+        onActivated: ready.closeChat()
     }
 
     // App-wide notifications (P1-1): instantiated once with the shell so
