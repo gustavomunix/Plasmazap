@@ -123,8 +123,9 @@ Kirigami.Page {
             entryLabel: i18nc("@action:button", "Media")
         }
 
-        // Collapsible "More" group (Locked, Archived, Starred).
-        // Icon-only rail: the "More" entries are always shown, separated by a line.
+        // Collapsible "More" group (Locked, Archived, Starred): the expander
+        // stays present in both shells (icon-only in narrow shells, entries
+        // separated by a line) and reveals the same entries.
         Kirigami.Separator {
             Layout.fillWidth: true
             visible: !rail.labelled
@@ -133,7 +134,6 @@ Kirigami.Page {
         // Same height as the section entries above, so the rail reads as one
         // evenly spaced stack (NeoChat SpaceDrawer idiom).
         QQC2.ToolButton {
-            visible: rail.labelled
             Layout.fillWidth: true
             Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             icon.name: rail.moreExpanded ? "arrow-down" : "arrow-right"
