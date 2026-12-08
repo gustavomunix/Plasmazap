@@ -796,6 +796,14 @@ impl LinkDriver for WaLink {
         let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
         Some(Arc::new(super::send::ClientLink::new(client)))
     }
+
+    /// Live business path (Task 34), mirroring `send_link`:
+    /// [`ClientBusinessLink`](super::business::ClientBusinessLink) over
+    /// `Client::business()`. `None` while no handle runs.
+    async fn business_link(&self) -> Option<Arc<dyn super::business::BusinessLink>> {
+        let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
+        Some(Arc::new(super::business::ClientBusinessLink::new(client)))
+    }
 }
 
 #[cfg(test)]

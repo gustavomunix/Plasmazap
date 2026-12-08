@@ -94,6 +94,11 @@ pub enum MessageContent {
     Revoked {
         target_id: Option<String>,
     },
+    /// Business order card (Task 34): translated in
+    /// `crate::backend::business::translate_order`, never here.
+    Order {
+        card: crate::backend::business::OrderCard,
+    },
     /// Unknown type: still renders a placeholder row (never drops traffic).
     Unsupported,
 }
@@ -354,6 +359,10 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
             count: arr.contacts.len(),
         };
     }
+    // Task 34: order cards translate in the business backend, not here.
+    if let Some(card) = crate::backend::business::translate_order(msg) {
+        return MessageContent::Order { card };
+    }
     MessageContent::Unsupported
 }
 
@@ -472,6 +481,18 @@ fn content_to_row_parts(
             true,
             false,
             None,
+        ),
+        MessageContent::Order { card } => (
+            "order".to_string(),
+            if !card.title.is_empty() {
+                card.title.clone()
+            } else {
+                card.message.clone()
+            },
+            None,
+            false,
+            false,
+            Some(crate::backend::business::order_blob(&card)),
         ),
         MessageContent::Unsupported => (
             "unsupported".to_string(),

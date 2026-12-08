@@ -39,6 +39,8 @@ Item {
     // `caption` is the message body (empty for stickers/voice notes).
     signal mediaOpenRequested(string msgId, string kind, string mediaId, string mediaUrl, string caption)
     signal mediaDownloadRequested(string mediaId)
+    // Task 34 order detail refresh (FetchOrder runs behind this).
+    signal orderFetchRequested(string msgId)
 
     required property string msgId
     required property string sender
@@ -99,6 +101,9 @@ Item {
     // inner content (media branches and text alike).
     readonly property bool isViewOnce: message.richData.viewOnce === true
     readonly property bool viewOnceOpened: message.richData.opened === true
+    // Task 34 order-card roles; "" until the backend provides them.
+    readonly property string orderId: message.model.orderId ?? ""
+    readonly property string orderStatus: message.model.orderStatus ?? ""
 
     property bool showDateHeader: false
     property string dateLabel: ""
@@ -343,6 +348,20 @@ Item {
                         extraCount: Math.max(0, (message.richData.count ?? 1) - 1)
                     }
 
+                    // Task 34 order card (kind `order`): fields ride the
+                    // `richData` role; the token never reaches QML.
+                    Rich.OrderContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && !message.isViewOnce && message.kind === "order"
+                        orderId: message.orderId
+                        orderStatus: message.orderStatus
+                        title: message.richData.title ?? message.body
+                        message: message.richData.message ?? ""
+                        itemCount: message.richData.itemCount ?? 0
+                        totalText: message.richData.totalText ?? ""
+                        onFetchRequested: message.orderFetchRequested(message.msgId)
+                    }
+
                     Rich.ViewOnceContent {
                         Layout.fillWidth: true
                         visible: !message.locked && message.isViewOnce
@@ -362,7 +381,7 @@ Item {
                             // placeholder instead of any inner text.
                             if (message.isViewOnce)
                                 return false;
-                            if (["poll", "event", "location", "contact"].indexOf(message.kind) !== -1)
+                            if (["poll", "event", "location", "contact", "order"].indexOf(message.kind) !== -1)
                                 return false;
                             // Image/video/document/sticker branches render
                             // the body themselves (caption / file name).

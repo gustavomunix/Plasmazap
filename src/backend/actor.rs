@@ -192,6 +192,13 @@ pub trait LinkDriver: Send + Sync {
     async fn resync_contact_names(&self) -> Result<String, String> {
         Ok("skipped".to_string())
     }
+    /// Live business path (Task 34): the
+    /// [`BusinessLink`](super::business::BusinessLink) driving
+    /// `Client::business()` when a link runs; `None` (default) while no
+    /// link runs — the actor then falls back to the sync cache shim.
+    async fn business_link(&self) -> Option<Arc<dyn super::business::BusinessLink>> {
+        None
+    }
 }
 
 pub struct ActorDeps {
@@ -866,36 +873,15 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 }
                 Some(Command::FetchBusinessProfile { jid }) => {
                     let cmd = Command::FetchBusinessProfile { jid };
-                    actor.dispatch_w4(
-                        crate::backend::business::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
+                    actor.run_business(cmd).await;
                 }
                 Some(Command::FetchCatalog { jid, after }) => {
                     let cmd = Command::FetchCatalog { jid, after };
-                    actor.dispatch_w4(
-                        crate::backend::business::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
+                    actor.run_business(cmd).await;
                 }
                 Some(Command::FetchOrder { chat, msg_id }) => {
                     let cmd = Command::FetchOrder { chat, msg_id };
-                    actor.dispatch_w4(
-                        crate::backend::business::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
+                    actor.run_business(cmd).await;
                 }
                 Some(Command::SetLinkPreviewsDisabled { disabled }) => {
                     let cmd = Command::SetLinkPreviewsDisabled { disabled };
@@ -953,6 +939,30 @@ impl Actor {
             code,
             message: message.into(),
         });
+    }
+
+    /// Task 34 live business dispatch: run the async business handler
+    /// against the link's [`BusinessLink`](super::business::BusinessLink)
+    /// when one is live (it emits its own delta), else fall back to the
+    /// sync shim (cached profile reads, explicit `Unsupported` otherwise).
+    async fn run_business(&mut self, cmd: Command) {
+        if let (Some(db), Some(link)) = (self.db.clone(), self.deps.link.business_link().await) {
+            let deps = crate::backend::business::BusinessDeps {
+                db,
+                link,
+                sink: self.deps.sink.clone(),
+            };
+            if let Err(e) = crate::backend::business::run_business_command(&deps, cmd).await {
+                self.error(e, "business fetch failed");
+            }
+            return;
+        }
+        let link = self.deps.link.clone();
+        let db = self.db.clone();
+        self.dispatch_w4(
+            crate::backend::business::handle_command(cmd, &link, &db),
+            |_| None,
+        );
     }
 
     /// Task 22 dispatch for wave-4 stub commands: run the owning backend

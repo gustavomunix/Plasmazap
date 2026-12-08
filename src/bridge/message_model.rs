@@ -86,6 +86,10 @@ pub const ROLE_CHAT: i32 = 279;
 // as JSON, computed at row load from `content_blob` plus the vote/response
 // tables (`backend::structured::rich_data_json`).
 pub const ROLE_RICH_DATA: i32 = 290;
+/// Task 34 order card id (`OrderMessage.orderId`), empty for non-order rows.
+pub const ROLE_ORDER_ID: i32 = 291;
+/// Task 34 order status (`INQUIRY`/`ACCEPTED`/`DECLINED`), empty otherwise.
+pub const ROLE_ORDER_STATUS: i32 = 292;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +136,9 @@ pub struct MessageView {
     pub media_duration: i64,
     /// Task 20 rich payload JSON (`richData` role; "{}" for plain rows).
     pub rich_data: String,
+    /// Task 34 order id/status for `kind == "order"` rows (empty otherwise).
+    pub order_id: String,
+    pub order_status: String,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -160,6 +167,8 @@ impl From<&messages::MessageRow> for MessageView {
             media_size: 0,
             media_duration: 0,
             rich_data: String::new(),
+            order_id: String::new(),
+            order_status: String::new(),
         }
     }
 }
@@ -346,6 +355,25 @@ impl MessageView {
             .map(|(emoji, count)| reaction_label(emoji, *count))
             .collect();
         v.rich_data = crate::backend::structured::rich_data_json(conn, row);
+        // Task 34: order rows carry their card in `content_blob` (the
+        // token stays in the blob only; `richData` never exposes it).
+        if v.kind == "order"
+            && let Some(card) =
+                crate::backend::business::parse_order_blob(row.content_blob.as_deref())
+        {
+            v.order_id = card.order_id.clone();
+            v.order_status = card.status.clone();
+            v.rich_data = serde_json::json!({
+                "type": "order",
+                "orderId": card.order_id,
+                "orderStatus": card.status,
+                "title": card.title,
+                "message": card.message,
+                "itemCount": card.item_count,
+                "totalText": card.total_text,
+            })
+            .to_string();
+        }
         v
     }
 
@@ -871,6 +899,8 @@ impl MessageState {
             ROLE_QUOTED_BODY => Cell::Text(r.quoted_body.clone()),
             ROLE_CHAT => Cell::Text(r.chat.clone()),
             ROLE_RICH_DATA => Cell::Text(r.rich_data.clone()),
+            ROLE_ORDER_ID => Cell::Text(r.order_id.clone()),
+            ROLE_ORDER_STATUS => Cell::Text(r.order_status.clone()),
             _ => Cell::Text(String::new()),
         }
     }
@@ -1263,6 +1293,17 @@ impl qobject::MessageModel {
                     self.as_mut().emit_data_changed(first, last);
                 }
             }
+            // Task 34: fetched order detail rewrote the row blob; refresh
+            // it in place (never drop the row).
+            DomainEvent::Delta(ModelDelta::OrderReady { chat, msg_id })
+                if starred_only || *chat == open =>
+            {
+                let op = self.as_mut().rust_mut().state.refresh_row(conn, msg_id);
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                if let Some(ModelOp::DataChanged { first, last }) = op {
+                    self.as_mut().emit_data_changed(first, last);
+                }
+            }
             DomainEvent::Delta(ModelDelta::MediaReady { media_id }) => {
                 let op = self
                     .as_mut()
@@ -1593,6 +1634,8 @@ impl qobject::MessageModel {
         h.insert(ROLE_QUOTED_BODY, QByteArray::from("quotedBody"));
         h.insert(ROLE_CHAT, QByteArray::from("chat"));
         h.insert(ROLE_RICH_DATA, QByteArray::from("richData"));
+        h.insert(ROLE_ORDER_ID, QByteArray::from("orderId"));
+        h.insert(ROLE_ORDER_STATUS, QByteArray::from("orderStatus"));
         h
     }
 }
@@ -2198,6 +2241,49 @@ mod tests {
             panic!("richData role must be text");
         };
         assert_eq!(json, "{\"type\":\"text\"}");
+    }
+
+    #[test]
+    fn order_roles_expose_card_without_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let card = crate::backend::business::OrderCard {
+            order_id: "ORDER-9".into(),
+            status: "ACCEPTED".into(),
+            title: "Spring order".into(),
+            message: "Two widgets".into(),
+            item_count: 2,
+            seller_jid: "12345@s.whatsapp.net".into(),
+            token: "tok-9".into(),
+            total_text: "USD 12.99".into(),
+        };
+        assert!(messages::upsert_message(
+            &conn,
+            &messages::MessageRow {
+                chat: CHAT.into(),
+                id: "order1".into(),
+                sender: "peer@s.whatsapp.net".into(),
+                ts: 5,
+                kind: "order".into(),
+                body: "Spring order".into(),
+                content_blob: Some(crate::backend::business::order_blob(&card)),
+                ..Default::default()
+            }
+        ));
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert_eq!(s.rows().len(), 1);
+        assert_eq!(s.cell(0, ROLE_ORDER_ID), Cell::Text("ORDER-9".into()));
+        assert_eq!(s.cell(0, ROLE_ORDER_STATUS), Cell::Text("ACCEPTED".into()));
+        let Cell::Text(json) = s.cell(0, ROLE_RICH_DATA) else {
+            panic!("richData role must be text");
+        };
+        assert!(json.contains("\"orderId\":\"ORDER-9\""), "{json}");
+        assert!(json.contains("\"totalText\":\"USD 12.99\""), "{json}");
+        assert!(
+            !json.contains("tok-9"),
+            "token must never reach QML: {json}"
+        );
     }
 
     #[test]
