@@ -161,6 +161,12 @@ QQC2.ItemDelegate {
                 }
 
                 QQC2.Label {
+                    // Fixed narrow date column: every row reserves the same
+                    // width so the name column elides consistently.
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 4
+                    Layout.maximumWidth: Kirigami.Units.gridUnit * 4
+                    horizontalAlignment: Text.AlignRight
+                    elide: Text.ElideRight
                     color: delegate.unreadCount > 0 ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
                     font.weight: delegate.unreadCount > 0 ? Font.Medium : Font.Light
                     font.pixelSize: Kirigami.Theme.smallFont.pixelSize
@@ -172,16 +178,16 @@ QQC2.ItemDelegate {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
 
-                // Own-message ticks before the preview (C-spec §7). The model
-                // exposes no read state yet, so a sent tick is shown dimmed;
-                // TODO: tint read ticks with highlightColor once a
-                // message-status role lands.
-                QQC2.Label {
-                    visible: delegate.lastIsOwn && delegate.lastPreview !== ""
-                    textFormat: Text.PlainText
-                    color: Kirigami.Theme.disabledTextColor
-                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
-                    text: "✓✓"
+                // Own-message tick before the preview (C-spec §7): a Breeze
+                // icon, never an emoji glyph. The model exposes no read
+                // state yet, so a sent tick is shown; TODO: swap to a
+                // read-state icon once a message-status role lands.
+                Kirigami.Icon {
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
+                    source: "mail-sent-symbolic"
+                    visible: delegate.lastIsOwn && delegate.lastPreview !== "" && !delegate.isLocked
                     Accessible.name: i18nc("@info:accessibility", "Sent")
                 }
 
@@ -192,6 +198,9 @@ QQC2.ItemDelegate {
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     Layout.maximumWidth: Kirigami.Units.gridUnit * 6
+                    // Keep the gap to the preview constant whether the
+                    // prefix elides or not (Kaidan RosterItemDelegate idiom).
+                    Layout.rightMargin: implicitWidth > width ? -Kirigami.Units.smallSpacing : 0
                     color: Kirigami.Theme.disabledTextColor
                     text: {
                         if (delegate.lastPreview === "")
@@ -208,6 +217,7 @@ QQC2.ItemDelegate {
                     Layout.fillWidth: true
                     elide: Text.ElideRight
                     maximumLineCount: 1
+                    wrapMode: Text.NoWrap
                     color: delegate.lastPreview !== "" ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
                     font.weight: delegate.lastPreview !== "" && delegate.unreadCount > 0 ? Font.Normal : Font.Light
                     font.italic: delegate.lastPreview === ""
@@ -224,7 +234,7 @@ QQC2.ItemDelegate {
                     source: "pin-symbolic"
                     Layout.preferredWidth: Kirigami.Units.iconSizes.small
                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                    visible: delegate.pinned
+                    visible: delegate.pinned && !delegate.isLocked
                     Accessible.name: i18nc("@info:accessibility", "Pinned")
                 }
 
@@ -232,14 +242,15 @@ QQC2.ItemDelegate {
                     source: "notifications-disabled-symbolic"
                     Layout.preferredWidth: Kirigami.Units.iconSizes.small
                     Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                    visible: delegate.isMuted
+                    visible: delegate.isMuted && !delegate.isLocked
                     Accessible.name: i18nc("@info:accessibility", "Muted")
                 }
 
                 // Unread counter pill (Kaidan MessageCounter: accent fill,
                 // muted chats dimmed), capped at 99+ like the macOS app.
+                // Locked rows hide the count: the cover owns that state.
                 Elements.MessageCounter {
-                    count: Math.round(delegate.unreadCount)
+                    count: delegate.isLocked ? 0 : Math.round(delegate.unreadCount)
                     muted: delegate.isMuted
                     maxCount: 99
                     Accessible.name: i18nc("@info:accessibility", "%1 unread messages", Math.round(delegate.unreadCount))
