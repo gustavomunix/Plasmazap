@@ -52,6 +52,7 @@ pub struct StatusRowView {
     pub ts_ms: i64,
     pub seen: bool,
     pub muted: bool,
+    pub is_own: bool,
 }
 
 fn media_url(conn: &Connection, row: &StatusRow) -> String {
@@ -136,6 +137,7 @@ impl StatusListState {
                 ts_ms: row.ts_ms,
                 seen: row.seen,
                 muted,
+                is_own: own.contains(&crate::store::chats::resolve_canonical(conn, &sender)),
             });
         }
         // Stable partition: self rows first, each side newest-first.
@@ -169,6 +171,77 @@ impl StatusListState {
             _ => Cell::Text(String::new()),
         }
     }
+
+    /// Per-sender rollup as JSON for the Updates page (Task 24): QML
+    /// cannot random-access a `QAbstractListModel`, so the page pulls
+    /// this grouped snapshot (the `contactInfo` JSON precedent) instead
+    /// of re-grouping flat rows. Senders keep model order (self first,
+    /// then newest first); each sender's statuses are oldest-first
+    /// (story-viewer order). Entry keys: `senderJid`, `senderName`,
+    /// `avatarUrl`, `isOwn`, `muted`, `latestTsMs`, `unseenCount`,
+    /// `statuses` (`statusId`, `kind`, `body`, `mediaUrl`, `tsMs`,
+    /// `seen`).
+    pub fn senders_json(&self) -> String {
+        let mut order: Vec<&str> = Vec::new();
+        let mut by_sender: HashMap<&str, Vec<&StatusRowView>> = HashMap::new();
+        for view in &self.rows {
+            if !by_sender.contains_key(view.sender_jid.as_str()) {
+                order.push(&view.sender_jid);
+            }
+            by_sender.entry(&view.sender_jid).or_default().push(view);
+        }
+        let senders: Vec<serde_json::Value> = order
+            .iter()
+            .filter_map(|jid| {
+                let mut rows = by_sender.remove(jid)?.clone();
+                rows.sort_by_key(|v| v.ts_ms);
+                let first = rows.first()?;
+                let latest = rows.iter().map(|v| v.ts_ms).max().unwrap_or(first.ts_ms);
+                Some(serde_json::json!({
+                    "senderJid": first.sender_jid,
+                    "senderName": first.sender_name,
+                    "avatarUrl": first.avatar_url,
+                    "isOwn": first.is_own,
+                    "muted": first.muted,
+                    "latestTsMs": latest,
+                    "unseenCount": rows.iter().filter(|v| !v.seen).count(),
+                    "statuses": rows.iter().map(|v| serde_json::json!({
+                        "statusId": v.status_id,
+                        "kind": v.kind,
+                        "body": v.body,
+                        "mediaUrl": v.media_url,
+                        "tsMs": v.ts_ms,
+                        "seen": v.seen,
+                    })).collect::<Vec<_>>(),
+                }))
+            })
+            .collect();
+        serde_json::Value::Array(senders).to_string()
+    }
+}
+
+/// Settle a pending status-media upload from a drained event batch:
+/// `Some(Ok(media_id))` on the upload's `MediaReady`, `Some(Err(()))`
+/// on its failed `SendResult`, `None` while still in flight (or when
+/// no upload is pending). The actor emits `MediaReady` before the
+/// correlated `SendResult`, so the first matching event wins.
+fn upload_outcome(events: &[DomainEvent], pending_req: u64) -> Option<Result<String, ()>> {
+    if pending_req == 0 {
+        return None;
+    }
+    for ev in events {
+        match ev {
+            DomainEvent::Delta(crate::backend::messages::ModelDelta::MediaReady { media_id }) => {
+                return Some(Ok(media_id.clone()));
+            }
+            DomainEvent::Delta(crate::backend::messages::ModelDelta::SendResult {
+                req_id,
+                error: Some(_),
+            }) if *req_id == pending_req => return Some(Err(())),
+            _ => {}
+        }
+    }
+    None
 }
 
 // Verified list-model shape: notes §B (inherit + overrides), §A (Threading),
@@ -192,6 +265,12 @@ pub mod qobject {
         #[qobject]
         #[base = QAbstractListModel]
         #[qml_element]
+        /// Media-cache id of the last settled status upload ("" until
+        /// one lands; Task 24 composer polls this after
+        /// `uploadMediaForStatus`).
+        #[qproperty(QString, uploaded_media_id)]
+        /// True while a status-media upload is in flight.
+        #[qproperty(bool, upload_pending)]
         type StatusModel = super::StatusModelRust;
 
         #[inherit]
@@ -253,6 +332,22 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "markSeen"]
         fn mark_seen(self: Pin<&mut StatusModel>, sender_jid: &QString);
+        /// Task 24: per-sender rollup JSON (see
+        /// [`super::StatusListState::senders_json`]).
+        #[qinvokable]
+        #[cxx_name = "sendersJson"]
+        fn senders_json(self: &StatusModel) -> QString;
+        /// Task 24: import a picked local file into the media cache
+        /// (`Command::UploadMedia`); completion lands in
+        /// `uploadedMediaId` / `uploadPending`.
+        #[qinvokable]
+        #[cxx_name = "uploadMediaForStatus"]
+        fn upload_media_for_status(
+            self: Pin<&mut StatusModel>,
+            path: &QString,
+            kind: &QString,
+            mime: &QString,
+        );
     }
 
     impl cxx_qt::Threading for StatusModel {}
@@ -260,6 +355,10 @@ pub mod qobject {
 }
 
 pub struct StatusModelRust {
+    uploaded_media_id: QString,
+    upload_pending: bool,
+    /// `req_id` of the in-flight status-media upload (0 = none).
+    pending_upload_req: u64,
     state: StatusListState,
     db: CachedConn,
     gate: Arc<Mutex<SinkGate>>,
@@ -269,6 +368,9 @@ pub struct StatusModelRust {
 impl Default for StatusModelRust {
     fn default() -> Self {
         Self {
+            uploaded_media_id: QString::default(),
+            upload_pending: false,
+            pending_upload_req: 0,
             state: StatusListState::new(),
             db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
@@ -319,6 +421,8 @@ impl qobject::StatusModel {
     }
 
     fn forget_db(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().pending_upload_req = 0;
+        self.as_mut().set_upload_pending(false);
         self.as_mut().rust_mut().db.clear();
         if self.as_mut().rust_mut().state.rows().is_empty() {
             return;
@@ -342,6 +446,18 @@ impl qobject::StatusModel {
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)
             .collect::<Vec<_>>();
+        // Settle a pending status-media upload first: its `MediaReady`
+        // batch carries no status delta, so the relevance gate below
+        // would otherwise drop it.
+        let pending = self.as_mut().rust_mut().pending_upload_req;
+        if let Some(outcome) = upload_outcome(&events, pending) {
+            self.as_mut().rust_mut().pending_upload_req = 0;
+            self.as_mut().set_upload_pending(false);
+            if let Ok(media_id) = outcome {
+                self.as_mut()
+                    .set_uploaded_media_id(QString::from(media_id.as_str()));
+            }
+        }
         if events.is_empty() {
             return;
         }
@@ -470,6 +586,34 @@ impl qobject::StatusModel {
         let conn: &Connection = unsafe { &*ptr };
         status::mark_sender_seen(conn, &sender_jid.to_string());
         self.as_mut().reload_reset(conn);
+    }
+
+    fn senders_json(&self) -> QString {
+        QString::from(self.rust().state.senders_json().as_str())
+    }
+
+    /// Task 24: import a picked file into the media cache so the
+    /// composer can post it via `postImage`/`postVideo`. The actor
+    /// uploads and indexes it (`upload_new`); completion settles in
+    /// `flush_backlog` as `uploadedMediaId` (success) or
+    /// `uploadPending: false` with an empty id (failure).
+    fn upload_media_for_status(
+        mut self: Pin<&mut Self>,
+        path: &QString,
+        kind: &QString,
+        mime: &QString,
+    ) {
+        let req_id = next_req_id();
+        self.as_mut().rust_mut().pending_upload_req = req_id;
+        self.as_mut().set_uploaded_media_id(QString::default());
+        self.as_mut().set_upload_pending(true);
+        hub().send(Command::UploadMedia {
+            req_id,
+            path: path.to_string(),
+            kind: kind.to_string(),
+            mime: mime.to_string(),
+        });
+        self.as_mut().flush_backlog();
     }
 
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
@@ -646,5 +790,92 @@ mod tests {
         assert_eq!(state.cell(0, ROLE_SEEN), Cell::Bool(true));
         assert_eq!(state.cell(0, ROLE_KIND), Cell::Text("text".into()));
         assert_eq!(state.cell(99, ROLE_BODY), Cell::Text(String::new()));
+    }
+
+    #[test]
+    fn senders_json_groups_by_sender_own_first() {
+        let conn = open();
+        conn.execute(
+            "INSERT INTO account(id, pn) VALUES ('acc', '5511000000000')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO contacts(jid, saved_name) VALUES ('a@s.whatsapp.net', 'Ann')",
+            [],
+        )
+        .unwrap();
+        let now_ms = 1_800_000_000_000i64;
+        // Ann: two statuses (older seen, newer unseen); self: one.
+        seed_status(
+            &conn,
+            "a-old",
+            "a@s.whatsapp.net",
+            now_ms - 7_200_000,
+            "old",
+        );
+        seed_status(
+            &conn,
+            "a-new",
+            "a@s.whatsapp.net",
+            now_ms - 3_600_000,
+            "new",
+        );
+        seed_status(
+            &conn,
+            "own1",
+            "5511000000000@s.whatsapp.net",
+            now_ms - 10_800_000,
+            "mine",
+        );
+        conn.execute("UPDATE statuses SET seen = 1 WHERE status_id = 'a-old'", [])
+            .unwrap();
+        crate::store::status::set_muted(&conn, "a@s.whatsapp.net", true);
+        let state = StatusListState::load(&conn, now_ms);
+        let v: serde_json::Value = serde_json::from_str(&state.senders_json()).expect("valid JSON");
+        let arr = v.as_array().expect("sender array");
+        assert_eq!(arr.len(), 2, "one entry per sender: {v}");
+        // Self sender first even though its status is the oldest.
+        assert_eq!(arr[0]["senderJid"], "5511000000000@s.whatsapp.net");
+        assert_eq!(arr[0]["isOwn"], true);
+        assert_eq!(arr[0]["statuses"][0]["statusId"], "own1");
+        // Ann: grouped, muted, one unseen, statuses oldest-first (viewer order).
+        assert_eq!(arr[1]["senderJid"], "a@s.whatsapp.net");
+        assert_eq!(arr[1]["senderName"], "Ann");
+        assert_eq!(arr[1]["isOwn"], false);
+        assert_eq!(arr[1]["muted"], true);
+        assert_eq!(arr[1]["unseenCount"], 1);
+        assert_eq!(arr[1]["latestTsMs"], now_ms - 3_600_000);
+        assert_eq!(arr[1]["statuses"].as_array().unwrap().len(), 2);
+        assert_eq!(arr[1]["statuses"][0]["statusId"], "a-old");
+        assert_eq!(arr[1]["statuses"][0]["seen"], true);
+        assert_eq!(arr[1]["statuses"][1]["statusId"], "a-new");
+        assert_eq!(arr[1]["statuses"][1]["seen"], false);
+        assert_eq!(arr[1]["statuses"][1]["body"], "new");
+    }
+
+    #[test]
+    fn upload_completion_matches_pending_request() {
+        use crate::backend::messages::{ErrorCode, ModelDelta};
+        let ready = vec![DomainEvent::Delta(ModelDelta::MediaReady {
+            media_id: "abc123".into(),
+        })];
+        assert!(matches!(
+            upload_outcome(&ready, 7),
+            Some(Ok(id)) if id == "abc123"
+        ));
+        // No pending upload: a stray MediaReady is not ours.
+        assert!(upload_outcome(&ready, 0).is_none());
+        let failed = vec![DomainEvent::Delta(ModelDelta::SendResult {
+            req_id: 7,
+            error: Some(ErrorCode::Storage),
+        })];
+        assert!(matches!(upload_outcome(&failed, 7), Some(Err(()))));
+        // A SendResult for another request does not settle ours.
+        let other = vec![DomainEvent::Delta(ModelDelta::SendResult {
+            req_id: 8,
+            error: Some(ErrorCode::Storage),
+        })];
+        assert!(upload_outcome(&other, 7).is_none());
     }
 }
