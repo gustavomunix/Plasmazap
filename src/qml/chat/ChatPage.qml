@@ -31,6 +31,11 @@ Kirigami.ScrollablePage {
     id: page
 
     signal sendRequested(string chatJid, string body)
+    // P2-4 media plumbing (Task 11 commands run behind these; the send
+    // lot routes them to the backend, like sendRequested above).
+    signal mediaOpenRequested(string chatJid, string msgId, string kind, string mediaId, string mediaUrl)
+    signal mediaDownloadRequested(string chatJid, string mediaId)
+    signal mediaSendRequested(string chatJid, string kind, string fileUrl)
     // TODO(backend): forward/star/delete and the E2EE "learn more" page
     // have no facade yet; these stay unwired until their lot lands.
     signal forwardRequested(string chatJid, string msgId)
@@ -314,6 +319,23 @@ Kirigami.ScrollablePage {
             onForwardRequested: (msgId) => page.forwardRequested(page.chatJid, msgId)
             onStarRequested: (msgId) => page.starRequested(page.chatJid, msgId)
             onDeleteRequested: (msgId) => page.deleteRequested(page.chatJid, msgId)
+            onMediaDownloadRequested: (mediaId) => {
+                page.mediaDownloadRequested(page.chatJid, mediaId);
+            }
+            onMediaOpenRequested: (msgId, kind, mediaId, mediaUrl) => {
+                page.mediaOpenRequested(page.chatJid, msgId, kind, mediaId, mediaUrl);
+                if (kind === "image" || kind === "sticker") {
+                    mediaViewer.imageUrl = mediaUrl;
+                    mediaViewer.videoUrl = "";
+                    mediaViewer.visible = true;
+                } else if (kind === "video") {
+                    mediaViewer.imageUrl = "";
+                    mediaViewer.videoUrl = mediaUrl;
+                    mediaViewer.visible = true;
+                } else {
+                    Qt.openUrlExternally(mediaUrl);
+                }
+            }
         }
 
         // Under BottomToTop the newest message sits at the visual bottom,
@@ -400,10 +422,23 @@ Kirigami.ScrollablePage {
         width: parent.width
         enabled: !timelineModel.locked
         onSendRequested: (body) => page.sendRequested(page.chatJid, body)
+        onFileChosen: (kind, fileUrl) => page.mediaSendRequested(page.chatJid, kind, fileUrl)
         onPreviewDismissed: {
             composer.replyToBody = "";
             composer.replyToSender = "";
             composer.editingBody = "";
+        }
+    }
+
+    // Full-screen media viewer overlay (P2-4).
+    MediaViewer {
+        id: mediaViewer
+        anchors.fill: parent
+        z: 10
+        onClosed: {
+            visible = false;
+            imageUrl = "";
+            videoUrl = "";
         }
     }
 }
