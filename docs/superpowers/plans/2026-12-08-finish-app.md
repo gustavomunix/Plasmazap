@@ -116,6 +116,12 @@ Lots: L9 media = Tasks 11-12; L10 chat actions = Task 13; L8 names = Task 10 (af
   4. Row date: "domingo, 6 de dezembro de 2026" steals the name's width. Use time for today, "Ontem" for yesterday, weekday short name within 7 days, short date (dd/MM/yy per locale) otherwise; the date never elides the name below ~60 % of the row.
 - Tests: smoke ReadyPage/chats/ChatListPage with probe rows; date-format unit test in QML-free JS helper or Rust if formatted there. Commit per item.
 
+### Task 17: Kaidan jump-to-latest and scrollbars
+- Files: src/qml/chat/ChatPage.qml (timeline view only), src/qml/chats/ChatListPage.qml (scroll container only), src/qml/elements/MessageCounter.qml if reused.
+- User words (verbatim): "o kaidan tem um jump to latest melhor, barra de rolagem melhores."
+- Requirement: port Kaidan's jump-to-latest exactly (/home/gusmunix/Developer/WhatsApp-Plasma/labs/kaidan/src/qml/ChatPage.qml:525-575 and 700-770): round button with shadow floating bottom-right over the timeline, slides out of view when atYEnd (anchors.bottomMargin trick at :562), shows the unread counter badge (MessageCounter) on it, click = positionViewAtLatestMessage(); on open with unread messages, position at the first unread like :717-721. Scrollbars: use the Kaidan/Kirigami pattern — timeline and list inside QQC2.ScrollView / Kirigami.ScrollablePage so the Breeze overlay scrollbar is used (thin, auto-hiding, not covering bubbles or the row dates; no custom ScrollBar styling, no always-visible gutter like the current list). Keep Task 3 behaviour (opens at newest) and Task 15 (Esc, resizable list).
+- Tests: smoke chat/ChatPage and chats/ChatListPage with 200 probe rows; probe asserting the button is hidden at end and visible after scrolling up. Commit per item.
+
 ## Later waves (planned after wave 1 lands; IDs from recon/phases.md)
 - Wave 2: U2 QML wiring (avatars in rows/header/rail), P2 media (P2-1..P2-4), P3-1 app-state chat actions.
 - Wave 3: P3-2..P3-5 message ops/rich messages, P4 groups/communities.
