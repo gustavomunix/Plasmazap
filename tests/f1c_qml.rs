@@ -84,8 +84,12 @@ fn composer_pane_sizes_from_single_row_child() {
         "Composer field must carry objectName composerField for tests"
     );
     // The Pane must derive its height from the input row: the RowLayout is
-    // the only content child (no anchors.fill on it) and the Pane pins its
-    // implicitHeight to the row.
+    // the only content child and the Pane pins its implicitHeight to the
+    // row. F4 reversed the F2b no-anchor rule: the DropArea now lives in
+    // the background and the explicit implicitHeight pin carries the
+    // height, so the row anchors fill (Kaidan ChatPageSendingPane) —
+    // without it the row stays at implicit width and the field never
+    // fills (tst_Composer test_composer_field_fills_width_600).
     assert!(
         qml.contains("implicitHeight: row.implicitHeight"),
         "Composer Pane must pin implicitHeight to the input row"
@@ -98,8 +102,8 @@ fn composer_pane_sizes_from_single_row_child() {
         .expect("Pane must contain the input RowLayout");
     let row_block = &qml[pane_at + row_at..std::cmp::min(pane_at + row_at + 400, qml.len())];
     assert!(
-        !row_block.contains("anchors.fill: parent"),
-        "input RowLayout must not be anchored (anchored fill collapses Pane implicit size)"
+        row_block.contains("anchors.fill: parent"),
+        "input RowLayout must anchor fill the Pane (Kaidan sending pane)"
     );
     // The DropArea must live in the Pane background (or outside the Pane),
     // never as a second content child.

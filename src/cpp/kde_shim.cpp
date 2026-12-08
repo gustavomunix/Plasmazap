@@ -6,6 +6,7 @@
 #include <KLocalizedString>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QIcon>
+#include <QtGui/QWindow>
 #include <string>
 
 void kde_set_about_data(const QString &component, const QString &display_name, const QString &version,
@@ -51,5 +52,14 @@ void kde_set_window_icon_fallback(const QString &app_id)
     }
     if (!icon.isNull()) {
         QGuiApplication::setWindowIcon(icon);
+        // F4: also pin the icon on windows that already exist (the
+        // second call after QML load). Kirigami.ApplicationWindow has
+        // no QML `icon` property, and the application icon alone does
+        // not reach the taskbar when running uninstalled: the window
+        // must carry the qrc icon itself (_NET_WM_ICON /
+        // xdg-toplevel-icon).
+        for (QWindow *window : QGuiApplication::topLevelWindows()) {
+            window->setIcon(icon);
+        }
     }
 }
