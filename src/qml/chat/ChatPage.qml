@@ -142,6 +142,19 @@ Kirigami.ScrollablePage {
         leftPadding: Kirigami.Units.largeSpacing
         rightPadding: Kirigami.Units.largeSpacing
 
+        // Opaque page fill (Kaidan SearchBarPage idiom): without it the
+        // avatar sits on the tiled timeline backdrop. Separator under it.
+        background: Rectangle {
+            color: Kirigami.Theme.backgroundColor
+            Kirigami.Separator {
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    bottom: parent.bottom
+                }
+            }
+        }
+
         contentItem: RowLayout {
             spacing: Kirigami.Units.smallSpacing
 
@@ -350,6 +363,11 @@ Kirigami.ScrollablePage {
         // Tight inside sender runs; MessageDelegate adds air on groupBegin.
         spacing: Kirigami.Units.smallSpacing / 2
         verticalLayoutDirection: ListView.BottomToTop
+        // The delegate keeps its state in required properties, so delegates
+        // can be pooled; buffer a screenful each way to avoid re-creating
+        // rows while scrolling.
+        reuseItems: true
+        cacheBuffer: Kirigami.Units.gridUnit * 20
 
         // End-to-end notice scrolls with the oldest messages (footer lands
         // at the top end under BottomToTop; a header would sit below the
@@ -539,7 +557,10 @@ Kirigami.ScrollablePage {
         id: composer
         width: parent.width
         enabled: !timelineModel.locked
+        // sendRequested stays for outside observers (ReadyPage owns no
+        // timeline, so ChatPage drives MessageModel.sendText directly).
         onSendRequested: (body) => {
+            timelineModel.sendText(page.chatJid, body, composer.replyToBody);
             page.sendRequested(page.chatJid, body, composer.replyToBody);
             composer.replyToBody = "";
             composer.replyToSender = "";
