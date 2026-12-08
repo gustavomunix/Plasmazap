@@ -71,9 +71,16 @@ impl IntakeHooks {
                 failed = true;
                 break;
             }
-            // Same transaction: fill an empty DM chat name from the sender's
-            // push name (idempotent: only empty names change).
-            crate::store::messages::ensure_chat_name(conn, &row.chat, m.info.push_name.as_ref());
+            // Inbound senders only: own messages carry our own push name,
+            // which must never fill the peer's chat name or contact row.
+            // The DM chat fill is idempotent (only empty names change);
+            // every sender's push name also lands on their contact row
+            // (group members included: `ensure_chat_name` never names a
+            // group chat).
+            if !row.from_me {
+                crate::store::messages::ensure_chat_name(conn, &row.chat, m.info.push_name.as_ref());
+                crate::store::names::note_push_name(conn, &row.sender, m.info.push_name.as_ref());
+            }
         }
         if failed {
             let _ = conn.execute_batch("ROLLBACK");
@@ -130,7 +137,9 @@ pub fn decode_history_sync(compressed: &[u8]) -> Option<wa::HistorySync> {
 /// Idempotent history import (F4): upserts one chat row per conversation,
 /// then ingests each chat's messages through [`ingest_batch`] (~500
 /// rows/txn with per-chunk deltas + `SyncProgress`). Returns newly inserted
-/// message rows, so a replayed chunk imports 0.
+/// message rows, so a replayed chunk imports 0. Every conversation chat and
+/// every backfill-refilled chat emits one `ChatUpserted` delta (deduped), so
+/// name-only arrivals refresh the list without a restart.
 pub fn import_history_sync(
     conn: &Connection,
     sink: &dyn EventSink,
@@ -143,6 +152,15 @@ pub fn import_history_sync(
     // Ranked names land after the raw conversation rows so the chain (never
     // worse-over-better) refines what history sync provided.
     import_history_names(conn, sync);
+    let mut refreshed: Vec<String> =
+        chats.iter().map(|c| crate::store::chats::resolve_canonical(conn, &c.jid)).collect();
+    refreshed.extend(crate::store::names::backfill_chat_names(conn));
+    let mut seen = std::collections::HashSet::new();
+    for jid in refreshed {
+        if seen.insert(jid.clone()) {
+            sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
+        }
+    }
     let total = messages.len() as u64;
     let mut by_chat: HashMap<String, Vec<MessageRow>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -439,6 +457,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persist_stores_sender_push_names_including_group_members() {
+        let (_dir, conn) = test_db();
+        let hooks = IntakeHooks::new();
+        hooks.set_db(Arc::new(Mutex::new(conn))).await;
+        let mk = |chat: &str, sender: &str, id: &str, push: &str, from_me: bool| {
+            let mut msg = whatsapp_rust::waproto::whatsapp::Message::default();
+            msg.conversation = Some("hi".to_string());
+            let info = MessageInfo {
+                source: MessageSource {
+                    chat: chat.parse().unwrap(),
+                    sender: sender.parse().unwrap(),
+                    is_from_me: from_me,
+                    is_group: chat.ends_with("@g.us"),
+                    ..Default::default()
+                },
+                id: id.into(),
+                push_name: push.into(),
+                timestamp: Timestamp::from_secs(TS).unwrap(),
+                ..Default::default()
+            };
+            InboundMessage::builder().message(StdArc::new(msg)).info(StdArc::new(info)).build()
+        };
+        // Group member push names land on the sender's contact row even
+        // though the group chat itself never takes a member's name.
+        let group = mk("g@g.us", "m@s.whatsapp.net", "M1", "Bob", false);
+        // DM peer push name fills the empty DM chat name as before.
+        let dm = mk("c@s.whatsapp.net", "c@s.whatsapp.net", "M2", "Ann", false);
+        // Our own push name never creates a contact row for ourselves.
+        let own = mk("c@s.whatsapp.net", "me@s.whatsapp.net", "M3", "Me", true);
+        assert_eq!(hooks.persist(&[group, dm, own]).await, Ok(()));
+        let db = crate::store::open_p1(&_dir.path().join("app.db"), KEY).unwrap();
+        let push = |jid: &str| -> String {
+            db.query_row("SELECT push_name FROM contacts WHERE jid = ?1", [jid], |r| r.get(0))
+                .unwrap_or_default()
+        };
+        assert_eq!(push("m@s.whatsapp.net"), "Bob");
+        assert_eq!(push("c@s.whatsapp.net"), "Ann");
+        let n: i64 = db
+            .query_row("SELECT count(*) FROM contacts WHERE jid = 'me@s.whatsapp.net'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
     async fn persist_fills_empty_dm_chat_name_from_push_name() {
         let (dir, conn) = test_db();
         let hooks = IntakeHooks::new();
@@ -454,6 +518,51 @@ mod tests {
             })
             .unwrap();
         assert_eq!((name.as_str(), unread, last_ts), ("Ann", 1, TS));
+    }
+
+    #[test]
+    fn import_history_names_fill_contacts_and_link_lid() {
+        let (_dir, conn) = test_db();
+        let sink = VecSink(std::sync::Mutex::new(Vec::new()));
+        // History-era LID conversation plus its mapping and pushname: the
+        // import must link the pair and record the push name so the chat
+        // resolves to a phone number immediately, with a refresh delta.
+        let mut conv = wa::Conversation::default();
+        conv.id = "12345@lid".to_string();
+        let mut mapping = wa::PhoneNumberToLIDMapping::default();
+        mapping.pn_jid = Some("5511917765309@s.whatsapp.net".to_string());
+        mapping.lid_jid = Some("12345@lid".to_string());
+        let mut push = wa::Pushname::default();
+        push.id = Some("5511917765309@s.whatsapp.net".to_string());
+        push.pushname = Some("Ann".to_string());
+        let mut sync = wa::HistorySync::default();
+        sync.conversations = vec![conv];
+        sync.phone_number_to_lid_mappings = vec![mapping];
+        sync.pushnames = vec![push];
+        assert_eq!(import_history_sync(&conn, &sink, &sync), 0);
+        assert_eq!(
+            crate::store::chats::pn_for_lid(&conn, "12345@lid"),
+            Some("5511917765309@s.whatsapp.net".to_string())
+        );
+        let saved: String = conn
+            .query_row(
+                "SELECT push_name FROM contacts WHERE jid = '5511917765309@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, "Ann");
+        let deltas: Vec<String> = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                DomainEvent::Delta(ModelDelta::ChatUpserted { jid }) => Some(jid.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(deltas.contains(&"5511917765309@s.whatsapp.net".to_string()), "{deltas:?}");
     }
 
     #[test]

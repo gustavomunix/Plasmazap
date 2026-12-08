@@ -26,6 +26,12 @@ Kirigami.Page {
     // The pushed list page, so the rail badge can follow its unread total.
     property var listPage: null
 
+    // This page draws its own chrome (rail + columns): no global toolbar.
+    // (Kirigami reserves `globalToolBarStyle: None` for exactly this case.)
+    globalToolBarStyle: Kirigami.ApplicationHeaderStyle.None
+    // Edge-to-edge columns like the macOS app.
+    padding: 0
+
     // Sections that show the chat list (possibly filtered) instead of a
     // dedicated page. Locked/Archived come from the sidebar More group.
     readonly property var listSections: ["chats", "locked", "archived"]

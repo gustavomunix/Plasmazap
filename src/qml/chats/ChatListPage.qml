@@ -39,6 +39,10 @@ Kirigami.ScrollablePage {
     // back to the static string. Fed by the backend SyncProgress delta path.
     property int syncProgress: -1
 
+    // Rows draw edge to edge like the macOS app; the header and footer keep
+    // their own inner margins.
+    padding: 0
+
     title: page.listMode === "archived" ? i18nc("@title", "Archived") : page.listMode === "locked" ? i18nc("@action:button", "Locked") : i18nc("@title", "Chats")
 
     // Filter labels mirror the model's ChatFilter ordinals
@@ -64,8 +68,8 @@ Kirigami.ScrollablePage {
         RowLayout {
             spacing: Kirigami.Units.smallSpacing
             Layout.fillWidth: true
-            Layout.leftMargin: Kirigami.Units.smallSpacing
-            Layout.rightMargin: Kirigami.Units.smallSpacing
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
 
             QQC2.ToolButton {
                 icon.name: "overflow-menu"
@@ -110,7 +114,8 @@ Kirigami.ScrollablePage {
 
         // Inline single-select filter chips (C-spec §6, WAFilterPills):
         // "All" is the default. Hidden for the Locked/Archived modes,
-        // which already define what the list shows.
+        // which already define what the list shows. Pill styling follows the
+        // theme roles: highlighted pill when active, alternate fill at rest.
         RowLayout {
             visible: page.listMode === "all"
             spacing: Kirigami.Units.smallSpacing
@@ -120,12 +125,29 @@ Kirigami.ScrollablePage {
             Repeater {
                 model: [0, 1, 2, 3]
                 delegate: QQC2.ToolButton {
+                    id: chip
                     required property int modelData
                     checkable: true
                     checked: chatModel.chat_filter === modelData
                     text: page.filterLabel(modelData)
                     Accessible.name: text
                     onClicked: chatModel.requestChatFilter(modelData)
+                    Layout.preferredHeight: Kirigami.Units.gridUnit * 1.75
+                    leftPadding: Kirigami.Units.largeSpacing
+                    rightPadding: Kirigami.Units.largeSpacing
+                    contentItem: QQC2.Label {
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        color: chip.checked ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+                        font.weight: chip.checked ? Font.Medium : Font.Normal
+                        text: chip.text
+                    }
+                    background: Rectangle {
+                        radius: height / 2
+                        color: chip.checked ? Kirigami.Theme.highlightColor : Kirigami.Theme.alternateBackgroundColor
+                        opacity: !chip.checked && chip.hovered ? 0.8 : 1
+                    }
                 }
             }
         }
@@ -227,7 +249,10 @@ Kirigami.ScrollablePage {
             // In "locked" mode only locked rows show; archived rows are
             // already excluded by the model filter in "archived" mode.
             searchVisible: (page.listMode === "locked" ? isLocked : true) && (page.searchText === "" || isLocked || displayTitle.toLowerCase().indexOf(page.searchText.toLowerCase()) !== -1)
-            onChatOpened: (jid, name) => page.chatSelected(jid, name)
+            onChatOpened: (jid, name) => {
+                roster.currentIndex = index;
+                page.chatSelected(jid, name);
+            }
             onUnlockRequested: (jid) => chatModel.unlockChat(jid)
             onContextRequested: (jid, locked, pinned, muted, archived, favorite, hasUnread) => {
                 rowMenu.jid = jid;

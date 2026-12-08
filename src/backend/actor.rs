@@ -202,8 +202,8 @@ impl Actor {
         match open_p1(&paths.app_db, &key.to_hex()) {
             Ok(conn) => {
                 let filled = crate::store::names::backfill_chat_names(&conn);
-                if filled > 0 {
-                    log::info!("backfilled {filled} chat name(s) at startup");
+                if !filled.is_empty() {
+                    log::info!("backfilled {} chat name(s) at startup", filled.len());
                 }
                 Some((key, Arc::new(std::sync::Mutex::new(conn))))
             }
@@ -292,6 +292,13 @@ impl Actor {
                 self.intake_contact(jid, full_name, first_name, lid_jid, pn_jid).await;
             }
             DomainEvent::GroupChanged { jid, subject } => self.intake_group(jid, subject).await,
+            DomainEvent::Connected => {
+                self.emit(DomainEvent::Connected);
+                // The crate's LID∼PN cache is warm now: resolve stored LIDs,
+                // fetch missing group subjects and refill fallback names, so
+                // history-era rows gain names without re-pairing.
+                self.refresh_names().await;
+            }
             DomainEvent::HistorySynced { sync_type, progress } => {
                 // F4: surface sync progress for the history import (0-100, when
                 // the crate reports it) so the UI can replace the idle
@@ -300,6 +307,11 @@ impl Actor {
                     self.emit(DomainEvent::SyncProgress { done: p as u64, total: 100 });
                 }
                 self.emit(DomainEvent::HistorySynced { sync_type, progress });
+                // Terminal notification: the chunk import above already ran,
+                // so name sources that landed late resolve now.
+                if progress.is_none() {
+                    self.refresh_names().await;
+                }
             }
             other => self.emit(other),
         }
@@ -342,9 +354,14 @@ impl Actor {
                 // already committed the row. Chat metadata (`last_ts`/`unread`)
                 // only moves on actual inserts inside `upsert_message`.
                 upsert_message(&conn, &received_to_row(m));
-                // Ranked chain: fills an empty or fallback DM chat name, never
-                // a better one; the push name lands on the contact row too.
-                ensure_chat_name(&conn, &m.chat, &m.push_name);
+                // Inbound senders only (own messages carry our own push
+                // name): ranked chain fills an empty or fallback DM chat
+                // name, never a better one, and the push name lands on the
+                // sender's contact row too.
+                if !m.from_me {
+                    ensure_chat_name(&conn, &m.chat, &m.push_name);
+                    crate::store::names::note_push_name(&conn, &m.sender, &m.push_name);
+                }
                 for jid in [&m.chat, &m.sender] {
                     let canon = crate::store::chats::resolve_canonical(&conn, jid);
                     if crate::store::names::domain_part(&canon) == "lid"
@@ -425,6 +442,84 @@ impl Actor {
             return;
         };
         self.maybe_learn_lid(&lid).await;
+    }
+
+    /// Re-run the name repair pass when new sources may have landed (connect,
+    /// history-sync completion): resolve stored `@lid` JIDs through the
+    /// crate's LID∼PN cache, fetch missing group subjects (each once ever),
+    /// refill empty/fallback stored names, and refresh every changed chat
+    /// row. Converges: learned mappings migrate rows, the guards make
+    /// repeats cheap, and the backfill only rewrites improving names.
+    async fn refresh_names(&mut self) {
+        let Some(db) = self.db.clone() else { return };
+        // Candidate collection is synchronous; the lock never crosses an await.
+        let (lids, groups): (Vec<String>, Vec<String>) = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen_lids = HashSet::new();
+            let mut lids = Vec::new();
+            let candidates: Vec<String> = conn
+                .prepare(
+                    "SELECT jid FROM chats WHERE jid LIKE '%@lid'
+                     UNION SELECT sender FROM messages WHERE sender LIKE '%@lid'
+                     UNION SELECT jid FROM contacts WHERE jid LIKE '%@lid'",
+                )
+                .and_then(|mut q| {
+                    q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default();
+            for jid in candidates {
+                let canon = crate::store::chats::resolve_canonical(&conn, &jid);
+                if crate::store::names::domain_part(&canon) == "lid"
+                    && crate::store::chats::pn_for_lid(&conn, &canon).is_none()
+                    && seen_lids.insert(canon.clone())
+                {
+                    lids.push(canon);
+                }
+            }
+            let chats: Vec<String> = conn
+                .prepare("SELECT jid FROM chats WHERE kind IN ('group', 'community')")
+                .and_then(|mut q| {
+                    q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default();
+            let groups: Vec<String> = chats
+                .into_iter()
+                .filter(|j| {
+                    crate::store::names::group_subject(&conn, j).trim().is_empty()
+                })
+                .collect();
+            (lids, groups)
+        };
+        for lid in lids {
+            self.maybe_learn_lid(&lid).await;
+        }
+        let mut changed: Vec<String> = Vec::new();
+        for group in &groups {
+            let (canon, fresh) = {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                let canon = crate::store::chats::resolve_canonical(&conn, group);
+                let fresh = self.fetched_groups.insert(canon.clone());
+                (canon, fresh)
+            };
+            if fresh
+                && let Some(subject) = self.deps.link.group_subject(canon.clone()).await
+                && !subject.trim().is_empty()
+            {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::names::note_group_subject(&conn, &canon, &subject);
+                changed.push(canon);
+            }
+        }
+        {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            changed.extend(crate::store::names::backfill_chat_names(&conn));
+        }
+        let mut seen = HashSet::new();
+        for jid in changed {
+            if seen.insert(jid.clone()) {
+                self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
+            }
+        }
     }
 
     /// Group intake: a subject-change notification applies immediately;
@@ -543,6 +638,8 @@ mod tests {
         fetches: Mutex<Vec<FetchCall>>,
         drops: Mutex<u64>,
         tx: Mutex<Option<mpsc::UnboundedSender<DomainEvent>>>,
+        lid_map: Mutex<HashMap<String, String>>,
+        group_subjects: Mutex<HashMap<String, String>>,
     }
 
     #[async_trait]
@@ -576,6 +673,12 @@ mod tests {
         async fn stop(&self) {}
         fn dropped_full(&self) -> u64 {
             *self.drops.lock().unwrap()
+        }
+        async fn lid_to_pn(&self, lid: String) -> Option<String> {
+            self.lid_map.lock().unwrap().get(&lid).cloned()
+        }
+        async fn group_subject(&self, jid: String) -> Option<String> {
+            self.group_subjects.lock().unwrap().get(&jid).cloned()
         }
     }
 
@@ -739,6 +842,71 @@ mod tests {
         h.link.inject(DomainEvent::Connected);
         assert_eq!(h.wait_events(3).await[2], DomainEvent::Connected);
         h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connected_learns_lid_mapping_subject_and_backfills_names() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        // History-era rows: an unmapped LID chat stuck with a fallback name
+        // and a subject-less group.
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, last_ts) VALUES ('12345@lid','dm','+12345',10)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO chats(jid, kind, last_ts) VALUES ('g@g.us','group',20)", [])
+                .unwrap();
+        }
+        let h = spawn_with(root, keys);
+        h.link
+            .lid_map
+            .lock()
+            .unwrap()
+            .insert("12345@lid".into(), "5511917765309@s.whatsapp.net".into());
+        h.link.group_subjects.lock().unwrap().insert("g@g.us".into(), "Family".into());
+        h.wait_events(2).await;
+        h.link.inject(DomainEvent::Connected);
+        // Both chats refresh through deltas: the mapped LID chat and the
+        // group that gained its subject.
+        until(|| {
+            h.sink.events().iter().filter(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::ChatUpserted { .. }))
+            }).count() >= 2
+        })
+        .await;
+        let got: Vec<String> = h
+            .sink
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                DomainEvent::Delta(ModelDelta::ChatUpserted { jid }) => Some(jid.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(got.contains(&"5511917765309@s.whatsapp.net".to_string()), "{got:?}");
+        assert!(got.contains(&"g@g.us".to_string()), "{got:?}");
+        let root = h.shutdown().await;
+        // The mapping is durable and the names converged: the LID chat now
+        // resolves to the mapped phone number, the group carries its subject.
+        let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+        assert_eq!(
+            crate::store::chats::pn_for_lid(&conn, "12345@lid"),
+            Some("5511917765309@s.whatsapp.net".to_string())
+        );
+        let name = |jid: &str| -> String {
+            conn.query_row("SELECT name FROM chats WHERE jid = ?1", [jid], |r| r.get(0))
+                .unwrap_or_default()
+        };
+        assert_eq!(name("5511917765309@s.whatsapp.net"), "+55 11 91776-5309");
+        assert_eq!(name("g@g.us"), "Family");
     }
 
     #[tokio::test]

@@ -118,6 +118,8 @@ Kirigami.ScrollablePage {
 
     header: RowLayout {
         spacing: Kirigami.Units.smallSpacing
+        Layout.topMargin: Kirigami.Units.smallSpacing
+        Layout.bottomMargin: Kirigami.Units.smallSpacing
 
         Components.Avatar {
             Layout.preferredWidth: Kirigami.Units.gridUnit * 2

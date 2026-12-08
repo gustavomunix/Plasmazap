@@ -7,13 +7,14 @@
 // SPDX-FileCopyrightText: WhatsApp-Plasma contributors
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One chat row (Kaidan RosterItemDelegate structure): avatar with initials
-// fallback, group icon + bold name + small time on the first row, last-message
-// preview with unread counter (Kaidan MessageCounter) on the second. The new
-// model roles (displayName, lastMessage, lastMessageIsOwn,
-// lastMessageSenderName) land in parallel, so they are read through guarded
-// access (model.lastMessage ?? …) and degrade without warnings until the
-// backend provides them. Locked rows render obscured.
+// One chat row (Kaidan RosterItemDelegate structure, macOS presentation per
+// C-spec §7): fixed-height row with a 48px avatar, semibold name, WhatsApp
+// time column and a single-line preview with ticks and unread badge. Rows
+// without a real name show a person/group icon, never phone-derived
+// initials. The new model roles (displayName, lastMessage, lastMessageIsOwn,
+// lastMessageSenderName, isFallbackName) land in parallel, so they are read
+// through guarded access and degrade without warnings until the backend
+// provides them. Locked rows render obscured.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -67,26 +68,65 @@ QQC2.ItemDelegate {
     }
 
     // Guarded preview: these roles land in parallel and read as undefined
-    // until the backend provides them.
+    // until the backend provides them. `isFallbackName` defaults to true so
+    // unknown rows never render phone-derived initials.
     readonly property string lastPreview: delegate.model.lastMessage ?? ""
     readonly property bool lastIsOwn: delegate.model.lastMessageIsOwn ?? false
     readonly property string lastSender: delegate.model.lastMessageSenderName ?? ""
+    readonly property bool isFallbackName: delegate.model.isFallbackName ?? true
     readonly property bool isGroup: delegate.kind === "group" || delegate.kind === "community"
+    readonly property bool hasRealName: !delegate.isFallbackName
+
+    // WhatsApp time column: today HH:mm (locale), Yesterday, weekday for the
+    // last 7 days, short date otherwise. Green only while unread.
+    function chatTime(ts) {
+        if (!(ts > 0))
+            return "";
+        const day = new Date(ts * 1000);
+        const now = new Date();
+        const midnight = new Date(now);
+        midnight.setHours(0, 0, 0, 0);
+        const dayMidnight = new Date(day);
+        dayMidnight.setHours(0, 0, 0, 0);
+        const diff = Math.round((midnight - dayMidnight) / 86400000);
+        if (diff <= 0)
+            return Qt.formatTime(day, Qt.LocaleShortFormat);
+        if (diff === 1)
+            return i18nc("@info", "Yesterday");
+        if (diff < 7)
+            return Qt.formatDate(day, Qt.locale(), "dddd");
+        return Qt.formatDate(day, Qt.LocaleShortDate);
+    }
 
     visible: searchVisible
+    // Fixed row height (~4.5 grid units); layouts honor implicitHeight
+    // while the ListView uses the explicit height binding.
+    implicitHeight: Kirigami.Units.gridUnit * 4.5
     height: searchVisible ? implicitHeight : 0
+    highlighted: ListView.isCurrentItem
     Accessible.name: delegate.displayTitle
 
     contentItem: RowLayout {
         spacing: Kirigami.Units.largeSpacing
 
+        // Real name: initials avatar. Fallback name: person/group icon,
+        // never initials taken from a phone number.
         Components.Avatar {
+            Layout.alignment: Qt.AlignVCenter
             Layout.preferredWidth: Kirigami.Units.iconSizes.large
             Layout.preferredHeight: Kirigami.Units.iconSizes.large
             name: delegate.displayTitle
-            visible: !delegate.isLocked
+            visible: !delegate.isLocked && delegate.hasRealName
         }
         Kirigami.Icon {
+            Layout.alignment: Qt.AlignVCenter
+            Layout.preferredWidth: Kirigami.Units.iconSizes.large
+            Layout.preferredHeight: Kirigami.Units.iconSizes.large
+            source: delegate.isGroup ? "system-users" : "user"
+            visible: !delegate.isLocked && !delegate.hasRealName
+        }
+        Kirigami.Icon {
+            Layout.alignment: Qt.AlignVCenter
             Layout.preferredWidth: Kirigami.Units.iconSizes.large
             Layout.preferredHeight: Kirigami.Units.iconSizes.large
             source: "object-locked"
@@ -95,6 +135,7 @@ QQC2.ItemDelegate {
 
         ColumnLayout {
             Layout.fillWidth: true
+            Layout.alignment: Qt.AlignVCenter
             spacing: Kirigami.Units.smallSpacing
 
             RowLayout {
@@ -122,8 +163,8 @@ QQC2.ItemDelegate {
                 QQC2.Label {
                     color: delegate.unreadCount > 0 ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
                     font.weight: delegate.unreadCount > 0 ? Font.Medium : Font.Light
-                    font.pixelSize: Kirigami.Theme.defaultFont.pixelSize * 0.95
-                    text: delegate.lastTs > 0 ? Qt.formatDateTime(new Date(delegate.lastTs * 1000), Qt.SystemLocaleShortDate) : ""
+                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                    text: delegate.chatTime(delegate.lastTs)
                 }
             }
 
@@ -132,9 +173,9 @@ QQC2.ItemDelegate {
                 spacing: Kirigami.Units.smallSpacing
 
                 // Own-message ticks before the preview (C-spec §7). The model
-                // exposes no delivery/read state yet, so a sent tick is
-                // shown dimmed; TODO: tint read ticks with highlightColor
-                // once a message-status role lands.
+                // exposes no read state yet, so a sent tick is shown dimmed;
+                // TODO: tint read ticks with highlightColor once a
+                // message-status role lands.
                 QQC2.Label {
                     visible: delegate.lastIsOwn && delegate.lastPreview !== ""
                     textFormat: Text.PlainText
@@ -166,6 +207,7 @@ QQC2.ItemDelegate {
                 QQC2.Label {
                     Layout.fillWidth: true
                     elide: Text.ElideRight
+                    maximumLineCount: 1
                     color: delegate.lastPreview !== "" ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
                     font.weight: delegate.lastPreview !== "" && delegate.unreadCount > 0 ? Font.Normal : Font.Light
                     font.italic: delegate.lastPreview === ""
@@ -204,6 +246,14 @@ QQC2.ItemDelegate {
                 }
             }
         }
+    }
+
+    // Hairline between rows (C-spec §7).
+    Kirigami.Separator {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        visible: delegate.searchVisible
     }
 
     // Obscuring overlay while locked (blur-equivalent without effect imports).
