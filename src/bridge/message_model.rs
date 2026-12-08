@@ -7,9 +7,12 @@
 //! Paging delegates to `store::messages::page_messages` (`PAGE_SIZE` rows per
 //! window); rows already held are never duplicated.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
@@ -17,8 +20,8 @@ use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QStri
 use rusqlite::Connection;
 
 use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
-use crate::bridge::chat_list_model::{Cell, ModelOp, SinkGate, cell_to_variant};
-use crate::store::{chats, messages};
+use crate::bridge::chat_list_model::{COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant};
+use crate::store::{CachedConn, chats, messages};
 
 /// Rows per window (matches the plan's 20 + 10 paging shape).
 pub const PAGE_SIZE: i64 = 20;
@@ -45,6 +48,10 @@ pub const ROLE_MEDIA_URL: i32 = 268;
 /// Bubble thumbnail as a `data:image/jpeg;base64,…` URL from `thumb_blob`,
 /// empty when the index carries none (P2-1).
 pub const ROLE_THUMBNAIL: i32 = 269;
+/// Thumbnails beyond this blob size never become `data:` URLs (F1b item
+/// 7.3): real JPEG thumbs are tens of KB, so anything larger is corrupt or
+/// wasteful to base64 on the GUI thread.
+pub const THUMB_BLOB_CAP: usize = 256 * 1024;
 /// Integer percent of the in-flight transfer (`received`/`total` from the
 /// latest `MediaProgress`), `-1` when no transfer is tracked (P2-1).
 pub const ROLE_MEDIA_PROGRESS: i32 = 270;
@@ -167,18 +174,44 @@ fn reaction_label(emoji: &str, count: i64) -> String {
     }
 }
 
+/// Per-window memo for timeline enrichment (F1b item 7.3): one chat's 20
+/// rows repeat a few senders, so the name/avatar chain resolves once per
+/// sender, not once per row.
+#[derive(Default)]
+pub struct RowEnrichCache {
+    sender: HashMap<String, (String, String)>,
+}
+
 impl MessageView {
     /// Fill the resolved sender name, avatar, media URLs, quoted preview
     /// and aggregated reactions from the store.
     fn enrich(conn: &Connection, row: &messages::MessageRow) -> Self {
+        Self::enrich_cached(conn, row, &mut RowEnrichCache::default())
+    }
+
+    /// Same enrichment, sharing sender lookups across one window through `cache`.
+    fn enrich_cached(
+        conn: &Connection,
+        row: &messages::MessageRow,
+        cache: &mut RowEnrichCache,
+    ) -> Self {
         let mut v = MessageView::from(row);
-        v.sender_name = crate::store::names::resolve_sender_name(conn, &row.sender);
-        let canon = chats::resolve_canonical(conn, &row.sender);
-        v.avatar_url = crate::store::avatars::avatar_url_for(
-            conn,
-            crate::store::avatars::AvatarOwner::Contact,
-            &canon,
-        );
+        let (name, avatar) = cache
+            .sender
+            .entry(row.sender.clone())
+            .or_insert_with(|| {
+                let name = crate::store::names::resolve_sender_name(conn, &row.sender);
+                let canon = chats::resolve_canonical(conn, &row.sender);
+                let avatar = crate::store::avatars::avatar_url_for(
+                    conn,
+                    crate::store::avatars::AvatarOwner::Contact,
+                    &canon,
+                );
+                (name, avatar)
+            })
+            .clone();
+        v.sender_name = name;
+        v.avatar_url = avatar;
         v.refresh_media(conn);
         if let Some(qid) = row.quoted_id.as_deref().filter(|s| !s.is_empty()) {
             let chat_canon = chats::resolve_canonical(conn, &row.chat);
@@ -197,7 +230,7 @@ impl MessageView {
 
     /// Re-read this row's media URLs from the index (P2-1 `MediaReady`).
     fn refresh_media(&mut self, conn: &Connection) {
-        let (url, thumb, size, duration) = media_cells(conn, self.media_id.as_deref());
+        let (url, thumb, size, duration) = media_cells(conn, self.media_id.as_deref(), &self.kind);
         self.media_url = url;
         self.thumbnail = thumb;
         self.media_size = size;
@@ -206,9 +239,14 @@ impl MessageView {
 }
 
 /// (`mediaUrl`, thumbnail, size, duration) for one timeline media id: the
-/// `file://` local copy when indexed, plus the `data:` thumbnail (both
-/// empty pre-cache); size/duration are 0 when unknown (P2-4).
-fn media_cells(conn: &Connection, media_id: Option<&str>) -> (String, String, i64, i64) {
+/// `file://` local copy when indexed, plus the `data:` thumbnail for visual
+/// kinds only (both empty pre-cache); size/duration are 0 when unknown
+/// (P2-4). Thumbnails beyond `THUMB_BLOB_CAP` stay empty (F1b item 7.3).
+fn media_cells(
+    conn: &Connection,
+    media_id: Option<&str>,
+    kind: &str,
+) -> (String, String, i64, i64) {
     let Some(id) = media_id.filter(|s| !s.is_empty()) else {
         return (String::new(), String::new(), 0, 0);
     };
@@ -220,10 +258,13 @@ fn media_cells(conn: &Connection, media_id: Option<&str>) -> (String, String, i6
         .filter(|p| !p.is_empty())
         .map(|p| format!("file://{p}"))
         .unwrap_or_default();
-    let thumb = row
-        .thumb_blob
-        .map(|b| format!("data:image/jpeg;base64,{}", base64_encode(&b)))
-        .unwrap_or_default();
+    let visual = matches!(kind, "image" | "video" | "sticker");
+    let thumb = match row.thumb_blob {
+        Some(b) if visual && b.len() <= THUMB_BLOB_CAP => {
+            format!("data:image/jpeg;base64,{}", base64_encode(&b))
+        }
+        _ => String::new(),
+    };
     (url, thumb, row.size, row.duration.unwrap_or(0))
 }
 
@@ -408,7 +449,11 @@ impl MessageState {
         }
         let rows = messages::page_messages(conn, &canon, i64::MAX, PAGE_SIZE);
         self.has_more = rows.len() as i64 == PAGE_SIZE;
-        self.rows = rows.iter().map(|r| MessageView::enrich(conn, r)).collect();
+        let mut cache = RowEnrichCache::default();
+        self.rows = rows
+            .iter()
+            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
+            .collect();
     }
 
     /// Open the starred list (Task 19 Starred page): all starred messages,
@@ -423,7 +468,11 @@ impl MessageState {
         self.requested_older_for = None;
         self.has_more = false;
         let rows = messages::starred_messages(conn, STARRED_LIMIT);
-        self.rows = rows.iter().map(|r| MessageView::enrich(conn, r)).collect();
+        let mut cache = RowEnrichCache::default();
+        self.rows = rows
+            .iter()
+            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
+            .collect();
     }
 
     /// Re-read one held row from the store (Task 19 edits, revokes,
@@ -475,9 +524,10 @@ impl MessageState {
         }
         let before = self.rows.last().map(|r| r.ts).unwrap_or(i64::MAX);
         let known = self.known_ids();
+        let mut cache = RowEnrichCache::default();
         messages::page_messages(conn, &self.chat, before, PAGE_SIZE)
             .iter()
-            .map(|r| MessageView::enrich(conn, r))
+            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
             .filter(|r| !known.contains(r.id.as_str()))
             .collect()
     }
@@ -503,9 +553,10 @@ impl MessageState {
             return Vec::new();
         }
         let known = self.known_ids();
+        let mut cache = RowEnrichCache::default();
         messages::page_messages(conn, &self.chat, i64::MAX, n as i64)
             .iter()
-            .map(|r| MessageView::enrich(conn, r))
+            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
             .filter(|r| !known.contains(r.id.as_str()))
             .collect()
     }
@@ -527,12 +578,16 @@ impl MessageState {
         Some(op)
     }
 
-    /// Re-resolve every held row's sender avatar (Task 5); one `dataChanged`
-    /// range when anything changed, so a finished picture fetch refreshes
-    /// the visible senders without reopening the chat.
-    pub fn refresh_avatars(&mut self, conn: &Connection) -> Option<ModelOp> {
+    /// Re-resolve the sender avatar of every held row from `jid` (Task 5,
+    /// F1b item 7.3); one `dataChanged` range when anything changed, so a
+    /// finished picture fetch refreshes the visible senders without
+    /// reopening the chat. Rows from other senders are untouched.
+    pub fn refresh_avatars_for(&mut self, conn: &Connection, jid: &str) -> Option<ModelOp> {
         let mut changed: Option<(i32, i32)> = None;
         for (idx, row) in self.rows.iter_mut().enumerate() {
+            if row.sender != jid && chats::resolve_canonical(conn, &row.sender) != jid {
+                continue;
+            }
             let canon = chats::resolve_canonical(conn, &row.sender);
             let url = crate::store::avatars::avatar_url_for(
                 conn,
@@ -556,6 +611,8 @@ impl MessageState {
     }
 
     /// Fold the `receipts` table into row statuses; one `dataChanged` range.
+    /// Own rows only (F1b item 7.3): ticks render fromMe-only, so inbound
+    /// rows keep the `delivered` status intake stored.
     pub fn refresh_ticks(&mut self, conn: &Connection) -> Option<ModelOp> {
         let mut ranks: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         if let Ok(mut q) = conn.prepare("SELECT msg_id, kind FROM receipts WHERE chat = ?1")
@@ -570,6 +627,9 @@ impl MessageState {
         }
         let mut changed: Option<(i32, i32)> = None;
         for (idx, row) in self.rows.iter_mut().enumerate() {
+            if !row.from_me {
+                continue;
+            }
             let Some(&rank) = ranks.get(&row.id) else {
                 continue;
             };
@@ -693,6 +753,53 @@ impl MessageState {
     }
 }
 
+/// Process-wide send id source (F1b; replaces the per-model and notifier
+/// counters once `crate::backend::messages::next_req_id` lands in F1a).
+static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic id for every outgoing send (`SendText`/`EditMessage`/`ForwardMessage`).
+pub(crate) fn next_req_id() -> u64 {
+    NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Build the send for the composer, or `None` when the body carries
+/// nothing: blank sends never reach the hub (mirrors the notifier
+/// `reply_command` rule). An empty `quoted_id` means no quote.
+pub fn send_command(chat: &str, body: &str, quoted_id: &str) -> Option<Command> {
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
+    Some(Command::SendText {
+        req_id: next_req_id(),
+        chat: chat.to_string(),
+        body: body.to_string(),
+        quoted_id: (!quoted_id.is_empty()).then(|| quoted_id.to_string()),
+    })
+}
+
+/// Build the mark-read for an opened chat, or `None` when opening must not
+/// clear anything: unknown chats, chats with nothing unread, and locked
+/// chats (opening never loads their rows) stay silent. `i64::MAX` covers
+/// every inbound row (the actor filters by `ts <= up_to_ts`).
+pub fn open_mark_read_command(conn: &Connection, jid: &str) -> Option<Command> {
+    let canon = chats::resolve_canonical(conn, jid);
+    let (unread, locked): (i64, bool) = conn
+        .query_row(
+            "SELECT unread, locked FROM chats WHERE jid = ?1",
+            [&canon],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    if locked || unread <= 0 {
+        return None;
+    }
+    Some(Command::MarkRead {
+        chat: canon,
+        up_to_ts: i64::MAX,
+    })
+}
+
 // Qt face: notes §B/§E, same shape as `chat_list_model`.
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -781,6 +888,20 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "openChat"]
         fn open_chat(self: Pin<&mut MessageModel>, jid: &QString);
+        /// Composer send (F1b; F1c calls `timelineModel.sendText(...)`):
+        /// blank bodies are ignored, otherwise one `Command::SendText`.
+        #[qinvokable]
+        #[cxx_name = "sendText"]
+        fn send_text(
+            self: Pin<&mut MessageModel>,
+            chat_jid: &QString,
+            body: &QString,
+            quoted_id: &QString,
+        );
+        /// Mark `chat` read up to the newest row (F1b).
+        #[qinvokable]
+        #[cxx_name = "markChatRead"]
+        fn mark_chat_read(self: Pin<&mut MessageModel>, chat_jid: &QString);
         #[qinvokable]
         #[cxx_name = "loadOlder"]
         fn load_older(self: Pin<&mut MessageModel>);
@@ -847,8 +968,9 @@ pub struct MessageModelRust {
     peer_typing: bool,
     locked: bool,
     state: MessageState,
-    db_path: String,
-    key_hex: String,
+    /// Lazily-opened, reused handle: `open_p1` (key KDF + migrations) runs
+    /// once, not on every flush/open/load (F1b item 7.1).
+    db: CachedConn,
     gate: Arc<Mutex<SinkGate>>,
     backlog: Arc<Mutex<Vec<DomainEvent>>>,
 }
@@ -861,8 +983,7 @@ impl Default for MessageModelRust {
             peer_typing: false,
             locked: false,
             state: MessageState::new(),
-            db_path: String::new(),
-            key_hex: String::new(),
+            db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
             backlog: Arc::new(Mutex::new(Vec::new())),
         }
@@ -870,11 +991,12 @@ impl Default for MessageModelRust {
 }
 
 impl qobject::MessageModel {
-    fn db(&self) -> Option<Connection> {
-        if self.db_path.is_empty() {
-            return None;
-        }
-        crate::store::open_p1(std::path::Path::new(&self.db_path), &self.key_hex).ok()
+    /// Raw cached handle for one call sequence. SAFETY (all uses below):
+    /// the handle is only replaced by `db.set` (`open_database`,
+    /// `try_auto_open`) or dropped by `db.clear` (`forget_db`); no method
+    /// holding the derived `&Connection` calls those before it is done.
+    fn db_ptr(mut self: Pin<&mut Self>) -> Option<*const Connection> {
+        self.as_mut().rust_mut().db.ptr()
     }
 
     fn sync_props(mut self: Pin<&mut Self>) {
@@ -885,8 +1007,13 @@ impl qobject::MessageModel {
         self.as_mut().set_has_more(has_more);
         self.as_mut().set_peer_typing(typing);
         self.as_mut().set_chat_jid(QString::from(&chat));
-        let locked = match self.as_mut().db() {
-            Some(conn) => self.as_mut().rust_mut().state.is_open_locked(&conn),
+        let locked = match self.as_mut().db_ptr() {
+            // SAFETY: `ptr` is this model's cached handle; `is_open_locked`
+            // never calls `db.set`/`db.clear`.
+            Some(ptr) => {
+                let conn: &Connection = unsafe { &*ptr };
+                self.as_mut().rust_mut().state.is_open_locked(conn)
+            }
             None => false,
         };
         self.as_mut().set_locked(locked);
@@ -987,8 +1114,12 @@ impl qobject::MessageModel {
                     self.as_mut().end_insert_rows();
                 }
             }
-            DomainEvent::Delta(ModelDelta::AvatarChanged { .. }) => {
-                let op = self.as_mut().rust_mut().state.refresh_avatars(conn);
+            DomainEvent::Delta(ModelDelta::AvatarChanged { jid }) => {
+                let op = self
+                    .as_mut()
+                    .rust_mut()
+                    .state
+                    .refresh_avatars_for(conn, jid);
                 let _ = self.as_mut().rust_mut().state.take_ops();
                 if let Some(ModelOp::DataChanged { first, last }) = op {
                     self.as_mut().emit_data_changed(first, last);
@@ -1045,17 +1176,18 @@ impl qobject::MessageModel {
     /// (mirrors `ChatListModel::try_auto_open`; explicit `openDatabase`
     /// calls always win). No reload here: rows load on `openChat`.
     fn try_auto_open(mut self: Pin<&mut Self>) -> bool {
-        if !self.as_mut().rust_mut().db_path.is_empty() {
+        if self.as_mut().rust_mut().db.is_configured() {
             return false;
         }
         let Some((path, key)) = crate::store::active_db::active_db() else {
             return false;
         };
-        self.as_mut().rust_mut().db_path = path.to_string_lossy().into_owned();
-        self.as_mut().rust_mut().key_hex = key;
-        if self.as_mut().db().is_none() {
-            self.as_mut().rust_mut().db_path.clear();
-            self.as_mut().rust_mut().key_hex.clear();
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&path.to_string_lossy(), &key);
+        if self.as_mut().db_ptr().is_none() {
+            self.as_mut().rust_mut().db.clear();
             return false;
         }
         true
@@ -1063,8 +1195,7 @@ impl qobject::MessageModel {
 
     /// Forget the database (logout/account wipe) and empty the timeline.
     fn forget_db(mut self: Pin<&mut Self>) {
-        self.as_mut().rust_mut().db_path.clear();
-        self.as_mut().rust_mut().key_hex.clear();
+        self.as_mut().rust_mut().db.clear();
         let empty = {
             let st = &self.as_mut().rust_mut().state;
             st.rows().is_empty() && st.chat().is_empty()
@@ -1105,44 +1236,86 @@ impl qobject::MessageModel {
             self.as_mut().forget_db();
             return;
         }
-        let Some(conn) = self.as_mut().db() else {
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
+        // SAFETY: `ptr` is this model's cached handle; the apply path
+        // never calls `db.set`/`db.clear` (only `forget_db` does, and it
+        // already returned above).
+        let conn: &Connection = unsafe { &*ptr };
         for ev in &events {
-            self.as_mut().apply_one(&conn, ev);
+            self.as_mut().apply_one(conn, ev);
         }
         self.as_mut().sync_props();
     }
 
     fn open_database(mut self: Pin<&mut Self>, path: &QString, key_hex: &QString) -> bool {
-        self.as_mut().rust_mut().db_path = path.to_string();
-        self.as_mut().rust_mut().key_hex = key_hex.to_string();
-        self.as_mut().db().is_some()
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&path.to_string(), &key_hex.to_string());
+        self.as_mut().db_ptr().is_some()
     }
 
     fn open_chat(mut self: Pin<&mut Self>, jid: &QString) {
         self.as_mut().flush_backlog();
-        let Some(conn) = self.as_mut().db() else {
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
+        // SAFETY: `ptr` is this model's cached handle; opening never calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
         let jid = jid.to_string();
         unsafe {
             self.as_mut().begin_reset_model();
         }
-        self.as_mut().rust_mut().state.open(&conn, &jid);
+        self.as_mut().rust_mut().state.open(conn, &jid);
         let _ = self.as_mut().rust_mut().state.take_ops();
         unsafe {
             self.as_mut().end_reset_model();
         }
         self.as_mut().sync_props();
+        // Opening shows every row, so the unread count the roster captured
+        // earlier is now stale: mark read (fire-and-forget) when the chat
+        // has unread rows and is not locked.
+        if let Some(cmd) = open_mark_read_command(conn, &jid) {
+            hub().send(cmd);
+        }
+    }
+
+    fn send_text(
+        mut self: Pin<&mut Self>,
+        chat_jid: &QString,
+        body: &QString,
+        quoted_id: &QString,
+    ) {
+        if let Some(cmd) = send_command(
+            &chat_jid.to_string(),
+            &body.to_string(),
+            &quoted_id.to_string(),
+        ) {
+            hub().send(cmd);
+        }
+        self.as_mut().flush_backlog();
+    }
+
+    fn mark_chat_read(mut self: Pin<&mut Self>, chat_jid: &QString) {
+        hub().send(Command::MarkRead {
+            chat: chat_jid.to_string(),
+            up_to_ts: i64::MAX,
+        });
+        self.as_mut().flush_backlog();
     }
 
     fn load_older(mut self: Pin<&mut Self>) {
         self.as_mut().flush_backlog();
-        let Some(conn) = self.as_mut().db() else {
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
-        let plan = self.as_mut().rust_mut().state.plan_older(&conn);
+        // SAFETY: `ptr` is this model's cached handle; paging never calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        let plan = self.as_mut().rust_mut().state.plan_older(conn);
         if plan.is_empty() {
             // Local DB exhausted: ask the phone for older history once per
             // oldest row (PDO history-sync on-demand). The answer re-enters
@@ -1190,22 +1363,23 @@ impl qobject::MessageModel {
     }
 
     /// Monotonic id source for `EditMessage`/`ForwardMessage` `req_id`s
-    /// (mirrors the notifier's `SendText` id source: one counter per model).
+    /// (shares the module counter with `send_command`).
     fn next_req_id() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
-        NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
+        next_req_id()
     }
 
     fn open_starred(mut self: Pin<&mut Self>) {
         self.as_mut().flush_backlog();
-        let Some(conn) = self.as_mut().db() else {
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
+        // SAFETY: `ptr` is this model's cached handle; opening never calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
         unsafe {
             self.as_mut().begin_reset_model();
         }
-        self.as_mut().rust_mut().state.open_starred(&conn);
+        self.as_mut().rust_mut().state.open_starred(conn);
         let _ = self.as_mut().rust_mut().state.take_ops();
         unsafe {
             self.as_mut().end_reset_model();
@@ -1329,6 +1503,24 @@ impl EventSink for QtSink {
             .unwrap_or_else(|e| e.into_inner())
             .push(ev);
         if !admitted {
+            // Parked: schedule one trailing flush per burst (F1b item 7.5)
+            // so the last event is never stranded without further traffic.
+            if self
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claim_trailing()
+            {
+                let thread = self.thread.clone();
+                let gate = self.gate.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(COALESCE_WINDOW);
+                    gate.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_trailing();
+                    let _ = thread.queue(|mut o| o.as_mut().flush_backlog());
+                });
+            }
             return true;
         }
         self.thread
@@ -1494,6 +1686,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         let mut s = open_with(&conn, 2);
+        // Ticks track our own sends: the seeded rows stand in for them
+        // (F1b item 7.3 scopes `refresh_ticks` to `from_me` rows).
+        for r in s.rows.iter_mut() {
+            r.from_me = true;
+        }
         assert_eq!(s.cell(1, ROLE_TICKS), Cell::Int(1));
         messages::set_receipt(&conn, CHAT, "m1", "peer", "read", 99);
         assert_eq!(
@@ -1602,7 +1799,7 @@ mod tests {
             &path,
         );
         // A finished fetch refreshes the held rows in place (one op).
-        let op = s.refresh_avatars(&conn);
+        let op = s.refresh_avatars_for(&conn, "peer@s.whatsapp.net");
         assert_eq!(op, Some(ModelOp::DataChanged { first: 0, last: 0 }));
         assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: 0, last: 0 }]);
         let Cell::Text(url) = s.cell(0, ROLE_AVATAR_URL) else {
@@ -1610,7 +1807,7 @@ mod tests {
         };
         assert!(url.starts_with("file://"), "{url}");
         // Nothing new cached: no op, no churn.
-        assert_eq!(s.refresh_avatars(&conn), None);
+        assert_eq!(s.refresh_avatars_for(&conn, "peer@s.whatsapp.net"), None);
     }
 
     #[test]
@@ -1878,6 +2075,218 @@ mod tests {
             panic!("richData role must be text");
         };
         assert_eq!(json, "{\"type\":\"text\"}");
+    }
+
+    #[test]
+    fn send_text_invokable_builds_command() {
+        // Blank bodies never reach the hub.
+        assert_eq!(send_command("a@s.whatsapp.net", "   ", ""), None);
+        assert_eq!(send_command("a@s.whatsapp.net", "", "q1"), None);
+        // Non-blank bodies trim; an empty quote means no quote.
+        let first = send_command("a@s.whatsapp.net", "  hi  ", "").unwrap();
+        let Command::SendText {
+            req_id: r1,
+            chat,
+            body,
+            quoted_id,
+        } = first
+        else {
+            panic!("send_command must build SendText, got {first:?}");
+        };
+        assert_eq!(chat, "a@s.whatsapp.net");
+        assert_eq!(body, "hi");
+        assert_eq!(quoted_id, None);
+        // A quoted id rides along; every send mints a fresh id.
+        let second = send_command("a@s.whatsapp.net", "hi", "q1").unwrap();
+        let Command::SendText {
+            req_id: r2,
+            quoted_id,
+            ..
+        } = second
+        else {
+            panic!("send_command must build SendText, got {second:?}");
+        };
+        assert_eq!(quoted_id, Some("q1".to_string()));
+        assert!(r2 > r1, "req ids must increase: {r1} then {r2}");
+    }
+
+    #[test]
+    fn open_chat_requests_mark_read_only_when_unread() {
+        use crate::store::chats::ChatRow;
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Unread and unlocked: mark everything read.
+        chats::upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: CHAT.into(),
+                unread: 3,
+                ..ChatRow::default()
+            },
+        );
+        assert_eq!(
+            open_mark_read_command(&conn, CHAT),
+            Some(Command::MarkRead {
+                chat: CHAT.into(),
+                up_to_ts: i64::MAX,
+            })
+        );
+        // Nothing unread: stay silent.
+        chats::upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "read@s.whatsapp.net".into(),
+                ..ChatRow::default()
+            },
+        );
+        assert_eq!(open_mark_read_command(&conn, "read@s.whatsapp.net"), None);
+        // Unread but locked: opening never loads rows, so never mark read.
+        chats::upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "locked@s.whatsapp.net".into(),
+                unread: 5,
+                locked: true,
+                ..ChatRow::default()
+            },
+        );
+        assert_eq!(open_mark_read_command(&conn, "locked@s.whatsapp.net"), None);
+        // Unknown chat: nothing to mark.
+        assert_eq!(open_mark_read_command(&conn, "ghost@s.whatsapp.net"), None);
+    }
+
+    #[test]
+    fn ticks_refresh_ignores_inbound_rows() {
+        use crate::store::messages::set_receipt;
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Own sent row plus one inbound row (newest first: inbound on top).
+        let mut own = msg("m1", 1);
+        own.from_me = true;
+        assert!(messages::upsert_message(&conn, &own));
+        let mut inbound = msg("m2", 2);
+        inbound.from_me = false;
+        inbound.status = "delivered".into();
+        assert!(messages::upsert_message(&conn, &inbound));
+        // Read receipts land for both ids (the inbound one is a read-self mark).
+        set_receipt(&conn, CHAT, "m1", "peer@s.whatsapp.net", "read", 3);
+        set_receipt(&conn, CHAT, "m2", "peer@s.whatsapp.net", "read", 4);
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        // Only the own row upgrades: ticks render fromMe-only (QML), so the
+        // inbound row keeps `delivered`.
+        assert_eq!(
+            s.refresh_ticks(&conn),
+            Some(ModelOp::DataChanged { first: 1, last: 1 })
+        );
+        assert_eq!(s.rows()[1].status, "read");
+        assert_eq!(s.rows()[0].status, "delivered");
+    }
+
+    #[test]
+    fn avatars_refresh_only_matching_sender() {
+        use crate::store::avatars::{AvatarOwner, record_avatar};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut a = msg("ma", 1);
+        a.sender = "a@s.whatsapp.net".into();
+        assert!(messages::upsert_message(&conn, &a));
+        let mut b = msg("mb", 2);
+        b.sender = "b@s.whatsapp.net".into();
+        assert!(messages::upsert_message(&conn, &b));
+        // Avatar ids live on the contacts table: intake upserts senders.
+        for jid in ["a@s.whatsapp.net", "b@s.whatsapp.net"] {
+            crate::store::contacts::upsert_contact(
+                &conn,
+                &crate::store::contacts::ContactRow {
+                    jid: jid.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert!(s.rows().iter().all(|r| r.avatar_url.is_empty()));
+        // Cache a picture for A only.
+        let media = dir.path().join("media");
+        let path =
+            crate::store::avatars::write_avatar(&media, "a@s.whatsapp.net", "p1", b"x").unwrap();
+        record_avatar(&conn, AvatarOwner::Contact, "a@s.whatsapp.net", "p1", &path);
+        // The refresh touches A's rows and leaves B's alone.
+        let op = s.refresh_avatars_for(&conn, "a@s.whatsapp.net");
+        assert!(matches!(op, Some(ModelOp::DataChanged { .. })), "{op:?}");
+        assert!(s.rows().iter().all(|r| {
+            if r.sender == "a@s.whatsapp.net" {
+                r.avatar_url.starts_with("file://")
+            } else {
+                r.avatar_url.is_empty()
+            }
+        }));
+        // An unknown sender refreshes nothing.
+        assert_eq!(s.refresh_avatars_for(&conn, "ghost@s.whatsapp.net"), None);
+    }
+
+    #[test]
+    fn thumbnail_builds_only_for_visual_kinds_and_caps_size() {
+        use crate::store::media::{MediaRow, insert_media};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let thumb = vec![0xff, 0xd8, 0x01];
+        for (id, kind) in [("mid-text", "text"), ("mid-img", "image")] {
+            insert_media(
+                &conn,
+                &MediaRow {
+                    id: id.into(),
+                    mime: "image/jpeg".into(),
+                    size: 20,
+                    local_path: Some(format!("/tmp/x/{id}")),
+                    thumb_blob: Some(thumb.clone()),
+                    state: "cached".into(),
+                    ..MediaRow::default()
+                },
+            );
+            let mut m = msg(&format!("m-{id}"), if kind == "text" { 1 } else { 2 });
+            m.kind = kind.into();
+            m.media_id = Some(id.into());
+            assert!(messages::upsert_message(&conn, &m));
+        }
+        // An oversized thumbnail never becomes a `data:` URL.
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid-big".into(),
+                mime: "image/jpeg".into(),
+                size: 300 * 1024,
+                local_path: Some("/tmp/x/mid-big".into()),
+                thumb_blob: Some(vec![0u8; 300 * 1024]),
+                state: "cached".into(),
+                ..MediaRow::default()
+            },
+        );
+        let mut big = msg("m-big", 3);
+        big.kind = "image".into();
+        big.media_id = Some("mid-big".into());
+        assert!(messages::upsert_message(&conn, &big));
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        let by_id = |id: &str| s.rows().iter().find(|r| r.id == id).unwrap().clone();
+        // Text rows never carry a thumbnail, even with a blob indexed.
+        assert_eq!(by_id("m-mid-text").thumbnail, String::new());
+        assert_eq!(
+            by_id("m-mid-text").media_url,
+            "file:///tmp/x/mid-text".to_string()
+        );
+        // Images do — but never beyond the blob cap.
+        assert!(
+            by_id("m-mid-img")
+                .thumbnail
+                .starts_with("data:image/jpeg;base64,")
+        );
+        assert_eq!(
+            by_id("m-big").media_url,
+            "file:///tmp/x/mid-big".to_string()
+        );
+        assert_eq!(by_id("m-big").thumbnail, String::new());
     }
 
     #[test]

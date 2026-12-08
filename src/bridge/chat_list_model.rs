@@ -13,9 +13,12 @@
 //! A trailing backlog is also flushed by every QML invokable, so at most one
 //! window of staleness can survive without further traffic.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use cxx_qt::{CxxQtType, Threading};
@@ -24,6 +27,7 @@ use rusqlite::Connection;
 
 use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
 use crate::desktop::tray;
+use crate::store::CachedConn;
 use crate::store::chats::{self, CHAT_COLS, ChatFilter, ChatRow};
 
 /// Coalescing window: at most one `queue` per model per window (Task 7).
@@ -38,11 +42,15 @@ pub enum ModelOp {
 }
 
 /// Window gate for the hub sink: first event per window is admitted (exactly
-/// one `queue`), later events park until the next admission or invokable.
+/// one `queue`), later events park until the next admission, an invokable,
+/// or the trailing flush (F1b item 7.5).
 #[derive(Debug)]
 pub struct SinkGate {
     window: Duration,
     last_admit: Option<Instant>,
+    /// A trailing flush is already scheduled: at most one per burst, so the
+    /// last parked event is never stranded without further traffic.
+    trailing: AtomicBool,
 }
 
 impl SinkGate {
@@ -50,6 +58,7 @@ impl SinkGate {
         Self {
             window: COALESCE_WINDOW,
             last_admit: None,
+            trailing: AtomicBool::new(false),
         }
     }
 
@@ -62,6 +71,18 @@ impl SinkGate {
             self.last_admit = Some(now);
         }
         due
+    }
+
+    /// True when the caller must schedule the burst's trailing flush: the
+    /// first parked event per burst wins; the flush re-arms via
+    /// [`clear_trailing`].
+    pub fn claim_trailing(&self) -> bool {
+        !self.trailing.swap(true, Ordering::SeqCst)
+    }
+
+    /// Re-arm after the trailing flush ran.
+    pub fn clear_trailing(&self) {
+        self.trailing.store(false, Ordering::SeqCst);
     }
 }
 
@@ -146,25 +167,48 @@ impl From<&ChatRow> for ChatRowView {
 
 impl ChatRowView {
     /// Fill the resolved roles from the store: display name via the ranked
-    /// name chain, latest-message preview plus (for groups) its sender name.
-    fn enrich(conn: &Connection, row: &ChatRow) -> Self {
+    /// name chain, latest-message preview plus (for groups) its sender
+    /// name, sharing lookups across one reload through `cache`.
+    fn enrich_cached(conn: &Connection, row: &ChatRow, cache: &mut EnrichCache) -> Self {
         let mut v = ChatRowView::from(row);
-        let canon = chats::resolve_canonical(conn, &row.jid);
-        v.display_name = crate::store::names::resolve_display_name(conn, &canon);
-        v.is_fallback_name = crate::store::names::is_fallback_name(&canon, &v.display_name);
+        let canon = cache
+            .canon
+            .entry(row.jid.clone())
+            .or_insert_with(|| chats::resolve_canonical(conn, &row.jid))
+            .clone();
+        let (display, fallback) = cache
+            .display
+            .entry(canon.clone())
+            .or_insert_with(|| {
+                let display = crate::store::names::resolve_display_name(conn, &canon);
+                let fallback = crate::store::names::is_fallback_name(&canon, &display);
+                (display, fallback)
+            })
+            .clone();
+        v.display_name = display;
+        v.is_fallback_name = fallback;
         if let Some(p) = crate::store::names::latest_preview(conn, &row.jid) {
             v.last_message = p.text;
             v.last_message_is_own = p.from_me;
             if row.kind == "group" || row.kind == "community" {
-                v.last_message_sender_name =
-                    crate::store::names::resolve_sender_name(conn, &p.sender);
+                v.last_message_sender_name = cache
+                    .sender
+                    .entry(p.sender.clone())
+                    .or_insert_with(|| crate::store::names::resolve_sender_name(conn, &p.sender))
+                    .clone();
             }
         }
-        v.avatar_url = crate::store::avatars::avatar_url_for(
-            conn,
-            crate::store::avatars::AvatarOwner::Chat,
-            &canon,
-        );
+        v.avatar_url = cache
+            .avatar
+            .entry(canon.clone())
+            .or_insert_with(|| {
+                crate::store::avatars::avatar_url_for(
+                    conn,
+                    crate::store::avatars::AvatarOwner::Chat,
+                    &canon,
+                )
+            })
+            .clone();
         v
     }
 }
@@ -182,6 +226,21 @@ pub enum Cell {
     Bool(bool),
     /// String list (Task 19 reaction pills): a `QStringList` variant.
     List(Vec<String>),
+}
+
+/// First-window size for the roster (F1b item 7.2): the GUI thread used to
+/// enrich up to 1000 chats per reload; older windows load on `fetchMore`.
+pub const CHAT_WINDOW: i64 = 200;
+
+/// Per-reload memo for row enrichment (F1b item 7.2): rows converging on
+/// one canonical JID (learned LID∼PN aliases) share every lookup but the
+/// per-row latest-message preview.
+#[derive(Default)]
+pub struct EnrichCache {
+    canon: HashMap<String, String>,
+    display: HashMap<String, (String, bool)>,
+    sender: HashMap<String, String>,
+    avatar: HashMap<String, String>,
 }
 
 /// Filter chips (§7): 0 All, 1 Unread, 2 Favorites, 3 Groups, 4 Archived.
@@ -279,6 +338,8 @@ pub struct ChatListState {
     rows: Vec<ChatRowView>,
     filter: ChatFilter,
     authed: HashSet<String>,
+    /// A full first window means older rows may exist (loaded on `fetchMore`).
+    has_more: bool,
     ops: Vec<ModelOp>,
 }
 
@@ -294,12 +355,17 @@ impl ChatListState {
             rows: Vec::new(),
             filter: ChatFilter::All,
             authed: HashSet::new(),
+            has_more: false,
             ops: Vec::new(),
         }
     }
 
     pub fn rows(&self) -> &[ChatRowView] {
         &self.rows
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.has_more
     }
 
     pub fn filter(&self) -> ChatFilter {
@@ -318,6 +384,7 @@ impl ChatListState {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.authed.clear();
+        self.has_more = false;
         self.ops.clear();
     }
 
@@ -385,12 +452,44 @@ impl ChatListState {
         }
     }
 
-    /// Full reload honoring the filter (Qt wraps it in begin/end reset).
+    /// Full reload honoring the filter (Qt wraps it in begin/end reset):
+    /// the first `CHAT_WINDOW` rows only — older windows load on
+    /// `fetchMore`, so one reload never enriches the whole account.
     pub fn replace(&mut self, conn: &Connection) {
-        self.rows = chats::list_chats(conn, self.filter, 1000, 0)
+        let mut cache = EnrichCache::default();
+        self.rows = chats::list_chats(conn, self.filter, CHAT_WINDOW, 0)
             .iter()
-            .map(|r| ChatRowView::enrich(conn, r))
+            .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
             .collect();
+        self.has_more = self.rows.len() as i64 == CHAT_WINDOW;
+    }
+
+    /// Plan the next older window after the held rows (Qt brackets commit).
+    pub fn plan_fetch(&self, conn: &Connection) -> Vec<ChatRowView> {
+        if !self.has_more {
+            return Vec::new();
+        }
+        let mut cache = EnrichCache::default();
+        chats::list_chats(conn, self.filter, CHAT_WINDOW, self.rows.len() as i64)
+            .iter()
+            .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
+            .collect()
+    }
+
+    /// Commit a fetched window; exactly one Qt primitive (or none). A short
+    /// window clears `has_more`: the account is fully loaded.
+    pub fn commit_fetch(&mut self, rows: Vec<ChatRowView>) -> Option<ModelOp> {
+        if rows.is_empty() {
+            self.has_more = false;
+            return None;
+        }
+        let first = self.rows.len() as i32;
+        self.rows.extend(rows);
+        let last = self.rows.len() as i32 - 1;
+        self.has_more = (last - first + 1) as i64 == CHAT_WINDOW;
+        let op = ModelOp::BeginInsertRows { first, last };
+        self.ops.push(op);
+        Some(op)
     }
 
     fn read_one(conn: &Connection, jid: &str) -> Option<ChatRowView> {
@@ -421,7 +520,7 @@ impl ChatListState {
                 })
             })
             .ok()
-            .map(|r| ChatRowView::enrich(conn, &r))
+            .map(|r| ChatRowView::enrich_cached(conn, &r, &mut EnrichCache::default()))
     }
 
     /// Plan a single-row upsert without mutating, so the Qt wrapper can emit
@@ -539,6 +638,10 @@ pub mod qobject {
         #[qml_element]
         #[qproperty(i32, chat_filter)]
         #[qproperty(i32, total_unread)]
+        /// Number of chats with unread messages (archived/locked excluded):
+        /// the roster badge (F1b; `total_unread` stays the message sum for
+        /// the tray).
+        #[qproperty(i32, unread_chats)]
         type ChatListModel = super::ChatListModelRust;
 
         #[inherit]
@@ -585,6 +688,15 @@ pub mod qobject {
         #[cxx_override]
         #[cxx_name = "roleNames"]
         fn role_names(self: &ChatListModel) -> QHash_i32_QByteArray;
+        /// QML `ListView` pulls older windows through these (F1b item 7.2).
+        #[qinvokable]
+        #[cxx_override]
+        #[cxx_name = "canFetchMore"]
+        fn can_fetch_more(self: &ChatListModel, parent: &QModelIndex) -> bool;
+        #[qinvokable]
+        #[cxx_override]
+        #[cxx_name = "fetchMore"]
+        fn fetch_more(self: Pin<&mut ChatListModel>, parent: &QModelIndex);
 
         #[qinvokable]
         #[cxx_name = "openDatabase"]
@@ -631,9 +743,11 @@ pub mod qobject {
 pub struct ChatListModelRust {
     chat_filter: i32,
     total_unread: i32,
+    unread_chats: i32,
     state: ChatListState,
-    db_path: String,
-    key_hex: String,
+    /// Lazily-opened, reused handle: `open_p1` (key KDF + migrations) runs
+    /// once, not on every flush/open/reload/filter switch (F1b item 7.1).
+    db: CachedConn,
     gate: Arc<Mutex<SinkGate>>,
     backlog: Arc<Mutex<Vec<DomainEvent>>>,
 }
@@ -643,9 +757,9 @@ impl Default for ChatListModelRust {
         Self {
             chat_filter: 0,
             total_unread: 0,
+            unread_chats: 0,
             state: ChatListState::new(),
-            db_path: String::new(),
-            key_hex: String::new(),
+            db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
             backlog: Arc::new(Mutex::new(Vec::new())),
         }
@@ -679,37 +793,53 @@ pub(crate) fn cell_to_variant(cell: Cell) -> QVariant {
     }
 }
 
-impl qobject::ChatListModel {
-    fn db(&self) -> Option<Connection> {
-        if self.db_path.is_empty() {
-            return None;
+/// Number of chats with unread messages, ignoring list filters and
+/// excluding archived/locked rows: the roster badge (F1b). `total_unread`
+/// stays the unread-message sum over the filtered window (tray input).
+pub fn unread_chats(conn: &Connection) -> i32 {
+    match conn.query_row(
+        "SELECT COUNT(*) FROM chats WHERE unread > 0 AND archived = 0 AND locked = 0",
+        [],
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(n) => i32::try_from(n).unwrap_or(i32::MAX),
+        Err(e) => {
+            log::warn!("unread_chats failed: {e}");
+            0
         }
-        crate::store::open_p1(std::path::Path::new(&self.db_path), &self.key_hex).ok()
+    }
+}
+
+impl qobject::ChatListModel {
+    /// Raw cached handle for one call sequence. SAFETY (all uses below):
+    /// the handle is only replaced by `db.set` (`open_database`,
+    /// `try_auto_open`) or dropped by `db.clear` (`forget_db`); no method
+    /// holding the derived `&Connection` calls those before it is done.
+    fn db_ptr(mut self: Pin<&mut Self>) -> Option<*const Connection> {
+        self.as_mut().rust_mut().db.ptr()
     }
 
-    fn sync_totals(mut self: Pin<&mut Self>) {
+    fn sync_totals(mut self: Pin<&mut Self>, conn: &Connection) {
         let total = self.as_mut().rust_mut().state.total_unread();
         self.as_mut()
             .set_total_unread(i32::try_from(total).unwrap_or(i32::MAX));
         let filter = self.as_mut().rust_mut().state.filter();
         self.as_mut().set_chat_filter(filter_to_int(filter));
+        self.as_mut().set_unread_chats(unread_chats(conn));
     }
 
-    fn reload_reset(mut self: Pin<&mut Self>) {
-        let Some(conn) = self.as_mut().db() else {
-            return;
-        };
+    fn reload_reset(mut self: Pin<&mut Self>, conn: &Connection) {
         unsafe {
             self.as_mut().begin_reset_model();
         }
-        self.as_mut().rust_mut().state.replace(&conn);
+        self.as_mut().rust_mut().state.replace(conn);
         let _ = self.as_mut().rust_mut().state.take_ops();
         unsafe {
             self.as_mut().end_reset_model();
         }
-        self.as_mut().sync_totals();
+        self.as_mut().sync_totals(conn);
         // Unfiltered sum: the badge must survive list filters (P1-2).
-        tray::set_unread(chats::total_unread(&conn));
+        tray::set_unread(chats::total_unread(conn));
     }
 
     /// Apply one backlog event with correct Qt bracketing (plan → begin →
@@ -756,27 +886,30 @@ impl qobject::ChatListModel {
     /// Explicit `openDatabase` calls always win: a model that already has a
     /// database never auto-opens.
     fn try_auto_open(mut self: Pin<&mut Self>) -> bool {
-        if !self.as_mut().rust_mut().db_path.is_empty() {
+        if self.as_mut().rust_mut().db.is_configured() {
             return false;
         }
         let Some((path, key)) = crate::store::active_db::active_db() else {
             return false;
         };
-        self.as_mut().rust_mut().db_path = path.to_string_lossy().into_owned();
-        self.as_mut().rust_mut().key_hex = key;
-        if self.as_mut().db().is_none() {
-            self.as_mut().rust_mut().db_path.clear();
-            self.as_mut().rust_mut().key_hex.clear();
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&path.to_string_lossy(), &key);
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            self.as_mut().rust_mut().db.clear();
             return false;
-        }
-        self.as_mut().reload_reset();
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
         true
     }
 
     /// Forget the database (logout/account wipe) and empty the list.
     fn forget_db(mut self: Pin<&mut Self>) {
-        self.as_mut().rust_mut().db_path.clear();
-        self.as_mut().rust_mut().key_hex.clear();
+        self.as_mut().rust_mut().db.clear();
         if self.as_mut().rust_mut().state.rows().is_empty() {
             return;
         }
@@ -788,7 +921,11 @@ impl qobject::ChatListModel {
         unsafe {
             self.as_mut().end_reset_model();
         }
-        self.as_mut().sync_totals();
+        // No database: every count drops to zero (same shape as `sync_totals`).
+        self.as_mut().set_total_unread(0);
+        self.as_mut().set_unread_chats(0);
+        let filter = self.as_mut().rust_mut().state.filter();
+        self.as_mut().set_chat_filter(filter_to_int(filter));
         // Logout/wipe: no chats, no badge.
         tray::set_unread(0);
     }
@@ -815,9 +952,14 @@ impl qobject::ChatListModel {
             self.as_mut().forget_db();
             return;
         }
-        let Some(conn) = self.as_mut().db() else {
+        // One handle for the flush and the reload below (F1b item 7.1).
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
+        // SAFETY: `ptr` is this model's cached handle; the flush path
+        // never calls `db.set`/`db.clear` (only `forget_db` does, and it
+        // already returned above).
+        let conn: &Connection = unsafe { &*ptr };
         // A delete removes the row: a per-row upsert would plan `Missing`
         // and leave the stale row behind, so reload the whole window. A
         // non-All filter already reloads for the same reason.
@@ -826,23 +968,28 @@ impl qobject::ChatListModel {
             .any(|ev| matches!(ev, DomainEvent::ChatDeleted { .. }));
         let needs_reset = self.as_mut().rust_mut().state.filter() != ChatFilter::All || deleted;
         if needs_reset {
-            self.as_mut().reload_reset();
+            self.as_mut().reload_reset(conn);
             return;
         }
         for ev in &events {
-            self.as_mut().apply_one(&conn, ev);
+            self.as_mut().apply_one(conn, ev);
         }
-        self.as_mut().sync_totals();
-        tray::set_unread(chats::total_unread(&conn));
+        self.as_mut().sync_totals(conn);
+        tray::set_unread(chats::total_unread(conn));
     }
 
     fn open_database(mut self: Pin<&mut Self>, path: &QString, key_hex: &QString) -> bool {
-        self.as_mut().rust_mut().db_path = path.to_string();
-        self.as_mut().rust_mut().key_hex = key_hex.to_string();
-        if self.as_mut().db().is_none() {
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&path.to_string(), &key_hex.to_string());
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return false;
-        }
-        self.as_mut().reload_reset();
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
         true
     }
 
@@ -852,13 +999,26 @@ impl qobject::ChatListModel {
             .state
             .set_filter(filter_from_int(filter));
         self.as_mut().flush_backlog();
-        self.as_mut().reload_reset();
+        // Same handle the flush just used: no second `open_p1`.
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return;
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
     }
 
     fn unlock_chat(mut self: Pin<&mut Self>, jid: &QString) {
         self.as_mut().rust_mut().state.unlock(&jid.to_string());
         self.as_mut().flush_backlog();
-        self.as_mut().reload_reset();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return;
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
     }
 
     /// Task 13 row-menu actions: fire-and-forget `Command`s on the hub (the
@@ -905,6 +1065,39 @@ impl qobject::ChatListModel {
 
     fn refresh_now(mut self: Pin<&mut Self>) {
         self.as_mut().flush_backlog();
+    }
+
+    fn can_fetch_more(&self, parent: &qobject::QModelIndex) -> bool {
+        // List models fetch at the list level only (never under a parent).
+        !parent.is_valid() && self.rust().state.has_more()
+    }
+
+    fn fetch_more(mut self: Pin<&mut Self>, parent: &qobject::QModelIndex) {
+        if parent.is_valid() || !self.as_mut().rust_mut().state.has_more() {
+            return;
+        }
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return;
+        };
+        // SAFETY: `ptr` is this model's cached handle; fetching never calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        let plan = self.as_mut().rust_mut().state.plan_fetch(conn);
+        if plan.is_empty() {
+            self.as_mut().rust_mut().state.commit_fetch(Vec::new());
+            return;
+        }
+        let first = self.as_mut().rust().state.rows().len() as i32;
+        let last = first + plan.len() as i32 - 1;
+        let invalid = QModelIndex::default();
+        unsafe {
+            self.as_mut().begin_insert_rows(&invalid, first, last);
+        }
+        let _ = self.as_mut().rust_mut().state.commit_fetch(plan);
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        unsafe {
+            self.as_mut().end_insert_rows();
+        }
     }
 
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
@@ -966,6 +1159,24 @@ impl EventSink for QtSink {
             .unwrap_or_else(|e| e.into_inner())
             .push(ev);
         if !admitted {
+            // Parked: schedule one trailing flush per burst (F1b item 7.5)
+            // so the last event is never stranded without further traffic.
+            if self
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claim_trailing()
+            {
+                let thread = self.thread.clone();
+                let gate = self.gate.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(COALESCE_WINDOW);
+                    gate.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_trailing();
+                    let _ = thread.queue(|mut o| o.as_mut().flush_backlog());
+                });
+            }
             return true;
         }
         // The closure carries no data: it flushes the shared backlog, which
@@ -1015,6 +1226,18 @@ mod tests {
     }
 
     #[test]
+    fn sink_gate_trailing_flush_scheduled_once() {
+        let g = SinkGate::new();
+        // First parked event of a burst schedules the trailing flush…
+        assert!(g.claim_trailing());
+        // …later events in the same burst do not schedule another…
+        assert!(!g.claim_trailing());
+        // …until the scheduled flush runs and re-arms the guard.
+        g.clear_trailing();
+        assert!(g.claim_trailing());
+    }
+
+    #[test]
     fn sink_gate_admits_once_per_window() {
         let mut g = SinkGate::new();
         let t0 = Instant::now();
@@ -1022,6 +1245,38 @@ mod tests {
         assert!(!g.admit(t0));
         assert!(!g.admit(t0 + COALESCE_WINDOW - Duration::from_nanos(1)));
         assert!(g.admit(t0 + COALESCE_WINDOW));
+    }
+
+    #[test]
+    fn replace_loads_first_window_and_reports_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for ts in 1..=(CHAT_WINDOW + 5) {
+            chats::upsert_chat(&conn, &chat(&format!("c{ts}@x"), 0, ts));
+        }
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        // First window only, newest first — not all 205 rows.
+        assert_eq!(s.rows().len(), CHAT_WINDOW as usize);
+        assert_eq!(s.rows()[0].last_ts, CHAT_WINDOW + 5);
+        assert!(s.has_more());
+        // The next window is the 5 oldest rows.
+        let plan = s.plan_fetch(&conn);
+        assert_eq!(plan.len(), 5);
+        assert_eq!(plan[0].last_ts, 5);
+        let op = s.commit_fetch(plan);
+        assert_eq!(
+            op,
+            Some(ModelOp::BeginInsertRows {
+                first: CHAT_WINDOW as i32,
+                last: CHAT_WINDOW as i32 + 4
+            })
+        );
+        assert_eq!(s.rows().len(), (CHAT_WINDOW + 5) as usize);
+        // A short window clears the flag: nothing left to fetch.
+        assert!(!s.has_more());
+        assert!(s.plan_fetch(&conn).is_empty());
+        assert_eq!(s.commit_fetch(Vec::new()), None);
     }
 
     #[test]
@@ -1039,6 +1294,25 @@ mod tests {
             ["a@x"]
         );
         assert_eq!(s.total_unread(), 5);
+    }
+
+    #[test]
+    fn unread_chats_counts_chats_not_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Two unread chats (5 + 1 messages): the count is chats, not messages.
+        chats::upsert_chat(&conn, &chat("a@x", 5, 30));
+        chats::upsert_chat(&conn, &chat("b@x", 1, 20));
+        chats::upsert_chat(&conn, &chat("c@x", 0, 10));
+        assert_eq!(unread_chats(&conn), 2);
+        // Archived and locked rows never feed the roster badge.
+        let mut archived = chat("d@x", 2, 40);
+        archived.archived = true;
+        chats::upsert_chat(&conn, &archived);
+        let mut locked = chat("e@x", 4, 50);
+        locked.locked = true;
+        chats::upsert_chat(&conn, &locked);
+        assert_eq!(unread_chats(&conn), 2);
     }
 
     #[test]

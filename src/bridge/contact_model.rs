@@ -17,8 +17,8 @@ use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QStri
 use rusqlite::Connection;
 
 use crate::backend::messages::{DomainEvent, EventSink, hub};
-use crate::bridge::chat_list_model::{Cell, ModelOp, SinkGate, cell_to_variant};
-use crate::store::chats;
+use crate::bridge::chat_list_model::{COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant};
+use crate::store::{CachedConn, chats};
 
 pub const ROLE_JID: i32 = 256;
 pub const ROLE_NAME: i32 = 257;
@@ -248,8 +248,9 @@ pub mod qobject {
 
 pub struct ContactModelRust {
     state: ContactState,
-    db_path: String,
-    key_hex: String,
+    /// Lazily-opened, reused handle (F1b item 7.1): one `open_p1` per
+    /// model, not one per flush/reload.
+    db: CachedConn,
     gate: Arc<Mutex<SinkGate>>,
     backlog: Arc<Mutex<Vec<DomainEvent>>>,
 }
@@ -258,8 +259,7 @@ impl Default for ContactModelRust {
     fn default() -> Self {
         Self {
             state: ContactState::new(),
-            db_path: String::new(),
-            key_hex: String::new(),
+            db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
             backlog: Arc::new(Mutex::new(Vec::new())),
         }
@@ -267,21 +267,18 @@ impl Default for ContactModelRust {
 }
 
 impl qobject::ContactModel {
-    fn db(&self) -> Option<Connection> {
-        if self.db_path.is_empty() {
-            return None;
-        }
-        crate::store::open_p1(std::path::Path::new(&self.db_path), &self.key_hex).ok()
+    /// Raw cached handle for one call sequence. SAFETY: the handle is only
+    /// replaced by `db.set` or dropped by `db.clear`; no method holding the
+    /// derived `&Connection` calls those before it is done.
+    fn db_ptr(mut self: Pin<&mut Self>) -> Option<*const Connection> {
+        self.as_mut().rust_mut().db.ptr()
     }
 
-    fn reload_reset(mut self: Pin<&mut Self>) {
-        let Some(conn) = self.as_mut().db() else {
-            return;
-        };
+    fn reload_reset(mut self: Pin<&mut Self>, conn: &Connection) {
         unsafe {
             self.as_mut().begin_reset_model();
         }
-        self.as_mut().rust_mut().state.replace(&conn);
+        self.as_mut().rust_mut().state.replace(conn);
         let _ = self.as_mut().rust_mut().state.take_ops();
         unsafe {
             self.as_mut().end_reset_model();
@@ -330,27 +327,30 @@ impl qobject::ContactModel {
     /// (mirrors `ChatListModel::try_auto_open`; explicit `openDatabase`
     /// calls always win).
     fn try_auto_open(mut self: Pin<&mut Self>) -> bool {
-        if !self.as_mut().rust_mut().db_path.is_empty() {
+        if self.as_mut().rust_mut().db.is_configured() {
             return false;
         }
         let Some((path, key)) = crate::store::active_db::active_db() else {
             return false;
         };
-        self.as_mut().rust_mut().db_path = path.to_string_lossy().into_owned();
-        self.as_mut().rust_mut().key_hex = key;
-        if self.as_mut().db().is_none() {
-            self.as_mut().rust_mut().db_path.clear();
-            self.as_mut().rust_mut().key_hex.clear();
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&path.to_string_lossy(), &key);
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            self.as_mut().rust_mut().db.clear();
             return false;
-        }
-        self.as_mut().reload_reset();
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
         true
     }
 
     /// Forget the database (logout/account wipe) and empty the list.
     fn forget_db(mut self: Pin<&mut Self>) {
-        self.as_mut().rust_mut().db_path.clear();
-        self.as_mut().rust_mut().key_hex.clear();
+        self.as_mut().rust_mut().db.clear();
         if self.as_mut().rust_mut().state.rows().is_empty() {
             return;
         }
@@ -386,21 +386,30 @@ impl qobject::ContactModel {
             self.as_mut().forget_db();
             return;
         }
-        let Some(conn) = self.as_mut().db() else {
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
+        // SAFETY: `ptr` is this model's cached handle; the apply path
+        // never calls `db.set`/`db.clear` (only `forget_db` does, and it
+        // already returned above).
+        let conn: &Connection = unsafe { &*ptr };
         for ev in &events {
-            self.as_mut().apply_one(&conn, ev);
+            self.as_mut().apply_one(conn, ev);
         }
     }
 
     fn open_database(mut self: Pin<&mut Self>, path: &QString, key_hex: &QString) -> bool {
-        self.as_mut().rust_mut().db_path = path.to_string();
-        self.as_mut().rust_mut().key_hex = key_hex.to_string();
-        if self.as_mut().db().is_none() {
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&path.to_string(), &key_hex.to_string());
+        let Some(ptr) = self.as_mut().db_ptr() else {
             return false;
-        }
-        self.as_mut().reload_reset();
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
         true
     }
 
@@ -443,6 +452,24 @@ impl EventSink for QtSink {
             .unwrap_or_else(|e| e.into_inner())
             .push(ev);
         if !admitted {
+            // Parked: schedule one trailing flush per burst (F1b item 7.5)
+            // so the last event is never stranded without further traffic.
+            if self
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claim_trailing()
+            {
+                let thread = self.thread.clone();
+                let gate = self.gate.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(COALESCE_WINDOW);
+                    gate.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_trailing();
+                    let _ = thread.queue(|mut o| o.as_mut().flush_backlog());
+                });
+            }
             return true;
         }
         self.thread
