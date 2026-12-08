@@ -111,10 +111,29 @@ ColumnLayout {
             border.color: Kirigami.Theme.disabledTextColor
         }
 
+        // Kaidan ChatPageSendingPane order: emoji left of the field,
+        // attach + mic/send right of it.
         RowLayout {
             anchors.fill: parent
             spacing: Kirigami.Units.smallSpacing
 
+            QQC2.ToolButton {
+                icon.name: "face-smile"
+                text: i18nc("@action:button", "Emoji")
+                display: QQC2.AbstractButton.IconOnly
+                Accessible.name: i18nc("@action:button", "Insert emoji")
+                onClicked: composer.emojiRequested()
+            }
+            QQC2.TextArea {
+                id: field
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(field.contentHeight + field.topPadding + field.bottomPadding, composer.maxFieldHeight)
+                wrapMode: Text.Wrap
+                placeholderText: i18nc("@info:placeholder", "Message")
+                Accessible.name: i18nc("@info:accessibility", "Message text")
+                Keys.onReturnPressed: (event) => composer.handleReturn(event)
+                Keys.onEnterPressed: (event) => composer.handleReturn(event)
+            }
             QQC2.ToolButton {
                 id: attachButton
                 icon.name: "list-add"
@@ -196,24 +215,6 @@ ColumnLayout {
                 }
             }
 
-            QQC2.TextArea {
-                id: field
-                Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(field.contentHeight + field.topPadding + field.bottomPadding, composer.maxFieldHeight)
-                wrapMode: Text.Wrap
-                placeholderText: i18nc("@info:placeholder", "Message")
-                Accessible.name: i18nc("@info:accessibility", "Message text")
-                Keys.onReturnPressed: (event) => composer.handleReturn(event)
-                Keys.onEnterPressed: (event) => composer.handleReturn(event)
-            }
-
-            QQC2.ToolButton {
-                icon.name: "face-smile"
-                text: i18nc("@action:button", "Emoji")
-                display: QQC2.AbstractButton.IconOnly
-                Accessible.name: i18nc("@action:button", "Insert emoji")
-                onClicked: composer.emojiRequested()
-            }
 
             QQC2.ToolButton {
                 id: micButton
