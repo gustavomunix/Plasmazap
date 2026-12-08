@@ -189,9 +189,11 @@ impl qobject::NotifierBridge {
             return;
         };
         let Some((db_path, key_hex)) = crate::store::active_db::active_db() else {
+            log::warn!("announce: no active database; notification dropped");
             return;
         };
         let Ok(conn) = crate::store::open_p1(&db_path, &key_hex) else {
+            log::warn!("announce: cannot open database; notification dropped");
             return;
         };
         let now = crate::bridge::chat_list_model::now_secs();
