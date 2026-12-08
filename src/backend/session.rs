@@ -902,6 +902,12 @@ impl LinkDriver for WaLink {
         if matches!(category, PrivacyCategory::Other(_)) {
             return Err("unknown privacy category".to_string());
         }
+        // Defence in depth: the backend validates first, but a direct
+        // trait caller must not be able to send an invalid combo (or an
+        // `Other` value) to the phone either.
+        if !category.is_valid_value(&value) {
+            return Err("invalid privacy value for category".to_string());
+        }
         client
             .set_privacy_setting(category, value)
             .await

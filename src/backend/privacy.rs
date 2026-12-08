@@ -15,8 +15,12 @@
 //! privacy methods (`WaLink` live, fakes offline). The phone accepts
 //! first, then the store moves — an offline tap never pretends the
 //! phone knows. Block/unblock also clear any open-chat presence
-//! locally, store-only: `store::privacy` mirrors `contacts.blocked`,
-//! which the open chat re-reads (presence is ephemeral view state).
+//! locally: after the store write, [`clear_local_presence`] emits
+//! typing/online-cleared events on the hub, which the message model
+//! consumes for the open chat (`ChatPresenceChanged{typing:false}`)
+//! and the chat list for the roster dot (`PresenceChanged`).
+//! `store::privacy` additionally mirrors `contacts.blocked` for the
+//! chat list and contact-info drawer.
 
 use std::sync::Arc;
 
@@ -24,7 +28,24 @@ use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
 
 use super::actor::LinkDriver;
 use super::messages::history::SharedDb;
-use super::messages::{Command, ErrorCode, ModelDelta};
+use super::messages::{Command, DomainEvent, ErrorCode, EventSink, ModelDelta, hub};
+
+/// Clear any locally shown presence for `jid`: the open chat's typing
+/// flag (`ChatPresenceChanged`) and the roster online dot
+/// (`PresenceChanged`). Emitted on the hub after a successful
+/// block/unblock store write; presence is ephemeral view state and is
+/// never stored, so these events are the only clearing path. Never
+/// logs the JID.
+fn clear_local_presence(jid: &str) {
+    hub().emit(DomainEvent::ChatPresenceChanged {
+        chat: jid.to_string(),
+        typing: false,
+    });
+    hub().emit(DomainEvent::PresenceChanged {
+        jid: jid.to_string(),
+        online: false,
+    });
+}
 
 /// Handle one privacy command (`BlockUser`, `UnblockUser`,
 /// `RefreshBlocklist`, `SetPrivacy`, `RefreshPrivacy`).
@@ -125,6 +146,7 @@ async fn run(
                 crate::store::privacy::set_blocked(&conn, &jid, true)
                     .map_err(|_| ErrorCode::Storage)?;
             }
+            clear_local_presence(&jid);
             Ok(Some(ModelDelta::BlocklistChanged))
         }
         Command::UnblockUser { jid } => {
@@ -136,14 +158,16 @@ async fn run(
                 crate::store::privacy::set_blocked(&conn, &jid, false)
                     .map_err(|_| ErrorCode::Storage)?;
             }
+            clear_local_presence(&jid);
             Ok(Some(ModelDelta::BlocklistChanged))
         }
         Command::RefreshBlocklist { .. } => {
             let entries = link.get_blocklist().await.map_err(|_| ErrorCode::Link)?;
-            let jids: Vec<String> = entries.into_iter().map(|(jid, _ts_ms)| jid).collect();
             {
                 let conn = store.lock().unwrap_or_else(|e| e.into_inner());
-                crate::store::privacy::replace_blocklist(&conn, jids)
+                // Server timestamps (already ms from the link layer)
+                // are authoritative for the refreshed rows.
+                crate::store::privacy::replace_blocklist_with_ts(&conn, entries)
                     .map_err(|_| ErrorCode::Storage)?;
             }
             Ok(Some(ModelDelta::BlocklistChanged))
@@ -155,10 +179,11 @@ async fn run(
                 .map_err(|_| ErrorCode::Link)?;
             {
                 let conn = store.lock().unwrap_or_else(|e| e.into_inner());
-                for (category, value) in &settings {
-                    crate::store::privacy::set_privacy(&conn, category, value)
-                        .map_err(|_| ErrorCode::Storage)?;
-                }
+                // The fetch returns the full server map: swap it in
+                // one transaction so a mid-loop failure cannot leave
+                // a half-applied cache.
+                crate::store::privacy::replace_privacy(&conn, settings)
+                    .map_err(|_| ErrorCode::Storage)?;
             }
             Ok(Some(ModelDelta::PrivacyChanged))
         }
@@ -271,6 +296,39 @@ mod tests {
         (dir, Some(Arc::new(std::sync::Mutex::new(conn))))
     }
 
+    /// Hub sink recording every event (presence-clear assertions).
+    /// The hub is process-global: this sink stays subscribed for the
+    /// rest of the test binary, so assertions match on this test's
+    /// unique JID.
+    struct RecordingSink {
+        seen: Arc<Mutex<Vec<crate::backend::messages::DomainEvent>>>,
+    }
+
+    impl crate::backend::messages::EventSink for RecordingSink {
+        fn emit(&self, ev: crate::backend::messages::DomainEvent) -> bool {
+            self.seen.lock().unwrap().push(ev);
+            true
+        }
+    }
+
+    fn presence_clears(
+        seen: &Arc<Mutex<Vec<crate::backend::messages::DomainEvent>>>,
+        jid: &str,
+    ) -> usize {
+        use crate::backend::messages::DomainEvent;
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    DomainEvent::ChatPresenceChanged { chat, typing: false }
+                        if chat == jid
+                )
+            })
+            .count()
+    }
+
     fn blocked_jids(store: &Option<SharedDb>) -> Vec<String> {
         let conn = store.as_ref().unwrap().lock().unwrap();
         crate::store::privacy::blocked_all(&conn)
@@ -284,6 +342,8 @@ mod tests {
         let (_dir, store) = temp_store();
         let link = Arc::new(MockLink::new());
         let driver: Arc<dyn LinkDriver> = link.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        crate::backend::messages::hub().subscribe(Arc::new(RecordingSink { seen: seen.clone() }));
 
         let delta = handle_command(
             Command::BlockUser {
@@ -297,6 +357,9 @@ mod tests {
         assert_eq!(delta, Some(ModelDelta::BlocklistChanged));
         assert_eq!(link.calls(), ["block"]);
         assert_eq!(blocked_jids(&store), [JID]);
+        // Blocking clears any open-chat presence locally (hub event
+        // the message model consumes as typing = false).
+        assert_eq!(presence_clears(&seen, JID), 1);
 
         // A group JID is rejected before any IQ.
         assert!(
@@ -320,6 +383,15 @@ mod tests {
         let mut jids = blocked_jids(&store);
         jids.sort();
         assert_eq!(jids, [JID, OTHER]);
+        // The server's block timestamp survives the refresh.
+        {
+            let conn = store.as_ref().unwrap().lock().unwrap();
+            let row = crate::store::privacy::blocked_all(&conn)
+                .into_iter()
+                .find(|r| r.jid == JID)
+                .unwrap();
+            assert_eq!(row.ts_ms, 1_700_000_000_000);
+        }
 
         let delta = handle_command(
             Command::UnblockUser {
@@ -332,6 +404,37 @@ mod tests {
         assert_eq!(delta, Some(ModelDelta::BlocklistChanged));
         assert_eq!(blocked_jids(&store), [OTHER]);
         assert_eq!(link.calls(), ["block", "get_blocklist", "unblock"]);
+        // Unblocking clears stale presence the same way.
+        assert_eq!(presence_clears(&seen, JID), 2);
+
+        // Device-suffixed PN and bare LID JIDs block fine and are
+        // stored in bare form.
+        let device_jid = OTHER.replace('@', ":3@");
+        assert!(
+            handle_command(
+                Command::BlockUser {
+                    req_id: 4,
+                    jid: device_jid,
+                },
+                &driver,
+                &store,
+            )
+            .is_ok()
+        );
+        assert!(
+            handle_command(
+                Command::BlockUser {
+                    req_id: 5,
+                    jid: "998877665544@lid".to_string(),
+                },
+                &driver,
+                &store,
+            )
+            .is_ok()
+        );
+        let mut jids = blocked_jids(&store);
+        jids.sort();
+        assert_eq!(jids, [OTHER, "998877665544@lid"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -390,16 +493,14 @@ mod tests {
         );
         assert_eq!(link.calls(), ["set_privacy:last=contacts"]);
 
-        // Fetch caches the server settings.
+        // Fetch replaces the cache with the server's full map (the
+        // mock's preset map is `[online=all]`).
         let delta = handle_command(Command::RefreshPrivacy { req_id: 4 }, &driver, &store).unwrap();
         assert_eq!(delta, Some(ModelDelta::PrivacyChanged));
         let conn = store.as_ref().unwrap().lock().unwrap();
         assert_eq!(
             crate::store::privacy::privacy_all(&conn),
-            [
-                ("last".to_string(), "contacts".to_string()),
-                ("online".to_string(), "all".to_string()),
-            ]
+            [("online".to_string(), "all".to_string())]
         );
     }
 }

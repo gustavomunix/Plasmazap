@@ -192,6 +192,14 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "refreshBlocklist"]
         fn refresh_blocklist(self: Pin<&mut PrivacyModel>);
+
+        /// The cached settings map changed (reload- or logout-driven);
+        /// QML re-reads values through `setting(category)` on receipt.
+        /// Verified signal-emit shape against cxx-qt 0.8 (see
+        /// `notifier.rs`).
+        #[qsignal]
+        #[cxx_name = "settingsChanged"]
+        fn settings_changed(self: Pin<&mut PrivacyModel>);
     }
 
     impl cxx_qt::Threading for PrivacyModel {}
@@ -226,12 +234,16 @@ impl qobject::PrivacyModel {
     }
 
     fn reload_reset(mut self: Pin<&mut Self>, conn: &Connection) {
+        let before = self.as_ref().rust().state.settings().to_vec();
         unsafe {
             self.as_mut().begin_reset_model();
         }
         self.as_mut().rust_mut().state.replace(conn);
         unsafe {
             self.as_mut().end_reset_model();
+        }
+        if before != self.as_ref().rust().state.settings() {
+            self.as_mut().settings_changed();
         }
     }
 
@@ -262,9 +274,8 @@ impl qobject::PrivacyModel {
     /// Forget the database (logout/account wipe) and empty everything.
     fn forget_db(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().db.clear();
-        if self.as_mut().rust_mut().state.rows().is_empty()
-            && self.as_mut().rust_mut().state.settings().is_empty()
-        {
+        let had_settings = !self.as_mut().rust_mut().state.settings().is_empty();
+        if self.as_mut().rust_mut().state.rows().is_empty() && !had_settings {
             return;
         }
         unsafe {
@@ -273,6 +284,9 @@ impl qobject::PrivacyModel {
         self.as_mut().rust_mut().state.clear();
         unsafe {
             self.as_mut().end_reset_model();
+        }
+        if had_settings {
+            self.as_mut().settings_changed();
         }
     }
 
