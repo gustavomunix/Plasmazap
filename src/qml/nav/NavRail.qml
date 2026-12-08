@@ -25,6 +25,9 @@ Kirigami.Page {
     property bool moreExpanded: false
 
     implicitWidth: Kirigami.Units.gridUnit * (labelled ? 11 : 3)
+    // Kirigami.Page pads by a full gridUnit on each side, which ate most of
+    // the icon-only rail; keep a small, even inset instead.
+    padding: Kirigami.Units.smallSpacing
     implicitHeight: layout.implicitHeight
 
     Accessible.name: i18nc("@info:accessibility", "Sections")
@@ -54,6 +57,8 @@ Kirigami.Page {
             spacing: Kirigami.Units.smallSpacing
             Kirigami.Icon {
                 source: entry.icon.name
+                // Icon-only rail: take the full row so the icon is centred.
+                Layout.fillWidth: !rail.labelled
                 Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
                 Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
                 color: entry.checked ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor
@@ -117,7 +122,14 @@ Kirigami.Page {
         }
 
         // Collapsible "More" group (Locked, Archived, Starred).
+        // Icon-only rail: the "More" entries are always shown, separated by a line.
+        Kirigami.Separator {
+            Layout.fillWidth: true
+            visible: !rail.labelled
+        }
+
         QQC2.ToolButton {
+            visible: rail.labelled
             Layout.fillWidth: true
             Layout.preferredHeight: Kirigami.Units.gridUnit * 2
             icon.name: rail.moreExpanded ? "arrow-down" : "arrow-right"
