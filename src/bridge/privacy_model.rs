@@ -302,6 +302,8 @@ impl qobject::PrivacyModel {
             matches!(
                 ev,
                 DomainEvent::DatabaseReady
+                    | DomainEvent::ContactChanged { .. }
+                    | DomainEvent::BusinessNameChanged { .. }
                     | DomainEvent::Delta(ModelDelta::BlocklistChanged)
                     | DomainEvent::Delta(ModelDelta::PrivacyChanged)
                     | DomainEvent::Delta(ModelDelta::AvatarChanged { .. })
