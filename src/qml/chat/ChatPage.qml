@@ -30,17 +30,16 @@ import "../elements" as Elements
 Kirigami.ScrollablePage {
     id: page
 
-    signal sendRequested(string chatJid, string body)
+    signal sendRequested(string chatJid, string body, string quotedId)
     // P2-4 media plumbing (Task 11 commands run behind these; the send
     // lot routes them to the backend, like sendRequested above).
     signal mediaOpenRequested(string chatJid, string msgId, string kind, string mediaId, string mediaUrl, string caption)
     signal mediaDownloadRequested(string chatJid, string mediaId)
     signal mediaSendRequested(string chatJid, string kind, string fileUrl)
-    // TODO(backend): forward/star/delete and the E2EE "learn more" page
-    // have no facade yet; these stay unwired until their lot lands.
+    // TODO(backend): forward needs a chat picker; it stays a page signal
+    // until that lot lands. Star/delete/react/revoke/edit drive the
+    // MessageModel invokables directly below.
     signal forwardRequested(string chatJid, string msgId)
-    signal starRequested(string chatJid, string msgId)
-    signal deleteRequested(string chatJid, string msgId)
     signal e2eeInfoRequested(string chatJid)
     // TODO(info-drawers): open the contact/group info drawer once its lot
     // lands; unwired like forward/star/delete above.
@@ -376,10 +375,15 @@ Kirigami.ScrollablePage {
                 composer.replyToBody = msgId;
                 composer.replyToSender = senderName;
             }
-            onEditRequested: (msgId, body) => composer.editingBody = body
+            onEditRequested: (msgId, body) => {
+                composer.editingMsgId = msgId;
+                composer.editingBody = body;
+            }
+            onReactRequested: (msgId, emoji) => timelineModel.reactToMessage(page.chatJid, msgId, emoji)
             onForwardRequested: (msgId) => page.forwardRequested(page.chatJid, msgId)
-            onStarRequested: (msgId) => page.starRequested(page.chatJid, msgId)
-            onDeleteRequested: (msgId) => page.deleteRequested(page.chatJid, msgId)
+            onStarRequested: (msgId) => timelineModel.starMessage(page.chatJid, msgId, !starred)
+            onRevokeRequested: (msgId) => timelineModel.revokeMessage(page.chatJid, msgId)
+            onDeleteRequested: (msgId) => timelineModel.deleteMessageForMe(page.chatJid, msgId)
             onMediaDownloadRequested: (mediaId) => {
                 page.mediaDownloadRequested(page.chatJid, mediaId);
             }
@@ -535,12 +539,24 @@ Kirigami.ScrollablePage {
         id: composer
         width: parent.width
         enabled: !timelineModel.locked
-        onSendRequested: (body) => page.sendRequested(page.chatJid, body)
+        onSendRequested: (body) => {
+            page.sendRequested(page.chatJid, body, composer.replyToBody);
+            composer.replyToBody = "";
+            composer.replyToSender = "";
+            composer.editingBody = "";
+            composer.editingMsgId = "";
+        }
+        onEditConfirmRequested: (msgId, body) => {
+            timelineModel.editMessage(page.chatJid, msgId, body);
+            composer.editingBody = "";
+            composer.editingMsgId = "";
+        }
         onFileChosen: (kind, fileUrl) => page.mediaSendRequested(page.chatJid, kind, fileUrl)
         onPreviewDismissed: {
             composer.replyToBody = "";
             composer.replyToSender = "";
             composer.editingBody = "";
+            composer.editingMsgId = "";
         }
     }
 

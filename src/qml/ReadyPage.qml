@@ -14,6 +14,7 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 import "nav" as Nav
 import "chats" as Chats
 import "chat" as Chat
+import "starred" as Starred
 import "calls" as Calls
 import "updates" as Updates
 import "communities" as Communities
@@ -268,16 +269,7 @@ Kirigami.Page {
 
     Component {
         id: starredComp
-        Kirigami.ScrollablePage {
-            title: ready.sectionTitle("starred")
-            Kirigami.PlaceholderMessage {
-                anchors.centerIn: parent
-                width: parent.width - Kirigami.Units.gridUnit * 2
-                icon.name: "rating"
-                text: i18nc("@info", "No starred messages yet")
-                // TODO: starred messages have no backend support.
-                explanation: i18nc("@info", "Starred messages arrive in a later version.")
-            }
+        Starred.StarredPage {
         }
     }
 

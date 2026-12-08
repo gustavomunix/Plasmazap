@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Message bubble menu (C-spec §12): Reply, Copy, Forward, Star, Edit (own
-// messages only), Delete. Reply/Edit redeliver the delegate's existing
-// signals; Copy uses a hidden TextEdit against the system clipboard.
-// Forward/Star/Delete have no backend facade yet, so they emit signals
-// marked TODO for the lot that wires `forward_message`/`star_message`/
-// `revoke_message` (backend-api.md §93-98).
+// Message bubble menu (C-spec §12): Reply, Copy, React, Forward, Star,
+// Edit (own only), Delete for everyone (own only), Delete for me.
+// Reply/Edit redeliver the delegate's existing signals; Copy uses a hidden
+// TextEdit against the system clipboard; React/Star/Delete/Revoke redeliver
+// to the ChatPage, which drives them through the MessageModel invokables.
 import QtQuick
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
@@ -15,12 +14,14 @@ QQC2.Menu {
     required property string msgId
     required property string body
     required property bool fromMe
+    required property bool starred
 
     signal replyRequested(string msgId)
     signal editRequested(string msgId, string body)
-    // TODO(backend): wire to forward_message / star_message / revoke_message.
+    signal reactRequested(string msgId, string emoji)
     signal forwardRequested(string msgId)
     signal starRequested(string msgId)
+    signal revokeRequested(string msgId)
     signal deleteRequested(string msgId)
 
     // System clipboard path: TextEdit.copy() talks to QClipboard directly.
@@ -45,6 +46,45 @@ QQC2.Menu {
         }
     }
 
+    // Kaidan reaction picker idiom: quick emojis inline, no separate page.
+    // The six WA quick reactions (plain text items: Breeze ships no emoji
+    // glyph icons, so no icon.name here).
+    QQC2.Menu {
+        icon.name: "face-smile"
+        title: i18nc("@action:button", "React")
+
+        QQC2.MenuItem {
+            text: "👍"
+            Accessible.name: i18nc("@info:accessibility", "React with thumbs up")
+            onTriggered: contextMenu.reactRequested(contextMenu.msgId, "👍")
+        }
+        QQC2.MenuItem {
+            text: "❤️"
+            Accessible.name: i18nc("@info:accessibility", "React with heart")
+            onTriggered: contextMenu.reactRequested(contextMenu.msgId, "❤️")
+        }
+        QQC2.MenuItem {
+            text: "😂"
+            Accessible.name: i18nc("@info:accessibility", "React with laughter")
+            onTriggered: contextMenu.reactRequested(contextMenu.msgId, "😂")
+        }
+        QQC2.MenuItem {
+            text: "😮"
+            Accessible.name: i18nc("@info:accessibility", "React with surprise")
+            onTriggered: contextMenu.reactRequested(contextMenu.msgId, "😮")
+        }
+        QQC2.MenuItem {
+            text: "😢"
+            Accessible.name: i18nc("@info:accessibility", "React with sadness")
+            onTriggered: contextMenu.reactRequested(contextMenu.msgId, "😢")
+        }
+        QQC2.MenuItem {
+            text: "🙏"
+            Accessible.name: i18nc("@info:accessibility", "React with folded hands")
+            onTriggered: contextMenu.reactRequested(contextMenu.msgId, "🙏")
+        }
+    }
+
     QQC2.MenuItem {
         icon.name: "mail-forwarded"
         text: i18nc("@action:button", "Forward")
@@ -53,7 +93,7 @@ QQC2.Menu {
 
     QQC2.MenuItem {
         icon.name: "rating"
-        text: i18nc("@action:button", "Star")
+        text: contextMenu.starred ? i18nc("@action:button", "Unstar") : i18nc("@action:button", "Star")
         onTriggered: contextMenu.starRequested(contextMenu.msgId)
     }
 
@@ -69,7 +109,14 @@ QQC2.Menu {
 
     QQC2.MenuItem {
         icon.name: "edit-delete"
-        text: i18nc("@action:button", "Delete")
+        text: i18nc("@action:button", "Delete for everyone")
+        visible: contextMenu.fromMe
+        onTriggered: contextMenu.revokeRequested(contextMenu.msgId)
+    }
+
+    QQC2.MenuItem {
+        icon.name: "edit-delete-shred"
+        text: i18nc("@action:button", "Delete for me")
         onTriggered: contextMenu.deleteRequested(contextMenu.msgId)
     }
 }
