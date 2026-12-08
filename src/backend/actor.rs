@@ -76,6 +76,16 @@ pub trait LinkDriver: Send + Sync {
     async fn send_link(&self) -> Option<Arc<dyn super::send::SendLink>> {
         None
     }
+    /// Newsletter facade for `Command::{FollowNewsletter,
+    /// UnfollowNewsletter, RefreshNewsletters, LoadNewsletterMessages,
+    /// SendNewsletterReaction, CreateNewsletter, UpdateNewsletter}`
+    /// (Task 25): the [`NewsletterLink`](super::newsletter::NewsletterLink)
+    /// driving `Client::newsletter()`; `None` (default) while no link
+    /// runs — the newsletter backend then fails those commands
+    /// explicitly instead of dropping them.
+    async fn newsletter_link(&self) -> Option<Arc<dyn super::newsletter::NewsletterLink>> {
+        None
+    }
     /// Group subject for `jid` from the phone's group info
     /// (`Client::groups().fetch_metadata`), or `None` when unknown. Used
     /// once per group missing a subject; the default (`None`) keeps fakes
