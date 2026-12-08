@@ -25,9 +25,10 @@ Item {
     readonly property bool cached: root.mediaUrl !== ""
     readonly property bool busy: !root.cached && root.mediaProgress >= 0
 
-    function prettyDuration(secs) {
-        const m = Math.floor(secs / 60);
-        const s = secs % 60;
+    function prettyDuration(totalSecs) {
+        const total = Math.max(0, Math.floor(totalSecs));
+        const m = Math.floor(total / 60);
+        const s = total % 60;
         return m + ":" + (s < 10 ? "0" + s : s);
     }
 

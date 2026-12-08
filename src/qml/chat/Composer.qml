@@ -242,10 +242,15 @@ ColumnLayout {
         }
 
         // Dragged files land here (Kaidan drop idiom): images and clips
-        // send as "photos", everything else as "file".
+        // send as "photos", everything else as "file". Locked chats take
+        // no attachments: the drop is refused outright.
         DropArea {
             anchors.fill: parent
             onDropped: (drop) => {
+                if (!composer.enabled) {
+                    drop.accepted = false;
+                    return;
+                }
                 for (const url of drop.urls)
                     composer.fileChosen(composer.kindForUrl(url.toString()), url.toString());
             }
@@ -254,9 +259,12 @@ ColumnLayout {
 
     // Pasted images cannot ride the text field: hand them to the backend
     // lot, which reads the clipboard itself and ignores non-image
-    // content (the field still pastes text as usual).
+    // content (the field still pastes text as usual). Gated on the
+    // composer's enabled state so locked chats cannot paste-send:
+    // shortcuts do not inherit the parent's disabled state.
     Shortcut {
         sequences: [StandardKey.Paste]
+        enabled: composer.enabled
         onActivated: composer.pasteRequested()
     }
 

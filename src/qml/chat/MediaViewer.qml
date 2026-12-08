@@ -23,9 +23,11 @@ Item {
 
     Accessible.name: i18nc("@info:accessibility", "Media viewer")
 
+    // Scrim and caption use theme roles only: `backgroundColor` adapts to
+    // Breeze light and dark instead of a hardcoded black/white pair.
     Rectangle {
         anchors.fill: parent
-        color: "black"
+        color: Kirigami.Theme.backgroundColor
         opacity: 0.92
     }
 
@@ -72,9 +74,15 @@ Item {
         anchors.margins: Kirigami.Units.largeSpacing
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.Wrap
-        color: "white"
+        color: Kirigami.Theme.textColor
         visible: viewer.caption !== ""
         text: viewer.caption
+        background: Rectangle {
+            radius: Kirigami.Units.smallSpacing
+            color: Kirigami.Theme.backgroundColor
+            opacity: 0.85
+            border.color: Kirigami.Theme.disabledTextColor
+        }
     }
 
     RowLayout {

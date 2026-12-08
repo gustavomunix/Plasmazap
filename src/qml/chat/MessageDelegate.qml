@@ -30,7 +30,8 @@ Item {
     signal deleteRequested(string msgId)
     // Task 11 transfers run behind these: tap the download affordance to
     // fetch, tap cached media to open the viewer / external app.
-    signal mediaOpenRequested(string msgId, string kind, string mediaId, string mediaUrl)
+    // `caption` is the message body (empty for stickers/voice notes).
+    signal mediaOpenRequested(string msgId, string kind, string mediaId, string mediaUrl, string caption)
     signal mediaDownloadRequested(string mediaId)
 
     required property string msgId
@@ -211,7 +212,7 @@ Item {
                         mediaProgress: message.mediaProgress
                         caption: message.body
                         onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
-                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl)
+                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl, message.body)
                     }
 
                     Media.VideoContent {
@@ -223,7 +224,7 @@ Item {
                         mediaDuration: message.mediaDuration
                         caption: message.body
                         onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
-                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl)
+                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl, message.body)
                     }
 
                     Media.AudioContent {
@@ -243,7 +244,7 @@ Item {
                         mediaProgress: message.mediaProgress
                         cached: message.mediaUrl !== ""
                         onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
-                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl)
+                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl, message.body)
                     }
 
                     Media.StickerContent {
@@ -252,7 +253,7 @@ Item {
                         thumbnail: message.mediaThumbnail
                         mediaProgress: message.mediaProgress
                         onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
-                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl)
+                        onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl, message.body)
                     }
 
                     QQC2.Label {

@@ -33,7 +33,7 @@ Kirigami.ScrollablePage {
     signal sendRequested(string chatJid, string body)
     // P2-4 media plumbing (Task 11 commands run behind these; the send
     // lot routes them to the backend, like sendRequested above).
-    signal mediaOpenRequested(string chatJid, string msgId, string kind, string mediaId, string mediaUrl)
+    signal mediaOpenRequested(string chatJid, string msgId, string kind, string mediaId, string mediaUrl, string caption)
     signal mediaDownloadRequested(string chatJid, string mediaId)
     signal mediaSendRequested(string chatJid, string kind, string fileUrl)
     // TODO(backend): forward/star/delete and the E2EE "learn more" page
@@ -322,15 +322,17 @@ Kirigami.ScrollablePage {
             onMediaDownloadRequested: (mediaId) => {
                 page.mediaDownloadRequested(page.chatJid, mediaId);
             }
-            onMediaOpenRequested: (msgId, kind, mediaId, mediaUrl) => {
-                page.mediaOpenRequested(page.chatJid, msgId, kind, mediaId, mediaUrl);
+            onMediaOpenRequested: (msgId, kind, mediaId, mediaUrl, caption) => {
+                page.mediaOpenRequested(page.chatJid, msgId, kind, mediaId, mediaUrl, caption);
                 if (kind === "image" || kind === "sticker") {
                     mediaViewer.imageUrl = mediaUrl;
                     mediaViewer.videoUrl = "";
+                    mediaViewer.caption = caption;
                     mediaViewer.visible = true;
                 } else if (kind === "video") {
                     mediaViewer.imageUrl = "";
                     mediaViewer.videoUrl = mediaUrl;
+                    mediaViewer.caption = caption;
                     mediaViewer.visible = true;
                 } else {
                     Qt.openUrlExternally(mediaUrl);
@@ -439,6 +441,7 @@ Kirigami.ScrollablePage {
             visible = false;
             imageUrl = "";
             videoUrl = "";
+            caption = "";
         }
     }
 }
