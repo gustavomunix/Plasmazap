@@ -106,6 +106,16 @@ Lots: L9 media = Tasks 11-12; L10 chat actions = Task 13; L8 names = Task 10 (af
 - Requirement: the chat-list column is resizable by dragging its right edge (Kirigami PageRow column resize: `Kirigami.ColumnView.interactiveResizeEnabled: true` with min/preferred/max widths, as Kaidan/NeoChat do — check /home/gusmunix/Developer/WhatsApp-Plasma/labs/neochat/src for interactiveResizeEnabled usage), the conversation takes the remaining width; the rail keeps a fixed width. Persist the chosen list width across restarts (KConfig/Settings already used in the app, or QtCore Settings). Esc closes the open conversation in ALL widths (wide: back to the empty-chat pane; narrow: back to the list); Esc must not fire while a popup/menu/search field consumes it.
 - Tests: smoke ReadyPage; a QML probe asserting Esc pops the chat page in wide mode. Commit: "ui: resizable chat list and Esc closes chat".
 
+### Task 16: Finish the shell polish Task 14 left undone (live screenshot)
+- Files: src/qml/nav/NavRail.qml, src/qml/ReadyPage.qml (labelled threshold only), src/qml/chats/ChatListPage.qml (header), src/qml/chats/ChatDelegate.qml (date label only).
+- Evidence: /home/gusmunix/Developer/WhatsApp-Plasma/labs/recon/screens/plasmazap-2026-12-08-w3.png (live app at ~1000 px wide, after Task 14) and the user's images 13-17 in /tmp/claude-1000/-home-gusmunix-Developer-WhatsApp-Plasma/5a677d5c-5e8a-4855-9fb3-ce922a21eec4/images/.
+- Defects still visible, all must be fixed:
+  1. Rail shows icons only at a normal window width and no "More" row. The user asked for a NeoChat-like sidebar listing, top-aligned: Chats, Updates, Communities, Calls, Media, "> More" (expander revealing Locked, Archived, Starred). Show icon+label rows whenever the window is >= gridUnit*45 (icon-only below that, with tooltips and the More expander still present as an icon). Label rows: left-aligned icon (iconSizes.smallMedium) + label, uniform row height, the Chats unread count right-aligned.
+  2. Profile avatar in the rail footer touches the edges: give it Kirigami.Units.largeSpacing margins, iconSizes.medium-ish size, and in labelled mode show the account name next to it (like NeoChat's account footer, /home/gusmunix/Developer/WhatsApp-Plasma/labs/neochat/src/app/qml/AccountMenu.qml / rooms/UserInfo.qml).
+  3. List header still not Kaidan: menu button must be Kaidan's hamburger (application-menu), search field rounded like Kaidan (image 13 bottom), filter and favourite buttons normal ToolButton size with outline icons (view-filter, rating-unrated / starred when active), "+" new chat as a small ToolButton or inside the menu. Copy sizes from /home/gusmunix/Developer/WhatsApp-Plasma/labs/kaidan/src/qml/RosterPage.qml header.
+  4. Row date: "domingo, 6 de dezembro de 2026" steals the name's width. Use time for today, "Ontem" for yesterday, weekday short name within 7 days, short date (dd/MM/yy per locale) otherwise; the date never elides the name below ~60 % of the row.
+- Tests: smoke ReadyPage/chats/ChatListPage with probe rows; date-format unit test in QML-free JS helper or Rust if formatted there. Commit per item.
+
 ## Later waves (planned after wave 1 lands; IDs from recon/phases.md)
 - Wave 2: U2 QML wiring (avatars in rows/header/rail), P2 media (P2-1..P2-4), P3-1 app-state chat actions.
 - Wave 3: P3-2..P3-5 message ops/rich messages, P4 groups/communities.
