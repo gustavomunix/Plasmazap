@@ -102,12 +102,20 @@ impl StatusListState {
                         crate::store::avatars::AvatarOwner::Contact,
                         &sender,
                     );
-                    if url.is_empty() {
+                    let url = if url.is_empty() {
                         crate::store::avatars::avatar_url_for(
                             conn,
                             crate::store::avatars::AvatarOwner::Chat,
                             &sender,
                         )
+                    } else {
+                        url
+                    };
+                    // Self rows resolve through the account picture.
+                    if url.is_empty()
+                        && own.contains(&crate::store::chats::resolve_canonical(conn, &sender))
+                    {
+                        crate::store::avatars::self_avatar_url(conn)
                     } else {
                         url
                     }
@@ -569,6 +577,7 @@ mod tests {
                 revoked: false,
                 expired: false,
                 seen: false,
+                recipients: Vec::new(),
             },
         );
     }
@@ -576,9 +585,13 @@ mod tests {
     #[test]
     fn self_status_rows_first() {
         let conn = open();
+        let avatar_dir = tempfile::tempdir().unwrap();
+        let avatar_path = avatar_dir.path().join("self.jpg");
+        std::fs::write(&avatar_path, b"\xff\xd8fake").unwrap();
+        std::mem::forget(avatar_dir);
         conn.execute(
-            "INSERT INTO account(id, pn) VALUES ('acc', '5511000000000')",
-            [],
+            "INSERT INTO account(id, pn, avatar_path) VALUES ('acc', '5511000000000', ?1)",
+            [avatar_path.to_string_lossy().into_owned()],
         )
         .unwrap();
         let now_ms = 1_800_000_000_000i64;
@@ -604,6 +617,11 @@ mod tests {
         );
         assert_eq!(state.cell(0, ROLE_STATUS_ID), Cell::Text("own1".into()));
         assert_eq!(state.cell(1, ROLE_BODY), Cell::Text("newer other".into()));
+        // Self rows take the account picture as their avatar.
+        assert_eq!(
+            state.cell(0, ROLE_AVATAR_URL),
+            Cell::Text(format!("file://{}", avatar_path.to_string_lossy()))
+        );
     }
 
     #[test]

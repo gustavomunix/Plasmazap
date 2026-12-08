@@ -332,6 +332,7 @@ pub fn translate_status_message(m: &ReceivedMessage) -> Option<StatusRow> {
         revoked: false,
         expired: false,
         seen: false,
+        recipients: Vec::new(),
     })
 }
 
@@ -355,10 +356,15 @@ pub fn intake_status_messages(conn: &Connection, messages: &[ReceivedMessage]) -
                 }
             }
             ReceivedOp::Insert => {
-                if let Some(row) = translate_status_message(m)
-                    && status::upsert_status(conn, &row)
-                {
-                    note(&row.sender_jid, &mut changed);
+                if let Some(row) = translate_status_message(m) {
+                    let (status_id, sender) = (row.status_id.clone(), row.sender_jid.clone());
+                    // A replayed insert of an already-revoked status writes
+                    // successfully but changes nothing visible: don't note it.
+                    let still_revoked =
+                        status::get_status(conn, &status_id).is_some_and(|stored| stored.revoked);
+                    if !still_revoked && status::upsert_status(conn, &row) {
+                        note(&sender, &mut changed);
+                    }
                 }
             }
             _ => {}
@@ -367,23 +373,34 @@ pub fn intake_status_messages(conn: &Connection, messages: &[ReceivedMessage]) -
     changed
 }
 
-/// Explicit recipient list for a post/revoke under `privacy` (empty means
-/// use the persisted audience mode): DM chats + contacts, canonicalised,
-/// minus self; `allowlist` takes the persisted list verbatim, `denylist`
-/// subtracts it. Never logs the resulting JIDs.
+/// Explicit recipient list for a post under `privacy` (empty means use
+/// the persisted audience mode). Fails closed: only `contacts` resolves
+/// to the DM+contacts pool; `allowlist`/`denylist`/`custom_list` reuse
+/// the persisted user list ONLY when it was persisted for that same mode
+/// (never reinterpreted under a different mode's semantics); every other
+/// mode (`close_friends`, `unknown_<n>`, …) resolves to nobody, which the
+/// caller surfaces as an error — an unknown audience is never widened to
+/// all contacts. Never logs the resulting JIDs.
 pub fn resolve_recipients(conn: &Connection, privacy: &str, own_jids: &[String]) -> Vec<String> {
     let (persisted_mode, persisted_users) = status::audience(conn);
-    let mode = if privacy.trim().is_empty() {
+    let explicit = privacy.trim();
+    let mode = if explicit.is_empty() {
         persisted_mode.as_str()
     } else {
-        privacy.trim()
+        explicit
     };
     let own: std::collections::HashSet<String> = own_jids
         .iter()
         .map(|j| crate::store::chats::resolve_canonical(conn, j))
         .collect();
     let canon = |jid: &str| crate::store::chats::resolve_canonical(conn, jid);
-    if mode == "allowlist" {
+    // List-backed modes: the persisted list only ever means what it was
+    // persisted for. `custom_list` persists the selected list's members
+    // (see `on_status_privacy_update`), so it resolves the same way.
+    if matches!(mode, "allowlist" | "custom_list") {
+        if persisted_mode != mode {
+            return Vec::new();
+        }
         let mut out: Vec<String> = persisted_users
             .iter()
             .map(|u| canon(u))
@@ -392,6 +409,14 @@ pub fn resolve_recipients(conn: &Connection, privacy: &str, own_jids: &[String])
         out.sort();
         out.dedup();
         return out;
+    }
+    if mode != "contacts" && mode != "denylist" {
+        return Vec::new();
+    }
+    if mode == "denylist" && persisted_mode != "denylist" {
+        // The persisted list was written for another mode; subtracting it
+        // would silently reinterpret it. Fail closed instead.
+        return Vec::new();
     }
     let mut pool: Vec<String> = Vec::new();
     let push = |jid: &str, pool: &mut Vec<String>| {
@@ -453,6 +478,10 @@ fn own_jids(deps: &StatusDeps, conn: &Connection) -> Vec<String> {
 /// the encrypted cache when key+dir are wired, else the indexed
 /// `local_path` verbatim (plain files in tests and upload flows that
 /// index originals). Storage failures map to `Storage`, never panic.
+/// Thumbnails come from the indexed `thumb_blob`, regenerated for images
+/// when absent; video bytes cannot be thumbnailed here (no frame
+/// extraction), so a video without a stored thumbnail posts with an
+/// empty one until the media pipeline supplies it.
 fn media_payload(
     deps: &StatusDeps,
     conn: &Connection,
@@ -510,6 +539,7 @@ pub async fn run_status_command(
             if recipients.is_empty() {
                 return Err(ErrorCode::Link);
             }
+            let stored_recipients = recipients.clone();
             let status_id = deps
                 .link
                 .post_text(&body, background_argb, font, &effective, recipients)
@@ -530,6 +560,7 @@ pub async fn run_status_command(
                         revoked: false,
                         expired: false,
                         seen: false,
+                        recipients: stored_recipients,
                     },
                 );
             }
@@ -556,6 +587,7 @@ pub async fn run_status_command(
                 return Err(ErrorCode::Link);
             }
             let (data, thumb, _duration) = payload;
+            let stored_recipients = recipients.clone();
             let status_id = deps
                 .link
                 .post_image(data, thumb, &caption, &effective, recipients)
@@ -576,6 +608,7 @@ pub async fn run_status_command(
                         revoked: false,
                         expired: false,
                         seen: false,
+                        recipients: stored_recipients,
                     },
                 );
             }
@@ -602,6 +635,7 @@ pub async fn run_status_command(
                 return Err(ErrorCode::Link);
             }
             let (data, thumb, duration) = payload;
+            let stored_recipients = recipients.clone();
             let status_id = deps
                 .link
                 .post_video(data, thumb, duration, &caption, &effective, recipients)
@@ -622,6 +656,7 @@ pub async fn run_status_command(
                         revoked: false,
                         expired: false,
                         seen: false,
+                        recipients: stored_recipients,
                     },
                 );
             }
@@ -632,19 +667,25 @@ pub async fn run_status_command(
             }))
         }
         Command::RevokeStatus { req_id, status_id } => {
+            // The revoke must be encrypted to the post-time recipient set
+            // persisted on the row; re-resolving today could add/remove
+            // devices. Without a stored set the identical set cannot be
+            // proven, so fail explicitly instead of guessing.
             let (effective, recipients) = {
                 let conn = lock(&deps.db);
-                let stored = status::get_status(&conn, &status_id);
-                let effective = match stored {
-                    Some(row) if !row.privacy.is_empty() => row.privacy.clone(),
-                    _ => effective_privacy(&conn, ""),
+                let Some(stored) = status::get_status(&conn, &status_id) else {
+                    return Err(ErrorCode::Internal);
                 };
-                let recipients = resolve_recipients(&conn, &effective, &own_jids(deps, &conn));
-                (effective, recipients)
+                if stored.recipients.is_empty() {
+                    return Err(ErrorCode::Internal);
+                }
+                let effective = if stored.privacy.is_empty() {
+                    effective_privacy(&conn, "")
+                } else {
+                    stored.privacy.clone()
+                };
+                (effective, stored.recipients.clone())
             };
-            if recipients.is_empty() {
-                return Err(ErrorCode::Link);
-            }
             deps.link
                 .revoke(&status_id, &effective, recipients)
                 .await
@@ -675,14 +716,17 @@ pub async fn run_status_command(
             }))
         }
         Command::SetStatusMute { jid, muted } => {
-            {
-                let conn = lock(&deps.db);
-                status::set_muted(&conn, &jid, muted);
-            }
+            // Link first, persist after success (like post/revoke): a
+            // failed syncd write must not leave a local mute the server
+            // never heard about.
             deps.link
                 .set_mute(&jid, muted)
                 .await
                 .map_err(|_| ErrorCode::Link)?;
+            {
+                let conn = lock(&deps.db);
+                status::set_muted(&conn, &jid, muted);
+            }
             Ok(Some(ModelDelta::StatusChanged { sender: jid }))
         }
         _ => Err(ErrorCode::Unsupported),
@@ -729,7 +773,11 @@ pub fn handle_command(
 
 /// `StatusPrivacyUpdate` intake: persist the full audience action (mode
 /// preserved verbatim, unknown numerics kept as `unknown_<n>` — never
-/// widened to contacts) and signal a reload with an empty sender.
+/// widened to contacts) and signal a reload with an empty sender. For
+/// `custom_list` the audience is the selected custom list's members
+/// (`custom_lists[].is_selected`), not the top-level `user_jid` (which is
+/// empty for that mode); the plural `modes` field is advisory alongside
+/// the authoritative singular `mode`.
 pub fn on_status_privacy_update(
     ev: &whatsapp_rust::types::events::StatusPrivacyUpdate,
     store: &SharedDb,
@@ -743,9 +791,19 @@ pub fn on_status_privacy_update(
         4 => "custom_list".to_string(),
         n => format!("unknown_{n}"),
     };
+    let users: Vec<String> = if mode == "custom_list" {
+        ev.action
+            .custom_lists
+            .iter()
+            .filter(|list| list.is_selected.unwrap_or(false))
+            .flat_map(|list| list.user_jid.iter().cloned())
+            .collect()
+    } else {
+        ev.action.user_jid.clone()
+    };
     {
         let conn = lock(store);
-        status::set_audience(&conn, &mode, &ev.action.user_jid);
+        status::set_audience(&conn, &mode, &users);
     }
     Some(ModelDelta::StatusChanged {
         sender: String::new(),
@@ -776,8 +834,11 @@ mod tests {
     #[derive(Default)]
     struct FakeStatusLink {
         texts: StdMutex<Vec<(String, Vec<String>)>>,
-        revokes: StdMutex<Vec<String>>,
+        images: StdMutex<Vec<usize>>,
+        videos: StdMutex<Vec<u32>>,
+        revokes: StdMutex<Vec<(String, Vec<String>)>>,
         mutes: StdMutex<Vec<(String, bool)>>,
+        mute_error: StdMutex<Option<String>>,
     }
 
     #[async_trait]
@@ -799,34 +860,42 @@ mod tests {
         async fn post_image(
             &self,
             _data: Vec<u8>,
-            _thumb: Vec<u8>,
+            thumb: Vec<u8>,
             _caption: &str,
             _privacy: &str,
             _recipients: Vec<String>,
         ) -> Result<String, String> {
+            self.images.lock().unwrap().push(thumb.len());
             Ok("FAKE-IMG".into())
         }
         async fn post_video(
             &self,
             _data: Vec<u8>,
             _thumb: Vec<u8>,
-            _duration_secs: u32,
+            duration_secs: u32,
             _caption: &str,
             _privacy: &str,
             _recipients: Vec<String>,
         ) -> Result<String, String> {
+            self.videos.lock().unwrap().push(duration_secs);
             Ok("FAKE-VID".into())
         }
         async fn revoke(
             &self,
             status_id: &str,
             _privacy: &str,
-            _recipients: Vec<String>,
+            recipients: Vec<String>,
         ) -> Result<(), String> {
-            self.revokes.lock().unwrap().push(status_id.to_string());
+            self.revokes
+                .lock()
+                .unwrap()
+                .push((status_id.to_string(), recipients));
             Ok(())
         }
         async fn set_mute(&self, jid: &str, muted: bool) -> Result<(), String> {
+            if let Some(e) = self.mute_error.lock().unwrap().clone() {
+                return Err(e);
+            }
             self.mutes.lock().unwrap().push((jid.into(), muted));
             Ok(())
         }
@@ -958,7 +1027,10 @@ mod tests {
                 error: None,
             })
         );
-        assert_eq!(*fake.revokes.lock().unwrap(), vec!["FAKE-ID".to_string()]);
+        assert_eq!(
+            *fake.revokes.lock().unwrap(),
+            vec![("FAKE-ID".to_string(), vec!["a@s.whatsapp.net".to_string()])]
+        );
         let conn = db.lock().unwrap();
         assert!(get_status(&conn, "FAKE-ID").unwrap().revoked);
         assert!(list_statuses(&conn, now).is_empty());
@@ -1033,5 +1105,319 @@ mod tests {
         );
         let conn = db.lock().unwrap();
         assert!(is_muted(&conn, "b@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn privacy_resolution_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for jid in ["a@s.whatsapp.net", "b@s.whatsapp.net"] {
+            conn.execute("INSERT INTO chats(jid, kind) VALUES (?1, 'dm')", [jid])
+                .unwrap();
+        }
+        let own = vec!["me@s.whatsapp.net".to_string()];
+        let both = vec![
+            "a@s.whatsapp.net".to_string(),
+            "b@s.whatsapp.net".to_string(),
+        ];
+        // Contacts: explicit or persisted.
+        crate::store::status::set_audience(&conn, "contacts", &[]);
+        assert_eq!(resolve_recipients(&conn, "contacts", &own), both);
+        assert_eq!(resolve_recipients(&conn, "", &own), both);
+        // Denylist persisted: pool minus list; the same list must never be
+        // reinterpreted as an allowlist.
+        crate::store::status::set_audience(&conn, "denylist", &["a@s.whatsapp.net".into()]);
+        assert_eq!(
+            resolve_recipients(&conn, "", &own),
+            vec!["b@s.whatsapp.net".to_string()]
+        );
+        assert_eq!(
+            resolve_recipients(&conn, "denylist", &own),
+            vec!["b@s.whatsapp.net".to_string()]
+        );
+        assert!(resolve_recipients(&conn, "allowlist", &own).is_empty());
+        // Allowlist persisted: only the list; denylist reinterpretation fails closed.
+        crate::store::status::set_audience(&conn, "allowlist", &["a@s.whatsapp.net".into()]);
+        assert_eq!(
+            resolve_recipients(&conn, "", &own),
+            vec!["a@s.whatsapp.net".to_string()]
+        );
+        assert!(resolve_recipients(&conn, "denylist", &own).is_empty());
+        // Unknown persisted mode: nobody (never widened to all contacts);
+        // an explicit contacts post remains the caller's deliberate choice.
+        crate::store::status::set_audience(&conn, "unknown_99", &["a@s.whatsapp.net".into()]);
+        assert!(resolve_recipients(&conn, "", &own).is_empty());
+        assert!(resolve_recipients(&conn, "unknown_99", &own).is_empty());
+        assert_eq!(resolve_recipients(&conn, "contacts", &own), both);
+        // Close friends cannot be modeled from the persisted list: fail closed.
+        assert!(resolve_recipients(&conn, "close_friends", &own).is_empty());
+        // Custom list: the persisted (selected-list) members, same-mode only.
+        crate::store::status::set_audience(&conn, "custom_list", &["a@s.whatsapp.net".into()]);
+        assert_eq!(
+            resolve_recipients(&conn, "", &own),
+            vec!["a@s.whatsapp.net".to_string()]
+        );
+        assert!(resolve_recipients(&conn, "allowlist", &own).is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_revoke_uses_post_time_recipients() {
+        let (deps, fake, db) = deps();
+        run_status_command(
+            &deps,
+            Command::PostStatusText {
+                req_id: 1,
+                body: "hi".into(),
+                background_argb: 0,
+                font: 0,
+                privacy: "contacts".into(),
+            },
+        )
+        .await
+        .unwrap();
+        // A contact added after posting must not join the revoke set.
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind) VALUES ('c@s.whatsapp.net', 'dm')",
+                [],
+            )
+            .unwrap();
+        }
+        let out = run_status_command(
+            &deps,
+            Command::RevokeStatus {
+                req_id: 2,
+                status_id: "FAKE-ID".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            Some(ModelDelta::StatusPosted {
+                req_id: 2,
+                status_id: Some("FAKE-ID".into()),
+                error: None,
+            })
+        );
+        assert_eq!(
+            *fake.revokes.lock().unwrap(),
+            vec![("FAKE-ID".to_string(), vec!["a@s.whatsapp.net".to_string()])]
+        );
+        // Unknown status: the identical set cannot be proven — explicit error.
+        let err = run_status_command(
+            &deps,
+            Command::RevokeStatus {
+                req_id: 3,
+                status_id: "missing".into(),
+            },
+        )
+        .await;
+        assert_eq!(err, Err(ErrorCode::Internal));
+        assert_eq!(fake.revokes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn status_mute_link_failure_does_not_persist() {
+        let (deps, fake, db) = deps();
+        *fake.mute_error.lock().unwrap() = Some("down".into());
+        let err = run_status_command(
+            &deps,
+            Command::SetStatusMute {
+                jid: "a@s.whatsapp.net".into(),
+                muted: true,
+            },
+        )
+        .await;
+        assert_eq!(err, Err(ErrorCode::Link));
+        let conn = db.lock().unwrap();
+        assert!(!is_muted(&conn, "a@s.whatsapp.net"));
+    }
+
+    #[tokio::test]
+    async fn status_image_and_video_post_mock() {
+        let (deps, fake, db) = deps();
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("pic.bin");
+        std::fs::write(&img_path, b"\xff\xd8fake-jpeg").unwrap();
+        let vid_path = dir.path().join("clip.bin");
+        std::fs::write(&vid_path, b"fake-video-bytes").unwrap();
+        std::mem::forget(dir);
+        {
+            let conn = db.lock().unwrap();
+            crate::store::media::insert_media(
+                &conn,
+                &crate::store::media::MediaRow {
+                    id: "img1".into(),
+                    mime: "image/jpeg".into(),
+                    local_path: Some(img_path.to_string_lossy().into_owned()),
+                    thumb_blob: Some(vec![9, 9, 9]),
+                    ..Default::default()
+                },
+            );
+            crate::store::media::insert_media(
+                &conn,
+                &crate::store::media::MediaRow {
+                    id: "vid1".into(),
+                    mime: "video/mp4".into(),
+                    local_path: Some(vid_path.to_string_lossy().into_owned()),
+                    thumb_blob: Some(vec![7, 7]),
+                    duration: Some(7),
+                    ..Default::default()
+                },
+            );
+        }
+        let posted = run_status_command(
+            &deps,
+            Command::PostStatusImage {
+                req_id: 11,
+                media_id: "img1".into(),
+                caption: "pic".into(),
+                privacy: "contacts".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            posted,
+            Some(ModelDelta::StatusPosted {
+                req_id: 11,
+                status_id: Some("FAKE-IMG".into()),
+                error: None,
+            })
+        );
+        assert_eq!(*fake.images.lock().unwrap(), vec![3]);
+        let posted = run_status_command(
+            &deps,
+            Command::PostStatusVideo {
+                req_id: 12,
+                media_id: "vid1".into(),
+                caption: "clip".into(),
+                privacy: "contacts".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            posted,
+            Some(ModelDelta::StatusPosted {
+                req_id: 12,
+                status_id: Some("FAKE-VID".into()),
+                error: None,
+            })
+        );
+        assert_eq!(*fake.videos.lock().unwrap(), vec![7]);
+        let conn = db.lock().unwrap();
+        let img = get_status(&conn, "FAKE-IMG").unwrap();
+        assert_eq!(img.kind, "image");
+        assert_eq!(img.media_id.as_deref(), Some("img1"));
+        assert_eq!(img.recipients, vec!["a@s.whatsapp.net".to_string()]);
+        let vid = get_status(&conn, "FAKE-VID").unwrap();
+        assert_eq!(vid.kind, "video");
+        assert_eq!(vid.media_id.as_deref(), Some("vid1"));
+    }
+
+    #[test]
+    fn status_intake_folds_insert_revoke_and_replay() {
+        let (_deps, _fake, db) = deps();
+        let conn = db.lock().unwrap();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let insert = received("status@broadcast", "a@s.whatsapp.net", now_secs - 60);
+        let changed = intake_status_messages(&conn, std::slice::from_ref(&insert));
+        assert_eq!(changed, vec!["a@s.whatsapp.net".to_string()]);
+        assert_eq!(list_statuses(&conn, now_ms()).len(), 1);
+        let mut revoke = insert.clone();
+        revoke.op = ReceivedOp::Revoke {
+            target_id: "MSG1".into(),
+        };
+        let changed = intake_status_messages(&conn, &[revoke]);
+        assert_eq!(changed, vec!["a@s.whatsapp.net".to_string()]);
+        assert!(list_statuses(&conn, now_ms()).is_empty());
+        // Redelivered insert after revoke: stays revoked.
+        let changed = intake_status_messages(&conn, &[insert]);
+        assert!(changed.is_empty());
+        assert!(list_statuses(&conn, now_ms()).is_empty());
+        assert!(get_status(&conn, "MSG1").unwrap().revoked);
+    }
+
+    #[test]
+    fn status_event_intake_persists_audience_and_mute() {
+        use whatsapp_rust::Timestamp;
+        use whatsapp_rust::types::events::{StatusPrivacyUpdate, UserStatusMuteUpdate};
+        use whatsapp_rust::waproto::protobuf::EnumValue;
+        use whatsapp_rust::waproto::whatsapp::sync_action_value::{
+            StatusPrivacyAction, UserStatusMuteAction, status_privacy_action::CustomList,
+        };
+        let (_deps, _fake, db) = deps();
+        let ts = Timestamp::from_millis(1_700_000_000_000).unwrap();
+        // Unknown numeric mode preserved verbatim with its user list.
+        let mut action = StatusPrivacyAction::default();
+        action.mode = Some(EnumValue::Unknown(99));
+        action.user_jid = vec!["x@lid".into()];
+        let ev = StatusPrivacyUpdate::builder()
+            .timestamp(ts)
+            .action(Box::new(action))
+            .from_full_sync(false)
+            .build();
+        let delta = on_status_privacy_update(&ev, &db).expect("audience delta");
+        assert_eq!(
+            delta,
+            ModelDelta::StatusChanged {
+                sender: String::new()
+            }
+        );
+        {
+            let conn = db.lock().unwrap();
+            assert_eq!(
+                crate::store::status::audience(&conn),
+                ("unknown_99".to_string(), vec!["x@lid".to_string()])
+            );
+        }
+        // Custom list: only the selected list's members persist.
+        let mut selected = CustomList::default();
+        selected.is_selected = Some(true);
+        selected.user_jid = vec!["c@lid".into()];
+        let mut unselected = CustomList::default();
+        unselected.is_selected = Some(false);
+        unselected.user_jid = vec!["d@lid".into()];
+        let mut action = StatusPrivacyAction::default();
+        action.mode = Some(EnumValue::from(4));
+        action.custom_lists = vec![selected, unselected];
+        let ev = StatusPrivacyUpdate::builder()
+            .timestamp(ts)
+            .action(Box::new(action))
+            .from_full_sync(false)
+            .build();
+        on_status_privacy_update(&ev, &db).expect("custom-list delta");
+        {
+            let conn = db.lock().unwrap();
+            assert_eq!(
+                crate::store::status::audience(&conn),
+                ("custom_list".to_string(), vec!["c@lid".to_string()])
+            );
+        }
+        // Mute update persists through the store.
+        let mut mute_action = UserStatusMuteAction::default();
+        mute_action.muted = Some(true);
+        let ev = UserStatusMuteUpdate::builder()
+            .jid("a@s.whatsapp.net".parse::<whatsapp_rust::Jid>().unwrap())
+            .muted(true)
+            .timestamp(ts)
+            .action(Box::new(mute_action))
+            .from_full_sync(false)
+            .build();
+        let delta = on_user_status_mute_update(&ev, &db).expect("mute delta");
+        assert_eq!(
+            delta,
+            ModelDelta::StatusChanged {
+                sender: "a@s.whatsapp.net".into()
+            }
+        );
+        let conn = db.lock().unwrap();
+        assert!(is_muted(&conn, "a@s.whatsapp.net"));
     }
 }
