@@ -28,7 +28,7 @@ use whatsapp_rust::{
     InboundDurabilityHook, OwnedNodeRef,
 };
 
-use super::translate::{history_sync_to_rows, inbound_to_row};
+use super::translate::{history_sync_to_rows, inbound_outcome};
 use super::{DomainEvent, EventSink, ModelDelta, ReceiptMark, ReceivedMessage};
 use crate::store::chats::upsert_chat;
 use crate::store::messages::{MessageRow, set_receipt, upsert_message};
@@ -68,24 +68,36 @@ impl IntakeHooks {
         conn.execute_batch("BEGIN IMMEDIATE").map_err(|_| ())?;
         let mut failed = false;
         for m in batch {
-            let row = inbound_to_row(m);
-            if !upsert_message(conn, &row) && !message_exists(conn, &row) {
-                failed = true;
-                break;
-            }
-            // Inbound senders only: own messages carry our own push name,
-            // which must never fill the peer's chat name or contact row.
-            // The DM chat fill is idempotent (only empty names change);
-            // every sender's push name also lands on their contact row
-            // (group members included: `ensure_chat_name` never names a
-            // group chat).
-            if !row.from_me {
-                crate::store::messages::ensure_chat_name(
-                    conn,
-                    &row.chat,
-                    m.info.push_name.as_ref(),
-                );
-                crate::store::names::note_push_name(conn, &row.sender, m.info.push_name.as_ref());
+            // Task 19: edits/revokes/reactions apply in place off the same
+            // outcome the actor notifies from; only fresh traffic inserts.
+            match inbound_outcome(m) {
+                super::translate::IntakeOutcome::Insert(row) => {
+                    if !upsert_message(conn, &row) && !message_exists(conn, &row) {
+                        failed = true;
+                        break;
+                    }
+                    // Inbound senders only: own messages carry our own push name,
+                    // which must never fill the peer's chat name or contact row.
+                    // The DM chat fill is idempotent (only empty names change);
+                    // every sender's push name also lands on their contact row
+                    // (group members included: `ensure_chat_name` never names a
+                    // group chat).
+                    if !row.from_me {
+                        crate::store::messages::ensure_chat_name(
+                            conn,
+                            &row.chat,
+                            m.info.push_name.as_ref(),
+                        );
+                        crate::store::names::note_push_name(
+                            conn,
+                            &row.sender,
+                            m.info.push_name.as_ref(),
+                        );
+                    }
+                }
+                outcome => {
+                    super::message_ops::intake_outcome(conn, &outcome);
+                }
             }
         }
         if failed {
@@ -151,7 +163,7 @@ pub fn import_history_sync(
     sink: &dyn EventSink,
     sync: &wa::HistorySync,
 ) -> usize {
-    let (chats, messages) = history_sync_to_rows(sync);
+    let (chats, outcomes) = history_sync_to_rows(sync);
     for chat in &chats {
         upsert_chat(conn, chat);
     }
@@ -169,10 +181,21 @@ pub fn import_history_sync(
             sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
         }
     }
-    let total = messages.len() as u64;
+    // Task 19: inserts upsert in chat batches (deltas per batch, as
+    // before); edits/revokes/reactions apply in place after the rows they
+    // target landed, then refresh off one delta per changed message.
+    let mut inserts: Vec<MessageRow> = Vec::new();
+    let mut ops: Vec<super::translate::IntakeOutcome> = Vec::new();
+    for outcome in outcomes {
+        match outcome {
+            super::translate::IntakeOutcome::Insert(row) => inserts.push(row),
+            op => ops.push(op),
+        }
+    }
+    let total = inserts.len() as u64;
     let mut by_chat: HashMap<String, Vec<MessageRow>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    for row in messages {
+    for row in inserts {
         let chat = row.chat.clone();
         if !by_chat.contains_key(&chat) {
             order.push(chat.clone());
@@ -184,6 +207,11 @@ pub fn import_history_sync(
     for chat in &order {
         let rows = by_chat.get(chat).expect("inserted above");
         inserted += ingest_batch(conn, sink, chat, rows, total);
+    }
+    for op in &ops {
+        if let Some((chat, msg_id)) = super::message_ops::intake_outcome(conn, op) {
+            sink.emit(DomainEvent::Delta(ModelDelta::MessageChanged { chat, msg_id }));
+        }
     }
     inserted
 }
@@ -220,6 +248,7 @@ pub fn received_to_row(m: &ReceivedMessage) -> MessageRow {
         kind: m.kind.clone(),
         body: m.body.clone(),
         media_id: m.media_id.clone(),
+        quoted_id: m.quoted_id.clone(),
         status: if m.from_me {
             "sent".to_string()
         } else {

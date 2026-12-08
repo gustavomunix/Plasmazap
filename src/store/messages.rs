@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// One row of `messages` (§6). Key: `(chat, id, from_me, sender)`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MessageRow {
     pub chat: String,
     pub id: String,
@@ -174,6 +174,160 @@ pub fn set_receipt(
         (chat, msg_id, participant, kind, ts),
     ) {
         log::warn!("set_receipt failed for {chat}:{msg_id}: {e}");
+    }
+}
+
+/// One message row by `(chat, id)` (Task 19: the message-ops target
+/// lookup). The chat canonicalises like `upsert_message`, so alias-side
+/// ids resolve to the stored row. `None` when no row carries the id.
+pub fn message_by_id(conn: &Connection, chat: &str, id: &str) -> Option<MessageRow> {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    let sql = format!("SELECT {MESSAGE_COLS} FROM messages WHERE chat = ?1 AND id = ?2 LIMIT 1");
+    conn.prepare(&sql)
+        .and_then(|mut q| {
+            q.query_map((canon, id), row_to_message)?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .ok()
+        .and_then(|mut rows| rows.pop())
+}
+
+/// Apply an edit to its target row (Task 19): rewrites body/kind and stamps
+/// `edited_ts` when `ts` is at least the current stamp, so same-ts
+/// redelivery converges and older edits never regress a newer body. The
+/// replacement is also recorded in `message_edits` history (best-effort).
+/// Returns `true` when the target row exists (applied or already current).
+pub fn apply_edit(
+    conn: &Connection,
+    chat: &str,
+    target_id: &str,
+    body: &str,
+    kind: &str,
+    ts: i64,
+) -> bool {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    if let Err(e) = conn.execute(
+        "UPDATE messages SET body = ?3, kind = ?4, edited_ts = ?5
+         WHERE chat = ?1 AND id = ?2 AND (edited_ts IS NULL OR edited_ts <= ?5)",
+        rusqlite::params![canon, target_id, body, kind, ts],
+    ) {
+        log::warn!("apply_edit failed for {canon}:{target_id}: {e}");
+        return false;
+    }
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO message_edits(chat, id, ts, body) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![canon, target_id, ts, body],
+    );
+    message_by_id(conn, &canon, target_id).is_some()
+}
+
+/// Mark a message revoked (Task 19): `kind` becomes `revoked` so the
+/// timeline renders the placeholder; the body stays for forensics.
+/// Idempotent: re-delivery rewrites the same state. Returns target exists.
+pub fn apply_revoke(conn: &Connection, chat: &str, target_id: &str) -> bool {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    if let Err(e) = conn.execute(
+        "UPDATE messages SET revoked = 1, kind = 'revoked' WHERE chat = ?1 AND id = ?2",
+        rusqlite::params![canon, target_id],
+    ) {
+        log::warn!("apply_revoke failed for {canon}:{target_id}: {e}");
+        return false;
+    }
+    message_by_id(conn, &canon, target_id).is_some()
+}
+
+/// Record one reactor's emoji on a message (Task 19): upsert keyed on
+/// `(chat, msg_id, reactor)` so re-reacting replaces their emoji, and an
+/// empty emoji removes it (WA Web's empty-text reaction == sender-revoke).
+/// Always converges (the reactions table holds no foreign keys).
+pub fn set_reaction(
+    conn: &Connection,
+    chat: &str,
+    msg_id: &str,
+    reactor: &str,
+    emoji: &str,
+    ts: i64,
+) {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    let reactor_canon = super::chats::resolve_canonical(conn, reactor);
+    let out = if emoji.trim().is_empty() {
+        conn.execute(
+            "DELETE FROM reactions WHERE chat = ?1 AND msg_id = ?2 AND reactor = ?3",
+            rusqlite::params![canon, msg_id, reactor_canon],
+        )
+        .map(|_| ())
+    } else {
+        conn.execute(
+            "INSERT INTO reactions(chat, msg_id, reactor, emoji, ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(chat, msg_id, reactor) DO UPDATE SET emoji = excluded.emoji, ts = excluded.ts",
+            rusqlite::params![canon, msg_id, reactor_canon, emoji, ts],
+        )
+        .map(|_| ())
+    };
+    if let Err(e) = out {
+        log::warn!("set_reaction failed for {canon}:{msg_id}: {e}");
+    }
+}
+
+/// Aggregated reactions for one message (Task 19): `(emoji, count)` by
+/// count desc, then first-seen — the bubble pill shows the top emojis.
+pub fn reactions_for(conn: &Connection, chat: &str, msg_id: &str) -> Vec<(String, i64)> {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    conn.prepare(
+        "SELECT emoji, count(*), min(ts) FROM reactions
+         WHERE chat = ?1 AND msg_id = ?2 GROUP BY emoji
+         ORDER BY count(*) DESC, min(ts) ASC",
+    )
+    .and_then(|mut q| {
+        q.query_map(rusqlite::params![canon, msg_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+    })
+    .unwrap_or_default()
+}
+
+/// Star or unstar one message row (Task 19). Idempotent; returns target exists.
+pub fn set_starred(conn: &Connection, chat: &str, msg_id: &str, starred: bool) -> bool {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    if let Err(e) = conn.execute(
+        "UPDATE messages SET starred = ?3 WHERE chat = ?1 AND id = ?2",
+        rusqlite::params![canon, msg_id, starred],
+    ) {
+        log::warn!("set_starred failed for {canon}:{msg_id}: {e}");
+        return false;
+    }
+    message_by_id(conn, &canon, msg_id).is_some()
+}
+
+/// All starred messages, newest first, capped at `limit` (Task 19 Starred page).
+pub fn starred_messages(conn: &Connection, limit: i64) -> Vec<MessageRow> {
+    let sql = format!(
+        "SELECT {MESSAGE_COLS} FROM messages WHERE starred = 1
+         ORDER BY ts DESC, rowid DESC LIMIT ?1"
+    );
+    conn.prepare(&sql)
+        .and_then(|mut q| {
+            q.query_map([limit], row_to_message)?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default()
+}
+
+/// Delete one message row locally (Task 19 delete-for-me): the FTS delete
+/// trigger cleans the index. Returns `true` when a row was removed.
+pub fn delete_message_local(conn: &Connection, chat: &str, msg_id: &str) -> bool {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    match conn.execute(
+        "DELETE FROM messages WHERE chat = ?1 AND id = ?2",
+        rusqlite::params![canon, msg_id],
+    ) {
+        Ok(n) => n > 0,
+        Err(e) => {
+            log::warn!("delete_message_local failed for {canon}:{msg_id}: {e}");
+            false
+        }
     }
 }
 
@@ -388,6 +542,122 @@ mod tests {
             .unwrap();
         senders.sort();
         assert_eq!(senders, ["5511999999999@lid"]);
+    }
+
+    // Task 19: message ops — edits, revokes, reactions, stars, delete-for-me.
+    fn seed_text(conn: &Connection, id: &str, body: &str, ts: i64) {
+        let mut m = msg(id);
+        m.body = body.to_string();
+        m.kind = "text".to_string();
+        m.ts = ts;
+        m.server_ts = ts;
+        assert!(upsert_message(conn, &m));
+    }
+
+    #[test]
+    fn apply_edit_rewrites_body_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed_text(&conn, "m1", "v1", 100);
+        assert!(apply_edit(&conn, "chat1@s.whatsapp.net", "m1", "v2", "text", 200));
+        let row = message_by_id(&conn, "chat1@s.whatsapp.net", "m1").unwrap();
+        assert_eq!(row.body, "v2");
+        assert_eq!(row.edited_ts, Some(200));
+        // Redelivery converges (same ts rewrites, never duplicates history).
+        assert!(apply_edit(&conn, "chat1@s.whatsapp.net", "m1", "v2", "text", 200));
+        // Older edits never regress a newer body.
+        assert!(apply_edit(&conn, "chat1@s.whatsapp.net", "m1", "v1", "text", 100));
+        let row = message_by_id(&conn, "chat1@s.whatsapp.net", "m1").unwrap();
+        assert_eq!(row.body, "v2");
+        assert_eq!(row.edited_ts, Some(200));
+        // Missing target: nothing to converge.
+        assert!(!apply_edit(&conn, "chat1@s.whatsapp.net", "nope", "v2", "text", 200));
+    }
+
+    #[test]
+    fn apply_revoke_marks_row_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed_text(&conn, "m1", "hello", 100);
+        assert!(apply_revoke(&conn, "chat1@s.whatsapp.net", "m1"));
+        let row = message_by_id(&conn, "chat1@s.whatsapp.net", "m1").unwrap();
+        assert!(row.revoked);
+        assert_eq!(row.kind, "revoked");
+        assert!(apply_revoke(&conn, "chat1@s.whatsapp.net", "m1"));
+        assert!(!apply_revoke(&conn, "chat1@s.whatsapp.net", "nope"));
+    }
+
+    #[test]
+    fn reactions_upsert_remove_and_aggregate() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed_text(&conn, "m1", "hello", 100);
+        set_reaction(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            "a@s.whatsapp.net",
+            "👍",
+            110,
+        );
+        set_reaction(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            "b@s.whatsapp.net",
+            "👍",
+            111,
+        );
+        set_reaction(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            "c@s.whatsapp.net",
+            "❤️",
+            112,
+        );
+        // Same reactor re-reacting replaces their emoji, never duplicates.
+        set_reaction(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            "a@s.whatsapp.net",
+            "❤️",
+            113,
+        );
+        let agg = reactions_for(&conn, "chat1@s.whatsapp.net", "m1");
+        assert_eq!(agg, vec![("❤️".to_string(), 2), ("👍".to_string(), 1)]);
+        // Empty emoji removes that reactor's reaction.
+        set_reaction(&conn, "chat1@s.whatsapp.net", "m1", "b@s.whatsapp.net", "", 114);
+        let agg = reactions_for(&conn, "chat1@s.whatsapp.net", "m1");
+        assert_eq!(agg, vec![("❤️".to_string(), 2)]);
+    }
+
+    #[test]
+    fn starred_flag_and_starred_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed_text(&conn, "m1", "keep", 100);
+        seed_text(&conn, "m2", "skip", 200);
+        assert!(starred_messages(&conn, 50).is_empty());
+        assert!(set_starred(&conn, "chat1@s.whatsapp.net", "m1", true));
+        assert!(!set_starred(&conn, "chat1@s.whatsapp.net", "nope", true));
+        let starred = starred_messages(&conn, 50);
+        assert_eq!(starred.len(), 1);
+        assert_eq!(starred[0].id, "m1");
+        assert!(starred[0].starred);
+        assert!(set_starred(&conn, "chat1@s.whatsapp.net", "m1", false));
+        assert!(starred_messages(&conn, 50).is_empty());
+    }
+
+    #[test]
+    fn delete_message_local_removes_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed_text(&conn, "m1", "bye", 100);
+        assert!(delete_message_local(&conn, "chat1@s.whatsapp.net", "m1"));
+        assert!(message_by_id(&conn, "chat1@s.whatsapp.net", "m1").is_none());
+        assert!(!delete_message_local(&conn, "chat1@s.whatsapp.net", "m1"));
     }
 
     #[test]

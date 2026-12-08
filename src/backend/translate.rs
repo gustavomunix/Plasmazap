@@ -7,8 +7,10 @@
 use whatsapp_rust::types::events::{
     ArchiveUpdate, BusinessStatusUpdate, ChatPresenceUpdate, ClearChatUpdate, ContactUpdate,
     ContactUpdated, DeleteChatUpdate, Event, GroupUpdate, InboundMessage, LockChatUpdate,
-    MarkChatAsReadUpdate, MuteUpdate, PinUpdate, PresenceUpdate, Receipt,
+    MarkChatAsReadUpdate, MuteUpdate, PinUpdate, PresenceUpdate, Receipt, StarUpdate,
 };
+
+use super::ReceivedOp;
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus};
 use whatsapp_rust::waproto::whatsapp as wa;
 
@@ -27,17 +29,67 @@ pub enum MessageContent {
         kind: String,
         caption: Option<String>,
     },
+    /// Incoming reaction (`reaction_message.key` names the target; an empty
+    /// `text` removes the reactor's reaction). Never a row: applied to the
+    /// target via [`IntakeOutcome::React`].
     Reaction {
+        target_id: Option<String>,
         text: String,
     },
     Poll {
         question: String,
     },
-    /// Deleted message (`ProtocolMessage` revoke): renders a "Message
-    /// deleted" placeholder row (never drops traffic).
-    Revoked,
+    /// Edited replacement (`protocol_message.edited_message`, `MESSAGE_EDIT`
+    /// type; `key.id` names the target). Never a row: applied to the target
+    /// via [`IntakeOutcome::Edit`].
+    Edited {
+        target_id: String,
+        content: Box<MessageContent>,
+    },
+    /// Deleted message (`protocol_message` revoke; `key.id` names the target
+    /// when present). A target-less revoke still renders a "Message deleted"
+    /// placeholder row (never drops traffic).
+    Revoked {
+        target_id: Option<String>,
+    },
     /// Unknown type: still renders a placeholder row (never drops traffic).
     Unsupported,
+}
+
+/// Quoted (replied-to) message reference from `ContextInfo`: the stanza id
+/// plus the original sender when the wire named one. The chat is implied
+/// (quotes always target the open chat).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuoteRef {
+    pub id: String,
+    pub sender: Option<String>,
+}
+
+/// Inbound intake decision for one classified payload (Task 19): inserts for
+/// fresh traffic, in-place applications for edits/revokes/reactions,
+/// `Drop` for target-less operations that name nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IntakeOutcome {
+    Insert(MessageRow),
+    Edit {
+        chat: String,
+        target_id: String,
+        body: String,
+        kind: String,
+        ts: i64,
+    },
+    Revoke {
+        chat: String,
+        target_id: String,
+    },
+    React {
+        chat: String,
+        target_id: String,
+        sender: String,
+        emoji: String,
+        ts: i64,
+    },
+    Drop,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -56,12 +108,38 @@ fn media_id_of(sha256: &Option<Vec<u8>>) -> Option<String> {
     sha256.as_ref().map(|b| hex(b))
 }
 
+/// Target id carried by a `protocol_message` (`key.id`), if it names one.
+fn protocol_target(pm: &wa::message::ProtocolMessage) -> Option<String> {
+    pm.key
+        .as_option()
+        .and_then(|k| k.id.clone())
+        .filter(|id| !id.is_empty())
+}
+
 /// Classify a decrypted `wa::Message` (field reads only, never copied code).
 pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
-    if let Some(pm) = msg.protocol_message.as_option()
-        && pm.r#type == Some(wa::message::protocol_message::Type::Revoke)
-    {
-        return MessageContent::Revoked;
+    if let Some(pm) = msg.protocol_message.as_option() {
+        match pm.r#type {
+            Some(wa::message::protocol_message::Type::Revoke) => {
+                return MessageContent::Revoked {
+                    target_id: protocol_target(pm),
+                };
+            }
+            Some(wa::message::protocol_message::Type::MessageEdit) => {
+                if let (Some(target_id), Some(edited)) = (
+                    protocol_target(pm),
+                    pm.edited_message.as_option().map(wa_to_content),
+                ) {
+                    return MessageContent::Edited {
+                        target_id,
+                        content: Box::new(edited),
+                    };
+                }
+                // A target-less edit names nothing: fall through to the
+                // plain classification below (usually `Unsupported`).
+            }
+            _ => {}
+        }
     }
     if let Some(body) = msg.conversation.clone() {
         return MessageContent::Text { body };
@@ -110,6 +188,11 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
     }
     if let Some(re) = msg.reaction_message.as_option() {
         return MessageContent::Reaction {
+            target_id: re
+                .key
+                .as_option()
+                .and_then(|k| k.id.clone())
+                .filter(|id| !id.is_empty()),
             text: re.text.clone().unwrap_or_default(),
         };
     }
@@ -140,10 +223,78 @@ fn content_to_row_parts(content: MessageContent) -> (String, String, Option<Stri
             kind,
             caption,
         } => (kind, caption.unwrap_or_default(), media_id, false),
-        MessageContent::Reaction { text } => ("reaction".to_string(), text, None, false),
+        MessageContent::Reaction { text, .. } => ("reaction".to_string(), text, None, false),
         MessageContent::Poll { question } => ("poll".to_string(), question, None, false),
-        MessageContent::Revoked => ("revoked".to_string(), String::new(), None, true),
+        MessageContent::Edited { content, .. } => content_to_row_parts(*content),
+        MessageContent::Revoked { .. } => ("revoked".to_string(), String::new(), None, true),
         MessageContent::Unsupported => ("unsupported".to_string(), String::new(), None, false),
+    }
+}
+
+/// Displayable replacement carried by an edit: text and media-caption edits
+/// rewrite the row; edits to reactions/polls/revokes name no replacement.
+fn edit_replacement(content: &MessageContent) -> Option<(String, String)> {
+    match content {
+        MessageContent::Text { body } => Some(("text".to_string(), body.clone())),
+        MessageContent::Media {
+            kind, caption, ..
+        } => Some((kind.clone(), caption.clone().unwrap_or_default())),
+        _ => None,
+    }
+}
+
+/// Quoted reference for one decrypted payload: `extended_text_message`
+/// context info only (text replies; the only quote shape the timeline
+/// renders). Media-quote stanzas keep no quoted preview in v1.
+pub fn quote_of(msg: &wa::Message) -> Option<QuoteRef> {
+    let ctx = msg
+        .extended_text_message
+        .as_option()?
+        .context_info
+        .as_option()?;
+    let id = ctx.stanza_id.clone().filter(|id| !id.is_empty())?;
+    Some(QuoteRef {
+        id,
+        sender: ctx.participant.clone(),
+    })
+}
+
+/// Intake decision for one live inbound message: inserts for fresh traffic,
+/// in-place applications for edits/revokes/reactions, `Drop` for
+/// operations that name no target.
+pub fn inbound_outcome(m: &InboundMessage) -> IntakeOutcome {
+    let info = &m.info;
+    let chat = info.source.chat.to_string();
+    let ts = info.timestamp.as_secs();
+    match wa_to_content(&m.message) {
+        MessageContent::Edited { target_id, content } => {
+            match edit_replacement(&content) {
+                Some((kind, body)) => IntakeOutcome::Edit {
+                    chat,
+                    target_id,
+                    body,
+                    kind,
+                    ts,
+                },
+                None => IntakeOutcome::Drop,
+            }
+        }
+        MessageContent::Revoked { target_id } => match target_id {
+            Some(target_id) => IntakeOutcome::Revoke { chat, target_id },
+            // Target-less revokes keep the current placeholder-row behaviour.
+            None => IntakeOutcome::Insert(inbound_to_row(m)),
+        },
+        MessageContent::Reaction { target_id, text } => match target_id {
+            Some(target_id) => IntakeOutcome::React {
+                chat,
+                target_id,
+                sender: info.source.sender.to_string(),
+                emoji: text,
+                ts,
+            },
+            None => IntakeOutcome::Drop,
+        },
+        _ => IntakeOutcome::Insert(inbound_to_row(m)),
     }
 }
 
@@ -162,6 +313,7 @@ pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
         kind,
         body,
         media_id,
+        quoted_id: quote_of(&m.message).map(|q| q.id),
         revoked,
         status: if info.source.is_from_me {
             "sent".to_string()
@@ -248,6 +400,11 @@ fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<Messag
         kind,
         body,
         media_id,
+        quoted_id: info
+            .message
+            .as_option()
+            .and_then(quote_of)
+            .map(|q| q.id),
         revoked,
         status: if from_me {
             "sent".to_string()
@@ -258,17 +415,56 @@ fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<Messag
     })
 }
 
+/// Intake decision for one history-sync message: inserts for fresh traffic,
+/// in-place applications for edits/revokes/reactions. Unlike the live path,
+/// target-less revokes still insert their placeholder row (history import
+/// never drops keyed traffic), and target-less edits/reactions drop.
+fn history_message_outcome(chat: &str, msg: &wa::HistorySyncMsg) -> Option<IntakeOutcome> {
+    let info = msg.message.as_option()?;
+    let payload = info.message.as_option()?;
+    let ts = info.message_timestamp.unwrap_or(0) as i64;
+    let (sender, _from_me) = history_message_sender(chat, msg)?;
+    match wa_to_content(payload) {
+        MessageContent::Edited { target_id, content } => {
+            edit_replacement(&content).map(|(kind, body)| IntakeOutcome::Edit {
+                chat: chat.to_string(),
+                target_id,
+                body,
+                kind,
+                ts,
+            })
+        }
+        MessageContent::Revoked { target_id } => match target_id {
+            Some(target_id) => Some(IntakeOutcome::Revoke {
+                chat: chat.to_string(),
+                target_id,
+            }),
+            None => history_message_to_row(chat, msg).map(IntakeOutcome::Insert),
+        },
+        MessageContent::Reaction { target_id, text } => target_id.map(|target_id| {
+            IntakeOutcome::React {
+                chat: chat.to_string(),
+                target_id,
+                sender,
+                emoji: text,
+                ts,
+            }
+        }),
+        _ => history_message_to_row(chat, msg).map(IntakeOutcome::Insert),
+    }
+}
+
 /// History-sync decode helper (F4): one chat row per conversation plus one
-/// message row per keyed message, mirroring the live `inbound_to_row`
+/// intake outcome per keyed message, mirroring the live `inbound_outcome`
 /// mapping. Pure: no DB, no network.
-pub fn history_sync_to_rows(sync: &wa::HistorySync) -> (Vec<ChatRow>, Vec<MessageRow>) {
+pub fn history_sync_to_rows(sync: &wa::HistorySync) -> (Vec<ChatRow>, Vec<IntakeOutcome>) {
     let mut chats = Vec::with_capacity(sync.conversations.len());
     let mut messages = Vec::new();
     for conv in &sync.conversations {
         chats.push(history_conversation_to_chat(conv));
         for msg in &conv.messages {
-            if let Some(row) = history_message_to_row(&conv.id, msg) {
-                messages.push(row);
+            if let Some(outcome) = history_message_outcome(&conv.id, msg) {
+                messages.push(outcome);
             }
         }
     }
@@ -383,6 +579,17 @@ fn mark_read_to_domain(u: &MarkChatAsReadUpdate) -> Option<DomainEvent> {
     })
 }
 
+/// Task 19: a star flag maps onto a domain event; an absent flag (the
+/// action carries no star state) maps to `None`, like every other Task 13
+/// arm — the mirror never fabricates a state the phone did not send.
+fn star_to_domain(u: &StarUpdate) -> Option<DomainEvent> {
+    u.action.starred.map(|starred| DomainEvent::MessageStarred {
+        chat: u.chat_jid.to_string(),
+        msg_id: u.message_id.clone(),
+        starred,
+    })
+}
+
 fn delete_to_domain(u: &DeleteChatUpdate) -> Option<DomainEvent> {
     Some(DomainEvent::ChatDeleted {
         jid: u.jid.to_string(),
@@ -426,17 +633,50 @@ fn group_to_domain(g: &GroupUpdate) -> DomainEvent {
 }
 
 fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
-    let row = inbound_to_row(m);
+    let info = &m.info;
+    // Task 19: the op rides with the payload so the actor backstop applies
+    // the same outcome the durability hook committed (no re-classification).
+    let (kind, body, media_id, op) = match inbound_outcome(m) {
+        IntakeOutcome::Insert(row) => (row.kind, row.body, row.media_id, ReceivedOp::Insert),
+        IntakeOutcome::Edit {
+            target_id,
+            body,
+            kind,
+            ..
+        } => (kind, body, None, ReceivedOp::Edit { target_id }),
+        IntakeOutcome::Revoke { target_id, .. } => (
+            "revoked".to_string(),
+            String::new(),
+            None,
+            ReceivedOp::Revoke { target_id },
+        ),
+        IntakeOutcome::React {
+            target_id, emoji, ..
+        } => (
+            "reaction".to_string(),
+            emoji.clone(),
+            None,
+            ReceivedOp::React { target_id, emoji },
+        ),
+        IntakeOutcome::Drop => (
+            "unsupported".to_string(),
+            String::new(),
+            None,
+            ReceivedOp::Drop,
+        ),
+    };
     ReceivedMessage {
-        chat: row.chat,
-        msg_id: row.id,
-        sender: row.sender,
-        from_me: row.from_me,
-        ts: row.ts,
-        kind: row.kind,
-        body: row.body,
-        media_id: row.media_id,
-        push_name: m.info.push_name.to_string(),
+        chat: info.source.chat.to_string(),
+        msg_id: info.id.to_string(),
+        sender: info.source.sender.to_string(),
+        from_me: info.source.is_from_me,
+        ts: info.timestamp.as_secs(),
+        kind,
+        body,
+        media_id,
+        quoted_id: quote_of(&m.message).map(|q| q.id),
+        push_name: info.push_name.to_string(),
+        op,
     }
 }
 
@@ -495,6 +735,11 @@ pub fn event_to_domain(ev: &Event) -> Option<DomainEvent> {
         Event::MarkChatAsReadUpdate(u) => mark_read_to_domain(u)?,
         Event::DeleteChatUpdate(u) => delete_to_domain(u)?,
         Event::ClearChatUpdate(u) => clear_to_domain(u)?,
+        Event::StarUpdate(u) => return star_to_domain(u),
+        Event::DeleteMessageForMeUpdate(u) => DomainEvent::MessageDeleted {
+            chat: u.chat_jid.to_string(),
+            msg_id: u.message_id.clone(),
+        },
         Event::HistorySync(sync) => DomainEvent::HistorySynced {
             sync_type: sync.sync_type(),
             progress: sync.progress(),
@@ -598,7 +843,10 @@ mod tests {
         pm.r#type = Some(wa::message::protocol_message::Type::Revoke);
         let mut payload = wa::Message::default();
         payload.protocol_message = MessageField::some(pm);
-        assert_eq!(wa_to_content(&payload), MessageContent::Revoked);
+        assert_eq!(
+            wa_to_content(&payload),
+            MessageContent::Revoked { target_id: None }
+        );
         let row = inbound_to_row(&inbound(
             payload,
             "a@s.whatsapp.net",
@@ -1037,6 +1285,184 @@ mod tests {
             })
         );
         assert_eq!(event_to_domain(&mark_read_ev(None)), None);
+    }
+
+    // Task 19: message ops — edits, revokes, reactions, quotes, stars.
+    fn edit_msg(target_id: &str, new_body: &str) -> wa::Message {
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some("c@s.whatsapp.net".to_string());
+        key.from_me = Some(false);
+        key.id = Some(target_id.to_string());
+        let mut edited = wa::Message::default();
+        edited.conversation = Some(new_body.to_string());
+        let mut pm = wa::message::ProtocolMessage::default();
+        pm.key = MessageField::some(key);
+        pm.r#type = Some(wa::message::protocol_message::Type::MessageEdit);
+        pm.edited_message = MessageField::some(edited);
+        let mut payload = wa::Message::default();
+        payload.protocol_message = MessageField::some(pm);
+        payload
+    }
+
+    #[test]
+    fn edit_protocol_message_maps_to_edit_outcome() {
+        let m = inbound(
+            edit_msg("T1", "v2"),
+            "c@s.whatsapp.net",
+            "a@s.whatsapp.net",
+            "E9",
+        );
+        match inbound_outcome(&m) {
+            IntakeOutcome::Edit {
+                chat,
+                target_id,
+                body,
+                kind,
+                ts,
+            } => {
+                assert_eq!(chat, "c@s.whatsapp.net");
+                assert_eq!(target_id, "T1");
+                assert_eq!(body, "v2");
+                assert_eq!(kind, "text");
+                assert_eq!(ts, TS_MILLIS / 1000);
+            }
+            other => panic!("expected Edit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn revoke_with_key_maps_to_revoke_outcome() {
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some("c@s.whatsapp.net".to_string());
+        key.from_me = Some(true);
+        key.id = Some("T1".to_string());
+        let mut pm = wa::message::ProtocolMessage::default();
+        pm.key = MessageField::some(key);
+        pm.r#type = Some(wa::message::protocol_message::Type::Revoke);
+        let mut payload = wa::Message::default();
+        payload.protocol_message = MessageField::some(pm);
+        let m = inbound(
+            payload,
+            "c@s.whatsapp.net",
+            "a@s.whatsapp.net",
+            "R9",
+        );
+        match inbound_outcome(&m) {
+            IntakeOutcome::Revoke { chat, target_id } => {
+                assert_eq!(chat, "c@s.whatsapp.net");
+                assert_eq!(target_id, "T1");
+            }
+            other => panic!("expected Revoke, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reaction_with_key_maps_to_react_outcome() {
+        let mut key = wa::MessageKey::default();
+        key.id = Some("T1".to_string());
+        let mut re = ReactionMessage::default();
+        re.key = MessageField::some(key);
+        re.text = Some("❤️".to_string());
+        let mut msg = wa::Message::default();
+        msg.reaction_message = MessageField::some(re);
+        let m = inbound(msg, "c@s.whatsapp.net", "a@s.whatsapp.net", "R1");
+        match inbound_outcome(&m) {
+            IntakeOutcome::React {
+                chat,
+                target_id,
+                sender,
+                emoji,
+                ..
+            } => {
+                assert_eq!(chat, "c@s.whatsapp.net");
+                assert_eq!(target_id, "T1");
+                assert_eq!(sender, "a@s.whatsapp.net");
+                assert_eq!(emoji, "❤️");
+            }
+            other => panic!("expected React, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quote_stanza_id_extracts_from_extended_text() {
+        let mut ctx = wa::ContextInfo::default();
+        ctx.stanza_id = Some("Q7".to_string());
+        ctx.participant = Some("a@s.whatsapp.net".to_string());
+        let mut ext = ExtendedTextMessage::default();
+        ext.text = Some("replying".to_string());
+        ext.context_info = MessageField::some(ctx);
+        let mut msg = wa::Message::default();
+        msg.extended_text_message = MessageField::some(ext);
+        let quote = quote_of(&msg).expect("reply carries its stanza id");
+        assert_eq!(quote.id, "Q7");
+        assert_eq!(quote.sender.as_deref(), Some("a@s.whatsapp.net"));
+        // Plain text carries no quote.
+        assert_eq!(quote_of(&text_msg("plain")), None);
+    }
+
+    use whatsapp_rust::types::events::{DeleteMessageForMeUpdate, StarUpdate};
+
+    fn star_ev(starred: Option<bool>) -> Event {
+        let mut action = wa::sync_action_value::StarAction::default();
+        action.starred = starred;
+        Event::StarUpdate(
+            StarUpdate::builder()
+                .chat_jid("c@s.whatsapp.net".parse().unwrap())
+                .maybe_participant_jid(None)
+                .message_id("T1".to_string())
+                .from_me(false)
+                .timestamp(ts())
+                .maybe_action_timestamp(None)
+                .action(Box::new(action))
+                .from_full_sync(false)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn star_update_maps_to_message_starred() {
+        assert_eq!(
+            event_to_domain(&star_ev(Some(true))),
+            Some(DomainEvent::MessageStarred {
+                chat: "c@s.whatsapp.net".into(),
+                msg_id: "T1".into(),
+                starred: true,
+            })
+        );
+        assert_eq!(
+            event_to_domain(&star_ev(Some(false))),
+            Some(DomainEvent::MessageStarred {
+                chat: "c@s.whatsapp.net".into(),
+                msg_id: "T1".into(),
+                starred: false,
+            })
+        );
+        assert_eq!(event_to_domain(&star_ev(None)), None);
+    }
+
+    #[test]
+    fn delete_for_me_update_maps_to_message_deleted() {
+        let ev = Event::DeleteMessageForMeUpdate(
+            DeleteMessageForMeUpdate::builder()
+                .chat_jid("c@s.whatsapp.net".parse().unwrap())
+                .maybe_participant_jid(None)
+                .message_id("T1".to_string())
+                .from_me(false)
+                .timestamp(ts())
+                .maybe_action_timestamp(None)
+                .action(Box::new(
+                    wa::sync_action_value::DeleteMessageForMeAction::default(),
+                ))
+                .from_full_sync(false)
+                .build(),
+        );
+        assert_eq!(
+            event_to_domain(&ev),
+            Some(DomainEvent::MessageDeleted {
+                chat: "c@s.whatsapp.net".into(),
+                msg_id: "T1".into(),
+            })
+        );
     }
 
     #[test]
