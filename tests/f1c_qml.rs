@@ -215,6 +215,58 @@ fn contact_info_page_reads_backend_json_when_present() {
 }
 
 #[test]
+fn avatar_stays_within_its_box() {
+    // Elements.Avatar must carry a bounded implicit size and clip, so
+    // call sites without explicit sizes cannot overflow (Kaidan Avatar
+    // has a fixed implicit size).
+    let avatar = include_str!("../src/qml/elements/Avatar.qml");
+    assert!(
+        avatar.contains("implicitWidth: Kirigami.Units.gridUnit * 2.5"),
+        "Elements.Avatar must bound its implicitWidth"
+    );
+    assert!(
+        avatar.contains("implicitHeight: Kirigami.Units.gridUnit * 2.5"),
+        "Elements.Avatar must bound its implicitHeight"
+    );
+    assert!(
+        avatar.contains("clip: true"),
+        "Elements.Avatar must clip to its box"
+    );
+    // Icon-only rail footer: avatar pinned to iconSizes.medium inside an
+    // Item wrapper, never filling the whole ToolButton.
+    let rail = include_str!("../src/qml/nav/NavRail.qml");
+    assert!(
+        rail.contains("contentItem: Item {"),
+        "icon-only footer avatar must sit in a sized Item wrapper"
+    );
+    let footer = block_after(rail, "contentItem: Item {", 800);
+    assert!(
+        footer.contains("width: Kirigami.Units.iconSizes.medium"),
+        "icon-only footer avatar must be pinned to iconSizes.medium"
+    );
+    assert!(
+        footer.contains("anchors.centerIn: parent"),
+        "icon-only footer avatar must center in its wrapper"
+    );
+    // Chat header avatar: max size cap plus vertical centering, and no
+    // negative top margin pushing it past the header content box.
+    let chat = include_str!("../src/qml/chat/ChatPage.qml");
+    let header = block_after(chat, "id: avatarActionButton", 2500);
+    assert!(
+        header.contains("Layout.maximumWidth: Kirigami.Units.gridUnit * 2.5"),
+        "header avatar must cap its maximumWidth"
+    );
+    assert!(
+        header.contains("Layout.alignment: Qt.AlignVCenter"),
+        "header avatar must center vertically"
+    );
+    assert!(
+        !header.contains("Layout.topMargin: -Kirigami.Units.mediumSpacing"),
+        "header button must not overshoot with a negative top margin"
+    );
+}
+
+#[test]
 fn chat_page_guards_double_open_newest() {
     let qml = include_str!("../src/qml/chat/ChatPage.qml");
     assert!(

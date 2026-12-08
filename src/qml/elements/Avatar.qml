@@ -10,10 +10,17 @@
 // there is no picture, and a person/group Breeze icon when there is no
 // name either.
 import QtQuick
+import org.kde.kirigami as Kirigami
 import org.kde.kirigamiaddons.components as Components
 
 Components.Avatar {
     id: root
+
+    // Bounded box (Kaidan Avatar idiom): call sites without explicit sizes
+    // get a fixed grid, and nothing paints past it.
+    implicitWidth: Kirigami.Units.gridUnit * 2.5
+    implicitHeight: Kirigami.Units.gridUnit * 2.5
+    clip: true
 
     // `file://` URL of the cached picture ("" when none is cached).
     property string avatarUrl: ""

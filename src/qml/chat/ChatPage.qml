@@ -165,7 +165,6 @@ Kirigami.ScrollablePage {
                 id: avatarActionButton
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.topMargin: -Kirigami.Units.mediumSpacing
                 Layout.leftMargin: -Kirigami.Units.smallSpacing
                 hoverEnabled: true
                 Accessible.name: page.chatName !== "" ? i18nc("@info:accessibility", "Open details for %1", page.chatName) : i18nc("@info:accessibility", "Open chat details")
@@ -177,6 +176,9 @@ Kirigami.ScrollablePage {
                     Elements.Avatar {
                         Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
                         Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
+                        Layout.maximumWidth: Kirigami.Units.gridUnit * 2.5
+                        Layout.maximumHeight: Kirigami.Units.gridUnit * 2.5
+                        Layout.alignment: Qt.AlignVCenter
                         avatarUrl: page.chatAvatarUrl
                         displayName: page.chatName
                         isGroup: page.chatIsGroup
