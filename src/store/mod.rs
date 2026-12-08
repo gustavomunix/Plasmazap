@@ -62,9 +62,9 @@ pub fn open_app_db(path: &Path, key_hex: &str) -> Result<Connection, StoreError>
     // §H: the key must be the first statement; silence SQLCipher's stderr log for the strict smoke test.
     conn.pragma_update(None, "cipher_log_level", "NONE").ok();
     conn.pragma_update(None, "key", format!("x'{key_hex}'"))?;
-    if let Err(e) =
-        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
-    {
+    if let Err(e) = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    }) {
         if is_probably_encrypted(path) {
             return Err(StoreError::WrongKey);
         }
@@ -95,9 +95,16 @@ mod tests {
     fn opens_and_persists() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("app.db");
-        open_app_db(&p, KEY).unwrap().execute("INSERT INTO settings VALUES ('a', 'b')", []).unwrap();
+        open_app_db(&p, KEY)
+            .unwrap()
+            .execute("INSERT INTO settings VALUES ('a', 'b')", [])
+            .unwrap();
         let c = open_app_db(&p, KEY).unwrap();
-        let v: String = c.query_row("SELECT value FROM settings WHERE key = 'a'", [], |r| r.get(0)).unwrap();
+        let v: String = c
+            .query_row("SELECT value FROM settings WHERE key = 'a'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(v, "b");
     }
 
@@ -106,7 +113,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("app.db");
         drop(open_app_db(&p, KEY).unwrap());
-        assert!(matches!(open_app_db(&p, OTHER).unwrap_err(), StoreError::WrongKey));
+        assert!(matches!(
+            open_app_db(&p, OTHER).unwrap_err(),
+            StoreError::WrongKey
+        ));
     }
 
     #[test]
@@ -134,7 +144,9 @@ mod tests {
     fn user_version_is_1() {
         let d = tempfile::tempdir().unwrap();
         let c = open_app_db(&d.path().join("app.db"), KEY).unwrap();
-        let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        let v: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
         assert_eq!(v, 1);
     }
 }

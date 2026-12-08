@@ -23,13 +23,13 @@ use whatsapp_rust::types::events::{InboundMessage, LazyHistorySync};
 use whatsapp_rust::wacore::history_sync::MAX_DECOMPRESSED;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{
-    GroupNotificationDurabilityHook, HistorySyncAdmission, HistorySyncCaptureHook, HistorySyncDecision,
-    HistorySyncDurabilityHook, HistorySyncKey, HistorySyncMetadata, InboundDurabilityHook,
-    OwnedNodeRef,
+    GroupNotificationDurabilityHook, HistorySyncAdmission, HistorySyncCaptureHook,
+    HistorySyncDecision, HistorySyncDurabilityHook, HistorySyncKey, HistorySyncMetadata,
+    InboundDurabilityHook, OwnedNodeRef,
 };
 
-use super::{DomainEvent, EventSink, ModelDelta, ReceiptMark, ReceivedMessage};
 use super::translate::{history_sync_to_rows, inbound_to_row};
+use super::{DomainEvent, EventSink, ModelDelta, ReceiptMark, ReceivedMessage};
 use crate::store::chats::upsert_chat;
 use crate::store::messages::{MessageRow, set_receipt, upsert_message};
 
@@ -47,7 +47,9 @@ pub struct IntakeHooks {
 
 impl IntakeHooks {
     pub fn new() -> Self {
-        Self { db: tokio::sync::Mutex::new(None) }
+        Self {
+            db: tokio::sync::Mutex::new(None),
+        }
     }
 
     /// Attach `app.db`; until then [`IntakeHooks::persist`] reports not
@@ -78,7 +80,11 @@ impl IntakeHooks {
             // (group members included: `ensure_chat_name` never names a
             // group chat).
             if !row.from_me {
-                crate::store::messages::ensure_chat_name(conn, &row.chat, m.info.push_name.as_ref());
+                crate::store::messages::ensure_chat_name(
+                    conn,
+                    &row.chat,
+                    m.info.push_name.as_ref(),
+                );
                 crate::store::names::note_push_name(conn, &row.sender, m.info.push_name.as_ref());
             }
         }
@@ -152,8 +158,10 @@ pub fn import_history_sync(
     // Ranked names land after the raw conversation rows so the chain (never
     // worse-over-better) refines what history sync provided.
     import_history_names(conn, sync);
-    let mut refreshed: Vec<String> =
-        chats.iter().map(|c| crate::store::chats::resolve_canonical(conn, &c.jid)).collect();
+    let mut refreshed: Vec<String> = chats
+        .iter()
+        .map(|c| crate::store::chats::resolve_canonical(conn, &c.jid))
+        .collect();
     refreshed.extend(crate::store::names::backfill_chat_names(conn));
     let mut seen = std::collections::HashSet::new();
     for jid in refreshed {
@@ -212,7 +220,11 @@ pub fn received_to_row(m: &ReceivedMessage) -> MessageRow {
         kind: m.kind.clone(),
         body: m.body.clone(),
         media_id: m.media_id.clone(),
-        status: if m.from_me { "sent".to_string() } else { "delivered".to_string() },
+        status: if m.from_me {
+            "sent".to_string()
+        } else {
+            "delivered".to_string()
+        },
         ..MessageRow::default()
     }
 }
@@ -251,9 +263,14 @@ fn import_history_names(conn: &Connection, sync: &wa::HistorySync) {
         // Per-message push names (`WebMessageInfo.pushName`): same rule as
         // the live path — our own push name never fills a contact row.
         for m in &conv.messages {
-            let Some(info) = m.message.as_option() else { continue };
-            let Some(push) =
-                info.push_name.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
+            let Some(info) = m.message.as_option() else {
+                continue;
+            };
+            let Some(push) = info
+                .push_name
+                .as_ref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
             else {
                 continue;
             };
@@ -288,7 +305,9 @@ fn import_history_names(conn: &Connection, sync: &wa::HistorySync) {
         if !names::is_group_jid(&conv.id) {
             continue;
         }
-        let Some(subject) = conv.name.as_ref() else { continue };
+        let Some(subject) = conv.name.as_ref() else {
+            continue;
+        };
         names::note_group_subject(conn, &conv.id, subject);
     }
 }
@@ -335,7 +354,9 @@ impl InboundDurabilityHook for IntakeHooks {
         _client: Arc<Client>,
         batch: &[InboundMessage],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.persist(batch).await.map_err(|()| "app.db persist failed; receipt withheld".into())
+        self.persist(batch)
+            .await
+            .map_err(|()| "app.db persist failed; receipt withheld".into())
     }
 }
 
@@ -411,8 +432,8 @@ impl HistorySyncAdmission for IntakeHooks {
 mod tests {
     use super::*;
     use std::sync::Arc as StdArc;
-    use whatsapp_rust::types::message::{MessageInfo, MessageSource};
     use whatsapp_rust::Timestamp;
+    use whatsapp_rust::types::message::{MessageInfo, MessageSource};
 
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     const TS: i64 = 1_700_000_000;
@@ -438,7 +459,10 @@ mod tests {
             timestamp: Timestamp::from_secs(TS).unwrap(),
             ..Default::default()
         };
-        InboundMessage::builder().message(StdArc::new(msg)).info(StdArc::new(info)).build()
+        InboundMessage::builder()
+            .message(StdArc::new(msg))
+            .info(StdArc::new(info))
+            .build()
     }
 
     fn row(chat: &str, id: &str, ts: i64) -> MessageRow {
@@ -456,7 +480,8 @@ mod tests {
     }
 
     fn row_count(conn: &Connection) -> i64 {
-        conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap()
+        conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap()
     }
 
     struct VecSink(std::sync::Mutex<Vec<DomainEvent>>);
@@ -504,7 +529,10 @@ mod tests {
                 timestamp: Timestamp::from_secs(TS).unwrap(),
                 ..Default::default()
             };
-            InboundMessage::builder().message(StdArc::new(msg)).info(StdArc::new(info)).build()
+            InboundMessage::builder()
+                .message(StdArc::new(msg))
+                .info(StdArc::new(info))
+                .build()
         };
         // Group member push names land on the sender's contact row even
         // though the group chat itself never takes a member's name.
@@ -516,15 +544,21 @@ mod tests {
         assert_eq!(hooks.persist(&[group, dm, own]).await, Ok(()));
         let db = crate::store::open_p1(&_dir.path().join("app.db"), KEY).unwrap();
         let push = |jid: &str| -> String {
-            db.query_row("SELECT push_name FROM contacts WHERE jid = ?1", [jid], |r| r.get(0))
-                .unwrap_or_default()
+            db.query_row(
+                "SELECT push_name FROM contacts WHERE jid = ?1",
+                [jid],
+                |r| r.get(0),
+            )
+            .unwrap_or_default()
         };
         assert_eq!(push("m@s.whatsapp.net"), "Bob");
         assert_eq!(push("c@s.whatsapp.net"), "Ann");
         let n: i64 = db
-            .query_row("SELECT count(*) FROM contacts WHERE jid = 'me@s.whatsapp.net'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM contacts WHERE jid = 'me@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(n, 0);
     }
@@ -536,13 +570,18 @@ mod tests {
         hooks.set_db(Arc::new(Mutex::new(conn))).await;
         let mut m = inbound("c@s.whatsapp.net", "M1", "hi");
         let info = (*m.info).clone();
-        m.info = StdArc::new(MessageInfo { push_name: "Ann".into(), ..info });
+        m.info = StdArc::new(MessageInfo {
+            push_name: "Ann".into(),
+            ..info
+        });
         assert_eq!(hooks.persist(&[m]).await, Ok(()));
         let check = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         let (name, unread, last_ts): (String, i64, i64) = check
-            .query_row("SELECT name, unread, last_ts FROM chats WHERE jid = 'c@s.whatsapp.net'", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_row(
+                "SELECT name, unread, last_ts FROM chats WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .unwrap();
         assert_eq!((name.as_str(), unread, last_ts), ("Ann", 1, TS));
     }
@@ -589,7 +628,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(deltas.contains(&"5511917765309@s.whatsapp.net".to_string()), "{deltas:?}");
+        assert!(
+            deltas.contains(&"5511917765309@s.whatsapp.net".to_string()),
+            "{deltas:?}"
+        );
     }
 
     #[test]
@@ -671,8 +713,9 @@ mod tests {
     fn history_replay_twice_same_row_count() {
         let (_dir, conn) = test_db();
         let sink = VecSink(std::sync::Mutex::new(Vec::new()));
-        let rows: Vec<MessageRow> =
-            (0..10).map(|i| row("c@s.whatsapp.net", &format!("M{i}"), TS + i)).collect();
+        let rows: Vec<MessageRow> = (0..10)
+            .map(|i| row("c@s.whatsapp.net", &format!("M{i}"), TS + i))
+            .collect();
         let first = ingest_batch(&conn, &sink, "c@s.whatsapp.net", &rows, 10);
         assert_eq!(first, 10);
         assert_eq!(row_count(&conn), 10);
@@ -685,8 +728,9 @@ mod tests {
     fn batch_chunks_emit_progress() {
         let (_dir, conn) = test_db();
         let sink = VecSink(std::sync::Mutex::new(Vec::new()));
-        let rows: Vec<MessageRow> =
-            (0..1200).map(|i| row("c@s.whatsapp.net", &format!("M{i:04}"), TS + i)).collect();
+        let rows: Vec<MessageRow> = (0..1200)
+            .map(|i| row("c@s.whatsapp.net", &format!("M{i:04}"), TS + i))
+            .collect();
         let inserted = ingest_batch(&conn, &sink, "c@s.whatsapp.net", &rows, 1200);
         assert_eq!(inserted, 1200);
         let events = sink.0.lock().unwrap().clone();
@@ -792,8 +836,11 @@ mod tests {
     fn zlib_store(raw: &[u8]) -> Vec<u8> {
         let mut out = vec![0x78u8, 0x01];
         let (mut a, mut b) = (1u32, 0u32);
-        let blocks: Vec<&[u8]> =
-            if raw.is_empty() { vec![&raw[..0]] } else { raw.chunks(65535).collect() };
+        let blocks: Vec<&[u8]> = if raw.is_empty() {
+            vec![&raw[..0]]
+        } else {
+            raw.chunks(65535).collect()
+        };
         for (i, block) in blocks.iter().enumerate() {
             out.push(u8::from(i + 1 == blocks.len()));
             let len = block.len() as u16;
@@ -810,7 +857,8 @@ mod tests {
     }
 
     fn chat_count(conn: &Connection) -> i64 {
-        conn.query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0)).unwrap()
+        conn.query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0))
+            .unwrap()
     }
 
     fn compressed_fixture() -> Vec<u8> {
@@ -828,7 +876,9 @@ mod tests {
         assert_eq!(chat_count(&conn), 1);
         assert_eq!(row_count(&conn), 2);
         let body: String = conn
-            .query_row("SELECT body FROM messages WHERE id = 'H1'", [], |r| r.get(0))
+            .query_row("SELECT body FROM messages WHERE id = 'H1'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(body, "hello one");
         let events = sink.0.lock().unwrap().clone();
@@ -840,7 +890,9 @@ mod tests {
             "{events:?}"
         );
         assert!(
-            events.iter().any(|e| matches!(e, DomainEvent::SyncProgress { .. })),
+            events
+                .iter()
+                .any(|e| matches!(e, DomainEvent::SyncProgress { .. })),
             "{events:?}"
         );
     }
@@ -897,7 +949,10 @@ mod tests {
                 .await
                 .is_ok()
         );
-        assert_eq!(hooks.import_history_chunk(&compressed_fixture()).await, Ok(2));
+        assert_eq!(
+            hooks.import_history_chunk(&compressed_fixture()).await,
+            Ok(2)
+        );
         // Undecodable bytes admit without rows: redelivery could never fix them.
         assert_eq!(hooks.import_history_chunk(b"garbage").await, Ok(0));
     }

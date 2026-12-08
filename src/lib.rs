@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// The Task 13 `WaLink::chat_action` match combines a dozen crate client
+// futures into one async block; the compiler-suggested depth covers it.
+#![recursion_limit = "256"]
 // Force-link for `cargo test` (notes §D).
 extern crate cxx_qt_lib_extras;
 

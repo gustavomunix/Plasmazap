@@ -63,12 +63,16 @@ pub trait SecretStore: Send + Sync {
     async fn delete(&self, account_id: &str) -> Result<(), KeystoreError>;
 }
 
-pub async fn get_or_create_key(store: &dyn SecretStore, account_id: &str) -> Result<DbKey, KeystoreError> {
+pub async fn get_or_create_key(
+    store: &dyn SecretStore,
+    account_id: &str,
+) -> Result<DbKey, KeystoreError> {
     if let Some(k) = store.get(account_id).await? {
         return Ok(k);
     }
     let mut b = [0u8; 32];
-    getrandom::fill(&mut b).map_err(|e| KeystoreError::Unavailable(format!("random source: {e}")))?;
+    getrandom::fill(&mut b)
+        .map_err(|e| KeystoreError::Unavailable(format!("random source: {e}")))?;
     let key = DbKey(b);
     store.put(account_id, &key).await?;
     Ok(key)
@@ -95,30 +99,49 @@ fn unavailable(e: oo7::Error) -> KeystoreError {
 }
 
 fn attributes(account_id: &str) -> HashMap<&str, &str> {
-    HashMap::from([("application", APP_ID), ("account", account_id), ("purpose", "app-db")])
+    HashMap::from([
+        ("application", APP_ID),
+        ("account", account_id),
+        ("purpose", "app-db"),
+    ])
 }
 
 #[async_trait]
 impl SecretStore for Oo7Store {
     async fn get(&self, account_id: &str) -> Result<Option<DbKey>, KeystoreError> {
         let kr = Self::keyring().await?;
-        let items = kr.search_items(&attributes(account_id)).await.map_err(unavailable)?;
-        let Some(item) = items.first() else { return Ok(None) };
+        let items = kr
+            .search_items(&attributes(account_id))
+            .await
+            .map_err(unavailable)?;
+        let Some(item) = items.first() else {
+            return Ok(None);
+        };
         let secret = item.secret().await.map_err(unavailable)?;
-        let bytes: [u8; 32] = secret.as_bytes().try_into().map_err(|_| KeystoreError::Malformed)?;
+        let bytes: [u8; 32] = secret
+            .as_bytes()
+            .try_into()
+            .map_err(|_| KeystoreError::Malformed)?;
         Ok(Some(DbKey(bytes)))
     }
 
     async fn put(&self, account_id: &str, key: &DbKey) -> Result<(), KeystoreError> {
         let kr = Self::keyring().await?;
-        kr.create_item("WhatsApp-Plasma database key", &attributes(account_id), oo7::Secret::blob(key.0), true)
-            .await
-            .map_err(unavailable)
+        kr.create_item(
+            "WhatsApp-Plasma database key",
+            &attributes(account_id),
+            oo7::Secret::blob(key.0),
+            true,
+        )
+        .await
+        .map_err(unavailable)
     }
 
     async fn delete(&self, account_id: &str) -> Result<(), KeystoreError> {
         let kr = Self::keyring().await?;
-        kr.delete(&attributes(account_id)).await.map_err(unavailable)
+        kr.delete(&attributes(account_id))
+            .await
+            .map_err(unavailable)
     }
 }
 
@@ -137,12 +160,15 @@ impl MemoryStore {
     }
 
     pub fn set_failing(&self, failing: bool) {
-        self.failing.store(failing, std::sync::atomic::Ordering::SeqCst);
+        self.failing
+            .store(failing, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn check(&self) -> Result<(), KeystoreError> {
         if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
-            Err(KeystoreError::Unavailable("memory store set to fail".into()))
+            Err(KeystoreError::Unavailable(
+                "memory store set to fail".into(),
+            ))
         } else {
             Ok(())
         }
@@ -189,7 +215,10 @@ mod tests {
     #[tokio::test]
     async fn keys_differ_per_account() {
         let s = MemoryStore::default();
-        assert_ne!(get_or_create_key(&s, "a").await.unwrap(), get_or_create_key(&s, "b").await.unwrap());
+        assert_ne!(
+            get_or_create_key(&s, "a").await.unwrap(),
+            get_or_create_key(&s, "b").await.unwrap()
+        );
     }
 
     #[tokio::test]
@@ -203,7 +232,10 @@ mod tests {
     #[tokio::test]
     async fn failing_store_propagates_unavailable() {
         let s = MemoryStore::failing();
-        assert!(matches!(get_or_create_key(&s, "a").await, Err(KeystoreError::Unavailable(_))));
+        assert!(matches!(
+            get_or_create_key(&s, "a").await,
+            Err(KeystoreError::Unavailable(_))
+        ));
     }
 
     #[test]

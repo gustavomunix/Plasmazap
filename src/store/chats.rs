@@ -328,18 +328,25 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
             )
             .unwrap_or_default();
         let non_empty = |x: &str, y: &str| {
-            if !x.trim().is_empty() { x.to_string() } else { y.to_string() }
+            if !x.trim().is_empty() {
+                x.to_string()
+            } else {
+                y.to_string()
+            }
         };
-        super::contacts::upsert_contact(conn, &super::contacts::ContactRow {
-            jid: canonical.to_string(),
-            push_name: non_empty(&c.push_name, &a.push_name),
-            saved_name: non_empty(&c.saved_name, &a.saved_name),
-            business_name: non_empty(&c.business_name, &a.business_name),
-            about: non_empty(&c.about, &a.about),
-            avatar_id: c.avatar_id.or(a.avatar_id),
-            blocked: c.blocked || a.blocked,
-            is_on_wa: c.is_on_wa || a.is_on_wa,
-        });
+        super::contacts::upsert_contact(
+            conn,
+            &super::contacts::ContactRow {
+                jid: canonical.to_string(),
+                push_name: non_empty(&c.push_name, &a.push_name),
+                saved_name: non_empty(&c.saved_name, &a.saved_name),
+                business_name: non_empty(&c.business_name, &a.business_name),
+                about: non_empty(&c.about, &a.about),
+                avatar_id: c.avatar_id.or(a.avatar_id),
+                blocked: c.blocked || a.blocked,
+                is_on_wa: c.is_on_wa || a.is_on_wa,
+            },
+        );
         if let Err(e) = conn.execute("DELETE FROM contacts WHERE jid = ?1", [alias]) {
             log::warn!("migrate contacts cleanup failed for {alias}: {e}");
         }
@@ -348,11 +355,19 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
     // alias row is renamed in place (nothing else to merge); with one, the
     // merged maxima overwrite it and the alias row is deleted.
     let alias_row: Option<ChatRow> = conn
-        .query_row(&format!("SELECT {CHAT_COLS} FROM chats WHERE jid = ?1"), [alias], row_to_chat)
+        .query_row(
+            &format!("SELECT {CHAT_COLS} FROM chats WHERE jid = ?1"),
+            [alias],
+            row_to_chat,
+        )
         .ok();
     if let Some(a) = alias_row {
         let canon_row: Option<ChatRow> = conn
-            .query_row(&format!("SELECT {CHAT_COLS} FROM chats WHERE jid = ?1"), [canonical], row_to_chat)
+            .query_row(
+                &format!("SELECT {CHAT_COLS} FROM chats WHERE jid = ?1"),
+                [canonical],
+                row_to_chat,
+            )
             .ok();
         let name = if let Some(ref c) = canon_row
             && !is_derived_name(canonical, &c.name)
@@ -365,26 +380,69 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
         };
         let merged = ChatRow {
             jid: canonical.to_string(),
-            kind: canon_row.as_ref().map(|c| c.kind.clone()).filter(|k| !k.is_empty()).unwrap_or(a.kind.clone()),
+            kind: canon_row
+                .as_ref()
+                .map(|c| c.kind.clone())
+                .filter(|k| !k.is_empty())
+                .unwrap_or(a.kind.clone()),
             name,
-            avatar_id: canon_row.as_ref().and_then(|c| c.avatar_id.clone()).or(a.avatar_id.clone()),
-            last_msg_key: canon_row.as_ref().and_then(|c| c.last_msg_key.clone()).or(a.last_msg_key.clone()),
-            last_ts: canon_row.as_ref().map(|c| c.last_ts).unwrap_or(0).max(a.last_ts),
-            unread: canon_row.as_ref().map(|c| c.unread).unwrap_or(0).max(a.unread),
-            unread_mention: canon_row.as_ref().map(|c| c.unread_mention).unwrap_or(0).max(a.unread_mention),
-            pinned_ts: canon_row.as_ref().map(|c| c.pinned_ts).unwrap_or(0).max(a.pinned_ts),
-            muted_until: canon_row.as_ref().map(|c| c.muted_until).unwrap_or(0).max(a.muted_until),
+            avatar_id: canon_row
+                .as_ref()
+                .and_then(|c| c.avatar_id.clone())
+                .or(a.avatar_id.clone()),
+            last_msg_key: canon_row
+                .as_ref()
+                .and_then(|c| c.last_msg_key.clone())
+                .or(a.last_msg_key.clone()),
+            last_ts: canon_row
+                .as_ref()
+                .map(|c| c.last_ts)
+                .unwrap_or(0)
+                .max(a.last_ts),
+            unread: canon_row
+                .as_ref()
+                .map(|c| c.unread)
+                .unwrap_or(0)
+                .max(a.unread),
+            unread_mention: canon_row
+                .as_ref()
+                .map(|c| c.unread_mention)
+                .unwrap_or(0)
+                .max(a.unread_mention),
+            pinned_ts: canon_row
+                .as_ref()
+                .map(|c| c.pinned_ts)
+                .unwrap_or(0)
+                .max(a.pinned_ts),
+            muted_until: canon_row
+                .as_ref()
+                .map(|c| c.muted_until)
+                .unwrap_or(0)
+                .max(a.muted_until),
             archived: canon_row.as_ref().is_some_and(|c| c.archived) || a.archived,
             locked: canon_row.as_ref().is_some_and(|c| c.locked) || a.locked,
             favorite: canon_row.as_ref().is_some_and(|c| c.favorite) || a.favorite,
-            ephemeral_secs: canon_row.as_ref().and_then(|c| c.ephemeral_secs).or(a.ephemeral_secs),
+            ephemeral_secs: canon_row
+                .as_ref()
+                .and_then(|c| c.ephemeral_secs)
+                .or(a.ephemeral_secs),
             draft: {
-                let d = canon_row.as_ref().map(|c| c.draft.clone()).unwrap_or_default();
+                let d = canon_row
+                    .as_ref()
+                    .map(|c| c.draft.clone())
+                    .unwrap_or_default();
                 if d.is_empty() { a.draft.clone() } else { d }
             },
-            parent_community: canon_row.as_ref().and_then(|c| c.parent_community.clone()).or(a.parent_community.clone()),
+            parent_community: canon_row
+                .as_ref()
+                .and_then(|c| c.parent_community.clone())
+                .or(a.parent_community.clone()),
             read_only: canon_row.as_ref().is_some_and(|c| c.read_only) || a.read_only,
-            cleared_ts: canon_row.as_ref().map(|c| c.cleared_ts).unwrap_or(0).max(a.cleared_ts),
+            cleared_ts: canon_row
+                .as_ref()
+                .map(|c| c.cleared_ts)
+                .unwrap_or(0)
+                .max(a.cleared_ts),
         };
         // The merge wrote through: drop the alias row (its messages moved
         // first, so no `ON DELETE CASCADE` loss).
@@ -520,13 +578,15 @@ fn pick_chat_name(conn: &Connection, jid: &str, incoming: &str) -> String {
     // `names` is the ranking authority; a local fallback check here avoids a
     // module cycle (names depends on chats).
     let user = user_part(jid);
-    let looks_fallback =
-        incoming == jid || incoming == user || looks_like_phone_name(incoming);
+    let looks_fallback = incoming == jid || incoming == user || looks_like_phone_name(incoming);
     if looks_fallback {
         let stored: String = conn
             .query_row("SELECT name FROM chats WHERE jid = ?1", [jid], |r| r.get(0))
             .unwrap_or_default();
-        if !stored.trim().is_empty() && !looks_like_phone_name(stored.trim()) && stored.trim() != jid {
+        if !stored.trim().is_empty()
+            && !looks_like_phone_name(stored.trim())
+            && stored.trim() != jid
+        {
             return stored;
         }
     }
@@ -617,13 +677,141 @@ pub fn list_chats(conn: &Connection, filter: ChatFilter, limit: i64, offset: i64
     }
 }
 
+/// Chat-action writers (Task 13, both directions): outgoing commands apply
+/// here after the link accepts the mutation; incoming app-state events apply
+/// here idempotently on re-delivery. Every writer canonicalises the JID
+/// first (events may carry the `@lid` side), updates an existing row only
+/// (history sync owns row creation, so a stray event never plants a stub),
+/// and returns whether a row moved. Storage errors are logged and swallowed
+/// like every other store-boundary write.
+///
+/// Indefinite mute is `i64::MAX` (far-future expiry); `0` means unmuted.
+fn update_one(conn: &Connection, sql: &str, jid: &str, value: i64) -> bool {
+    match conn.execute(sql, rusqlite::params![value, jid]) {
+        Ok(n) => n > 0,
+        Err(e) => {
+            log::warn!("chat action write failed for {jid}: {e}");
+            false
+        }
+    }
+}
+
+/// Set `archived` on an existing chat row.
+pub fn set_archived(conn: &Connection, jid: &str, archived: bool) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    update_one(
+        conn,
+        "UPDATE chats SET archived = ?1 WHERE jid = ?2",
+        &jid,
+        archived as i64,
+    )
+}
+
+/// Pin (`pinned_ts = now_ts`) or unpin (`pinned_ts = 0`) an existing row.
+pub fn set_pinned(conn: &Connection, jid: &str, pinned: bool, now_ts: i64) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    let ts = if pinned { now_ts } else { 0 };
+    update_one(
+        conn,
+        "UPDATE chats SET pinned_ts = ?1 WHERE jid = ?2",
+        &jid,
+        ts,
+    )
+}
+
+/// Set the mute expiry (epoch seconds; `i64::MAX` = indefinite, `0` = off).
+pub fn set_muted_until(conn: &Connection, jid: &str, until_secs: i64) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    update_one(
+        conn,
+        "UPDATE chats SET muted_until = ?1 WHERE jid = ?2",
+        &jid,
+        until_secs,
+    )
+}
+
+/// Set `locked` on an existing chat row.
+pub fn set_locked(conn: &Connection, jid: &str, locked: bool) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    update_one(
+        conn,
+        "UPDATE chats SET locked = ?1 WHERE jid = ?2",
+        &jid,
+        locked as i64,
+    )
+}
+
+/// Mark read (`unread = 0`) or unread (`unread` raised to at least 1, never
+/// inflated past what is there) on an existing chat row.
+pub fn set_chat_read(conn: &Connection, jid: &str, read: bool) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    let sql = if read {
+        "UPDATE chats SET unread = 0, unread_mention = 0 WHERE jid = ?2"
+    } else {
+        "UPDATE chats SET unread = max(unread, 1) WHERE jid = ?2"
+    };
+    match conn.execute(sql, rusqlite::params![0, jid]) {
+        Ok(n) => n > 0,
+        Err(e) => {
+            log::warn!("set_chat_read failed for {jid}: {e}");
+            false
+        }
+    }
+}
+
+/// Delete a chat row; its messages follow (`ON DELETE CASCADE`). Returns
+/// whether a row existed.
+pub fn delete_chat_row(conn: &Connection, jid: &str) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    match conn.execute("DELETE FROM chats WHERE jid = ?1", [jid.as_str()]) {
+        Ok(n) => n > 0,
+        Err(e) => {
+            log::warn!("delete_chat_row failed for {jid}: {e}");
+            false
+        }
+    }
+}
+
+/// Clear a chat's messages but keep the row: counters reset, `cleared_ts`
+/// records when. Idempotent: an empty chat still reports success so
+/// re-delivery converges.
+pub fn clear_chat_row(conn: &Connection, jid: &str, now_ts: i64) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM chats WHERE jid = ?1)",
+            [jid.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return false;
+    }
+    if let Err(e) = conn.execute("DELETE FROM messages WHERE chat = ?1", [jid.as_str()]) {
+        log::warn!("clear_chat_row messages failed for {jid}: {e}");
+        return false;
+    }
+    match conn.execute(
+        "UPDATE chats SET unread = 0, unread_mention = 0, cleared_ts = ?1 WHERE jid = ?2",
+        rusqlite::params![now_ts, jid],
+    ) {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("clear_chat_row counters failed for {jid}: {e}");
+            false
+        }
+    }
+}
+
 /// Mute/lock flags for notification suppression: muted while `muted_until`
 /// lies in the future; unknown chats are neither muted nor locked.
 pub fn notify_flags(conn: &Connection, jid: &str, now_secs: i64) -> (bool, bool) {
     let row: Option<(i64, bool)> = conn
-        .query_row("SELECT muted_until, locked FROM chats WHERE jid = ?1", [jid], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            "SELECT muted_until, locked FROM chats WHERE jid = ?1",
+            [jid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .ok();
     match row {
         Some((until, locked)) => (until > now_secs, locked),
@@ -686,7 +874,10 @@ mod tests {
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         // Same person sighted first over LID, then over PN: one chat row.
         assert!(upsert_message(&conn, &msg("5511999999999@lid", "m1", 10)));
-        assert!(upsert_message(&conn, &msg("5511999999999@s.whatsapp.net", "m2", 20)));
+        assert!(upsert_message(
+            &conn,
+            &msg("5511999999999@s.whatsapp.net", "m2", 20)
+        ));
         let chats: i64 = conn
             .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
             .unwrap();
@@ -717,16 +908,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         // Same numeric part, different kinds: group first, then user.
-        upsert_chat(&conn, &ChatRow {
-            jid: "12345@g.us".to_string(),
-            kind: "group".to_string(),
-            ..ChatRow::default()
-        });
-        upsert_chat(&conn, &ChatRow {
-            jid: "12345@s.whatsapp.net".to_string(),
-            kind: "dm".to_string(),
-            ..ChatRow::default()
-        });
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "12345@g.us".to_string(),
+                kind: "group".to_string(),
+                ..ChatRow::default()
+            },
+        );
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "12345@s.whatsapp.net".to_string(),
+                kind: "dm".to_string(),
+                ..ChatRow::default()
+            },
+        );
         let chats: i64 = conn
             .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
             .unwrap();
@@ -737,16 +934,22 @@ mod tests {
             "12345@s.whatsapp.net"
         );
         // Reverse sighting order stays split too.
-        upsert_chat(&conn, &ChatRow {
-            jid: "67890@s.whatsapp.net".to_string(),
-            kind: "dm".to_string(),
-            ..ChatRow::default()
-        });
-        upsert_chat(&conn, &ChatRow {
-            jid: "67890@g.us".to_string(),
-            kind: "group".to_string(),
-            ..ChatRow::default()
-        });
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "67890@s.whatsapp.net".to_string(),
+                kind: "dm".to_string(),
+                ..ChatRow::default()
+            },
+        );
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "67890@g.us".to_string(),
+                kind: "group".to_string(),
+                ..ChatRow::default()
+            },
+        );
         let chats: i64 = conn
             .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
             .unwrap();
@@ -801,7 +1004,12 @@ mod tests {
         .unwrap();
         for (chat, id, sender, ts) in [
             ("1@lid", "m1", "1@lid", 100),
-            ("5511999999999@s.whatsapp.net", "m2", "5511999999999@s.whatsapp.net", 200),
+            (
+                "5511999999999@s.whatsapp.net",
+                "m2",
+                "5511999999999@s.whatsapp.net",
+                200,
+            ),
         ] {
             let ts = ts.to_string();
             conn.execute(
@@ -819,8 +1027,9 @@ mod tests {
         link_alias(&conn, "1@lid", "5511999999999@s.whatsapp.net");
         // Rows converge on the canonical side: one chat, both messages,
         // contact merged, counters merged by max (no per-message inflation).
-        let chats: i64 =
-            conn.query_row("SELECT count(*) FROM chats", [], |r| r.get(0)).unwrap();
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(chats, 1);
         let (jid, name, last_ts, unread): (String, String, i64, i64) = conn
             .query_row("SELECT jid, name, last_ts, unread FROM chats", [], |r| {
@@ -831,8 +1040,9 @@ mod tests {
         assert_eq!(name, "Ann");
         assert_eq!(last_ts, 200);
         assert_eq!(unread, 1);
-        let msgs: i64 =
-            conn.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap();
+        let msgs: i64 = conn
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(msgs, 2);
         let push: String = conn
             .query_row(
@@ -871,15 +1081,25 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(rows, [("5511999999999@s.whatsapp.net".to_string(), String::new(), 100, 2)]);
-        let msg_chat: String =
-            conn.query_row("SELECT chat FROM messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            rows,
+            [(
+                "5511999999999@s.whatsapp.net".to_string(),
+                String::new(),
+                100,
+                2
+            )]
+        );
+        let msg_chat: String = conn
+            .query_row("SELECT chat FROM messages", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(msg_chat, "5511999999999@s.whatsapp.net");
         // The repair pass then fills the mapped phone number.
         let changed = crate::store::names::backfill_chat_names(&conn);
         assert_eq!(changed, ["5511999999999@s.whatsapp.net".to_string()]);
-        let name: String =
-            conn.query_row("SELECT name FROM chats", [], |r| r.get(0)).unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM chats", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(name, "+55 11 99999-9999");
     }
 
@@ -890,11 +1110,18 @@ mod tests {
         for (jid, unread) in [("a@x", 5), ("b@x", 0), ("c@x", 0)] {
             upsert_chat(
                 &conn,
-                &ChatRow { jid: jid.to_string(), unread, ..ChatRow::default() },
+                &ChatRow {
+                    jid: jid.to_string(),
+                    unread,
+                    ..ChatRow::default()
+                },
             );
         }
         let got = list_chats(&conn, ChatFilter::Unread, 10, 0);
-        assert_eq!(got.iter().map(|c| c.jid.clone()).collect::<Vec<_>>(), ["a@x"]);
+        assert_eq!(
+            got.iter().map(|c| c.jid.clone()).collect::<Vec<_>>(),
+            ["a@x"]
+        );
         assert_eq!(list_chats(&conn, ChatFilter::All, 10, 0).len(), 3);
         assert!(list_chats(&conn, ChatFilter::Favorites, 10, 0).is_empty());
     }
@@ -911,5 +1138,160 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    fn action_row(jid: &str) -> ChatRow {
+        ChatRow {
+            jid: jid.into(),
+            kind: "dm".into(),
+            unread: 3,
+            ..ChatRow::default()
+        }
+    }
+
+    fn flag(conn: &Connection, jid: &str, col: &str) -> i64 {
+        let sql = format!("SELECT {col} FROM chats WHERE jid = ?1");
+        conn.query_row(&sql, [jid], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn archive_sets_and_clears_flag_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(&conn, &action_row("a@s.whatsapp.net"));
+        assert!(set_archived(&conn, "a@s.whatsapp.net", true));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "archived"), 1);
+        // Re-delivery converges: same flag, no error.
+        assert!(set_archived(&conn, "a@s.whatsapp.net", true));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "archived"), 1);
+        assert!(set_archived(&conn, "a@s.whatsapp.net", false));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "archived"), 0);
+    }
+
+    #[test]
+    fn pin_sets_ts_and_clears_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(&conn, &action_row("a@s.whatsapp.net"));
+        assert!(set_pinned(&conn, "a@s.whatsapp.net", true, 1_700_000_000));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "pinned_ts"), 1_700_000_000);
+        assert!(set_pinned(&conn, "a@s.whatsapp.net", true, 1_700_000_000));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "pinned_ts"), 1_700_000_000);
+        assert!(set_pinned(&conn, "a@s.whatsapp.net", false, 1_700_000_001));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "pinned_ts"), 0);
+    }
+
+    #[test]
+    fn mute_sets_until_and_unmute_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(&conn, &action_row("a@s.whatsapp.net"));
+        assert!(set_muted_until(&conn, "a@s.whatsapp.net", 1_800_000_000));
+        assert_eq!(
+            flag(&conn, "a@s.whatsapp.net", "muted_until"),
+            1_800_000_000
+        );
+        assert!(set_muted_until(&conn, "a@s.whatsapp.net", i64::MAX));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "muted_until"), i64::MAX);
+        assert!(set_muted_until(&conn, "a@s.whatsapp.net", 0));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "muted_until"), 0);
+    }
+
+    #[test]
+    fn lock_sets_and_clears_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(&conn, &action_row("a@s.whatsapp.net"));
+        assert!(set_locked(&conn, "a@s.whatsapp.net", true));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "locked"), 1);
+        assert!(set_locked(&conn, "a@s.whatsapp.net", true));
+        assert!(set_locked(&conn, "a@s.whatsapp.net", false));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "locked"), 0);
+    }
+
+    #[test]
+    fn mark_read_clears_and_mark_unread_raises_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(&conn, &action_row("a@s.whatsapp.net"));
+        assert!(set_chat_read(&conn, "a@s.whatsapp.net", true));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread"), 0);
+        assert!(set_chat_read(&conn, "a@s.whatsapp.net", true));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread"), 0);
+        assert!(set_chat_read(&conn, "a@s.whatsapp.net", false));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread"), 1);
+        // Re-delivery never inflates: still exactly one.
+        assert!(set_chat_read(&conn, "a@s.whatsapp.net", false));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread"), 1);
+    }
+
+    #[test]
+    fn delete_removes_row_and_cascades_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(&conn, &action_row("a@s.whatsapp.net"));
+        conn.execute(
+            "INSERT INTO messages(chat, id, sender, ts, server_ts, kind, body, status)
+             VALUES ('a@s.whatsapp.net','m1','a@s.whatsapp.net',1,1,'text','hi','delivered')",
+            [],
+        )
+        .unwrap();
+        assert!(delete_chat_row(&conn, "a@s.whatsapp.net"));
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chats, 0);
+        let msgs: i64 = conn
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(msgs, 0);
+        // Re-delivery is a no-op, never an error.
+        assert!(!delete_chat_row(&conn, "a@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn clear_removes_messages_keeps_row_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(&conn, &action_row("a@s.whatsapp.net"));
+        conn.execute(
+            "INSERT INTO messages(chat, id, sender, ts, server_ts, kind, body, status)
+             VALUES ('a@s.whatsapp.net','m1','a@s.whatsapp.net',1,1,'text','hi','delivered')",
+            [],
+        )
+        .unwrap();
+        assert!(clear_chat_row(&conn, "a@s.whatsapp.net", 1_700_000_000));
+        let msgs: i64 = conn
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(msgs, 0);
+        let (unread, cleared): (i64, i64) = conn
+            .query_row("SELECT unread, cleared_ts FROM chats", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((unread, cleared), (0, 1_700_000_000));
+        // Re-delivery converges on the same row.
+        assert!(clear_chat_row(&conn, "a@s.whatsapp.net", 1_700_000_000));
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chats, 1);
+    }
+
+    #[test]
+    fn writers_ignore_unknown_chats_without_creating_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert!(!set_archived(&conn, "ghost@s.whatsapp.net", true));
+        assert!(!set_pinned(&conn, "ghost@s.whatsapp.net", true, 1));
+        assert!(!set_muted_until(&conn, "ghost@s.whatsapp.net", 1));
+        assert!(!set_locked(&conn, "ghost@s.whatsapp.net", true));
+        assert!(!set_chat_read(&conn, "ghost@s.whatsapp.net", true));
+        assert!(!clear_chat_row(&conn, "ghost@s.whatsapp.net", 1));
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chats, 0);
     }
 }

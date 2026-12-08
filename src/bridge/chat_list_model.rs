@@ -22,7 +22,7 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
 use rusqlite::Connection;
 
-use crate::backend::messages::{DomainEvent, EventSink, ModelDelta, hub};
+use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
 use crate::desktop::tray;
 use crate::store::chats::{self, CHAT_COLS, ChatFilter, ChatRow};
 
@@ -47,12 +47,17 @@ pub struct SinkGate {
 
 impl SinkGate {
     pub fn new() -> Self {
-        Self { window: COALESCE_WINDOW, last_admit: None }
+        Self {
+            window: COALESCE_WINDOW,
+            last_admit: None,
+        }
     }
 
     /// True when `now` may `queue`; records the admission instant.
     pub fn admit(&mut self, now: Instant) -> bool {
-        let due = self.last_admit.is_none_or(|t| now.duration_since(t) >= self.window);
+        let due = self
+            .last_admit
+            .is_none_or(|t| now.duration_since(t) >= self.window);
         if due {
             self.last_admit = Some(now);
         }
@@ -198,6 +203,64 @@ pub fn filter_to_int(f: ChatFilter) -> i32 {
     }
 }
 
+/// Task 13 command builders shared by the QML invokables and their unit
+/// tests (mirrors the `notifier.rs` `*_command` pattern): one `Command` per
+/// row-menu action. `mute_command` takes a menu duration in seconds
+/// (`<= 0` = always); the expiry is resolved against `now_secs`.
+pub fn archive_command(jid: &str, archived: bool) -> Command {
+    Command::ArchiveChat {
+        chat: jid.to_string(),
+        archived,
+    }
+}
+
+pub fn pin_command(jid: &str, pinned: bool) -> Command {
+    Command::PinChat {
+        chat: jid.to_string(),
+        pinned,
+    }
+}
+
+pub fn mute_command(jid: &str, duration_secs: i64, now_secs: i64) -> Command {
+    let until_secs = (duration_secs > 0).then(|| now_secs + duration_secs);
+    Command::MuteChat {
+        chat: jid.to_string(),
+        until_secs,
+    }
+}
+
+pub fn unmute_command(jid: &str) -> Command {
+    Command::UnmuteChat {
+        chat: jid.to_string(),
+    }
+}
+
+pub fn lock_command(jid: &str, locked: bool) -> Command {
+    Command::LockChat {
+        chat: jid.to_string(),
+        locked,
+    }
+}
+
+pub fn mark_chat_read_command(jid: &str, read: bool) -> Command {
+    Command::MarkChatRead {
+        chat: jid.to_string(),
+        read,
+    }
+}
+
+pub fn delete_command(jid: &str) -> Command {
+    Command::DeleteChat {
+        chat: jid.to_string(),
+    }
+}
+
+pub fn clear_command(jid: &str) -> Command {
+    Command::ClearChat {
+        chat: jid.to_string(),
+    }
+}
+
 /// Planned single-row upsert: computed before any Qt signal so the wrapper can
 /// `begin_insert_rows` first, then commit, then `end_insert_rows`.
 #[derive(Debug, Clone)]
@@ -225,7 +288,12 @@ impl Default for ChatListState {
 
 impl ChatListState {
     pub fn new() -> Self {
-        Self { rows: Vec::new(), filter: ChatFilter::All, authed: HashSet::new(), ops: Vec::new() }
+        Self {
+            rows: Vec::new(),
+            filter: ChatFilter::All,
+            authed: HashSet::new(),
+            ops: Vec::new(),
+        }
     }
 
     pub fn rows(&self) -> &[ChatRowView] {
@@ -276,7 +344,11 @@ impl ChatListState {
         let hidden = r.locked && !self.authed.contains(&r.jid);
         match role {
             ROLE_JID => Cell::Text(r.jid.clone()),
-            ROLE_NAME => Cell::Text(if hidden { String::new() } else { r.name.clone() }),
+            ROLE_NAME => Cell::Text(if hidden {
+                String::new()
+            } else {
+                r.name.clone()
+            }),
             ROLE_KIND => Cell::Text(r.kind.clone()),
             ROLE_LAST_TS => Cell::Int(if hidden { 0 } else { r.last_ts }),
             ROLE_UNREAD => Cell::Int(if hidden { 0 } else { r.unread }),
@@ -285,16 +357,28 @@ impl ChatListState {
             ROLE_PINNED => Cell::Bool(r.pinned_ts > 0),
             ROLE_ARCHIVED => Cell::Bool(r.archived),
             ROLE_FAVORITE => Cell::Bool(r.favorite),
-            ROLE_DISPLAY_NAME => Cell::Text(if hidden { String::new() } else { r.display_name.clone() }),
-            ROLE_LAST_MESSAGE => Cell::Text(if hidden { String::new() } else { r.last_message.clone() }),
+            ROLE_DISPLAY_NAME => Cell::Text(if hidden {
+                String::new()
+            } else {
+                r.display_name.clone()
+            }),
+            ROLE_LAST_MESSAGE => Cell::Text(if hidden {
+                String::new()
+            } else {
+                r.last_message.clone()
+            }),
             ROLE_LAST_MESSAGE_IS_OWN => Cell::Bool(!hidden && r.last_message_is_own),
-            ROLE_LAST_MESSAGE_SENDER_NAME => {
-                Cell::Text(if hidden { String::new() } else { r.last_message_sender_name.clone() })
-            }
+            ROLE_LAST_MESSAGE_SENDER_NAME => Cell::Text(if hidden {
+                String::new()
+            } else {
+                r.last_message_sender_name.clone()
+            }),
             ROLE_IS_FALLBACK_NAME => Cell::Bool(!hidden && r.is_fallback_name),
-            ROLE_AVATAR_URL => {
-                Cell::Text(if hidden { String::new() } else { r.avatar_url.clone() })
-            }
+            ROLE_AVATAR_URL => Cell::Text(if hidden {
+                String::new()
+            } else {
+                r.avatar_url.clone()
+            }),
             _ => Cell::Text(String::new()),
         }
     }
@@ -368,11 +452,17 @@ impl ChatListState {
             UpsertPlan::Missing => {}
             UpsertPlan::Update { row, idx } => {
                 self.rows[idx] = row;
-                self.ops.push(ModelOp::DataChanged { first: idx as i32, last: idx as i32 });
+                self.ops.push(ModelOp::DataChanged {
+                    first: idx as i32,
+                    last: idx as i32,
+                });
             }
             UpsertPlan::Insert { row, pos } => {
                 self.rows.insert(pos, row);
-                self.ops.push(ModelOp::BeginInsertRows { first: pos as i32, last: pos as i32 });
+                self.ops.push(ModelOp::BeginInsertRows {
+                    first: pos as i32,
+                    last: pos as i32,
+                });
             }
         }
     }
@@ -383,10 +473,20 @@ impl ChatListState {
     }
 
     /// Collect the chat JIDs an event may have changed; the Qt wrapper plans
-    /// one upsert per JID. Empty for events this model ignores.
+    /// one upsert per JID. Empty for events this model ignores. Task 13
+    /// app-state events refresh like any `ChatUpserted`; `ChatDeleted`
+    /// triggers a full reload instead (the row is gone, so an upsert would
+    /// plan `Missing` and leave the stale row behind).
     pub fn jids_for_event(ev: &DomainEvent) -> Vec<String> {
         match ev {
             DomainEvent::Delta(ModelDelta::ChatUpserted { jid }) => vec![jid.clone()],
+            DomainEvent::PinChanged { jid, .. }
+            | DomainEvent::MuteChanged { jid, .. }
+            | DomainEvent::ArchiveChanged { jid, .. }
+            | DomainEvent::LockChanged { jid, .. }
+            | DomainEvent::ChatReadChanged { jid, .. }
+            | DomainEvent::ChatDeleted { jid }
+            | DomainEvent::ChatCleared { jid } => vec![jid.clone()],
             // A finished picture fetch re-reads the row for the new `avatarUrl`.
             DomainEvent::Delta(ModelDelta::AvatarChanged { jid }) => vec![jid.clone()],
             DomainEvent::ContactChanged { jid, .. } => vec![jid.clone()],
@@ -395,11 +495,19 @@ impl ChatListState {
             DomainEvent::Delta(ModelDelta::ReceiptChanged { chat }) => vec![chat.clone()],
             DomainEvent::MessageReceived { messages } => {
                 let mut seen = HashSet::new();
-                messages.iter().map(|m| m.chat.clone()).filter(|c| seen.insert(c.clone())).collect()
+                messages
+                    .iter()
+                    .map(|m| m.chat.clone())
+                    .filter(|c| seen.insert(c.clone()))
+                    .collect()
             }
             DomainEvent::ReceiptChanged { receipts } => {
                 let mut seen = HashSet::new();
-                receipts.iter().map(|r| r.chat.clone()).filter(|c| seen.insert(c.clone())).collect()
+                receipts
+                    .iter()
+                    .map(|r| r.chat.clone())
+                    .filter(|c| seen.insert(c.clone()))
+                    .collect()
             }
             _ => Vec::new(),
         }
@@ -486,6 +594,30 @@ pub mod qobject {
         #[cxx_name = "unlockChat"]
         fn unlock_chat(self: Pin<&mut ChatListModel>, jid: &QString);
         #[qinvokable]
+        #[cxx_name = "archiveChat"]
+        fn archive_chat(self: Pin<&mut ChatListModel>, jid: &QString, archived: bool);
+        #[qinvokable]
+        #[cxx_name = "pinChat"]
+        fn pin_chat(self: Pin<&mut ChatListModel>, jid: &QString, pinned: bool);
+        #[qinvokable]
+        #[cxx_name = "muteChat"]
+        fn mute_chat(self: Pin<&mut ChatListModel>, jid: &QString, duration_secs: i64);
+        #[qinvokable]
+        #[cxx_name = "unmuteChat"]
+        fn unmute_chat(self: Pin<&mut ChatListModel>, jid: &QString);
+        #[qinvokable]
+        #[cxx_name = "lockChat"]
+        fn lock_chat(self: Pin<&mut ChatListModel>, jid: &QString, locked: bool);
+        #[qinvokable]
+        #[cxx_name = "markChatRead"]
+        fn mark_chat_read(self: Pin<&mut ChatListModel>, jid: &QString, read: bool);
+        #[qinvokable]
+        #[cxx_name = "deleteChat"]
+        fn delete_chat(self: Pin<&mut ChatListModel>, jid: &QString);
+        #[qinvokable]
+        #[cxx_name = "clearChat"]
+        fn clear_chat(self: Pin<&mut ChatListModel>, jid: &QString);
+        #[qinvokable]
         #[cxx_name = "refreshNow"]
         fn refresh_now(self: Pin<&mut ChatListModel>);
     }
@@ -543,13 +675,16 @@ impl qobject::ChatListModel {
 
     fn sync_totals(mut self: Pin<&mut Self>) {
         let total = self.as_mut().rust_mut().state.total_unread();
-        self.as_mut().set_total_unread(i32::try_from(total).unwrap_or(i32::MAX));
+        self.as_mut()
+            .set_total_unread(i32::try_from(total).unwrap_or(i32::MAX));
         let filter = self.as_mut().rust_mut().state.filter();
         self.as_mut().set_chat_filter(filter_to_int(filter));
     }
 
     fn reload_reset(mut self: Pin<&mut Self>) {
-        let Some(conn) = self.as_mut().db() else { return };
+        let Some(conn) = self.as_mut().db() else {
+            return;
+        };
         unsafe {
             self.as_mut().begin_reset_model();
         }
@@ -571,7 +706,10 @@ impl qobject::ChatListModel {
             match plan {
                 UpsertPlan::Missing => {}
                 UpsertPlan::Update { row, idx } => {
-                    self.as_mut().rust_mut().state.commit_upsert(UpsertPlan::Update { row, idx });
+                    self.as_mut()
+                        .rust_mut()
+                        .state
+                        .commit_upsert(UpsertPlan::Update { row, idx });
                     let _ = self.as_mut().rust_mut().state.take_ops();
                     let invalid = QModelIndex::default();
                     unsafe {
@@ -586,7 +724,10 @@ impl qobject::ChatListModel {
                     unsafe {
                         self.as_mut().begin_insert_rows(&invalid, at, at);
                     }
-                    self.as_mut().rust_mut().state.commit_upsert(UpsertPlan::Insert { row, pos });
+                    self.as_mut()
+                        .rust_mut()
+                        .state
+                        .commit_upsert(UpsertPlan::Insert { row, pos });
                     let _ = self.as_mut().rust_mut().state.take_ops();
                     unsafe {
                         self.as_mut().end_insert_rows();
@@ -604,7 +745,9 @@ impl qobject::ChatListModel {
         if !self.as_mut().rust_mut().db_path.is_empty() {
             return false;
         }
-        let Some((path, key)) = crate::store::active_db::active_db() else { return false };
+        let Some((path, key)) = crate::store::active_db::active_db() else {
+            return false;
+        };
         self.as_mut().rust_mut().db_path = path.to_string_lossy().into_owned();
         self.as_mut().rust_mut().key_hex = key;
         if self.as_mut().db().is_none() {
@@ -650,13 +793,24 @@ impl qobject::ChatListModel {
             return;
         }
         if events.iter().any(|ev| {
-            matches!(ev, DomainEvent::LoggedOut { .. } | DomainEvent::NeedsOnboarding)
+            matches!(
+                ev,
+                DomainEvent::LoggedOut { .. } | DomainEvent::NeedsOnboarding
+            )
         }) {
             self.as_mut().forget_db();
             return;
         }
-        let Some(conn) = self.as_mut().db() else { return };
-        let needs_reset = self.as_mut().rust_mut().state.filter() != ChatFilter::All;
+        let Some(conn) = self.as_mut().db() else {
+            return;
+        };
+        // A delete removes the row: a per-row upsert would plan `Missing`
+        // and leave the stale row behind, so reload the whole window. A
+        // non-All filter already reloads for the same reason.
+        let deleted = events
+            .iter()
+            .any(|ev| matches!(ev, DomainEvent::ChatDeleted { .. }));
+        let needs_reset = self.as_mut().rust_mut().state.filter() != ChatFilter::All || deleted;
         if needs_reset {
             self.as_mut().reload_reset();
             return;
@@ -679,7 +833,10 @@ impl qobject::ChatListModel {
     }
 
     fn request_chat_filter(mut self: Pin<&mut Self>, filter: i32) {
-        self.as_mut().rust_mut().state.set_filter(filter_from_int(filter));
+        self.as_mut()
+            .rust_mut()
+            .state
+            .set_filter(filter_from_int(filter));
         self.as_mut().flush_backlog();
         self.as_mut().reload_reset();
     }
@@ -688,6 +845,48 @@ impl qobject::ChatListModel {
         self.as_mut().rust_mut().state.unlock(&jid.to_string());
         self.as_mut().flush_backlog();
         self.as_mut().reload_reset();
+    }
+
+    /// Task 13 row-menu actions: fire-and-forget `Command`s on the hub (the
+    /// actor executes them against the link, then the store, then the list).
+    fn archive_chat(mut self: Pin<&mut Self>, jid: &QString, archived: bool) {
+        hub().send(archive_command(&jid.to_string(), archived));
+        self.as_mut().flush_backlog();
+    }
+
+    fn pin_chat(mut self: Pin<&mut Self>, jid: &QString, pinned: bool) {
+        hub().send(pin_command(&jid.to_string(), pinned));
+        self.as_mut().flush_backlog();
+    }
+
+    fn mute_chat(mut self: Pin<&mut Self>, jid: &QString, duration_secs: i64) {
+        hub().send(mute_command(&jid.to_string(), duration_secs, now_secs()));
+        self.as_mut().flush_backlog();
+    }
+
+    fn unmute_chat(mut self: Pin<&mut Self>, jid: &QString) {
+        hub().send(unmute_command(&jid.to_string()));
+        self.as_mut().flush_backlog();
+    }
+
+    fn lock_chat(mut self: Pin<&mut Self>, jid: &QString, locked: bool) {
+        hub().send(lock_command(&jid.to_string(), locked));
+        self.as_mut().flush_backlog();
+    }
+
+    fn mark_chat_read(mut self: Pin<&mut Self>, jid: &QString, read: bool) {
+        hub().send(mark_chat_read_command(&jid.to_string(), read));
+        self.as_mut().flush_backlog();
+    }
+
+    fn delete_chat(mut self: Pin<&mut Self>, jid: &QString) {
+        hub().send(delete_command(&jid.to_string()));
+        self.as_mut().flush_backlog();
+    }
+
+    fn clear_chat(mut self: Pin<&mut Self>, jid: &QString) {
+        hub().send(clear_command(&jid.to_string()));
+        self.as_mut().flush_backlog();
     }
 
     fn refresh_now(mut self: Pin<&mut Self>) {
@@ -699,7 +898,11 @@ impl qobject::ChatListModel {
     }
 
     fn data(&self, index: &qobject::QModelIndex, role: i32) -> qobject::QVariant {
-        cell_to_variant(self.rust().state.cell(index.row() as usize, role, now_secs()))
+        cell_to_variant(
+            self.rust()
+                .state
+                .cell(index.row() as usize, role, now_secs()),
+        )
     }
 
     fn role_names(&self) -> qobject::QHash_i32_QByteArray {
@@ -716,8 +919,14 @@ impl qobject::ChatListModel {
         h.insert(ROLE_FAVORITE, QByteArray::from("favorite"));
         h.insert(ROLE_DISPLAY_NAME, QByteArray::from("displayName"));
         h.insert(ROLE_LAST_MESSAGE, QByteArray::from("lastMessage"));
-        h.insert(ROLE_LAST_MESSAGE_IS_OWN, QByteArray::from("lastMessageIsOwn"));
-        h.insert(ROLE_LAST_MESSAGE_SENDER_NAME, QByteArray::from("lastMessageSenderName"));
+        h.insert(
+            ROLE_LAST_MESSAGE_IS_OWN,
+            QByteArray::from("lastMessageIsOwn"),
+        );
+        h.insert(
+            ROLE_LAST_MESSAGE_SENDER_NAME,
+            QByteArray::from("lastMessageSenderName"),
+        );
         h.insert(ROLE_IS_FALLBACK_NAME, QByteArray::from("isFallbackName"));
         h.insert(ROLE_AVATAR_URL, QByteArray::from("avatarUrl"));
         h
@@ -733,14 +942,23 @@ struct QtSink {
 impl EventSink for QtSink {
     fn emit(&self, ev: DomainEvent) -> bool {
         // Admit at most one `queue` per window; park the rest (Task 7).
-        let admitted = self.gate.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now());
-        self.backlog.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        let admitted = self
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(Instant::now());
+        self.backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ev);
         if !admitted {
             return true;
         }
         // The closure carries no data: it flushes the shared backlog, which
         // holds every parked event including this one (notes §A).
-        self.thread.queue(|mut o| o.as_mut().flush_backlog()).is_ok()
+        self.thread
+            .queue(|mut o| o.as_mut().flush_backlog())
+            .is_ok()
     }
 }
 
@@ -766,7 +984,14 @@ mod tests {
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
     fn chat(jid: &str, unread: i64, last_ts: i64) -> ChatRow {
-        ChatRow { jid: jid.into(), kind: "dm".into(), name: jid.into(), last_ts, unread, ..ChatRow::default() }
+        ChatRow {
+            jid: jid.into(),
+            kind: "dm".into(),
+            name: jid.into(),
+            last_ts,
+            unread,
+            ..ChatRow::default()
+        }
     }
 
     fn seed(conn: &Connection) {
@@ -795,7 +1020,10 @@ mod tests {
         assert_eq!(s.rows().len(), 3);
         s.set_filter(ChatFilter::Unread);
         s.replace(&conn);
-        assert_eq!(s.rows().iter().map(|r| r.jid.clone()).collect::<Vec<_>>(), ["a@x"]);
+        assert_eq!(
+            s.rows().iter().map(|r| r.jid.clone()).collect::<Vec<_>>(),
+            ["a@x"]
+        );
         assert_eq!(s.total_unread(), 5);
     }
 
@@ -812,7 +1040,10 @@ mod tests {
         assert!(matches!(plan, UpsertPlan::Insert { pos: 0, .. }));
         s.commit_upsert(plan);
         assert_eq!(s.rows()[0].jid, "n@x");
-        assert_eq!(s.take_ops(), [ModelOp::BeginInsertRows { first: 0, last: 0 }]);
+        assert_eq!(
+            s.take_ops(),
+            [ModelOp::BeginInsertRows { first: 0, last: 0 }]
+        );
         // Known chat updates in place with a single dataChanged op.
         chats::upsert_chat(&conn, &chat("b@x", 7, 20));
         let plan = s.plan_upsert(&conn, "b@x");
@@ -843,13 +1074,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         // History-era row stored under the LID side.
-        chats::upsert_chat(&conn, &ChatRow {
-            jid: "12345@lid".into(),
-            kind: "dm".into(),
-            name: "+12345".into(),
-            last_ts: 10,
-            ..ChatRow::default()
-        });
+        chats::upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "12345@lid".into(),
+                kind: "dm".into(),
+                name: "+12345".into(),
+                last_ts: 10,
+                ..ChatRow::default()
+            },
+        );
         let mut s = ChatListState::new();
         s.replace(&conn);
         assert_eq!(s.rows().len(), 1);
@@ -868,7 +1102,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         let s = ChatListState::new();
-        assert!(matches!(s.plan_upsert(&conn, "ghost@x"), UpsertPlan::Missing));
+        assert!(matches!(
+            s.plan_upsert(&conn, "ghost@x"),
+            UpsertPlan::Missing
+        ));
     }
 
     #[test]
@@ -901,7 +1138,11 @@ mod tests {
         // DM with a contact name and one inbound text.
         chats::upsert_chat(
             &conn,
-            &ChatRow { jid: "a@s.whatsapp.net".into(), kind: "dm".into(), ..ChatRow::default() },
+            &ChatRow {
+                jid: "a@s.whatsapp.net".into(),
+                kind: "dm".into(),
+                ..ChatRow::default()
+            },
         );
         crate::store::contacts::upsert_contact(
             &conn,
@@ -924,11 +1165,18 @@ mod tests {
             },
         );
         // Group with a subject and one member text.
-        conn.execute("INSERT INTO groups(jid, subject) VALUES ('g@g.us', 'Family')", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO groups(jid, subject) VALUES ('g@g.us', 'Family')",
+            [],
+        )
+        .unwrap();
         chats::upsert_chat(
             &conn,
-            &ChatRow { jid: "g@g.us".into(), kind: "group".into(), ..ChatRow::default() },
+            &ChatRow {
+                jid: "g@g.us".into(),
+                kind: "group".into(),
+                ..ChatRow::default()
+            },
         );
         crate::store::contacts::upsert_contact(
             &conn,
@@ -959,17 +1207,27 @@ mod tests {
         let mut s = ChatListState::new();
         s.replace(&conn);
         assert_eq!(s.rows().len(), 2);
-        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        let dm = s
+            .rows()
+            .iter()
+            .position(|r| r.jid == "a@s.whatsapp.net")
+            .unwrap();
         assert_eq!(s.cell(dm, ROLE_DISPLAY_NAME, 0), Cell::Text("Alice".into()));
         assert_eq!(s.cell(dm, ROLE_IS_FALLBACK_NAME, 0), Cell::Bool(false));
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text("hello".into()));
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE_IS_OWN, 0), Cell::Bool(false));
         // DMs carry no sender prefix: the peer is the display name already.
-        assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE_SENDER_NAME, 0), Cell::Text(String::new()));
+        assert_eq!(
+            s.cell(dm, ROLE_LAST_MESSAGE_SENDER_NAME, 0),
+            Cell::Text(String::new())
+        );
         let g = s.rows().iter().position(|r| r.jid == "g@g.us").unwrap();
         assert_eq!(s.cell(g, ROLE_DISPLAY_NAME, 0), Cell::Text("Family".into()));
         assert_eq!(s.cell(g, ROLE_LAST_MESSAGE, 0), Cell::Text("hi all".into()));
-        assert_eq!(s.cell(g, ROLE_LAST_MESSAGE_SENDER_NAME, 0), Cell::Text("Bob".into()));
+        assert_eq!(
+            s.cell(g, ROLE_LAST_MESSAGE_SENDER_NAME, 0),
+            Cell::Text("Bob".into())
+        );
     }
 
     #[test]
@@ -977,35 +1235,66 @@ mod tests {
         let (_d, conn) = preview_db();
         chats::upsert_chat(
             &conn,
-            &ChatRow { jid: "5511999999999@s.whatsapp.net".into(), kind: "dm".into(), ..ChatRow::default() },
+            &ChatRow {
+                jid: "5511999999999@s.whatsapp.net".into(),
+                kind: "dm".into(),
+                ..ChatRow::default()
+            },
         );
         chats::upsert_chat(
             &conn,
-            &ChatRow { jid: "99999@lid".into(), kind: "dm".into(), ..ChatRow::default() },
+            &ChatRow {
+                jid: "99999@lid".into(),
+                kind: "dm".into(),
+                ..ChatRow::default()
+            },
         );
         let mut s = ChatListState::new();
         s.replace(&conn);
-        let pn = s.rows().iter().position(|r| r.jid == "5511999999999@s.whatsapp.net").unwrap();
-        assert_eq!(s.cell(pn, ROLE_DISPLAY_NAME, 0), Cell::Text("+55 11 99999-9999".into()));
+        let pn = s
+            .rows()
+            .iter()
+            .position(|r| r.jid == "5511999999999@s.whatsapp.net")
+            .unwrap();
+        assert_eq!(
+            s.cell(pn, ROLE_DISPLAY_NAME, 0),
+            Cell::Text("+55 11 99999-9999".into())
+        );
         assert_eq!(s.cell(pn, ROLE_IS_FALLBACK_NAME, 0), Cell::Bool(true));
         let lid = s.rows().iter().position(|r| r.jid == "99999@lid").unwrap();
-        assert_eq!(s.cell(lid, ROLE_DISPLAY_NAME, 0), Cell::Text("99999".into()));
+        assert_eq!(
+            s.cell(lid, ROLE_DISPLAY_NAME, 0),
+            Cell::Text("99999".into())
+        );
         assert_eq!(s.cell(lid, ROLE_IS_FALLBACK_NAME, 0), Cell::Bool(true));
         // Locked rows never leak the flag either.
-        conn.execute("UPDATE chats SET locked = 1 WHERE jid = '99999@lid'", []).unwrap();
+        conn.execute("UPDATE chats SET locked = 1 WHERE jid = '99999@lid'", [])
+            .unwrap();
         let mut locked = ChatListState::new();
         locked.replace(&conn);
-        let li = locked.rows().iter().position(|r| r.jid == "99999@lid").unwrap();
+        let li = locked
+            .rows()
+            .iter()
+            .position(|r| r.jid == "99999@lid")
+            .unwrap();
         assert_eq!(locked.cell(li, ROLE_IS_FALLBACK_NAME, 0), Cell::Bool(false));
     }
 
     #[test]
     fn locked_row_hides_preview_roles_until_authed() {
         let (_d, conn) = preview_db();
-        conn.execute("UPDATE chats SET locked = 1 WHERE jid = 'a@s.whatsapp.net'", []).unwrap();
+        conn.execute(
+            "UPDATE chats SET locked = 1 WHERE jid = 'a@s.whatsapp.net'",
+            [],
+        )
+        .unwrap();
         let mut s = ChatListState::new();
         s.replace(&conn);
-        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        let dm = s
+            .rows()
+            .iter()
+            .position(|r| r.jid == "a@s.whatsapp.net")
+            .unwrap();
         assert_eq!(s.cell(dm, ROLE_DISPLAY_NAME, 0), Cell::Text(String::new()));
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text(String::new()));
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE_IS_OWN, 0), Cell::Bool(false));
@@ -1019,7 +1308,11 @@ mod tests {
         let (_d, conn) = preview_db();
         let mut s = ChatListState::new();
         s.replace(&conn);
-        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        let dm = s
+            .rows()
+            .iter()
+            .position(|r| r.jid == "a@s.whatsapp.net")
+            .unwrap();
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text("hello".into()));
         crate::store::messages::upsert_message(
             &conn,
@@ -1035,12 +1328,29 @@ mod tests {
         );
         let plan = s.plan_upsert(
             &conn,
-            &ChatRow { jid: "a@s.whatsapp.net".into(), ..ChatRow::default() }.jid,
+            &ChatRow {
+                jid: "a@s.whatsapp.net".into(),
+                ..ChatRow::default()
+            }
+            .jid,
         );
         s.commit_upsert(plan);
-        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
-        assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text("📷 Photo".into()));
-        assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: dm as i32, last: dm as i32 }]);
+        let dm = s
+            .rows()
+            .iter()
+            .position(|r| r.jid == "a@s.whatsapp.net")
+            .unwrap();
+        assert_eq!(
+            s.cell(dm, ROLE_LAST_MESSAGE, 0),
+            Cell::Text("📷 Photo".into())
+        );
+        assert_eq!(
+            s.take_ops(),
+            [ModelOp::DataChanged {
+                first: dm as i32,
+                last: dm as i32
+            }]
+        );
     }
 
     #[test]
@@ -1049,7 +1359,11 @@ mod tests {
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         chats::upsert_chat(
             &conn,
-            &ChatRow { jid: "a@s.whatsapp.net".into(), kind: "dm".into(), ..ChatRow::default() },
+            &ChatRow {
+                jid: "a@s.whatsapp.net".into(),
+                kind: "dm".into(),
+                ..ChatRow::default()
+            },
         );
         crate::store::messages::upsert_message(
             &conn,
@@ -1065,11 +1379,18 @@ mod tests {
         );
         let mut s = ChatListState::new();
         s.replace(&conn);
-        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        let dm = s
+            .rows()
+            .iter()
+            .position(|r| r.jid == "a@s.whatsapp.net")
+            .unwrap();
         let Cell::Text(preview) = s.cell(dm, ROLE_LAST_MESSAGE, 0) else {
             panic!("lastMessage role must be text");
         };
-        assert!(!preview.contains('\n'), "preview must be one line, got {preview:?}");
+        assert!(
+            !preview.contains('\n'),
+            "preview must be one line, got {preview:?}"
+        );
         assert_eq!(preview, "line1 line2 line3 line4 line5");
     }
 
@@ -1083,7 +1404,11 @@ mod tests {
         .unwrap();
         let mut s = ChatListState::new();
         s.replace(&conn);
-        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        let dm = s
+            .rows()
+            .iter()
+            .position(|r| r.jid == "a@s.whatsapp.net")
+            .unwrap();
         // The date column is row metadata: locked rows show no timestamp
         // until authed, matching the other hidden preview roles.
         assert_eq!(s.cell(dm, ROLE_LAST_TS, 0), Cell::Int(0));
@@ -1101,7 +1426,11 @@ mod tests {
         .unwrap();
         let mut s = ChatListState::new();
         s.replace(&conn);
-        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        let dm = s
+            .rows()
+            .iter()
+            .position(|r| r.jid == "a@s.whatsapp.net")
+            .unwrap();
         // The unread badge is row metadata: locked rows report 0 until
         // authed, matching the other hidden roles (the visible counter is
         // already forced to 0 QML-side).
@@ -1116,13 +1445,18 @@ mod tests {
         let (_d, conn) = preview_db();
         let mut s = ChatListState::new();
         s.replace(&conn);
-        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        let dm = s
+            .rows()
+            .iter()
+            .position(|r| r.jid == "a@s.whatsapp.net")
+            .unwrap();
         // No cached picture: the role is the empty fallback.
         assert_eq!(s.cell(dm, ROLE_AVATAR_URL, 0), Cell::Text(String::new()));
         let dir = tempfile::tempdir().unwrap();
         let media = dir.path().join("media");
         let bytes = b"\xff\xd8fake-jpeg";
-        let path = crate::store::avatars::write_avatar(&media, "a@s.whatsapp.net", "pic7", bytes).unwrap();
+        let path =
+            crate::store::avatars::write_avatar(&media, "a@s.whatsapp.net", "pic7", bytes).unwrap();
         record_avatar(&conn, AvatarOwner::Chat, "a@s.whatsapp.net", "pic7", &path);
         // The avatar delta re-reads the row (same path as a chat upsert).
         let jids = ChatListState::jids_for_event(&DomainEvent::Delta(ModelDelta::AvatarChanged {
@@ -1131,19 +1465,145 @@ mod tests {
         assert_eq!(jids, ["a@s.whatsapp.net".to_string()]);
         let plan = s.plan_upsert(&conn, "a@s.whatsapp.net");
         s.commit_upsert(plan);
-        let dm = s.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
+        let dm = s
+            .rows()
+            .iter()
+            .position(|r| r.jid == "a@s.whatsapp.net")
+            .unwrap();
         let Cell::Text(url) = s.cell(dm, ROLE_AVATAR_URL, 0) else {
             panic!("avatarUrl role must be text");
         };
         assert!(url.starts_with("file://"), "{url}");
         assert!(url.ends_with(".jpg"), "{url}");
         // Locked rows hide the avatar like every other preview role.
-        conn.execute("UPDATE chats SET locked = 1 WHERE jid = 'a@s.whatsapp.net'", []).unwrap();
+        conn.execute(
+            "UPDATE chats SET locked = 1 WHERE jid = 'a@s.whatsapp.net'",
+            [],
+        )
+        .unwrap();
         let mut locked = ChatListState::new();
         locked.replace(&conn);
-        let li = locked.rows().iter().position(|r| r.jid == "a@s.whatsapp.net").unwrap();
-        assert_eq!(locked.cell(li, ROLE_AVATAR_URL, 0), Cell::Text(String::new()));
+        let li = locked
+            .rows()
+            .iter()
+            .position(|r| r.jid == "a@s.whatsapp.net")
+            .unwrap();
+        assert_eq!(
+            locked.cell(li, ROLE_AVATAR_URL, 0),
+            Cell::Text(String::new())
+        );
+    }
+
+    #[test]
+    fn action_builders_make_matching_commands() {
+        use crate::backend::messages::Command;
+        assert_eq!(
+            archive_command("a@x", true),
+            Command::ArchiveChat {
+                chat: "a@x".into(),
+                archived: true
+            }
+        );
+        assert_eq!(
+            pin_command("a@x", false),
+            Command::PinChat {
+                chat: "a@x".into(),
+                pinned: false
+            }
+        );
+        assert_eq!(
+            mute_command("a@x", 8 * 3600, 1_000_000),
+            Command::MuteChat {
+                chat: "a@x".into(),
+                until_secs: Some(1_028_800)
+            }
+        );
+        // `0` (and negative) durations mute indefinitely.
+        assert_eq!(
+            mute_command("a@x", 0, 1_000_000),
+            Command::MuteChat {
+                chat: "a@x".into(),
+                until_secs: None
+            }
+        );
+        assert_eq!(
+            unmute_command("a@x"),
+            Command::UnmuteChat { chat: "a@x".into() }
+        );
+        assert_eq!(
+            lock_command("a@x", true),
+            Command::LockChat {
+                chat: "a@x".into(),
+                locked: true
+            }
+        );
+        assert_eq!(
+            mark_chat_read_command("a@x", true),
+            Command::MarkChatRead {
+                chat: "a@x".into(),
+                read: true
+            }
+        );
+        assert_eq!(
+            delete_command("a@x"),
+            Command::DeleteChat { chat: "a@x".into() }
+        );
+        assert_eq!(
+            clear_command("a@x"),
+            Command::ClearChat { chat: "a@x".into() }
+        );
+    }
+
+    #[test]
+    fn chat_action_events_route_to_their_jid() {
+        use crate::backend::messages::DomainEvent;
+        let jid = "a@s.whatsapp.net".to_string();
+        let events = [
+            DomainEvent::PinChanged {
+                jid: jid.clone(),
+                pinned: true,
+                ts: 1,
+            },
+            DomainEvent::MuteChanged {
+                jid: jid.clone(),
+                muted: true,
+                until_secs: 2,
+            },
+            DomainEvent::ArchiveChanged {
+                jid: jid.clone(),
+                archived: true,
+            },
+            DomainEvent::LockChanged {
+                jid: jid.clone(),
+                locked: true,
+            },
+            DomainEvent::ChatReadChanged {
+                jid: jid.clone(),
+                read: true,
+            },
+            DomainEvent::ChatDeleted { jid: jid.clone() },
+            DomainEvent::ChatCleared { jid: jid.clone() },
+        ];
+        for ev in &events {
+            assert_eq!(
+                ChatListState::jids_for_event(ev).as_slice(),
+                std::slice::from_ref(&jid)
+            );
+        }
+    }
+
+    #[test]
+    fn upsert_plan_misses_a_deleted_chat() {
+        // Regression doc for the delete path: the row is gone, so the
+        // per-row planner reports `Missing` — which is why `flush_backlog`
+        // reloads the window on `ChatDeleted` instead of applying upserts.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        chats::upsert_chat(&conn, &chat("a@x", 1, 10));
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 1);
+        chats::delete_chat_row(&conn, "a@x");
+        assert!(matches!(s.plan_upsert(&conn, "a@x"), UpsertPlan::Missing));
     }
 }
-
-

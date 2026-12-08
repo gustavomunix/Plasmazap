@@ -14,11 +14,14 @@ use crate::backend::keystore::{Oo7Store, SecretStore as _};
 fn open_ro(path: &std::path::Path, key_hex: &str) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
-    conn.pragma_update(None, "cipher_log_level", "NONE").map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "cipher_log_level", "NONE")
+        .map_err(|e| e.to_string())?;
     conn.pragma_update(None, "key", format!("x'{key_hex}'"))
         .map_err(|e| format!("key rejected: {e}"))?;
-    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
-        .map_err(|e| format!("probe failed (wrong key?): {e}"))?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map_err(|e| format!("probe failed (wrong key?): {e}"))?;
     Ok(conn)
 }
 
@@ -71,7 +74,9 @@ struct Buckets {
 
 fn compute_buckets(conn: &Connection) -> Buckets {
     let mut b = Buckets::default();
-    let mut q = conn.prepare("SELECT jid, name FROM chats").expect("chats scan");
+    let mut q = conn
+        .prepare("SELECT jid, name FROM chats")
+        .expect("chats scan");
     let jids: Vec<(String, String)> = q
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .expect("chats rows")
@@ -138,25 +143,44 @@ fn compute_buckets(conn: &Connection) -> Buckets {
     if groups > 0 {
         // Reclassify: group rows were counted above as raw_user.
         b.subject = conn
-            .query_row("SELECT count(*) FROM groups WHERE trim(subject) <> ''", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM groups WHERE trim(subject) <> ''",
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
         b.raw_user -= groups;
     }
     b.alias_split = conn
-        .query_row("SELECT count(*) FROM jid_alias WHERE alias <> canonical", [], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM jid_alias WHERE alias <> canonical",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(-1);
-    b.contacts =
-        conn.query_row("SELECT count(*) FROM contacts", [], |r| r.get(0)).unwrap_or(-1);
+    b.contacts = conn
+        .query_row("SELECT count(*) FROM contacts", [], |r| r.get(0))
+        .unwrap_or(-1);
     b.contacts_saved = conn
-        .query_row("SELECT count(*) FROM contacts WHERE trim(saved_name) <> ''", [], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM contacts WHERE trim(saved_name) <> ''",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(-1);
     b.contacts_push = conn
-        .query_row("SELECT count(*) FROM contacts WHERE trim(push_name) <> ''", [], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM contacts WHERE trim(push_name) <> ''",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(-1);
     b.groups_no_subject = conn
-        .query_row("SELECT count(*) FROM groups WHERE trim(subject) = ''", [], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM groups WHERE trim(subject) = ''",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(-1);
     b.lastts_no_msgs = conn
         .query_row(
@@ -239,11 +263,14 @@ pub fn run_repair() -> ExitCode {
     }
     let open_rw = |path: &std::path::Path| -> Result<Connection, String> {
         let conn = Connection::open(path).map_err(|e| format!("open: {e}"))?;
-        conn.pragma_update(None, "cipher_log_level", "NONE").map_err(|e| e.to_string())?;
+        conn.pragma_update(None, "cipher_log_level", "NONE")
+            .map_err(|e| e.to_string())?;
         conn.pragma_update(None, "key", format!("x'{key_hex}'"))
             .map_err(|e| format!("key rejected: {e}"))?;
-        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
-            .map_err(|e| format!("probe failed: {e}"))?;
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(|e| format!("probe failed: {e}"))?;
         Ok(conn)
     };
     let copy = match open_rw(&tmp.join("app.db")) {
@@ -263,7 +290,9 @@ pub fn run_repair() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut sources = wconn.prepare("SELECT learning_source, count(*) FROM lid_pn_mapping GROUP BY 1").expect("sources");
+    let mut sources = wconn
+        .prepare("SELECT learning_source, count(*) FROM lid_pn_mapping GROUP BY 1")
+        .expect("sources");
     let sources: Vec<(String, i64)> = sources
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .expect("source rows")
@@ -272,14 +301,20 @@ pub fn run_repair() -> ExitCode {
     for (s, n) in &sources {
         println!("repair_mapping_source_{s}={n}");
     }
-    let mut pairs = wconn.prepare("SELECT lid, phone_number FROM lid_pn_mapping").expect("pairs");
+    let mut pairs = wconn
+        .prepare("SELECT lid, phone_number FROM lid_pn_mapping")
+        .expect("pairs");
     let pairs: Vec<(String, String)> = pairs
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .expect("pair rows")
         .collect::<Result<_, _>>()
         .unwrap_or_default();
     let bare_user = |v: &str, domain: &str| {
-        if v.contains('@') { v.to_string() } else { format!("{v}@{domain}") }
+        if v.contains('@') {
+            v.to_string()
+        } else {
+            format!("{v}@{domain}")
+        }
     };
     // Our unmapped LID users (bare users, for the join).
     let mut ours: Vec<String> = copy
@@ -327,7 +362,11 @@ pub fn run() -> ExitCode {
         eprintln!("debug-names: no active account");
         return ExitCode::FAILURE;
     };
-    let paired = reg.accounts.iter().find(|a| a.id == id).is_some_and(|a| a.paired);
+    let paired = reg
+        .accounts
+        .iter()
+        .find(|a| a.id == id)
+        .is_some_and(|a| a.paired);
     println!("active_paired={paired}");
     let paths = account_paths(&root, &id);
 
@@ -355,10 +394,28 @@ pub fn run() -> ExitCode {
 
     println!("--- chats ---");
     println!("chats_total={}", count(&conn, "SELECT count(*) FROM chats"));
-    println!("chats_dm={}", count(&conn, "SELECT count(*) FROM chats WHERE kind = 'dm'"));
-    println!("chats_group={}", count(&conn, "SELECT count(*) FROM chats WHERE kind IN ('group','community')"));
-    println!("chats_other_kind={}", count(&conn, "SELECT count(*) FROM chats WHERE kind NOT IN ('dm','group','community')"));
-    println!("chats_empty_name={}", count(&conn, "SELECT count(*) FROM chats WHERE trim(name) = ''"));
+    println!(
+        "chats_dm={}",
+        count(&conn, "SELECT count(*) FROM chats WHERE kind = 'dm'")
+    );
+    println!(
+        "chats_group={}",
+        count(
+            &conn,
+            "SELECT count(*) FROM chats WHERE kind IN ('group','community')"
+        )
+    );
+    println!(
+        "chats_other_kind={}",
+        count(
+            &conn,
+            "SELECT count(*) FROM chats WHERE kind NOT IN ('dm','group','community')"
+        )
+    );
+    println!(
+        "chats_empty_name={}",
+        count(&conn, "SELECT count(*) FROM chats WHERE trim(name) = ''")
+    );
 
     // Name-source buckets, mirroring store::names::resolve_display_name.
     let mut subject = 0i64;
@@ -371,7 +428,9 @@ pub fn run() -> ExitCode {
     let mut lid_unmapped = 0i64;
     let mut lastts_no_msgs = 0i64;
     let mut lastts_no_msgs_but_counterpart_has = 0i64;
-    let mut q = conn.prepare("SELECT jid, kind, name, last_ts FROM chats").expect("chats scan");
+    let mut q = conn
+        .prepare("SELECT jid, kind, name, last_ts FROM chats")
+        .expect("chats scan");
     let jids: Vec<(String, String, String, i64)> = q
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .expect("chats rows")
@@ -382,7 +441,9 @@ pub fn run() -> ExitCode {
         let is_group = !matches!(domain_of(&canon), "s.whatsapp.net" | "lid" | "");
         if is_group {
             let subj: String = conn
-                .query_row("SELECT subject FROM groups WHERE jid = ?1", [&canon], |r| r.get(0))
+                .query_row("SELECT subject FROM groups WHERE jid = ?1", [&canon], |r| {
+                    r.get(0)
+                })
                 .unwrap_or_default();
             if !subj.trim().is_empty() {
                 subject += 1;
@@ -396,9 +457,10 @@ pub fn run() -> ExitCode {
             }
         }
         let stored_trim = stored.trim();
-        let stored_is_real =
-            !stored_trim.is_empty() && stored_trim != jid && stored_trim != user_of(&canon)
-                && !looks_phone(stored_trim);
+        let stored_is_real = !stored_trim.is_empty()
+            && stored_trim != jid
+            && stored_trim != user_of(&canon)
+            && !looks_phone(stored_trim);
         if stored_is_real {
             stored_real += 1;
             continue;
@@ -456,9 +518,11 @@ pub fn run() -> ExitCode {
         // canonical JID. Counts only; no contents are read.
         if *last_ts > 0 {
             let n: i64 = conn
-                .query_row("SELECT count(*) FROM messages WHERE chat = ?1", [&canon], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT count(*) FROM messages WHERE chat = ?1",
+                    [&canon],
+                    |r| r.get(0),
+                )
                 .unwrap_or(-1);
             if n == 0 {
                 lastts_no_msgs += 1;
@@ -527,21 +591,80 @@ pub fn run() -> ExitCode {
     }
 
     println!("--- contacts ---");
-    println!("contacts_total={}", count(&conn, "SELECT count(*) FROM contacts"));
-    println!("contacts_saved={}", count(&conn, "SELECT count(*) FROM contacts WHERE trim(saved_name) <> ''"));
-    println!("contacts_push={}", count(&conn, "SELECT count(*) FROM contacts WHERE trim(push_name) <> ''"));
-    println!("contacts_business={}", count(&conn, "SELECT count(*) FROM contacts WHERE trim(business_name) <> ''"));
-    println!("contacts_lid_domain={}", count(&conn, "SELECT count(*) FROM contacts WHERE jid LIKE '%@lid'"));
-    println!("contacts_pn_domain={}", count(&conn, "SELECT count(*) FROM contacts WHERE jid LIKE '%@s.whatsapp.net'"));
+    println!(
+        "contacts_total={}",
+        count(&conn, "SELECT count(*) FROM contacts")
+    );
+    println!(
+        "contacts_saved={}",
+        count(
+            &conn,
+            "SELECT count(*) FROM contacts WHERE trim(saved_name) <> ''"
+        )
+    );
+    println!(
+        "contacts_push={}",
+        count(
+            &conn,
+            "SELECT count(*) FROM contacts WHERE trim(push_name) <> ''"
+        )
+    );
+    println!(
+        "contacts_business={}",
+        count(
+            &conn,
+            "SELECT count(*) FROM contacts WHERE trim(business_name) <> ''"
+        )
+    );
+    println!(
+        "contacts_lid_domain={}",
+        count(
+            &conn,
+            "SELECT count(*) FROM contacts WHERE jid LIKE '%@lid'"
+        )
+    );
+    println!(
+        "contacts_pn_domain={}",
+        count(
+            &conn,
+            "SELECT count(*) FROM contacts WHERE jid LIKE '%@s.whatsapp.net'"
+        )
+    );
 
     println!("--- aliases/groups/messages ---");
-    println!("jid_alias_total={}", count(&conn, "SELECT count(*) FROM jid_alias"));
-    println!("jid_alias_split={}", count(&conn, "SELECT count(*) FROM jid_alias WHERE alias <> canonical"));
-    println!("groups_total={}", count(&conn, "SELECT count(*) FROM groups"));
-    println!("groups_no_subject={}", count(&conn, "SELECT count(*) FROM groups WHERE trim(subject) = ''"));
-    println!("messages_total={}", count(&conn, "SELECT count(*) FROM messages"));
-    println!("chats_with_messages={}", count(&conn, "SELECT count(DISTINCT chat) FROM messages"));
-    let mut kinds = conn.prepare("SELECT kind, count(*) FROM messages GROUP BY kind").expect("kinds");
+    println!(
+        "jid_alias_total={}",
+        count(&conn, "SELECT count(*) FROM jid_alias")
+    );
+    println!(
+        "jid_alias_split={}",
+        count(
+            &conn,
+            "SELECT count(*) FROM jid_alias WHERE alias <> canonical"
+        )
+    );
+    println!(
+        "groups_total={}",
+        count(&conn, "SELECT count(*) FROM groups")
+    );
+    println!(
+        "groups_no_subject={}",
+        count(
+            &conn,
+            "SELECT count(*) FROM groups WHERE trim(subject) = ''"
+        )
+    );
+    println!(
+        "messages_total={}",
+        count(&conn, "SELECT count(*) FROM messages")
+    );
+    println!(
+        "chats_with_messages={}",
+        count(&conn, "SELECT count(DISTINCT chat) FROM messages")
+    );
+    let mut kinds = conn
+        .prepare("SELECT kind, count(*) FROM messages GROUP BY kind")
+        .expect("kinds");
     let kinds: Vec<(String, i64)> = kinds
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .expect("kind rows")

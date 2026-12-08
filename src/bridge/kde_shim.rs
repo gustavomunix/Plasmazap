@@ -11,9 +11,16 @@ pub mod ffi {
         type QQmlApplicationEngine = cxx_qt_lib::QQmlApplicationEngine;
         type QObject;
 
-        fn kde_set_about_data(component: &QString, display_name: &QString, version: &QString,
-                              short_description: &QString, homepage: &QString,
-                              organization_domain: &QString, desktop_file_name: &QString, bug_address: &QString);
+        fn kde_set_about_data(
+            component: &QString,
+            display_name: &QString,
+            version: &QString,
+            short_description: &QString,
+            homepage: &QString,
+            organization_domain: &QString,
+            desktop_file_name: &QString,
+            bug_address: &QString,
+        );
         fn kde_set_application_domain(domain: &str);
         fn kde_init_crash();
         fn kde_setup_localized_context(engine: Pin<&mut QQmlApplicationEngine>);

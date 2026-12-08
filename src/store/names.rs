@@ -107,7 +107,9 @@ pub fn infer_stored_rank(jid: &str, stored: &str) -> i64 {
 fn stored_chat_name(conn: &Connection, jid: &str) -> String {
     let canon = super::chats::resolve_canonical(conn, jid);
     let mut name: String = conn
-        .query_row("SELECT name FROM chats WHERE jid = ?1", [&canon], |r| r.get(0))
+        .query_row("SELECT name FROM chats WHERE jid = ?1", [&canon], |r| {
+            r.get(0)
+        })
         .unwrap_or_default();
     if name.trim().is_empty() {
         // The row may live under the other alias side (named before the
@@ -119,7 +121,9 @@ fn stored_chat_name(conn: &Connection, jid: &str) -> String {
         };
         if let Some(other) = counterpart {
             name = conn
-                .query_row("SELECT name FROM chats WHERE jid = ?1", [&other], |r| r.get(0))
+                .query_row("SELECT name FROM chats WHERE jid = ?1", [&other], |r| {
+                    r.get(0)
+                })
                 .unwrap_or_default();
         }
     }
@@ -159,11 +163,11 @@ fn contact_names(conn: &Connection, jid: &str) -> (String, String) {
 pub fn resolve_display_name(conn: &Connection, jid: &str) -> String {
     let canon = super::chats::resolve_canonical(conn, jid);
     if is_group_jid(&canon) {
-        if let Ok(subject) = conn.query_row(
-            "SELECT subject FROM groups WHERE jid = ?1",
-            [&canon],
-            |r| r.get::<_, String>(0),
-        ) && !subject.trim().is_empty()
+        if let Ok(subject) =
+            conn.query_row("SELECT subject FROM groups WHERE jid = ?1", [&canon], |r| {
+                r.get::<_, String>(0)
+            })
+            && !subject.trim().is_empty()
         {
             return subject;
         }
@@ -376,7 +380,11 @@ pub fn note_contact_name(
     }
     let canon = super::chats::resolve_canonical(conn, jid);
     let existing: String = conn
-        .query_row("SELECT saved_name FROM contacts WHERE jid = ?1", [&canon], |r| r.get(0))
+        .query_row(
+            "SELECT saved_name FROM contacts WHERE jid = ?1",
+            [&canon],
+            |r| r.get(0),
+        )
         .unwrap_or_default();
     let full = full_name.map(str::trim).filter(|s| !s.is_empty());
     let first = first_name.map(str::trim).filter(|s| !s.is_empty());
@@ -414,14 +422,17 @@ pub fn set_chat_name(conn: &Connection, jid: &str, candidate: &str, rank: i64) {
         return;
     }
     let stored: String = conn
-        .query_row("SELECT name FROM chats WHERE jid = ?1", [&canon], |r| r.get(0))
+        .query_row("SELECT name FROM chats WHERE jid = ?1", [&canon], |r| {
+            r.get(0)
+        })
         .unwrap_or_default();
     if rank < infer_stored_rank(&canon, &stored) {
         return;
     }
-    if let Err(e) =
-        conn.execute("UPDATE chats SET name = ?2 WHERE jid = ?1", rusqlite::params![canon, candidate])
-    {
+    if let Err(e) = conn.execute(
+        "UPDATE chats SET name = ?2 WHERE jid = ?1",
+        rusqlite::params![canon, candidate],
+    ) {
         log::warn!("set_chat_name failed for {canon}: {e}");
     }
 }
@@ -429,8 +440,10 @@ pub fn set_chat_name(conn: &Connection, jid: &str, candidate: &str, rank: i64) {
 /// Stored group subject for `jid` (canonical row), or empty when unknown.
 pub fn group_subject(conn: &Connection, jid: &str) -> String {
     let canon = super::chats::resolve_canonical(conn, jid);
-    conn.query_row("SELECT subject FROM groups WHERE jid = ?1", [&canon], |r| r.get(0))
-        .unwrap_or_default()
+    conn.query_row("SELECT subject FROM groups WHERE jid = ?1", [&canon], |r| {
+        r.get(0)
+    })
+    .unwrap_or_default()
 }
 
 /// Record a group subject (history sync, subject-change notification, or a
@@ -510,7 +523,11 @@ mod tests {
     }
 
     fn dm(jid: &str) -> ChatRow {
-        ChatRow { jid: jid.to_string(), kind: "dm".to_string(), ..ChatRow::default() }
+        ChatRow {
+            jid: jid.to_string(),
+            kind: "dm".to_string(),
+            ..ChatRow::default()
+        }
     }
 
     #[test]
@@ -544,9 +561,12 @@ mod tests {
         note_push_name(&conn, chat, "Annie");
         assert_eq!(resolve_display_name(&conn, chat), "Ann Doe");
         assert_eq!(
-            conn.query_row("SELECT push_name FROM contacts WHERE jid = ?1", [chat], |r| r
-                .get::<_, String>(0))
-                .unwrap(),
+            conn.query_row(
+                "SELECT push_name FROM contacts WHERE jid = ?1",
+                [chat],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
             "Annie"
         );
     }
@@ -586,7 +606,11 @@ mod tests {
         .unwrap();
         upsert_chat(
             &conn,
-            &ChatRow { jid: "g@g.us".to_string(), kind: "group".to_string(), ..ChatRow::default() },
+            &ChatRow {
+                jid: "g@g.us".to_string(),
+                kind: "group".to_string(),
+                ..ChatRow::default()
+            },
         );
         // A member push name must never become the group name.
         set_chat_name(&conn, "g@g.us", "Bob", NAME_RANK_PUSH);
@@ -600,13 +624,12 @@ mod tests {
     fn lid_resolves_via_mapping_before_formatting() {
         let (_d, conn) = db();
         // Mapping learned (e.g. from a contact action or the client cache).
-        crate::store::chats::link_alias(
-            &conn,
-            "12345@lid",
-            "5511917765309@s.whatsapp.net",
-        );
+        crate::store::chats::link_alias(&conn, "12345@lid", "5511917765309@s.whatsapp.net");
         upsert_chat(&conn, &dm("12345@lid"));
-        assert_eq!(resolve_display_name(&conn, "12345@lid"), "+55 11 91776-5309");
+        assert_eq!(
+            resolve_display_name(&conn, "12345@lid"),
+            "+55 11 91776-5309"
+        );
         // Unmapped LIDs fall back to the raw user, never empty, never a
         // fake phone number.
         upsert_chat(&conn, &dm("99999@lid"));
@@ -661,19 +684,29 @@ mod tests {
         let (_d, conn) = db();
         // DM with only a contact row.
         upsert_chat(&conn, &dm("a@s.whatsapp.net"));
-        upsert_contact(&conn, &ContactRow {
-            jid: "a@s.whatsapp.net".to_string(),
-            saved_name: "Alice".to_string(),
-            ..ContactRow::default()
-        });
+        upsert_contact(
+            &conn,
+            &ContactRow {
+                jid: "a@s.whatsapp.net".to_string(),
+                saved_name: "Alice".to_string(),
+                ..ContactRow::default()
+            },
+        );
         // DM with nothing: phone fallback.
         upsert_chat(&conn, &dm("5511917765309@s.whatsapp.net"));
         // Group with a subject.
-        conn.execute("INSERT INTO groups(jid, subject) VALUES ('g@g.us', 'Family')", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO groups(jid, subject) VALUES ('g@g.us', 'Family')",
+            [],
+        )
+        .unwrap();
         upsert_chat(
             &conn,
-            &ChatRow { jid: "g@g.us".to_string(), kind: "group".to_string(), ..ChatRow::default() },
+            &ChatRow {
+                jid: "g@g.us".to_string(),
+                kind: "group".to_string(),
+                ..ChatRow::default()
+            },
         );
         // DM with a real name already: untouched.
         let mut named = dm("b@s.whatsapp.net");
@@ -682,7 +715,8 @@ mod tests {
         let changed = backfill_chat_names(&conn);
         assert_eq!(changed.len(), 3);
         let name = |jid: &str| -> String {
-            conn.query_row("SELECT name FROM chats WHERE jid = ?1", [jid], |r| r.get(0)).unwrap()
+            conn.query_row("SELECT name FROM chats WHERE jid = ?1", [jid], |r| r.get(0))
+                .unwrap()
         };
         assert_eq!(name("a@s.whatsapp.net"), "Alice");
         assert_eq!(name("5511917765309@s.whatsapp.net"), "+55 11 91776-5309");
@@ -699,16 +733,25 @@ mod tests {
         // order): the fresh row stores a phone fallback, and the repair
         // pass replaces it — reporting the change so the list model can
         // refresh it.
-        note_contact_name(&conn, "5511917765309@s.whatsapp.net", Some("Ann Doe"), None, None, None);
+        note_contact_name(
+            &conn,
+            "5511917765309@s.whatsapp.net",
+            Some("Ann Doe"),
+            None,
+            None,
+            None,
+        );
         let mut row = dm("5511917765309@s.whatsapp.net");
         row.name = "+55 11 91776-5309".to_string();
         upsert_chat(&conn, &row);
         let changed = backfill_chat_names(&conn);
         assert_eq!(changed, vec!["5511917765309@s.whatsapp.net".to_string()]);
         let name: String = conn
-            .query_row("SELECT name FROM chats WHERE jid = '5511917765309@s.whatsapp.net'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT name FROM chats WHERE jid = '5511917765309@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(name, "Ann Doe");
         // Second run is a no-op once nothing improves.
@@ -717,7 +760,10 @@ mod tests {
 
     #[test]
     fn one_line_preview_collapses_newlines() {
-        assert_eq!(one_line_preview("line1\nline2\r\nline3"), "line1 line2 line3");
+        assert_eq!(
+            one_line_preview("line1\nline2\r\nline3"),
+            "line1 line2 line3"
+        );
         assert_eq!(one_line_preview("a\n\n\nb"), "a b");
         assert_eq!(one_line_preview("tab\there"), "tab here");
     }
@@ -979,7 +1025,10 @@ mod tests {
                 ..MessageRow::default()
             },
         );
-        assert_eq!(latest_preview(&conn, chat).unwrap().text, "Unsupported message");
+        assert_eq!(
+            latest_preview(&conn, chat).unwrap().text,
+            "Unsupported message"
+        );
         // Revoked (deleted) messages name what happened.
         crate::store::messages::upsert_message(
             &conn,
@@ -1007,6 +1056,9 @@ mod tests {
                 ..MessageRow::default()
             },
         );
-        assert_eq!(latest_preview(&conn, chat).unwrap().text, "line one line two line three");
+        assert_eq!(
+            latest_preview(&conn, chat).unwrap().text,
+            "line one line two line three"
+        );
     }
 }

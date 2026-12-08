@@ -51,7 +51,9 @@ impl Default for DesktopRust {
         Self {
             autostart: crate::desktop::desktop_bridge::initial_autostart(),
             error_text: QString::default(),
-            launcher_name: QString::from(&autostart::current_launcher_name(&autostart::data_home())),
+            launcher_name: QString::from(
+                &autostart::current_launcher_name(&autostart::data_home()),
+            ),
         }
     }
 }
@@ -64,7 +66,8 @@ impl qobject::Desktop {
     fn request_launcher_name(mut self: Pin<&mut Self>, name: QString) {
         let wanted = name.to_string();
         if wanted != autostart::LAUNCHER_NAME_DEFAULT && wanted != autostart::LAUNCHER_NAME_SHORT {
-            self.as_mut().set_error_text(QString::from("unknown launcher name"));
+            self.as_mut()
+                .set_error_text(QString::from("unknown launcher name"));
             return;
         }
         match autostart::set_launcher_name(
@@ -74,8 +77,7 @@ impl qobject::Desktop {
         ) {
             Ok(()) => {
                 self.as_mut().set_error_text(QString::default());
-                let current =
-                    autostart::current_launcher_name(&autostart::data_home());
+                let current = autostart::current_launcher_name(&autostart::data_home());
                 self.as_mut().set_launcher_name(QString::from(&current));
             }
             Err(e) => {
@@ -89,7 +91,8 @@ impl qobject::Desktop {
         // Qt thread: resolve every user-visible string here and in the `queue`
         // closure below. The worker future runs on the tokio pool and only
         // carries the pure `AutostartError` kind back.
-        let reason = kde::kde_i18nc("@info", "Receive messages while the window is closed").to_string();
+        let reason =
+            kde::kde_i18nc("@info", "Receive messages while the window is closed").to_string();
         crate::runtime().spawn(async move {
             let result = crate::desktop::desktop_bridge::apply_autostart(enabled, &reason).await;
             let _ = thread.queue(move |mut o| match result {
@@ -99,7 +102,9 @@ impl qobject::Desktop {
                 }
                 Err(e) => {
                     let text = match &e {
-                        AutostartError::Denied => kde::kde_i18nc("@info", "Autostart was not allowed"),
+                        AutostartError::Denied => {
+                            kde::kde_i18nc("@info", "Autostart was not allowed")
+                        }
                         AutostartError::Io(ioe) => QString::from(&ioe.to_string()),
                         AutostartError::Portal(detail) => QString::from(detail),
                     };

@@ -241,7 +241,11 @@ mod tests {
     use super::*;
 
     fn state(muted: bool, open_focused: bool, locked: bool) -> ChatNotifyState {
-        ChatNotifyState { muted, open_focused, locked }
+        ChatNotifyState {
+            muted,
+            open_focused,
+            locked,
+        }
     }
 
     #[test]
@@ -265,7 +269,10 @@ mod tests {
     #[test]
     fn reply_action_present_in_qml() {
         let qml = include_str!("../qml/system/Notifier.qml");
-        assert!(qml.contains("replyAction"), "Notifier.qml must wire the inline-reply action");
+        assert!(
+            qml.contains("replyAction"),
+            "Notifier.qml must wire the inline-reply action"
+        );
     }
 
     #[test]

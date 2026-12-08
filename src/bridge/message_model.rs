@@ -387,7 +387,10 @@ impl MessageState {
         let mut head = rows;
         head.append(&mut self.rows);
         self.rows = head;
-        let op = ModelOp::BeginInsertRows { first: 0, last: k - 1 };
+        let op = ModelOp::BeginInsertRows {
+            first: 0,
+            last: k - 1,
+        };
         self.ops.push(op);
         Some(op)
     }
@@ -435,7 +438,9 @@ impl MessageState {
         }
         let mut changed: Option<(i32, i32)> = None;
         for (idx, row) in self.rows.iter_mut().enumerate() {
-            let Some(&rank) = ranks.get(&row.id) else { continue };
+            let Some(&rank) = ranks.get(&row.id) else {
+                continue;
+            };
             if row.status != "failed" && rank > status_rank(&row.status) {
                 row.status = rank_to_status(rank).to_string();
                 let i = idx as i32;
@@ -754,9 +759,16 @@ impl qobject::MessageModel {
                     self.as_mut().emit_data_changed(first, last);
                 }
             }
-            DomainEvent::Delta(ModelDelta::MediaProgress { media_id, received, total }) => {
-                let op =
-                    self.as_mut().rust_mut().state.apply_media_progress(media_id, *received, *total);
+            DomainEvent::Delta(ModelDelta::MediaProgress {
+                media_id,
+                received,
+                total,
+            }) => {
+                let op = self
+                    .as_mut()
+                    .rust_mut()
+                    .state
+                    .apply_media_progress(media_id, *received, *total);
                 let _ = self.as_mut().rust_mut().state.take_ops();
                 if let Some(ModelOp::DataChanged { first, last }) = op {
                     self.as_mut().emit_data_changed(first, last);
@@ -801,7 +813,9 @@ impl qobject::MessageModel {
         if !self.as_mut().rust_mut().db_path.is_empty() {
             return false;
         }
-        let Some((path, key)) = crate::store::active_db::active_db() else { return false };
+        let Some((path, key)) = crate::store::active_db::active_db() else {
+            return false;
+        };
         self.as_mut().rust_mut().db_path = path.to_string_lossy().into_owned();
         self.as_mut().rust_mut().key_hex = key;
         if self.as_mut().db().is_none() {
@@ -848,12 +862,17 @@ impl qobject::MessageModel {
             return;
         }
         if events.iter().any(|ev| {
-            matches!(ev, DomainEvent::LoggedOut { .. } | DomainEvent::NeedsOnboarding)
+            matches!(
+                ev,
+                DomainEvent::LoggedOut { .. } | DomainEvent::NeedsOnboarding
+            )
         }) {
             self.as_mut().forget_db();
             return;
         }
-        let Some(conn) = self.as_mut().db() else { return };
+        let Some(conn) = self.as_mut().db() else {
+            return;
+        };
         for ev in &events {
             self.as_mut().apply_one(&conn, ev);
         }
@@ -868,7 +887,9 @@ impl qobject::MessageModel {
 
     fn open_chat(mut self: Pin<&mut Self>, jid: &QString) {
         self.as_mut().flush_backlog();
-        let Some(conn) = self.as_mut().db() else { return };
+        let Some(conn) = self.as_mut().db() else {
+            return;
+        };
         let jid = jid.to_string();
         unsafe {
             self.as_mut().begin_reset_model();
@@ -883,7 +904,9 @@ impl qobject::MessageModel {
 
     fn load_older(mut self: Pin<&mut Self>) {
         self.as_mut().flush_backlog();
-        let Some(conn) = self.as_mut().db() else { return };
+        let Some(conn) = self.as_mut().db() else {
+            return;
+        };
         let plan = self.as_mut().rust_mut().state.plan_older(&conn);
         if plan.is_empty() {
             // Local DB exhausted: ask the phone for older history once per
@@ -981,12 +1004,21 @@ struct QtSink {
 
 impl EventSink for QtSink {
     fn emit(&self, ev: DomainEvent) -> bool {
-        let admitted = self.gate.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now());
-        self.backlog.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        let admitted = self
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(Instant::now());
+        self.backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ev);
         if !admitted {
             return true;
         }
-        self.thread.queue(|mut o| o.as_mut().flush_backlog()).is_ok()
+        self.thread
+            .queue(|mut o| o.as_mut().flush_backlog())
+            .is_ok()
     }
 }
 
@@ -1047,9 +1079,18 @@ mod tests {
             assert!(messages::upsert_message(&conn, &msg(&format!("m{ts}"), ts)));
         }
         let plan = s.plan_head(&conn, 3);
-        assert_eq!(plan.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), ["m8", "m7", "m6"]);
-        assert_eq!(s.commit_head(plan), Some(ModelOp::BeginInsertRows { first: 0, last: 2 }));
-        assert_eq!(s.take_ops(), [ModelOp::BeginInsertRows { first: 0, last: 2 }]);
+        assert_eq!(
+            plan.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            ["m8", "m7", "m6"]
+        );
+        assert_eq!(
+            s.commit_head(plan),
+            Some(ModelOp::BeginInsertRows { first: 0, last: 2 })
+        );
+        assert_eq!(
+            s.take_ops(),
+            [ModelOp::BeginInsertRows { first: 0, last: 2 }]
+        );
         assert_eq!(s.rows().len(), 8);
         assert_eq!(s.rows()[0].id, "m8");
         // Redelivery of the same batch plans nothing (idempotent).
@@ -1072,7 +1113,13 @@ mod tests {
         assert!(s.has_more());
         let plan = s.plan_older(&conn);
         assert_eq!(plan.len(), 5);
-        assert_eq!(s.commit_older(plan), Some(ModelOp::BeginInsertRows { first: 20, last: 24 }));
+        assert_eq!(
+            s.commit_older(plan),
+            Some(ModelOp::BeginInsertRows {
+                first: 20,
+                last: 24
+            })
+        );
         assert_eq!(s.rows().len(), 25);
         assert_eq!(s.rows()[0].ts, 25);
         assert_eq!(s.rows()[24].ts, 1);
@@ -1088,7 +1135,13 @@ mod tests {
         assert!(s.has_more());
         let plan = s.plan_older(&conn);
         assert_eq!(plan.len(), 10);
-        assert_eq!(s.commit_older(plan), Some(ModelOp::BeginInsertRows { first: 20, last: 29 }));
+        assert_eq!(
+            s.commit_older(plan),
+            Some(ModelOp::BeginInsertRows {
+                first: 20,
+                last: 29
+            })
+        );
         assert_eq!(s.rows().len(), 30);
         let ids: HashSet<&str> = s.rows().iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids.len(), 30);
@@ -1147,7 +1200,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         seed(&conn, 3);
-        conn.execute("UPDATE chats SET locked = 1 WHERE jid = ?1", [CHAT]).unwrap();
+        conn.execute("UPDATE chats SET locked = 1 WHERE jid = ?1", [CHAT])
+            .unwrap();
         let mut s = MessageState::new();
         s.open(&conn, CHAT);
         assert!(s.rows().is_empty());
@@ -1183,7 +1237,10 @@ mod tests {
             },
         );
         let s = open_with(&conn, 1);
-        assert_eq!(s.cell(0, ROLE_SENDER), Cell::Text("peer@s.whatsapp.net".into()));
+        assert_eq!(
+            s.cell(0, ROLE_SENDER),
+            Cell::Text("peer@s.whatsapp.net".into())
+        );
         assert_eq!(s.cell(0, ROLE_SENDER_NAME), Cell::Text("Alice".into()));
         // Bare JID with nothing known: formatted phone, never empty.
         let mut bare = msg("bare", 99);
@@ -1192,7 +1249,10 @@ mod tests {
         let mut s = MessageState::new();
         s.open(&conn, CHAT);
         let idx = s.rows().iter().position(|r| r.id == "bare").unwrap();
-        assert_eq!(s.cell(idx, ROLE_SENDER_NAME), Cell::Text("+55 11 91776-5309".into()));
+        assert_eq!(
+            s.cell(idx, ROLE_SENDER_NAME),
+            Cell::Text("+55 11 91776-5309".into())
+        );
     }
 
     #[test]
@@ -1212,9 +1272,20 @@ mod tests {
         let mut s = open_with(&conn, 1);
         assert_eq!(s.cell(0, ROLE_AVATAR_URL), Cell::Text(String::new()));
         let media = dir.path().join("media");
-        let path =
-            crate::store::avatars::write_avatar(&media, "peer@s.whatsapp.net", "pic3", b"\xff\xd8x").unwrap();
-        record_avatar(&conn, AvatarOwner::Contact, "peer@s.whatsapp.net", "pic3", &path);
+        let path = crate::store::avatars::write_avatar(
+            &media,
+            "peer@s.whatsapp.net",
+            "pic3",
+            b"\xff\xd8x",
+        )
+        .unwrap();
+        record_avatar(
+            &conn,
+            AvatarOwner::Contact,
+            "peer@s.whatsapp.net",
+            "pic3",
+            &path,
+        );
         // A finished fetch refreshes the held rows in place (one op).
         let op = s.refresh_avatars(&conn);
         assert_eq!(op, Some(ModelOp::DataChanged { first: 0, last: 0 }));
@@ -1345,4 +1416,3 @@ mod tests {
         assert_eq!(base64_encode(&[0xff, 0xd8, 0x01]), "/9gB");
     }
 }
-

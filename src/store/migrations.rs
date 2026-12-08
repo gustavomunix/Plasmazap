@@ -3,8 +3,8 @@
 
 use rusqlite::Connection;
 
-use super::schema::{V2_SCHEMA, V3_DELTA};
 use super::StoreError;
+use super::schema::{V2_SCHEMA, V3_DELTA};
 
 /// Current schema version stamped in `PRAGMA user_version`.
 pub const CURRENT_VERSION: i64 = 3;
@@ -80,7 +80,9 @@ mod tests {
             .unwrap();
         assert_eq!(version, CURRENT_VERSION);
         let v: String = conn
-            .query_row("SELECT value FROM settings WHERE key = 'k'", [], |r| r.get(0))
+            .query_row("SELECT value FROM settings WHERE key = 'k'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(v, "v");
         let chats: i64 = conn

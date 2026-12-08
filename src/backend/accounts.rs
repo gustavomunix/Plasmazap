@@ -21,10 +21,16 @@ pub fn data_root() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default();
             home.join(".local/share")
         });
-    base.join(if crate::desktop::autostart::in_flatpak() { APP_ID } else { BIN_NAME })
+    base.join(if crate::desktop::autostart::in_flatpak() {
+        APP_ID
+    } else {
+        BIN_NAME
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,7 +68,11 @@ pub struct Registry {
 
 impl Default for Registry {
     fn default() -> Self {
-        Self { version: 1, active: None, accounts: Vec::new() }
+        Self {
+            version: 1,
+            active: None,
+            accounts: Vec::new(),
+        }
     }
 }
 
@@ -82,7 +92,11 @@ pub fn load_registry(root: &Path) -> io::Result<Registry> {
         Ok(reg) => Ok(reg),
         Err(e) => {
             let bak = root.join("accounts.json.bak");
-            log::warn!("registry {} unparsable ({e}); moved to {}", path.display(), bak.display());
+            log::warn!(
+                "registry {} unparsable ({e}); moved to {}",
+                path.display(),
+                bak.display()
+            );
             fs::rename(&path, &bak)?;
             Ok(Registry::default())
         }
@@ -94,7 +108,11 @@ pub fn save_registry(root: &Path, reg: &Registry) -> io::Result<()> {
     let tmp = root.join("accounts.json.tmp");
     let json = serde_json::to_vec_pretty(reg).map_err(io::Error::other)?;
     {
-        let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
         f.write_all(&json)?;
         f.sync_all()?;
     }
@@ -134,14 +152,23 @@ pub struct InstanceLock(#[allow(dead_code)] File);
 
 pub fn acquire_instance_lock(root: &Path) -> io::Result<Option<InstanceLock>> {
     private_dir(root)?;
-    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(root.join("instance.lock"))?;
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("instance.lock"))?;
     // SAFETY: valid open fd owned by `f`.
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         return Ok(Some(InstanceLock(f)));
     }
     let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(None) } else { Err(err) }
+    if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(err)
+    }
 }
 
 #[cfg(test)]
@@ -167,7 +194,7 @@ mod tests {
             let guard = env_lock().lock().unwrap();
             let saved = Self {
                 xdg: std::env::var_os("XDG_DATA_HOME"),
-            flatpak_id: std::env::var_os("FLATPAK_ID"),
+                flatpak_id: std::env::var_os("FLATPAK_ID"),
             };
             unsafe {
                 std::env::set_var("XDG_DATA_HOME", dir);
@@ -218,13 +245,22 @@ mod tests {
     }
 
     fn entry(id: &str) -> AccountEntry {
-        AccountEntry { id: id.into(), pn: None, paired: false, created_unix: 1 }
+        AccountEntry {
+            id: id.into(),
+            pn: None,
+            paired: false,
+            created_unix: 1,
+        }
     }
 
     #[test]
     fn registry_roundtrip() {
         let d = tempfile::tempdir().unwrap();
-        let reg = Registry { version: 1, active: Some("a".into()), accounts: vec![entry("a")] };
+        let reg = Registry {
+            version: 1,
+            active: Some("a".into()),
+            accounts: vec![entry("a")],
+        };
         save_registry(d.path(), &reg).unwrap();
         assert_eq!(load_registry(d.path()).unwrap(), reg);
         assert!(!d.path().join("accounts.json.tmp").exists());
@@ -243,7 +279,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join("accounts.json"), "{nope").unwrap();
         assert_eq!(load_registry(d.path()).unwrap(), Registry::default());
-        assert_eq!(fs::read_to_string(d.path().join("accounts.json.bak")).unwrap(), "{nope");
+        assert_eq!(
+            fs::read_to_string(d.path().join("accounts.json.bak")).unwrap(),
+            "{nope"
+        );
     }
 
     #[test]
@@ -260,7 +299,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = create_account_dir(d.path(), "x").unwrap();
         for dir in [&p.dir, &p.media] {
-            assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
         }
     }
 
@@ -269,7 +311,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = create_account_dir(d.path(), "a").unwrap();
         let b = create_account_dir(d.path(), "b").unwrap();
-        let mut reg = Registry { version: 1, active: Some("a".into()), accounts: vec![entry("a"), entry("b")] };
+        let mut reg = Registry {
+            version: 1,
+            active: Some("a".into()),
+            accounts: vec![entry("a"), entry("b")],
+        };
         remove_account(d.path(), &mut reg, "a").unwrap();
         assert!(!a.dir.exists());
         assert!(b.dir.exists());

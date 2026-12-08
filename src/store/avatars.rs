@@ -72,7 +72,12 @@ pub fn avatar_url(media_dir: &Path, jid: &str, picture_id: Option<&str>) -> Stri
 /// Atomically write `bytes` to the cache path for `(jid, picture_id)`,
 /// creating the avatars dir. Returns the file path, or `None` on any I/O
 /// failure or empty key half.
-pub fn write_avatar(media_dir: &Path, jid: &str, picture_id: &str, bytes: &[u8]) -> Option<PathBuf> {
+pub fn write_avatar(
+    media_dir: &Path,
+    jid: &str,
+    picture_id: &str,
+    bytes: &[u8],
+) -> Option<PathBuf> {
     let path = avatar_cache_path(media_dir, jid, picture_id)?;
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
@@ -120,7 +125,10 @@ pub fn record_avatar(
 ) {
     let table = owner_table(owner);
     let sql = format!("UPDATE {table} SET avatar_id = ?1, avatar_path = ?2 WHERE jid = ?3");
-    if let Err(e) = conn.execute(&sql, rusqlite::params![picture_id, path.to_string_lossy(), jid]) {
+    if let Err(e) = conn.execute(
+        &sql,
+        rusqlite::params![picture_id, path.to_string_lossy(), jid],
+    ) {
         log::warn!("record_avatar failed for {jid} in {table}: {e}");
     }
 }
@@ -262,13 +270,27 @@ mod tests {
         let media = dir.path().join("media");
         let path = write_avatar(&media, "g@g.us", "pic9", b"\xff\xd8g").unwrap();
         record_avatar(&conn, AvatarOwner::Chat, "g@g.us", "pic9", &path);
-        assert_eq!(stored_avatar(&conn, AvatarOwner::Chat, "g@g.us").0.as_deref(), Some("pic9"));
-        assert_eq!(avatar_url_for(&conn, AvatarOwner::Chat, "g@g.us"), format!("file://{}", path.display()));
+        assert_eq!(
+            stored_avatar(&conn, AvatarOwner::Chat, "g@g.us")
+                .0
+                .as_deref(),
+            Some("pic9")
+        );
+        assert_eq!(
+            avatar_url_for(&conn, AvatarOwner::Chat, "g@g.us"),
+            format!("file://{}", path.display())
+        );
         clear_avatar(&conn, AvatarOwner::Chat, "g@g.us");
         assert_eq!(avatar_url_for(&conn, AvatarOwner::Chat, "g@g.us"), "");
         // Unknown rows read empty and write silently.
         assert_eq!(avatar_url_for(&conn, AvatarOwner::Chat, "ghost@x"), "");
-        record_avatar(&conn, AvatarOwner::Chat, "ghost@x", "p", Path::new("/m/x.jpg"));
+        record_avatar(
+            &conn,
+            AvatarOwner::Chat,
+            "ghost@x",
+            "p",
+            Path::new("/m/x.jpg"),
+        );
     }
 
     #[test]
@@ -285,8 +307,19 @@ mod tests {
                 ..Default::default()
             },
         );
-        record_avatar(&conn, AvatarOwner::Chat, "g@g.us", "pic9", Path::new("/m/avatars/gone.jpg"));
-        assert_eq!(stored_avatar(&conn, AvatarOwner::Chat, "g@g.us").0.as_deref(), Some("pic9"));
+        record_avatar(
+            &conn,
+            AvatarOwner::Chat,
+            "g@g.us",
+            "pic9",
+            Path::new("/m/avatars/gone.jpg"),
+        );
+        assert_eq!(
+            stored_avatar(&conn, AvatarOwner::Chat, "g@g.us")
+                .0
+                .as_deref(),
+            Some("pic9")
+        );
         assert_eq!(avatar_url_for(&conn, AvatarOwner::Chat, "g@g.us"), "");
     }
 

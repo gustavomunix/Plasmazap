@@ -38,7 +38,8 @@ pub fn save_flatpak_autostart(data_root: &Path, enabled: bool) -> std::io::Resul
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(data_root, std::fs::Permissions::from_mode(0o700))?;
     }
-    let json = serde_json::to_vec(&DesktopFile { autostart: enabled }).map_err(std::io::Error::other)?;
+    let json =
+        serde_json::to_vec(&DesktopFile { autostart: enabled }).map_err(std::io::Error::other)?;
     std::fs::write(desktop_json_path(data_root), json)
 }
 
@@ -64,7 +65,10 @@ pub async fn apply_autostart(enabled: bool, reason: &str) -> Result<bool, Autost
 
 impl DesktopRust {
     pub fn new() -> Self {
-        Self { autostart: initial_autostart(), error_text: String::new() }
+        Self {
+            autostart: initial_autostart(),
+            error_text: String::new(),
+        }
     }
 
     /// Result queued back to the Qt thread: on error the old value stays and `error_text` is set.
@@ -89,7 +93,10 @@ mod tests {
         let root = dir.path().join("root");
         assert!(!load_flatpak_autostart(&root));
         save_flatpak_autostart(&root, true).unwrap();
-        assert_eq!(std::fs::read_to_string(desktop_json_path(&root)).unwrap(), r#"{"autostart":true}"#);
+        assert_eq!(
+            std::fs::read_to_string(desktop_json_path(&root)).unwrap(),
+            r#"{"autostart":true}"#
+        );
         assert!(load_flatpak_autostart(&root));
         save_flatpak_autostart(&root, false).unwrap();
         assert!(!load_flatpak_autostart(&root));
@@ -99,7 +106,10 @@ mod tests {
 
     #[test]
     fn error_keeps_old_value() {
-        let mut d = DesktopRust { autostart: true, error_text: String::new() };
+        let mut d = DesktopRust {
+            autostart: true,
+            error_text: String::new(),
+        };
         d.apply_result(Err(AutostartError::Denied));
         assert!(d.autostart);
         assert_eq!(d.error_text, "autostart request denied");

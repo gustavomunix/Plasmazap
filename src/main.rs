@@ -77,7 +77,8 @@ fn main() -> ExitCode {
     // Smoke runs are hermetic and never start the actor or touch real data.
     let _smoke_tmp;
     if smoke {
-        let dir = std::env::temp_dir().join(format!("whatsapp-plasma-smoke-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("whatsapp-plasma-smoke-{}", std::process::id()));
         let _ = std::fs::create_dir_all(dir.join("data"));
         let _ = std::fs::create_dir_all(dir.join("config"));
         // SAFETY: before QApplication::new(), so no Qt/plugin threads exist yet.

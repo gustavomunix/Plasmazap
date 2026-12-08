@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 const APP_ID: &str = "io.github.whatsapp_plasma.WhatsAppPlasma";
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let p = e.path();
         if p.is_dir() {
@@ -31,7 +33,11 @@ fn main() {
     walk(Path::new("src"), &mut all);
     all.sort();
 
-    let qml: Vec<String> = all.iter().filter(|p| p.starts_with("src/qml") && p.extension().is_some_and(|e| e == "qml")).map(|p| rel(p)).collect();
+    let qml: Vec<String> = all
+        .iter()
+        .filter(|p| p.starts_with("src/qml") && p.extension().is_some_and(|e| e == "qml"))
+        .map(|p| rel(p))
+        .collect();
     let bridges: Vec<String> = all
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "rs"))
@@ -43,11 +49,14 @@ fn main() {
         .collect();
     let cpps: Vec<String> = all
         .iter()
-        .filter(|p| p.parent() == Some(Path::new("src/cpp")) && p.extension().is_some_and(|e| e == "cpp"))
+        .filter(|p| {
+            p.parent() == Some(Path::new("src/cpp")) && p.extension().is_some_and(|e| e == "cpp")
+        })
         .map(|p| rel(p))
         .collect();
 
-    let mut builder = CxxQtBuilder::new_qml_module(QmlModule::new(APP_ID).qml_files(qml)).files(bridges);
+    let mut builder =
+        CxxQtBuilder::new_qml_module(QmlModule::new(APP_ID).qml_files(qml)).files(bridges);
     // App-icon fallback resource (window/taskbar icon when not installed).
     builder = builder.qrc("src/app_icon.qrc");
     // Chat timeline backdrop (Kaidan chat-page-background.svg bundled from
@@ -57,9 +66,15 @@ fn main() {
     if !cpps.is_empty() {
         // notes §C/§F: KF6 via cmake-package; ki18n's klocalizedqmlcontext.h needs the header-only QtQmlIntegration dir.
         let qmake = std::env::var("QMAKE").unwrap_or_else(|_| "qmake".into());
-        let out = std::process::Command::new(qmake).args(["-query", "QT_INSTALL_HEADERS"]).output().expect("qmake -query");
+        let out = std::process::Command::new(qmake)
+            .args(["-query", "QT_INSTALL_HEADERS"])
+            .output()
+            .expect("qmake -query");
         let hdrs = String::from_utf8(out.stdout).expect("utf8");
-        let mut incs: Vec<String> = vec![format!("{}/QtQmlIntegration", hdrs.trim()), "src/cpp".into()];
+        let mut incs: Vec<String> = vec![
+            format!("{}/QtQmlIntegration", hdrs.trim()),
+            "src/cpp".into(),
+        ];
         if let Ok(d) = std::env::var("KF6_INCLUDE_DIR") {
             incs.push(format!("{d}/KStatusNotifierItem"));
         }
@@ -75,7 +90,9 @@ fn main() {
             ("KF6Crash", &["KF6::Crash"]),
             ("KF6Notifications", &["KF6::Notifications"]),
         ] {
-            let p = find_package(pkg).find().unwrap_or_else(|e| panic!("{pkg}: {e:?}"));
+            let p = find_package(pkg)
+                .find()
+                .unwrap_or_else(|e| panic!("{pkg}: {e:?}"));
             for t in targets {
                 let t = p.target(*t).unwrap_or_else(|| panic!("{t}"));
                 t.link();

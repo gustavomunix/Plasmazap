@@ -47,7 +47,9 @@ pub fn autostart_desktop_entry() -> String {
 }
 
 pub fn autostart_path(config_home: &Path) -> PathBuf {
-    config_home.join("autostart").join(format!("{APP_ID}.desktop"))
+    config_home
+        .join("autostart")
+        .join(format!("{APP_ID}.desktop"))
 }
 
 pub fn set_host_autostart(config_home: &Path, enabled: bool) -> io::Result<()> {
@@ -77,7 +79,9 @@ pub const LAUNCHER_NAME_SHORT: &str = "WhatsApp";
 /// User-level desktop-file override: same basename as the installed file, so
 /// launchers prefer it. The installed file is never edited.
 pub fn launcher_override_path(data_home: &Path) -> PathBuf {
-    data_home.join("applications").join(format!("{APP_ID}.desktop"))
+    data_home
+        .join("applications")
+        .join(format!("{APP_ID}.desktop"))
 }
 
 /// `$XDG_DATA_HOME`, falling back to `~/.local/share`.
@@ -85,7 +89,9 @@ pub fn data_home() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
+        })
 }
 
 /// Directories searched for the installed launcher file, in order.
@@ -93,7 +99,12 @@ pub fn system_data_dirs() -> Vec<PathBuf> {
     std::env::var_os("XDG_DATA_DIRS")
         .filter(|v| !v.is_empty())
         .map(|v| std::env::split_paths(&v).collect())
-        .unwrap_or_else(|| vec![PathBuf::from("/usr/local/share"), PathBuf::from("/usr/share")])
+        .unwrap_or_else(|| {
+            vec![
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share"),
+            ]
+        })
 }
 
 /// Embedded copy of `data/io.github.whatsapp_plasma.WhatsAppPlasma.desktop`:
@@ -159,7 +170,10 @@ pub fn launcher_override_entry(base: &str, name: &str) -> String {
 /// sandbox dir, so the override would need host access out of all gates.
 pub fn set_launcher_name(data_home: &Path, data_dirs: &[PathBuf], name: &str) -> io::Result<()> {
     if name != LAUNCHER_NAME_DEFAULT && name != LAUNCHER_NAME_SHORT {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown launcher name: {name}")));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unknown launcher name: {name}"),
+        ));
     }
     let path = launcher_override_path(data_home);
     if name == LAUNCHER_NAME_DEFAULT {
@@ -171,7 +185,10 @@ pub fn set_launcher_name(data_home: &Path, data_dirs: &[PathBuf], name: &str) ->
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&path, launcher_override_entry(&base_desktop_entry(data_dirs), name))
+        std::fs::write(
+            &path,
+            launcher_override_entry(&base_desktop_entry(data_dirs), name),
+        )
     }
 }
 
@@ -193,7 +210,9 @@ pub fn config_home() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        })
 }
 
 /// Applies the autostart state. `reason` is shown by the portal prompt and must already
@@ -227,7 +246,11 @@ mod tests {
         assert!(!host_autostart_enabled(dir.path()));
         set_host_autostart(dir.path(), true).unwrap();
         let path = autostart_path(dir.path());
-        assert_eq!(path, dir.path().join("autostart/io.github.whatsapp_plasma.WhatsAppPlasma.desktop"));
+        assert_eq!(
+            path,
+            dir.path()
+                .join("autostart/io.github.whatsapp_plasma.WhatsAppPlasma.desktop")
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "[Desktop Entry]\nType=Application\nName=Plasmazap\nExec=whatsapp-plasma --minimized\n\
@@ -250,7 +273,12 @@ mod tests {
         std::fs::create_dir_all(sys.join("applications")).unwrap();
         let installed = "[Desktop Entry]\nName=WhatsApp-Plasma\nName[de]=WhatsApp-Plasma\n\
              GenericName=Messaging Client\nExec=whatsapp-plasma\nIcon=io.github.whatsapp_plasma.WhatsAppPlasma\n";
-        std::fs::write(sys.join("applications").join(format!("{}.desktop", crate::APP_ID)), installed).unwrap();
+        std::fs::write(
+            sys.join("applications")
+                .join(format!("{}.desktop", crate::APP_ID)),
+            installed,
+        )
+        .unwrap();
         let dirs = vec![sys.clone()];
 
         // No override yet: the default shows.
@@ -265,15 +293,23 @@ mod tests {
         // every other key byte-identical to the installed file.
         set_launcher_name(&home, &dirs, LAUNCHER_NAME_SHORT).unwrap();
         let path = launcher_override_path(&home);
-        assert_eq!(path, home.join("applications/io.github.whatsapp_plasma.WhatsAppPlasma.desktop"));
+        assert_eq!(
+            path,
+            home.join("applications/io.github.whatsapp_plasma.WhatsAppPlasma.desktop")
+        );
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.lines().any(|l| l == "Name=WhatsApp"), "{text}");
         let stripped: Vec<_> = text.lines().filter(|l| !l.starts_with("Name=")).collect();
-        let base_stripped: Vec<_> =
-            installed.lines().filter(|l| !l.starts_with("Name=")).collect();
+        let base_stripped: Vec<_> = installed
+            .lines()
+            .filter(|l| !l.starts_with("Name="))
+            .collect();
         assert_eq!(stripped, base_stripped);
         // The localised name survives the single-line replacement.
-        assert!(text.lines().any(|l| l == "Name[de]=WhatsApp-Plasma"), "{text}");
+        assert!(
+            text.lines().any(|l| l == "Name[de]=WhatsApp-Plasma"),
+            "{text}"
+        );
         assert_eq!(current_launcher_name(&home), LAUNCHER_NAME_SHORT);
 
         // Switching back deletes the override.
@@ -288,7 +324,10 @@ mod tests {
     fn launcher_override_entry_replaces_single_name_line() {
         let base = "[Desktop Entry]\nName=Old\nName[fr]=Vieux\nExec=x\n";
         let out = launcher_override_entry(base, LAUNCHER_NAME_SHORT);
-        assert_eq!(out, "[Desktop Entry]\nName=WhatsApp\nName[fr]=Vieux\nExec=x\n");
+        assert_eq!(
+            out,
+            "[Desktop Entry]\nName=WhatsApp\nName[fr]=Vieux\nExec=x\n"
+        );
         // Missing Name= is inserted after the section header, not appended.
         let out = launcher_override_entry("[Desktop Entry]\nExec=x\n", LAUNCHER_NAME_SHORT);
         assert_eq!(out, "[Desktop Entry]\nName=WhatsApp\nExec=x\n");
@@ -299,10 +338,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(format!("{APP_ID}.desktop"));
         std::fs::write(&path, autostart_desktop_entry()).unwrap();
-        match std::process::Command::new("desktop-file-validate").arg(&path).output() {
+        match std::process::Command::new("desktop-file-validate")
+            .arg(&path)
+            .output()
+        {
             Err(_) => eprintln!("note: desktop-file-validate not found; skipping"),
             Ok(out) => {
-                let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
                 assert!(out.status.success() && !text.contains("error"), "{text}");
             }
         }

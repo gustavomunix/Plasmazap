@@ -65,7 +65,10 @@ impl Default for ContactState {
 
 impl ContactState {
     pub fn new() -> Self {
-        Self { rows: Vec::new(), ops: Vec::new() }
+        Self {
+            rows: Vec::new(),
+            ops: Vec::new(),
+        }
     }
 
     pub fn rows(&self) -> &[ContactView] {
@@ -131,11 +134,17 @@ impl ContactState {
             ContactPlan::Missing => {}
             ContactPlan::Update { row, idx } => {
                 self.rows[idx] = row;
-                self.ops.push(ModelOp::DataChanged { first: idx as i32, last: idx as i32 });
+                self.ops.push(ModelOp::DataChanged {
+                    first: idx as i32,
+                    last: idx as i32,
+                });
             }
             ContactPlan::Insert { row, pos } => {
                 self.rows.insert(pos, row);
-                self.ops.push(ModelOp::BeginInsertRows { first: pos as i32, last: pos as i32 });
+                self.ops.push(ModelOp::BeginInsertRows {
+                    first: pos as i32,
+                    last: pos as i32,
+                });
             }
         }
     }
@@ -266,7 +275,9 @@ impl qobject::ContactModel {
     }
 
     fn reload_reset(mut self: Pin<&mut Self>) {
-        let Some(conn) = self.as_mut().db() else { return };
+        let Some(conn) = self.as_mut().db() else {
+            return;
+        };
         unsafe {
             self.as_mut().begin_reset_model();
         }
@@ -285,7 +296,10 @@ impl qobject::ContactModel {
         match plan {
             ContactPlan::Missing => {}
             ContactPlan::Update { row, idx } => {
-                self.as_mut().rust_mut().state.commit_change(ContactPlan::Update { row, idx });
+                self.as_mut()
+                    .rust_mut()
+                    .state
+                    .commit_change(ContactPlan::Update { row, idx });
                 let _ = self.as_mut().rust_mut().state.take_ops();
                 let invalid = QModelIndex::default();
                 unsafe {
@@ -300,7 +314,10 @@ impl qobject::ContactModel {
                 unsafe {
                     self.as_mut().begin_insert_rows(&invalid, at, at);
                 }
-                self.as_mut().rust_mut().state.commit_change(ContactPlan::Insert { row, pos });
+                self.as_mut()
+                    .rust_mut()
+                    .state
+                    .commit_change(ContactPlan::Insert { row, pos });
                 let _ = self.as_mut().rust_mut().state.take_ops();
                 unsafe {
                     self.as_mut().end_insert_rows();
@@ -316,7 +333,9 @@ impl qobject::ContactModel {
         if !self.as_mut().rust_mut().db_path.is_empty() {
             return false;
         }
-        let Some((path, key)) = crate::store::active_db::active_db() else { return false };
+        let Some((path, key)) = crate::store::active_db::active_db() else {
+            return false;
+        };
         self.as_mut().rust_mut().db_path = path.to_string_lossy().into_owned();
         self.as_mut().rust_mut().key_hex = key;
         if self.as_mut().db().is_none() {
@@ -359,12 +378,17 @@ impl qobject::ContactModel {
             return;
         }
         if events.iter().any(|ev| {
-            matches!(ev, DomainEvent::LoggedOut { .. } | DomainEvent::NeedsOnboarding)
+            matches!(
+                ev,
+                DomainEvent::LoggedOut { .. } | DomainEvent::NeedsOnboarding
+            )
         }) {
             self.as_mut().forget_db();
             return;
         }
-        let Some(conn) = self.as_mut().db() else { return };
+        let Some(conn) = self.as_mut().db() else {
+            return;
+        };
         for ev in &events {
             self.as_mut().apply_one(&conn, ev);
         }
@@ -409,12 +433,21 @@ struct QtSink {
 
 impl EventSink for QtSink {
     fn emit(&self, ev: DomainEvent) -> bool {
-        let admitted = self.gate.lock().unwrap_or_else(|e| e.into_inner()).admit(Instant::now());
-        self.backlog.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        let admitted = self
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(Instant::now());
+        self.backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ev);
         if !admitted {
             return true;
         }
-        self.thread.queue(|mut o| o.as_mut().flush_backlog()).is_ok()
+        self.thread
+            .queue(|mut o| o.as_mut().flush_backlog())
+            .is_ok()
     }
 }
 
@@ -463,14 +496,20 @@ mod tests {
         contacts::upsert_contact(&conn, &contact("a@x", "Ann", "Annie"));
         let mut s = ContactState::new();
         s.replace(&conn);
-        assert_eq!(s.rows().iter().map(|r| r.name.clone()).collect::<Vec<_>>(), ["Annie", "Beta"]);
+        assert_eq!(
+            s.rows().iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
+            ["Annie", "Beta"]
+        );
         // New contact inserts sorted with a single insert op.
         contacts::upsert_contact(&conn, &contact("c@x", "Cat", "Aaron"));
         let plan = s.plan_change(&conn, "c@x");
         assert!(matches!(plan, ContactPlan::Insert { pos: 0, .. }));
         s.commit_change(plan);
         assert_eq!(s.rows()[0].jid, "c@x");
-        assert_eq!(s.take_ops(), [ModelOp::BeginInsertRows { first: 0, last: 0 }]);
+        assert_eq!(
+            s.take_ops(),
+            [ModelOp::BeginInsertRows { first: 0, last: 0 }]
+        );
         // Known contact updates in place with a single dataChanged op.
         contacts::upsert_contact(&conn, &contact("b@x", "Beta II", ""));
         let plan = s.plan_change(&conn, "b@x");
@@ -486,6 +525,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         let s = ContactState::new();
-        assert!(matches!(s.plan_change(&conn, "ghost@x"), ContactPlan::Missing));
+        assert!(matches!(
+            s.plan_change(&conn, "ghost@x"),
+            ContactPlan::Missing
+        ));
     }
 }

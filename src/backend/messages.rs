@@ -8,16 +8,20 @@ use tokio::sync::mpsc;
 // `backend/mod.rs`, which no lot owns — via explicit `#[path]`, so creating
 // `src/backend/translate.rs` (Task 4) and `src/backend/history.rs` (Task 5)
 // needs no other file: `crate::backend::messages::{translate, history}`.
-#[path = "translate.rs"]
-pub mod translate;
+#[path = "chat_actions.rs"]
+pub mod chat_actions;
 #[path = "history.rs"]
 pub mod history;
+#[path = "translate.rs"]
+pub mod translate;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PairMode {
     Qr,
     /// `phone` is digits only, normalised by the bridge.
-    Code { phone: String },
+    Code {
+        phone: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,7 +34,12 @@ pub enum Command {
     Shutdown,
     /// L1b: queue a text send (executed by the L1f send path; the result
     /// returns on the delta path as `ModelDelta::SendResult`).
-    SendText { req_id: u64, chat: String, body: String, quoted_id: Option<String> },
+    SendText {
+        req_id: u64,
+        chat: String,
+        body: String,
+        quoted_id: Option<String>,
+    },
     /// Ask the phone for older history of `chat` via PDO
     /// (`Client::fetch_message_history`): the answer arrives later as
     /// ordinary `HistorySync` events through the existing import path.
@@ -43,9 +52,14 @@ pub enum Command {
         count: i32,
     },
     /// L1b: mark `chat` read up to `up_to_ts` (executed by the L1f send path).
-    MarkRead { chat: String, up_to_ts: i64 },
+    MarkRead {
+        chat: String,
+        up_to_ts: i64,
+    },
     /// L1b: subscribe presence for `chat` (executed by the L1f send path).
-    SubscribePresence { chat: String },
+    SubscribePresence {
+        chat: String,
+    },
     /// P2-1: fetch `media_id` into the encrypted cache (auto or on-demand).
     /// Reuploads via the phone when the CDN copy expired; progress arrives
     /// as `ModelDelta::MediaProgress`, completion as `MediaReady`.
@@ -61,6 +75,45 @@ pub enum Command {
         path: String,
         kind: String,
         mime: String,
+    },
+    /// Task 13: archive/unarchive `chat` via the crate `chat_actions` facade.
+    ArchiveChat {
+        chat: String,
+        archived: bool,
+    },
+    /// Task 13: pin/unpin `chat` via the crate `chat_actions` facade.
+    PinChat {
+        chat: String,
+        pinned: bool,
+    },
+    /// Task 13: mute `chat` until `until_secs` (epoch seconds; `None` =
+    /// indefinite) via the crate `chat_actions` facade.
+    MuteChat {
+        chat: String,
+        until_secs: Option<i64>,
+    },
+    /// Task 13: unmute `chat` via the crate `chat_actions` facade.
+    UnmuteChat {
+        chat: String,
+    },
+    /// Task 13: lock/unlock `chat` via the crate `chat_actions` facade.
+    LockChat {
+        chat: String,
+        locked: bool,
+    },
+    /// Task 13: mark `chat` read/unread across devices via the crate
+    /// `chat_actions` facade (distinct from receipt-based `MarkRead`).
+    MarkChatRead {
+        chat: String,
+        read: bool,
+    },
+    /// Task 13: delete `chat` via the crate `chat_actions` facade.
+    DeleteChat {
+        chat: String,
+    },
+    /// Task 13: clear `chat` messages (keep the row) via the crate facade.
+    ClearChat {
+        chat: String,
     },
 }
 
@@ -111,41 +164,89 @@ pub struct ReceiptMark {
 /// Coalesced model updates for the bridge (Qt) side (L1b; rendered by L1c).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelDelta {
-    ChatUpserted { jid: String },
+    ChatUpserted {
+        jid: String,
+    },
     /// A profile picture finished caching for `jid` (Task 5): the models
     /// re-read the row (new `avatarUrl`) exactly like a chat upsert.
-    AvatarChanged { jid: String },
-    MessagesInserted { chat: String, rows: usize },
-    ReceiptChanged { chat: String },
-    PresenceChanged { chat: String },
-    SendResult { req_id: u64, error: Option<ErrorCode> },
+    AvatarChanged {
+        jid: String,
+    },
+    MessagesInserted {
+        chat: String,
+        rows: usize,
+    },
+    ReceiptChanged {
+        chat: String,
+    },
+    PresenceChanged {
+        chat: String,
+    },
+    SendResult {
+        req_id: u64,
+        error: Option<ErrorCode>,
+    },
     /// P2-1: `received`/`total` plaintext bytes for `media_id` (in-flight).
-    MediaProgress { media_id: String, received: u64, total: u64 },
+    MediaProgress {
+        media_id: String,
+        received: u64,
+        total: u64,
+    },
     /// P2-1: `media_id` finished caching; models re-read the row (new
     /// `mediaUrl`/thumbnail) exactly like a chat upsert.
-    MediaReady { media_id: String },
+    MediaReady {
+        media_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DomainEvent {
     NeedsOnboarding,
-    QrCode { code: String, timeout_secs: u64 },
+    QrCode {
+        code: String,
+        timeout_secs: u64,
+    },
     QrExhausted,
-    PairCode { code: String, timeout_secs: u64 },
-    PairCodeError { message: String },
-    Paired { account_id: String, pn: Option<String> },
+    PairCode {
+        code: String,
+        timeout_secs: u64,
+    },
+    PairCodeError {
+        message: String,
+    },
+    Paired {
+        account_id: String,
+        pn: Option<String>,
+    },
     Connecting,
     Connected,
     Disconnected,
-    LoggedOut { account_id: String },
-    TemporaryBan { message: String },
-    Error { code: ErrorCode, message: String },
+    LoggedOut {
+        account_id: String,
+    },
+    TemporaryBan {
+        message: String,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
     /// Translated chat traffic (Task 4): one domain event per crate event;
     /// batches and multi-id receipts ride as vectors.
-    MessageReceived { messages: Vec<ReceivedMessage> },
-    ReceiptChanged { receipts: Vec<ReceiptMark> },
-    PresenceChanged { jid: String, online: bool },
-    ChatPresenceChanged { chat: String, typing: bool },
+    MessageReceived {
+        messages: Vec<ReceivedMessage>,
+    },
+    ReceiptChanged {
+        receipts: Vec<ReceiptMark>,
+    },
+    PresenceChanged {
+        jid: String,
+        online: bool,
+    },
+    ChatPresenceChanged {
+        chat: String,
+        typing: bool,
+    },
     /// App-state contact action: the name fields come from
     /// `wa::ContactAction` (`fullName`/`firstName` plus the `lidJid`/`pnJid`
     /// pair); `ContactUpdated` (profile change) carries the JID only. The
@@ -160,11 +261,57 @@ pub enum DomainEvent {
     /// Group notification: `subject` is `Some` only for subject-change
     /// actions; otherwise the actor falls back to the stored subject or a
     /// one-time group-info fetch.
-    GroupChanged { jid: String, subject: Option<String> },
+    GroupChanged {
+        jid: String,
+        subject: Option<String>,
+    },
+    /// Task 13: the phone (un)pinned `jid` (`PinUpdate`). `ts` is the event
+    /// time (epoch seconds) so re-delivery converges on one `pinned_ts`.
+    PinChanged {
+        jid: String,
+        pinned: bool,
+        ts: i64,
+    },
+    /// Task 13: the phone (un)muted `jid` (`MuteUpdate`). `until_secs` is
+    /// the expiry (epoch seconds; `i64::MAX` = indefinite, `0` = unmuted).
+    MuteChanged {
+        jid: String,
+        muted: bool,
+        until_secs: i64,
+    },
+    /// Task 13: the phone (un)archived `jid` (`ArchiveUpdate`).
+    ArchiveChanged {
+        jid: String,
+        archived: bool,
+    },
+    /// Task 13: the phone (un)locked `jid` (`LockChatUpdate`).
+    LockChanged {
+        jid: String,
+        locked: bool,
+    },
+    /// Task 13: the phone marked `jid` read/unread (`MarkChatAsReadUpdate`).
+    ChatReadChanged {
+        jid: String,
+        read: bool,
+    },
+    /// Task 13: the phone deleted `jid` (`DeleteChatUpdate`).
+    ChatDeleted {
+        jid: String,
+    },
+    /// Task 13: the phone cleared `jid`'s messages (`ClearChatUpdate`).
+    ChatCleared {
+        jid: String,
+    },
     /// History-sync intake progress (Task 5).
-    SyncProgress { done: u64, total: u64 },
+    SyncProgress {
+        done: u64,
+        total: u64,
+    },
     /// A history-sync chunk arrived; full decode lands with history import.
-    HistorySynced { sync_type: i32, progress: Option<u32> },
+    HistorySynced {
+        sync_type: i32,
+        progress: Option<u32>,
+    },
     /// Coalesced model update for the bridge (Qt) side.
     Delta(ModelDelta),
     /// The actor opened the active account's `app.db` and published it in
@@ -199,15 +346,20 @@ impl Hub {
     }
 
     pub fn subscribe(&self, sink: Arc<dyn EventSink>) {
-        self.sinks.lock().unwrap_or_else(|e| e.into_inner()).push(sink);
+        self.sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(sink);
     }
 }
 
 impl EventSink for Hub {
     fn emit(&self, ev: DomainEvent) -> bool {
         let snapshot = self.sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let dead: Vec<Arc<dyn EventSink>> =
-            snapshot.into_iter().filter(|s| !s.emit(ev.clone())).collect();
+        let dead: Vec<Arc<dyn EventSink>> = snapshot
+            .into_iter()
+            .filter(|s| !s.emit(ev.clone()))
+            .collect();
         if !dead.is_empty() {
             self.sinks
                 .lock()
@@ -254,8 +406,12 @@ mod tests {
         let hub = Hub::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         hub.set_command_sender(tx);
-        let cmd =
-            Command::SendText { req_id: 7, chat: "a@s.whatsapp.net".into(), body: "hi".into(), quoted_id: None };
+        let cmd = Command::SendText {
+            req_id: 7,
+            chat: "a@s.whatsapp.net".into(),
+            body: "hi".into(),
+            quoted_id: None,
+        };
         assert!(hub.send(cmd.clone()));
         assert_eq!(rx.try_recv(), Ok(cmd));
     }
@@ -272,8 +428,14 @@ mod tests {
     #[test]
     fn hub_drops_dead_sinks() {
         let hub = Hub::new();
-        let a = Arc::new(CountingSink { calls: AtomicUsize::new(0), alive: true });
-        let b = Arc::new(CountingSink { calls: AtomicUsize::new(0), alive: false });
+        let a = Arc::new(CountingSink {
+            calls: AtomicUsize::new(0),
+            alive: true,
+        });
+        let b = Arc::new(CountingSink {
+            calls: AtomicUsize::new(0),
+            alive: false,
+        });
         hub.subscribe(a.clone());
         hub.subscribe(b.clone());
         assert!(hub.emit(DomainEvent::Connected));

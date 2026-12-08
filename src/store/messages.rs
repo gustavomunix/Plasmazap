@@ -36,9 +36,10 @@ pub struct MessageRow {
 pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
     let chat = super::chats::resolve_canonical(conn, &msg.chat);
     let sender = super::chats::resolve_canonical(conn, &msg.sender);
-    if let Err(e) =
-        conn.execute("INSERT INTO chats(jid) VALUES (?1) ON CONFLICT(jid) DO NOTHING", [&chat])
-    {
+    if let Err(e) = conn.execute(
+        "INSERT INTO chats(jid) VALUES (?1) ON CONFLICT(jid) DO NOTHING",
+        [&chat],
+    ) {
         log::warn!("upsert_message stub chat failed for {chat}: {e}");
         return false;
     }
@@ -213,9 +214,11 @@ mod tests {
     }
 
     fn chat_meta(conn: &Connection, jid: &str) -> (i64, i64, String) {
-        conn.query_row("SELECT last_ts, unread, name FROM chats WHERE jid = ?1", [jid], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        conn.query_row(
+            "SELECT last_ts, unread, name FROM chats WHERE jid = ?1",
+            [jid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .unwrap()
     }
 
@@ -227,21 +230,33 @@ mod tests {
         let mut m1 = msg("m1");
         m1.ts = 100;
         assert!(upsert_message(&conn, &m1));
-        assert_eq!(chat_meta(&conn, "chat1@s.whatsapp.net"), (100, 1, String::new()));
+        assert_eq!(
+            chat_meta(&conn, "chat1@s.whatsapp.net"),
+            (100, 1, String::new())
+        );
         // Own message: last_ts advances, unread does not.
         let mut m2 = msg("m2");
         m2.ts = 200;
         m2.from_me = true;
         assert!(upsert_message(&conn, &m2));
-        assert_eq!(chat_meta(&conn, "chat1@s.whatsapp.net"), (200, 1, String::new()));
+        assert_eq!(
+            chat_meta(&conn, "chat1@s.whatsapp.net"),
+            (200, 1, String::new())
+        );
         // Redelivered duplicate: nothing moves (idempotent intake).
         assert!(!upsert_message(&conn, &m1));
-        assert_eq!(chat_meta(&conn, "chat1@s.whatsapp.net"), (200, 1, String::new()));
+        assert_eq!(
+            chat_meta(&conn, "chat1@s.whatsapp.net"),
+            (200, 1, String::new())
+        );
         // Older message: unread still grows, last_ts stays at the max.
         let mut m3 = msg("m3");
         m3.ts = 50;
         assert!(upsert_message(&conn, &m3));
-        assert_eq!(chat_meta(&conn, "chat1@s.whatsapp.net"), (200, 2, String::new()));
+        assert_eq!(
+            chat_meta(&conn, "chat1@s.whatsapp.net"),
+            (200, 2, String::new())
+        );
     }
 
     #[test]
@@ -265,9 +280,11 @@ mod tests {
         // Blank names change nothing and create no chat row.
         super::ensure_chat_name(&conn, "nobody@s.whatsapp.net", "   ");
         let n: i64 = conn
-            .query_row("SELECT count(*) FROM chats WHERE jid = 'nobody@s.whatsapp.net'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM chats WHERE jid = 'nobody@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(n, 0);
     }
@@ -311,7 +328,11 @@ mod tests {
     fn fts_finds_body() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
-        for (id, body) in [("m1", "see you at noon"), ("m2", "pineapple pizza debate"), ("m3", "noon meeting moved")] {
+        for (id, body) in [
+            ("m1", "see you at noon"),
+            ("m2", "pineapple pizza debate"),
+            ("m3", "noon meeting moved"),
+        ] {
             let mut m = msg(id);
             m.body = body.to_string();
             m.ts = 1;
@@ -319,8 +340,15 @@ mod tests {
         }
         let mut got = search_messages(&conn, "noon");
         got.sort_by(|a, b| a.id.cmp(&b.id));
-        assert_eq!(got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), ["m1", "m3"]);
-        assert!(search_messages(&conn, "pineapple").iter().any(|m| m.id == "m2"));
+        assert_eq!(
+            got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            ["m1", "m3"]
+        );
+        assert!(
+            search_messages(&conn, "pineapple")
+                .iter()
+                .any(|m| m.id == "m2")
+        );
         assert!(search_messages(&conn, "zebra").is_empty());
     }
 

@@ -53,23 +53,34 @@ mod tests {
     fn contact_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
-        upsert_contact(&conn, &ContactRow {
-            jid: "a@s.whatsapp.net".to_string(),
-            push_name: "Ann".to_string(),
-            ..ContactRow::default()
-        });
-        upsert_contact(&conn, &ContactRow {
-            jid: "a@s.whatsapp.net".to_string(),
-            push_name: "Ann Updated".to_string(),
-            saved_name: "Annie".to_string(),
-            ..ContactRow::default()
-        });
+        upsert_contact(
+            &conn,
+            &ContactRow {
+                jid: "a@s.whatsapp.net".to_string(),
+                push_name: "Ann".to_string(),
+                ..ContactRow::default()
+            },
+        );
+        upsert_contact(
+            &conn,
+            &ContactRow {
+                jid: "a@s.whatsapp.net".to_string(),
+                push_name: "Ann Updated".to_string(),
+                saved_name: "Annie".to_string(),
+                ..ContactRow::default()
+            },
+        );
         let (n, push, saved): (i64, String, String) = conn
-            .query_row("SELECT count(*), push_name, saved_name FROM contacts", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_row(
+                "SELECT count(*), push_name, saved_name FROM contacts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .unwrap();
-        assert_eq!((n, push.as_str(), saved.as_str()), (1, "Ann Updated", "Annie"));
+        assert_eq!(
+            (n, push.as_str(), saved.as_str()),
+            (1, "Ann Updated", "Annie")
+        );
         let _ = ContactRow::default();
     }
 
@@ -79,16 +90,22 @@ mod tests {
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         // Same person sighted first over LID, then over PN: one contact row
         // kept under the first-seen canonical JID.
-        upsert_contact(&conn, &ContactRow {
-            jid: "5511999999999@lid".to_string(),
-            push_name: "Ann".to_string(),
-            ..ContactRow::default()
-        });
-        upsert_contact(&conn, &ContactRow {
-            jid: "5511999999999@s.whatsapp.net".to_string(),
-            push_name: "Ann PN".to_string(),
-            ..ContactRow::default()
-        });
+        upsert_contact(
+            &conn,
+            &ContactRow {
+                jid: "5511999999999@lid".to_string(),
+                push_name: "Ann".to_string(),
+                ..ContactRow::default()
+            },
+        );
+        upsert_contact(
+            &conn,
+            &ContactRow {
+                jid: "5511999999999@s.whatsapp.net".to_string(),
+                push_name: "Ann PN".to_string(),
+                ..ContactRow::default()
+            },
+        );
         let (n, jid): (i64, String) = conn
             .query_row("SELECT count(*), jid FROM contacts", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
