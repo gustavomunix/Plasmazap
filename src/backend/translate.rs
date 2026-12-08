@@ -13,6 +13,7 @@ use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use super::{DomainEvent, ReceiptMark, ReceivedMessage};
+use crate::backend::structured as rich;
 use crate::store::chats::ChatRow;
 use crate::store::messages::MessageRow;
 
@@ -32,6 +33,47 @@ pub enum MessageContent {
     },
     Poll {
         question: String,
+        /// Option labels in creation order (stored as JSON in `content_blob`).
+        options: Vec<String>,
+    },
+    Event {
+        name: String,
+        description: Option<String>,
+        /// Epoch milliseconds, as the wire sends them.
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        location_name: Option<String>,
+        join_link: Option<String>,
+    },
+    Location {
+        lat: f64,
+        lng: f64,
+        name: Option<String>,
+        address: Option<String>,
+    },
+    /// Shared contact card(s): first card's display name plus the raw vCard;
+    /// `count` is the total bundled contacts (1 for `contact_message`).
+    Contact {
+        display_name: String,
+        vcard: Option<String>,
+        count: usize,
+    },
+    /// Sealed poll ballot: references the creation message, never renders a
+    /// bubble — the store folds it into `poll_votes` on intake.
+    PollVote {
+        poll_id: String,
+    },
+    /// Sealed event RSVP: same folding into `event_responses`.
+    EventResponse {
+        event_id: String,
+    },
+    /// View-once wrapper: `kind` is the inner timeline kind ("image",
+    /// "video", "audio", "text"); the row sets `view_once` and the bubble
+    /// renders the open-once placeholder.
+    ViewOnce {
+        kind: String,
+        body: String,
+        media_id: Option<String>,
     },
     /// Deleted message (`ProtocolMessage` revoke): renders a "Message
     /// deleted" placeholder row (never drops traffic).
@@ -69,20 +111,46 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
     if let Some(ext) = msg.extended_text_message.as_option()
         && let Some(body) = ext.text.clone()
     {
+        if ext.view_once.unwrap_or(false) {
+            return MessageContent::ViewOnce {
+                kind: "text".to_string(),
+                body,
+                media_id: None,
+            };
+        }
         return MessageContent::Text { body };
     }
     // Media kinds share the same shape (content-addressed by `file_sha256`);
-    // only image/video carry a plain-string caption in v1.
+    // only image/video carry a plain-string caption in v1. A set `viewOnce`
+    // flag reroutes into the open-once placeholder instead of the media
+    // bubble (the `viewOnceMessage` wrapper itself is an opaque
+    // `FutureProofMessage` on this crate version, so only the flag survives).
     if let Some(img) = msg.image_message.as_option() {
+        let media_id = media_id_of(&img.file_sha256);
+        if img.view_once.unwrap_or(false) {
+            return MessageContent::ViewOnce {
+                kind: "image".to_string(),
+                body: img.caption.clone().unwrap_or_default(),
+                media_id,
+            };
+        }
         return MessageContent::Media {
-            media_id: media_id_of(&img.file_sha256),
+            media_id,
             kind: "image".to_string(),
             caption: img.caption.clone(),
         };
     }
     if let Some(vid) = msg.video_message.as_option() {
+        let media_id = media_id_of(&vid.file_sha256);
+        if vid.view_once.unwrap_or(false) {
+            return MessageContent::ViewOnce {
+                kind: "video".to_string(),
+                body: vid.caption.clone().unwrap_or_default(),
+                media_id,
+            };
+        }
         return MessageContent::Media {
-            media_id: media_id_of(&vid.file_sha256),
+            media_id,
             kind: "video".to_string(),
             caption: vid.caption.clone(),
         };
@@ -95,8 +163,16 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
         };
     }
     if let Some(aud) = msg.audio_message.as_option() {
+        let media_id = media_id_of(&aud.file_sha256);
+        if aud.view_once.unwrap_or(false) {
+            return MessageContent::ViewOnce {
+                kind: "audio".to_string(),
+                body: String::new(),
+                media_id,
+            };
+        }
         return MessageContent::Media {
-            media_id: media_id_of(&aud.file_sha256),
+            media_id,
             kind: "audio".to_string(),
             caption: None,
         };
@@ -122,35 +198,214 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
         &msg.poll_creation_message_v6,
     ] {
         if let Some(p) = poll.as_option() {
+            let options = p
+                .options
+                .iter()
+                .filter_map(|o| o.option_name.clone())
+                .collect();
             return MessageContent::Poll {
                 question: p.name.clone().unwrap_or_default(),
+                options,
             };
         }
+    }
+    // Sealed poll ballot: only the creation reference survives (the vote
+    // payload decrypts with the creation secret, owned by the tally lot).
+    if let Some(upd) = msg.poll_update_message.as_option() {
+        let poll_id = upd
+            .poll_creation_message_key
+            .as_option()
+            .and_then(|k| k.id.clone())
+            .unwrap_or_default();
+        return MessageContent::PollVote { poll_id };
+    }
+    // Sealed event RSVP: same sealed-payload situation as poll votes.
+    if let Some(enc) = msg.enc_event_response_message.as_option() {
+        let event_id = enc
+            .event_creation_message_key
+            .as_option()
+            .and_then(|k| k.id.clone())
+            .unwrap_or_default();
+        return MessageContent::EventResponse { event_id };
+    }
+    if let Some(ev) = msg.event_message.as_option() {
+        return MessageContent::Event {
+            name: ev.name.clone().unwrap_or_default(),
+            description: ev.description.clone(),
+            start_ms: ev.start_time,
+            end_ms: ev.end_time,
+            location_name: ev.location.as_option().and_then(|l| l.name.clone()),
+            join_link: ev.join_link.clone(),
+        };
+    }
+    if let Some(loc) = msg.location_message.as_option() {
+        return MessageContent::Location {
+            lat: loc.degrees_latitude.unwrap_or(0.0),
+            lng: loc.degrees_longitude.unwrap_or(0.0),
+            name: loc.name.clone(),
+            address: loc.address.clone(),
+        };
+    }
+    // Live locations render as the sender's latest static pin.
+    if let Some(live) = msg.live_location_message.as_option() {
+        return MessageContent::Location {
+            lat: live.degrees_latitude.unwrap_or(0.0),
+            lng: live.degrees_longitude.unwrap_or(0.0),
+            name: live.caption.clone(),
+            address: None,
+        };
+    }
+    if let Some(card) = msg.contact_message.as_option() {
+        return MessageContent::Contact {
+            display_name: card.display_name.clone().unwrap_or_default(),
+            vcard: card.vcard.clone(),
+            count: 1,
+        };
+    }
+    if let Some(arr) = msg.contacts_array_message.as_option()
+        && let Some(first) = arr.contacts.first()
+    {
+        return MessageContent::Contact {
+            display_name: first.display_name.clone().unwrap_or_default(),
+            vcard: first.vcard.clone(),
+            count: arr.contacts.len(),
+        };
     }
     MessageContent::Unsupported
 }
 
-/// Row kind/body/media/revoked for one classified payload (shared by the
-/// live and history-sync intake paths so both render the same rows).
-fn content_to_row_parts(content: MessageContent) -> (String, String, Option<String>, bool) {
+/// Row kind/body/media/revoked/view-once/blob for one classified payload
+/// (shared by the live and history-sync intake paths so both render the
+/// same rows).
+#[allow(clippy::type_complexity)]
+fn content_to_row_parts(
+    content: MessageContent,
+) -> (
+    String,
+    String,
+    Option<String>,
+    bool,
+    bool,
+    Option<Vec<u8>>,
+) {
     match content {
-        MessageContent::Text { body } => ("text".to_string(), body, None, false),
+        MessageContent::Text { body } => ("text".to_string(), body, None, false, false, None),
         MessageContent::Media {
             media_id,
             kind,
             caption,
-        } => (kind, caption.unwrap_or_default(), media_id, false),
-        MessageContent::Reaction { text } => ("reaction".to_string(), text, None, false),
-        MessageContent::Poll { question } => ("poll".to_string(), question, None, false),
-        MessageContent::Revoked => ("revoked".to_string(), String::new(), None, true),
-        MessageContent::Unsupported => ("unsupported".to_string(), String::new(), None, false),
+        } => (
+            kind,
+            caption.unwrap_or_default(),
+            media_id,
+            false,
+            false,
+            None,
+        ),
+        MessageContent::Reaction { text } => {
+            ("reaction".to_string(), text, None, false, false, None)
+        }
+        MessageContent::Poll { question, options } => (
+            "poll".to_string(),
+            question,
+            None,
+            false,
+            false,
+            Some(rich::poll_blob(&options)),
+        ),
+        MessageContent::Event {
+            name,
+            description,
+            start_ms,
+            end_ms,
+            location_name,
+            join_link,
+        } => (
+            "event".to_string(),
+            name,
+            None,
+            false,
+            false,
+            Some(rich::event_blob(&rich::EventBlob {
+                description,
+                start_ms,
+                end_ms,
+                location_name,
+                join_link,
+            })),
+        ),
+        MessageContent::Location {
+            lat,
+            lng,
+            name,
+            address,
+        } => (
+            "location".to_string(),
+            name.clone().or(address.clone()).unwrap_or_default(),
+            None,
+            false,
+            false,
+            Some(rich::location_blob(&rich::LocationBlob {
+                lat,
+                lng,
+                name,
+                address,
+            })),
+        ),
+        MessageContent::Contact {
+            display_name,
+            vcard,
+            count,
+        } => (
+            "contact".to_string(),
+            display_name,
+            None,
+            false,
+            false,
+            Some(rich::contact_blob(vcard.as_deref(), count)),
+        ),
+        // Signal rows: the parent id rides `body` so the store can fold the
+        // ballot/response into its table on intake (never rendered).
+        MessageContent::PollVote { poll_id } => {
+            ("poll_vote".to_string(), poll_id, None, false, false, None)
+        }
+        MessageContent::EventResponse { event_id } => (
+            "event_response".to_string(),
+            event_id,
+            None,
+            false,
+            false,
+            None,
+        ),
+        MessageContent::ViewOnce {
+            kind,
+            body,
+            media_id,
+        } => (kind, body, media_id, false, true, None),
+        MessageContent::Revoked => (
+            "revoked".to_string(),
+            String::new(),
+            None,
+            true,
+            false,
+            None,
+        ),
+        MessageContent::Unsupported => (
+            "unsupported".to_string(),
+            String::new(),
+            None,
+            false,
+            false,
+            None,
+        ),
     }
 }
 
 /// Whole-row translation of one inbound message for idempotent intake.
 pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
     let info = &m.info;
-    let (kind, body, media_id, revoked) = content_to_row_parts(wa_to_content(&m.message));
+    let (kind, body, media_id, revoked, view_once, content_blob) =
+        content_to_row_parts(wa_to_content(&m.message));
     let ts = info.timestamp.as_secs();
     MessageRow {
         chat: info.source.chat.to_string(),
@@ -161,8 +416,10 @@ pub fn inbound_to_row(m: &InboundMessage) -> MessageRow {
         server_ts: ts,
         kind,
         body,
+        content_blob,
         media_id,
         revoked,
+        view_once,
         status: if info.source.is_from_me {
             "sent".to_string()
         } else {
@@ -233,9 +490,16 @@ fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<Messag
     let info = msg.message.as_option()?;
     let id = info.key.as_option()?.id.clone()?;
     let (sender, from_me) = history_message_sender(chat, msg)?;
-    let (kind, body, media_id, revoked) = match info.message.as_option() {
+    let (kind, body, media_id, revoked, view_once, content_blob) = match info.message.as_option() {
         Some(payload) => content_to_row_parts(wa_to_content(payload)),
-        None => ("unsupported".to_string(), String::new(), None, false),
+        None => (
+            "unsupported".to_string(),
+            String::new(),
+            None,
+            false,
+            false,
+            None,
+        ),
     };
     let ts = info.message_timestamp.unwrap_or(0) as i64;
     Some(MessageRow {
@@ -247,8 +511,10 @@ fn history_message_to_row(chat: &str, msg: &wa::HistorySyncMsg) -> Option<Messag
         server_ts: ts,
         kind,
         body,
+        content_blob,
         media_id,
         revoked,
+        view_once,
         status: if from_me {
             "sent".to_string()
         } else {
@@ -1070,5 +1336,191 @@ mod tests {
                 jid: "5511999999999@s.whatsapp.net".into()
             })
         );
+    }
+
+    // -- Task 20: rich shapes -------------------------------------------
+
+    fn poll_msg(question: &str, options: &[&str]) -> wa::Message {
+        let mut proto = wa::message::PollCreationMessage::default();
+        proto.name = Some(question.to_string());
+        proto.options = options
+            .iter()
+            .map(|o| {
+                let mut opt = wa::message::poll_creation_message::Option::default();
+                opt.option_name = Some(o.to_string());
+                opt
+            })
+            .collect();
+        let mut msg = wa::Message::default();
+        msg.poll_creation_message_v3 = MessageField::some(proto);
+        msg
+    }
+
+    #[test]
+    fn poll_keeps_question_and_options() {
+        let content = wa_to_content(&poll_msg("Lunch?", &["Sushi", "Pizza"]));
+        assert_eq!(
+            content,
+            MessageContent::Poll {
+                question: "Lunch?".to_string(),
+                options: vec!["Sushi".to_string(), "Pizza".to_string()],
+            }
+        );
+        let (kind, body, _, _, view_once, blob) = content_to_row_parts(content);
+        assert_eq!(kind, "poll");
+        assert_eq!(body, "Lunch?");
+        assert!(!view_once);
+        assert_eq!(
+            rich::parse_poll_options(blob.as_deref()),
+            vec!["Sushi".to_string(), "Pizza".to_string()]
+        );
+    }
+
+    #[test]
+    fn event_maps_fields() {
+        let mut proto = wa::message::EventMessage::default();
+        proto.name = Some("Launch".to_string());
+        proto.description = Some("Party".to_string());
+        proto.start_time = Some(1_700_000_000_000);
+        proto.join_link = Some("https://call.link".to_string());
+        let mut loc = wa::message::LocationMessage::default();
+        loc.name = Some("Club".to_string());
+        proto.location = MessageField::some(loc);
+        let mut msg = wa::Message::default();
+        msg.event_message = MessageField::some(proto);
+        let content = wa_to_content(&msg);
+        assert_eq!(
+            content,
+            MessageContent::Event {
+                name: "Launch".to_string(),
+                description: Some("Party".to_string()),
+                start_ms: Some(1_700_000_000_000),
+                end_ms: None,
+                location_name: Some("Club".to_string()),
+                join_link: Some("https://call.link".to_string()),
+            }
+        );
+        let (kind, body, _, _, _, blob) = content_to_row_parts(content);
+        assert_eq!((kind.as_str(), body.as_str()), ("event", "Launch"));
+        let details = rich::parse_event_blob(blob.as_deref());
+        assert_eq!(details.location_name.as_deref(), Some("Club"));
+        assert_eq!(details.start_ms, Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn location_maps_coords_and_name() {
+        let mut proto = wa::message::LocationMessage::default();
+        proto.degrees_latitude = Some(-23.5614);
+        proto.degrees_longitude = Some(-46.6559);
+        proto.name = Some("MASP".to_string());
+        proto.address = Some("Av. Paulista".to_string());
+        let mut msg = wa::Message::default();
+        msg.location_message = MessageField::some(proto);
+        let content = wa_to_content(&msg);
+        assert_eq!(
+            content,
+            MessageContent::Location {
+                lat: -23.5614,
+                lng: -46.6559,
+                name: Some("MASP".to_string()),
+                address: Some("Av. Paulista".to_string()),
+            }
+        );
+        let (kind, body, _, _, _, blob) = content_to_row_parts(content);
+        assert_eq!((kind.as_str(), body.as_str()), ("location", "MASP"));
+        assert_eq!(
+            rich::parse_location_blob(blob.as_deref()),
+            Some(rich::LocationBlob {
+                lat: -23.5614,
+                lng: -46.6559,
+                name: Some("MASP".to_string()),
+                address: Some("Av. Paulista".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn contact_maps_first_card() {
+        let mut proto = wa::message::ContactMessage::default();
+        proto.display_name = Some("Ada".to_string());
+        proto.vcard = Some("BEGIN:VCARD\nFN:Ada\nEND:VCARD".to_string());
+        let mut msg = wa::Message::default();
+        msg.contact_message = MessageField::some(proto);
+        let content = wa_to_content(&msg);
+        assert_eq!(
+            content,
+            MessageContent::Contact {
+                display_name: "Ada".to_string(),
+                vcard: Some("BEGIN:VCARD\nFN:Ada\nEND:VCARD".to_string()),
+                count: 1,
+            }
+        );
+        let (kind, body, _, _, _, blob) = content_to_row_parts(content);
+        assert_eq!((kind.as_str(), body.as_str()), ("contact", "Ada"));
+        let (vcard, count) = rich::parse_contact_blob(blob.as_deref());
+        assert_eq!(count, 1);
+        assert!(vcard.is_some());
+    }
+
+    #[test]
+    fn poll_vote_and_event_response_carry_parent_id() {
+        let mut key = wa::MessageKey::default();
+        key.id = Some("POLL1".to_string());
+        let mut upd = wa::message::PollUpdateMessage::default();
+        upd.poll_creation_message_key = MessageField::some(key);
+        let mut msg = wa::Message::default();
+        msg.poll_update_message = MessageField::some(upd);
+        assert_eq!(
+            wa_to_content(&msg),
+            MessageContent::PollVote {
+                poll_id: "POLL1".to_string()
+            }
+        );
+        let (kind, body, _, _, _, _) = content_to_row_parts(wa_to_content(&msg));
+        assert_eq!((kind.as_str(), body.as_str()), ("poll_vote", "POLL1"));
+
+        let mut ekey = wa::MessageKey::default();
+        ekey.id = Some("EV1".to_string());
+        let mut enc = wa::message::EncEventResponseMessage::default();
+        enc.event_creation_message_key = MessageField::some(ekey);
+        let mut msg = wa::Message::default();
+        msg.enc_event_response_message = MessageField::some(enc);
+        assert_eq!(
+            wa_to_content(&msg),
+            MessageContent::EventResponse {
+                event_id: "EV1".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn view_once_flag_sets_row_marker() {
+        let mut proto = ImageMessage::default();
+        proto.caption = Some("secret".to_string());
+        proto.view_once = Some(true);
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(proto);
+        let row = inbound_to_row(&inbound(
+            msg,
+            "c@s.whatsapp.net",
+            "s@s.whatsapp.net",
+            "m1",
+        ));
+        assert_eq!(row.kind, "image");
+        assert!(row.view_once);
+        assert_eq!(row.body, "secret");
+    }
+
+    #[test]
+    fn rich_rows_round_trip_through_inbound() {
+        let row = inbound_to_row(&inbound(
+            poll_msg("Q?", &["A", "B"]),
+            "c@s.whatsapp.net",
+            "s@s.whatsapp.net",
+            "p1",
+        ));
+        assert_eq!(row.kind, "poll");
+        assert!(!row.view_once);
+        assert!(row.content_blob.is_some());
     }
 }
