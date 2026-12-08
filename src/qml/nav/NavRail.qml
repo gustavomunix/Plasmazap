@@ -123,8 +123,9 @@ Kirigami.Page {
             entryLabel: i18nc("@action:button", "Media")
         }
 
-        // Collapsible "More" group (Locked, Archived, Starred).
-        // Icon-only rail: the "More" entries are always shown, separated by a line.
+        // Collapsible "More" group (Locked, Archived, Starred): the expander
+        // stays present in both shells (icon-only in narrow shells, entries
+        // separated by a line) and reveals the same entries.
         Kirigami.Separator {
             Layout.fillWidth: true
             visible: !rail.labelled
@@ -133,7 +134,6 @@ Kirigami.Page {
         // Same height as the section entries above, so the rail reads as one
         // evenly spaced stack (NeoChat SpaceDrawer idiom).
         QQC2.ToolButton {
-            visible: rail.labelled
             Layout.fillWidth: true
             Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
             icon.name: rail.moreExpanded ? "arrow-down" : "arrow-right"
@@ -150,7 +150,7 @@ Kirigami.Page {
         ColumnLayout {
             Layout.fillWidth: true
             spacing: Kirigami.Units.smallSpacing
-            visible: rail.moreExpanded || !rail.labelled
+            visible: rail.moreExpanded
             RailEntry {
                 section: "locked"
                 entryIcon: "object-locked"
@@ -182,6 +182,9 @@ Kirigami.Page {
         RowLayout {
             visible: rail.labelled
             Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            Layout.bottomMargin: Kirigami.Units.largeSpacing
             spacing: Kirigami.Units.smallSpacing
             Components.Avatar {
                 Layout.preferredWidth: Kirigami.Units.iconSizes.medium
@@ -192,7 +195,7 @@ Kirigami.Page {
             QQC2.Label {
                 Layout.fillWidth: true
                 elide: Text.ElideRight
-                text: i18nc("@info", "You")
+                text: rail.profileName !== "" ? rail.profileName : i18nc("@info", "You")
             }
             QQC2.ToolButton {
                 icon.name: "document-edit"
@@ -206,6 +209,7 @@ Kirigami.Page {
         QQC2.ToolButton {
             visible: !rail.labelled
             Layout.alignment: Qt.AlignHCenter
+            Layout.bottomMargin: Kirigami.Units.largeSpacing
             display: QQC2.AbstractButton.IconOnly
             QQC2.ToolTip.text: i18nc("@action:button", "Settings")
             QQC2.ToolTip.visible: hovered

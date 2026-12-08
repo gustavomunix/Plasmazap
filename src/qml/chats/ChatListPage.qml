@@ -94,15 +94,15 @@ Kirigami.ScrollablePage {
     // button menu (Kaidan RosterFilteringArea style), with the active filter
     // indicated on the button.
     header: QQC2.Control {
-        leftPadding: Kirigami.Units.largeSpacing
-        rightPadding: Kirigami.Units.largeSpacing
+        leftPadding: Kirigami.Units.smallSpacing * 3
+        rightPadding: Kirigami.Units.smallSpacing * 3
         topPadding: Kirigami.Units.smallSpacing
         bottomPadding: Kirigami.Units.smallSpacing
         contentItem: RowLayout {
             spacing: Kirigami.Units.smallSpacing
 
             QQC2.ToolButton {
-                icon.name: "overflow-menu"
+                icon.name: "application-menu"
                 display: QQC2.AbstractButton.IconOnly
                 Accessible.name: i18nc("@info:accessibility", "Chat list options")
                 QQC2.ToolTip.text: i18nc("@info:tooltip", "Chat list options")
@@ -113,6 +113,7 @@ Kirigami.ScrollablePage {
             Kirigami.SearchField {
                 id: searchField
                 Layout.fillWidth: true
+                implicitHeight: Kirigami.Units.gridUnit * 2
                 placeholderText: i18nc("@info:placeholder", "Search")
                 Accessible.name: i18nc("@info:accessibility", "Search chats")
                 onTextChanged: page.searchText = text
@@ -120,10 +121,18 @@ Kirigami.ScrollablePage {
                     clear();
                     roster.currentIndex = -1;
                 }
+                // Pill shape like Kaidan's ListViewSearchField; theme roles
+                // only so it follows Breeze light/dark.
+                background: Rectangle {
+                    color: Kirigami.Theme.alternateBackgroundColor
+                    radius: height / 2
+                    border.width: 1
+                    border.color: Qt.rgba(Kirigami.Theme.disabledTextColor.r, Kirigami.Theme.disabledTextColor.g, Kirigami.Theme.disabledTextColor.b, 0.35)
+                }
             }
 
             QQC2.ToolButton {
-                icon.name: "filter-symbolic"
+                icon.name: "view-filter"
                 display: QQC2.AbstractButton.IconOnly
                 highlighted: chatModel.chat_filter !== 0
                 Accessible.name: i18nc("@info:accessibility", "Filter chats (%1)", page.filterLabel(chatModel.chat_filter))
@@ -133,7 +142,8 @@ Kirigami.ScrollablePage {
             }
 
             QQC2.ToolButton {
-                icon.name: "rating"
+                id: starredButton
+                icon.name: starredButton.down ? "starred-symbolic" : "rating-unrated"
                 display: QQC2.AbstractButton.IconOnly
                 Accessible.name: i18nc("@info:accessibility", "Starred chats")
                 QQC2.ToolTip.text: i18nc("@info:tooltip", "Starred chats")

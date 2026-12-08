@@ -387,7 +387,9 @@ Kirigami.Page {
                 Layout.fillWidth: false
                 Layout.preferredWidth: rail.implicitWidth
                 Layout.maximumWidth: rail.implicitWidth
-                labelled: ready.width >= Kirigami.Units.gridUnit * 65
+                // Labelled rows from gridUnit*45 up (NeoChat sidebar idiom);
+              // icon-only below that, with tooltips and the More expander.
+              labelled: ready.width >= Kirigami.Units.gridUnit * 45
                 unreadCount: ready.listPage ? ready.listPage.unreadTotal : 0
                 currentSection: ready.currentSection
                 profileName: AppController.phoneNumber

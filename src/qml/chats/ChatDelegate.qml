@@ -22,6 +22,7 @@ import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 
 import "../elements" as Elements
+import "ChatTime.js" as ChatTime
 
 QQC2.ItemDelegate {
     id: delegate
@@ -82,25 +83,24 @@ QQC2.ItemDelegate {
     readonly property bool isGroup: delegate.kind === "group" || delegate.kind === "community"
     readonly property bool hasRealName: !delegate.isFallbackName
 
-    // WhatsApp time column: today HH:mm (locale), Yesterday, weekday for the
-    // last 7 days, short date otherwise. Green only while unread.
+    // WhatsApp time column (buckets from ChatTime.dateKind, tested in
+    // tests/tst_ChatTime.qml): today HH:mm (locale), Yesterday, SHORT
+    // weekday name within 7 days, short locale date otherwise — the full
+    // names stole the name's width. Green only while unread.
     function chatTime(ts) {
-        if (!(ts > 0))
-            return "";
         const day = new Date(ts * 1000);
-        const now = new Date();
-        const midnight = new Date(now);
-        midnight.setHours(0, 0, 0, 0);
-        const dayMidnight = new Date(day);
-        dayMidnight.setHours(0, 0, 0, 0);
-        const diff = Math.round((midnight - dayMidnight) / 86400000);
-        if (diff <= 0)
+        switch (ChatTime.dateKind(ts, Date.now())) {
+        case 1:
             return Qt.formatTime(day, Qt.LocaleShortFormat);
-        if (diff === 1)
+        case 2:
             return i18nc("@info", "Yesterday");
-        if (diff < 7)
-            return Qt.formatDate(day, Qt.locale(), "dddd");
-        return Qt.formatDate(day, Qt.LocaleShortDate);
+        case 3:
+            return Qt.formatDate(day, Qt.locale(), "ddd");
+        case 4:
+            return Qt.formatDate(day, Qt.LocaleShortDate);
+        default:
+            return "";
+        }
     }
 
     visible: searchVisible
@@ -165,9 +165,11 @@ QQC2.ItemDelegate {
 
                 QQC2.Label {
                     // Date sized to its content (Kaidan RosterItemDelegate:
-                    // no fixed column, text sized by the formatted string).
-                    // Type per Kaidan (disabled colour, light weight,
-                    // default font at 0.95); unread rows go green.
+                    // no fixed column, text sized by the formatted string),
+                    // capped at ~40% of the row so it never elides the name
+                    // below ~60%. Type per Kaidan (disabled colour, light
+                    // weight, default font at 0.95); unread rows go green.
+                    Layout.maximumWidth: Math.max(Kirigami.Units.gridUnit * 3, delegate.width * 0.4)
                     horizontalAlignment: Text.AlignRight
                     elide: Text.ElideRight
                     color: delegate.unreadCount > 0 ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor

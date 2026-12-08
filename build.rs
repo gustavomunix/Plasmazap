@@ -59,6 +59,8 @@ fn main() {
         CxxQtBuilder::new_qml_module(QmlModule::new(APP_ID).qml_files(qml)).files(bridges);
     // App-icon fallback resource (window/taskbar icon when not installed).
     builder = builder.qrc("src/app_icon.qrc");
+    // QML-free chat date bucket (ChatTime.js) for ChatDelegate.qml.
+    builder = builder.qrc("src/chat_time.qrc");
     // Chat timeline backdrop (Kaidan chat-page-background.svg bundled from
     // data/images, same pattern as the app icon).
     builder = builder.qrc("src/chat_bg.qrc");
