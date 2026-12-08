@@ -5,14 +5,14 @@
 //! mutes).
 //!
 //! Live posting goes through [`StatusLink`] (faked in tests, [`ClientStatusLink`]
-//! over `Client::status()` in production), mirroring `send::SendLink`. The
-//! actor's sync Task-22 shim ([`handle_command`]) cannot await the crate
-//! facade, so it persists the local-only commands (mute, privacy mode) and
-//! answers `Unsupported` for post/revoke; [`run_status_command`] is the
-//! async handler ready for the actor's async dispatch arm. Incoming
-//! statuses ride ordinary `MessageReceived` traffic (`status@broadcast`):
+//! over `Client::status()` in production), mirroring `send::SendLink`: the
+//! actor's async dispatch (`run_status_command` via `LinkDriver::status_link`)
+//! drives it whenever a link is live. The sync Task-22 shim
+//! ([`handle_command`]) remains the offline fallback — local persists for
+//! mute/privacy, explicit `Unsupported` for post/revoke. Incoming statuses
+//! ride ordinary `MessageReceived` traffic (`status@broadcast`):
 //! [`translate_status_message`] + [`intake_status_messages`] fold them into
-//! `store::status` (the actor hook lands with that dispatch wiring).
+//! `store::status` from the actor's intake.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -733,10 +733,9 @@ pub async fn run_status_command(
     }
 }
 
-/// Sync actor shim (Task-22 signature): the crate facade is async and the
-/// actor dispatch stays sync in this wave, so post/revoke answer
-/// `Unsupported` explicitly (see module docs); mute + privacy mode are
-/// local persists and land immediately.
+/// Sync actor shim (Task-22 signature), used by the actor only when no
+/// live status link exists: post/revoke answer `Unsupported` explicitly;
+/// mute + privacy mode are local persists and land immediately.
 pub fn handle_command(
     cmd: Command,
     _link: &Arc<dyn LinkDriver>,
