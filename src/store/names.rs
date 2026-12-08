@@ -271,10 +271,13 @@ fn fallback_preview(kind: &str) -> String {
 
 pub fn latest_preview(conn: &Connection, chat: &str) -> Option<LatestPreview> {
     let canon = super::chats::resolve_canonical(conn, chat);
+    // Window covers protocol bursts (call/system/future-type rows) so an older
+    // real message still wins the preview; the scan stops at the first
+    // displayable row, so wider chats cost one bounded query.
     let rows: Vec<(String, String, bool, String, bool)> = conn
         .prepare(
             "SELECT body, kind, from_me, sender, revoked FROM messages WHERE chat = ?1
-             ORDER BY ts DESC, rowid DESC LIMIT 10",
+             ORDER BY ts DESC, rowid DESC LIMIT 50",
         )
         .ok()?
         .query_map([&canon], |r| {
@@ -759,6 +762,114 @@ mod tests {
         );
         let p = latest_preview(&conn, chat).unwrap();
         assert_eq!((p.text.as_str(), p.from_me), ("hello", false));
+    }
+
+    #[test]
+    fn latest_preview_skips_deep_protocol_stack() {
+        let (_d, conn) = db();
+        let chat = "a@s.whatsapp.net";
+        upsert_chat(&conn, &dm(chat));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m0".to_string(),
+                sender: chat.to_string(),
+                kind: "text".to_string(),
+                body: "hello".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        // A burst of protocol/future-type rows (call/system payloads) must
+        // not hide the older real message behind the fallback label.
+        for i in 1..=12 {
+            crate::store::messages::upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: chat.to_string(),
+                    id: format!("p{i}"),
+                    sender: chat.to_string(),
+                    kind: "unsupported".to_string(),
+                    ts: 10 + i,
+                    ..MessageRow::default()
+                },
+            );
+        }
+        assert_eq!(latest_preview(&conn, chat).unwrap().text, "hello");
+    }
+
+    #[test]
+    fn latest_preview_passes_through_reaction_and_poll_bodies() {
+        let (_d, conn) = db();
+        upsert_chat(&conn, &dm("a@s.whatsapp.net"));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: "a@s.whatsapp.net".to_string(),
+                id: "m1".to_string(),
+                sender: "a@s.whatsapp.net".to_string(),
+                kind: "reaction".to_string(),
+                body: "👍".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(
+            latest_preview(&conn, "a@s.whatsapp.net").unwrap().text,
+            "👍"
+        );
+        upsert_chat(&conn, &dm("b@s.whatsapp.net"));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: "b@s.whatsapp.net".to_string(),
+                id: "m1".to_string(),
+                sender: "b@s.whatsapp.net".to_string(),
+                kind: "poll".to_string(),
+                body: "Lunch?".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(
+            latest_preview(&conn, "b@s.whatsapp.net").unwrap().text,
+            "Lunch?"
+        );
+    }
+
+    #[test]
+    fn latest_preview_revoked_newest_wins_over_older_text() {
+        let (_d, conn) = db();
+        let chat = "a@s.whatsapp.net";
+        upsert_chat(&conn, &dm(chat));
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m1".to_string(),
+                sender: chat.to_string(),
+                kind: "text".to_string(),
+                body: "hello".to_string(),
+                ts: 10,
+                ..MessageRow::default()
+            },
+        );
+        // The newest row deleted its message: the preview names the deletion
+        // instead of showing the older text.
+        crate::store::messages::upsert_message(
+            &conn,
+            &MessageRow {
+                chat: chat.to_string(),
+                id: "m2".to_string(),
+                sender: chat.to_string(),
+                kind: "text".to_string(),
+                revoked: true,
+                ts: 20,
+                ..MessageRow::default()
+            },
+        );
+        assert_eq!(latest_preview(&conn, chat).unwrap().text, "Message deleted");
     }
 
     #[test]
