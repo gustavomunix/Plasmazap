@@ -322,6 +322,88 @@ pub fn clear_command(jid: &str) -> Command {
     }
 }
 
+fn read_contact_row(conn: &Connection, key: &str) -> Option<crate::store::contacts::ContactRow> {
+    conn.query_row(
+        "SELECT jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa
+         FROM contacts WHERE jid = ?1",
+        [key],
+        |r| {
+            Ok(crate::store::contacts::ContactRow {
+                jid: r.get(0)?,
+                push_name: r.get(1)?,
+                saved_name: r.get(2)?,
+                business_name: r.get(3)?,
+                about: r.get(4)?,
+                avatar_id: r.get(5)?,
+                blocked: r.get(6)?,
+                is_on_wa: r.get(7)?,
+            })
+        },
+    )
+    .ok()
+}
+
+/// Contact/group details for the info drawer (F2a item 3, exact invokable
+/// names are the contract with F2b): JSON with `jid`, `displayName`,
+/// `phone` (formatted, empty for groups and unknown numbers), `about`,
+/// `avatarUrl`, `isGroup`, `blocked`, `isBusiness` and
+/// `participantCount`. Built from `store::contacts` + `store::names` +
+/// `avatars::avatar_url_for`; groups add the participant count from
+/// `store::groups`. Never logs the values.
+pub fn contact_info_json(conn: &Connection, jid: &str) -> String {
+    use crate::store::{avatars::AvatarOwner, names};
+    let canon = chats::resolve_canonical(conn, jid);
+    let is_group = names::is_group_jid(&canon);
+    let contact = read_contact_row(conn, &canon)
+        .or_else(|| {
+            let counterpart = match names::domain_part(&canon) {
+                "lid" => chats::pn_for_lid(conn, &canon),
+                "s.whatsapp.net" => chats::lid_for_pn(conn, &canon),
+                _ => None,
+            };
+            counterpart.and_then(|other| read_contact_row(conn, &other))
+        })
+        .unwrap_or_default();
+    let phone = if is_group {
+        String::new()
+    } else {
+        match names::domain_part(&canon) {
+            "lid" => chats::pn_for_lid(conn, &canon)
+                .map(|pn| names::format_phone(names::user_part(&pn)))
+                .unwrap_or_default(),
+            "s.whatsapp.net" => names::format_phone(names::user_part(&canon)),
+            _ => String::new(),
+        }
+    };
+    let avatar = if is_group {
+        crate::store::avatars::avatar_url_for(conn, AvatarOwner::Chat, &canon)
+    } else {
+        let url = crate::store::avatars::avatar_url_for(conn, AvatarOwner::Contact, &canon);
+        if url.is_empty() {
+            crate::store::avatars::avatar_url_for(conn, AvatarOwner::Chat, &canon)
+        } else {
+            url
+        }
+    };
+    let participants = if is_group {
+        crate::store::groups::list_participants(conn, &canon).len() as i64
+    } else {
+        0
+    };
+    serde_json::json!({
+        "jid": canon,
+        "displayName": names::resolve_display_name(conn, &canon),
+        "phone": phone,
+        "about": contact.about,
+        "avatarUrl": avatar,
+        "isGroup": is_group,
+        "blocked": contact.blocked,
+        "isBusiness": !contact.business_name.trim().is_empty(),
+        "participantCount": participants,
+    })
+    .to_string()
+}
+
 /// Planned single-row upsert: computed before any Qt signal so the wrapper can
 /// `begin_insert_rows` first, then commit, then `end_insert_rows`.
 #[derive(Debug, Clone)]
@@ -731,6 +813,15 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "clearChat"]
         fn clear_chat(self: Pin<&mut ChatListModel>, jid: &QString);
+        /// F2a item 3 (contract with F2b): local-only favorite toggle.
+        #[qinvokable]
+        #[cxx_name = "favoriteChat"]
+        fn favorite_chat(self: Pin<&mut ChatListModel>, jid: &QString, favorite: bool);
+        /// F2a item 3 (contract with F2b): contact/group details as JSON
+        /// (see [`super::contact_info_json`]).
+        #[qinvokable]
+        #[cxx_name = "contactInfo"]
+        fn contact_info(self: Pin<&mut ChatListModel>, jid: &QString) -> QString;
         #[qinvokable]
         #[cxx_name = "refreshNow"]
         fn refresh_now(self: Pin<&mut ChatListModel>);
@@ -842,42 +933,49 @@ impl qobject::ChatListModel {
         tray::set_unread(chats::total_unread(conn));
     }
 
+    /// Re-read one row with correct Qt bracketing (plan → begin → commit
+    /// → end for inserts; commit → dataChanged for updates). Shared by
+    /// the backlog path and the local-only `favoriteChat` toggle.
+    fn refresh_jid(mut self: Pin<&mut Self>, conn: &Connection, jid: &str) {
+        let plan = self.as_mut().rust_mut().state.plan_upsert(conn, jid);
+        match plan {
+            UpsertPlan::Missing => {}
+            UpsertPlan::Update { row, idx } => {
+                self.as_mut()
+                    .rust_mut()
+                    .state
+                    .commit_upsert(UpsertPlan::Update { row, idx });
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                let invalid = QModelIndex::default();
+                unsafe {
+                    let top = self.as_mut().index(idx as i32, 0, &invalid);
+                    let bottom = self.as_mut().index(idx as i32, 0, &invalid);
+                    self.as_mut().data_changed(&top, &bottom);
+                }
+            }
+            UpsertPlan::Insert { row, pos } => {
+                let at = pos as i32;
+                let invalid = QModelIndex::default();
+                unsafe {
+                    self.as_mut().begin_insert_rows(&invalid, at, at);
+                }
+                self.as_mut()
+                    .rust_mut()
+                    .state
+                    .commit_upsert(UpsertPlan::Insert { row, pos });
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                unsafe {
+                    self.as_mut().end_insert_rows();
+                }
+            }
+        }
+    }
+
     /// Apply one backlog event with correct Qt bracketing (plan → begin →
     /// commit → end for inserts; commit → dataChanged for updates).
     fn apply_one(mut self: Pin<&mut Self>, conn: &Connection, ev: &DomainEvent) {
         for jid in ChatListState::jids_for_event(ev) {
-            let plan = self.as_mut().rust_mut().state.plan_upsert(conn, &jid);
-            match plan {
-                UpsertPlan::Missing => {}
-                UpsertPlan::Update { row, idx } => {
-                    self.as_mut()
-                        .rust_mut()
-                        .state
-                        .commit_upsert(UpsertPlan::Update { row, idx });
-                    let _ = self.as_mut().rust_mut().state.take_ops();
-                    let invalid = QModelIndex::default();
-                    unsafe {
-                        let top = self.as_mut().index(idx as i32, 0, &invalid);
-                        let bottom = self.as_mut().index(idx as i32, 0, &invalid);
-                        self.as_mut().data_changed(&top, &bottom);
-                    }
-                }
-                UpsertPlan::Insert { row, pos } => {
-                    let at = pos as i32;
-                    let invalid = QModelIndex::default();
-                    unsafe {
-                        self.as_mut().begin_insert_rows(&invalid, at, at);
-                    }
-                    self.as_mut()
-                        .rust_mut()
-                        .state
-                        .commit_upsert(UpsertPlan::Insert { row, pos });
-                    let _ = self.as_mut().rust_mut().state.take_ops();
-                    unsafe {
-                        self.as_mut().end_insert_rows();
-                    }
-                }
-            }
+            self.as_mut().refresh_jid(conn, &jid);
         }
     }
 
@@ -1061,6 +1159,43 @@ impl qobject::ChatListModel {
     fn clear_chat(mut self: Pin<&mut Self>, jid: &QString) {
         hub().send(clear_command(&jid.to_string()));
         self.as_mut().flush_backlog();
+    }
+
+    /// F2a item 3: local-only favorite toggle (no server favorite exists
+    /// in this client, so unlike `pinChat` there is no `Command` to send):
+    /// write the flag, then refresh the row like the backlog path does. A
+    /// non-All filter reloads the window instead (the row may drop out).
+    fn favorite_chat(mut self: Pin<&mut Self>, jid: &QString, favorite: bool) {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return;
+        };
+        // SAFETY: `ptr` is this model's cached handle; neither
+        // `reload_reset` nor `refresh_jid` calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        let jid = jid.to_string();
+        chats::set_favorite(conn, &jid, favorite);
+        if self.as_mut().rust_mut().state.filter() != ChatFilter::All {
+            self.as_mut().reload_reset(conn);
+        } else {
+            self.as_mut().refresh_jid(conn, &jid);
+        }
+        self.as_mut().sync_totals(conn);
+        tray::set_unread(chats::total_unread(conn));
+    }
+
+    /// F2a item 3: contact/group details as JSON (see
+    /// [`super::contact_info_json`]). Without a database the drawer gets
+    /// an empty object.
+    fn contact_info(mut self: Pin<&mut Self>, jid: &QString) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("{}");
+        };
+        // SAFETY: `ptr` is this model's cached handle; nothing below calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&contact_info_json(conn, &jid.to_string()))
     }
 
     fn refresh_now(mut self: Pin<&mut Self>) {
@@ -1878,6 +2013,68 @@ mod tests {
                 std::slice::from_ref(&jid)
             );
         }
+    }
+
+    /// F2a item 3: `contactInfo` returns every contracted JSON key for
+    /// both DMs and groups.
+    #[test]
+    fn contact_info_json_carries_every_key() {
+        use crate::store::contacts::{ContactRow, upsert_contact};
+        use crate::store::groups::{GroupMeta, upsert_group, upsert_participant};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_contact(
+            &conn,
+            &ContactRow {
+                jid: "5511999999999@s.whatsapp.net".into(),
+                saved_name: "Ann".into(),
+                about: "hey there".into(),
+                blocked: true,
+                business_name: "Ann Shop".into(),
+                ..ContactRow::default()
+            },
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&contact_info_json(&conn, "5511999999999@s.whatsapp.net"))
+                .unwrap();
+        for key in [
+            "jid",
+            "displayName",
+            "phone",
+            "about",
+            "avatarUrl",
+            "isGroup",
+            "blocked",
+            "isBusiness",
+            "participantCount",
+        ] {
+            assert!(v.get(key).is_some(), "contactInfo lacks key {key}: {v}");
+        }
+        assert_eq!(v["jid"], "5511999999999@s.whatsapp.net");
+        assert_eq!(v["displayName"], "Ann");
+        assert_eq!(v["phone"], "+55 11 99999-9999");
+        assert_eq!(v["about"], "hey there");
+        assert_eq!(v["isGroup"], false);
+        assert_eq!(v["blocked"], true);
+        assert_eq!(v["isBusiness"], true);
+        assert_eq!(v["participantCount"], 0);
+        // Groups resolve the subject, count participants, carry no phone.
+        upsert_group(
+            &conn,
+            &GroupMeta {
+                jid: "120363@g.us".into(),
+                subject: "Hiking club".into(),
+                ..Default::default()
+            },
+        );
+        upsert_participant(&conn, "120363@g.us", "a@s.whatsapp.net", "member");
+        upsert_participant(&conn, "120363@g.us", "b@s.whatsapp.net", "admin");
+        let g: serde_json::Value =
+            serde_json::from_str(&contact_info_json(&conn, "120363@g.us")).unwrap();
+        assert_eq!(g["displayName"], "Hiking club");
+        assert_eq!(g["isGroup"], true);
+        assert_eq!(g["participantCount"], 2);
+        assert_eq!(g["phone"], "");
     }
 
     #[test]

@@ -41,11 +41,13 @@ QObject *kde_root_object(QQmlApplicationEngine &engine)
 void kde_set_quit_on_last_window_closed(bool quit) { QGuiApplication::setQuitOnLastWindowClosed(quit); }
 void kde_set_window_icon_fallback(const QString &app_id)
 {
-    // Installed theme icon first (dev-install script and CMake install
-    // both provide it); the bundled resource covers running uninstalled.
-    QIcon icon = QIcon::fromTheme(app_id);
+    // F2a item 2: the bundled resource is authoritative — a stale
+    // hicolor/flatpak theme icon must never shadow it (Wayland and KWin
+    // take the taskbar icon from here when running uninstalled). The
+    // installed theme icon is only a fallback.
+    QIcon icon(QStringLiteral(":/io/github/whatsapp_plasma/WhatsAppPlasma/icons/app-icon.svg"));
     if (icon.isNull()) {
-        icon = QIcon(QStringLiteral(":/io/github/whatsapp_plasma/WhatsAppPlasma/icons/app-icon.svg"));
+        icon = QIcon::fromTheme(app_id);
     }
     if (!icon.isNull()) {
         QGuiApplication::setWindowIcon(icon);

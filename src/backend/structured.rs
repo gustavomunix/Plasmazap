@@ -359,6 +359,16 @@ pub fn rich_data_json(
     row: &crate::store::messages::MessageRow,
 ) -> String {
     use crate::store::messages as store;
+    // F2a item 4: plain kinds carry no rich payload, so return the
+    // single-key object without building (and serialising) a `Value`.
+    // Output is byte-identical to the `json!` path below (`{"type":"…"}`);
+    // anything needing escaping or extra keys takes the full path.
+    if !matches!(row.kind.as_str(), "poll" | "event" | "location" | "contact")
+        && !row.view_once
+        && !row.kind.bytes().any(|b| b == b'"' || b == b'\\')
+    {
+        return format!("{{\"type\":\"{}\"}}", row.kind);
+    }
     let mut v = serde_json::json!({ "type": row.kind });
     match row.kind.as_str() {
         "poll" => {
@@ -810,5 +820,25 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&rich_data_json(&conn, &vo)).expect("valid json");
         assert_eq!(v["opened"], false);
+    }
+
+    /// F2a item 4: plain kinds take the early return — byte-identical to
+    /// the `json!` path, no `Value` allocated.
+    #[test]
+    fn rich_data_json_plain_kinds_skip_the_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), TEST_KEY).unwrap();
+        for kind in ["text", "image", "video", "audio", "document", "revoked"] {
+            let row = rich_row(&conn, kind, "x", "hi", None);
+            assert_eq!(
+                rich_data_json(&conn, &row),
+                format!("{{\"type\":\"{kind}\"}}")
+            );
+        }
+        // A hostile kind never breaks JSON: it takes the escaping path.
+        let row = rich_row(&conn, "te\"xt", "x", "hi", None);
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json(&conn, &row)).expect("valid json");
+        assert_eq!(v["type"], "te\"xt");
     }
 }

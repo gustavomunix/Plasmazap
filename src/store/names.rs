@@ -155,19 +155,26 @@ fn stored_chat_name(conn: &Connection, jid: &str) -> String {
 /// canonical contact row and then the counterpart alias side.
 fn contact_names(conn: &Connection, jid: &str) -> (String, String, String) {
     let canon = super::chats::resolve_canonical(conn, jid);
+    contact_names_for_canon(conn, &canon)
+}
+
+/// [`contact_names`] for an already-canonical JID (F2a item 4): the open
+/// path resolves each distinct sender once and reuses it for every row.
+pub fn contact_names_for_canon(conn: &Connection, canon: &str) -> (String, String, String) {
     let one = |key: &str| -> (String, String, String) {
-        conn.query_row(
+        #[cfg(test)]
+        crate::store::test_count_query();
+        conn.prepare_cached(
             "SELECT saved_name, push_name, business_name FROM contacts WHERE jid = ?1",
-            [key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
+        .and_then(|mut q| q.query_row([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))
         .unwrap_or_default()
     };
-    let (mut saved, mut push, mut business) = one(&canon);
+    let (mut saved, mut push, mut business) = one(canon);
     if saved.trim().is_empty() && push.trim().is_empty() && business.trim().is_empty() {
-        let counterpart = match domain_part(&canon) {
-            "lid" => super::chats::pn_for_lid(conn, &canon),
-            "s.whatsapp.net" => super::chats::lid_for_pn(conn, &canon),
+        let counterpart = match domain_part(canon) {
+            "lid" => super::chats::pn_for_lid(conn, canon),
+            "s.whatsapp.net" => super::chats::lid_for_pn(conn, canon),
             _ => None,
         };
         if let Some(other) = counterpart {
@@ -228,7 +235,12 @@ pub fn resolve_display_name(conn: &Connection, jid: &str) -> String {
 /// Same chain as [`resolve_display_name`] minus the chat row itself.
 pub fn resolve_sender_name(conn: &Connection, sender_jid: &str) -> String {
     let canon = super::chats::resolve_canonical(conn, sender_jid);
-    let (saved, push, business) = contact_names(conn, &canon);
+    resolve_sender_name_canon(conn, &canon)
+}
+
+/// [`resolve_sender_name`] for an already-canonical sender (F2a item 4).
+pub fn resolve_sender_name_canon(conn: &Connection, canon: &str) -> String {
+    let (saved, push, business) = contact_names_for_canon(conn, canon);
     if !saved.trim().is_empty() {
         return saved;
     }
@@ -238,12 +250,12 @@ pub fn resolve_sender_name(conn: &Connection, sender_jid: &str) -> String {
     if !business.trim().is_empty() {
         return business;
     }
-    match domain_part(&canon) {
-        "lid" => super::chats::pn_for_lid(conn, &canon)
+    match domain_part(canon) {
+        "lid" => super::chats::pn_for_lid(conn, canon)
             .map(|pn| format_phone(user_part(&pn)))
-            .unwrap_or_else(|| user_part(&canon).to_string()),
-        "s.whatsapp.net" => format_phone(user_part(&canon)),
-        _ => user_part(&canon).to_string(),
+            .unwrap_or_else(|| user_part(canon).to_string()),
+        "s.whatsapp.net" => format_phone(user_part(canon)),
+        _ => user_part(canon).to_string(),
     }
 }
 
@@ -306,7 +318,7 @@ pub fn latest_preview(conn: &Connection, chat: &str) -> Option<LatestPreview> {
     // real message still wins the preview; the scan stops at the first
     // displayable row, so wider chats cost one bounded query.
     let rows: Vec<(String, String, bool, String, bool)> = conn
-        .prepare(
+        .prepare_cached(
             "SELECT body, kind, from_me, sender, revoked FROM messages WHERE chat = ?1
              ORDER BY ts DESC, rowid DESC LIMIT 50",
         )

@@ -183,11 +183,13 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> Result<MessageRow, rusqlite::Error> 
 /// Newest-first message window ending before `before_ts` (exclusive).
 /// Storage errors yield an empty window and a warning.
 pub fn page_messages(conn: &Connection, chat: &str, before_ts: i64, limit: i64) -> Vec<MessageRow> {
+    #[cfg(test)]
+    crate::store::test_count_query();
     let sql = format!(
         "SELECT {MESSAGE_COLS} FROM messages WHERE chat = ?1 AND ts < ?2
          ORDER BY ts DESC, rowid DESC LIMIT ?3"
     );
-    match conn.prepare(&sql).and_then(|mut q| {
+    match conn.prepare_cached(&sql).and_then(|mut q| {
         q.query_map((chat, before_ts, limit), row_to_message)?
             .collect::<Result<Vec<_>, _>>()
     }) {
@@ -245,7 +247,7 @@ pub fn record_poll_vote(
 
 /// `(options_hash, ballots)` per hash for one poll, sealed `""` included.
 pub fn poll_vote_counts(conn: &Connection, chat: &str, poll_id: &str) -> Vec<(String, i64)> {
-    match conn.prepare(
+    match conn.prepare_cached(
         "SELECT options_hash, count(*) FROM poll_votes
          WHERE chat = ?1 AND poll_id = ?2 GROUP BY options_hash",
     ) {
@@ -306,7 +308,7 @@ pub fn record_event_response(
 
 /// `(response, count)` per response string for one event.
 pub fn event_response_counts(conn: &Connection, chat: &str, event_id: &str) -> Vec<(String, i64)> {
-    match conn.prepare(
+    match conn.prepare_cached(
         "SELECT response, count(*) FROM event_responses
          WHERE chat = ?1 AND event_id = ?2 GROUP BY response",
     ) {
@@ -416,14 +418,51 @@ pub fn set_receipt(
 /// ids resolve to the stored row. `None` when no row carries the id.
 pub fn message_by_id(conn: &Connection, chat: &str, id: &str) -> Option<MessageRow> {
     let canon = super::chats::resolve_canonical(conn, chat);
+    message_by_id_canon(conn, &canon, id)
+}
+
+/// [`message_by_id`] for an already-canonical chat (F2a item 4): the open
+/// path resolves the window's chat once and reuses it for every row.
+pub fn message_by_id_canon(conn: &Connection, chat_canon: &str, id: &str) -> Option<MessageRow> {
+    #[cfg(test)]
+    crate::store::test_count_query();
     let sql = format!("SELECT {MESSAGE_COLS} FROM messages WHERE chat = ?1 AND id = ?2 LIMIT 1");
-    conn.prepare(&sql)
+    conn.prepare_cached(&sql)
         .and_then(|mut q| {
-            q.query_map((canon, id), row_to_message)?
+            q.query_map((chat_canon, id), row_to_message)?
                 .collect::<Result<Vec<_>, _>>()
         })
         .ok()
         .and_then(|mut rows| rows.pop())
+}
+
+/// Quoted rows for one window in a single query (F2a item 4), keyed by
+/// message id. Missing ids (deleted rows) are simply absent.
+pub fn messages_for_ids(
+    conn: &Connection,
+    chat_canon: &str,
+    ids: &[String],
+) -> std::collections::HashMap<String, MessageRow> {
+    use std::collections::HashMap;
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return out;
+    }
+    #[cfg(test)]
+    crate::store::test_count_query();
+    let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!("SELECT {MESSAGE_COLS} FROM messages WHERE chat = ?1 AND id IN ({marks})");
+    let params: Vec<&dyn rusqlite::ToSql> = std::iter::once(&chat_canon as &dyn rusqlite::ToSql)
+        .chain(ids.iter().map(|id| id as &dyn rusqlite::ToSql))
+        .collect();
+    if let Ok(mut q) = conn.prepare(&sql)
+        && let Ok(rows) = q.query_map(params.as_slice(), row_to_message)
+    {
+        for row in rows.flatten() {
+            out.insert(row.id.clone(), row);
+        }
+    }
+    out
 }
 
 /// Apply an edit to its target row (Task 19): rewrites body/kind and stamps
@@ -508,18 +547,69 @@ pub fn set_reaction(
 /// count desc, then first-seen — the bubble pill shows the top emojis.
 pub fn reactions_for(conn: &Connection, chat: &str, msg_id: &str) -> Vec<(String, i64)> {
     let canon = super::chats::resolve_canonical(conn, chat);
-    conn.prepare(
+    reactions_for_canon(conn, &canon, msg_id)
+}
+
+/// [`reactions_for`] for an already-canonical chat (F2a item 4).
+pub fn reactions_for_canon(
+    conn: &Connection,
+    chat_canon: &str,
+    msg_id: &str,
+) -> Vec<(String, i64)> {
+    #[cfg(test)]
+    crate::store::test_count_query();
+    conn.prepare_cached(
         "SELECT emoji, count(*), min(ts) FROM reactions
          WHERE chat = ?1 AND msg_id = ?2 GROUP BY emoji
          ORDER BY count(*) DESC, min(ts) ASC",
     )
     .and_then(|mut q| {
-        q.query_map(rusqlite::params![canon, msg_id], |r| {
+        q.query_map(rusqlite::params![chat_canon, msg_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()
     })
     .unwrap_or_default()
+}
+
+/// Aggregated reactions for a whole window in one query (F2a item 4):
+/// `msg_id -> [(emoji, count)]`, each list in pill order (count desc,
+/// then first-seen).
+pub fn reactions_for_many(
+    conn: &Connection,
+    chat_canon: &str,
+    msg_ids: &[String],
+) -> std::collections::HashMap<String, Vec<(String, i64)>> {
+    use std::collections::HashMap;
+    let mut out: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    if msg_ids.is_empty() {
+        return out;
+    }
+    #[cfg(test)]
+    crate::store::test_count_query();
+    let marks = msg_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT msg_id, emoji, count(*), min(ts) FROM reactions
+         WHERE chat = ?1 AND msg_id IN ({marks})
+         GROUP BY msg_id, emoji ORDER BY msg_id, count(*) DESC, min(ts) ASC"
+    );
+    let params: Vec<&dyn rusqlite::ToSql> = std::iter::once(&chat_canon as &dyn rusqlite::ToSql)
+        .chain(msg_ids.iter().map(|id| id as &dyn rusqlite::ToSql))
+        .collect();
+    if let Ok(mut q) = conn.prepare(&sql)
+        && let Ok(rows) = q.query_map(params.as_slice(), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+    {
+        for (msg_id, emoji, count) in rows.flatten() {
+            out.entry(msg_id).or_default().push((emoji, count));
+        }
+    }
+    out
 }
 
 /// Star or unstar one message row (Task 19). Idempotent; returns target exists.
@@ -541,7 +631,7 @@ pub fn starred_messages(conn: &Connection, limit: i64) -> Vec<MessageRow> {
         "SELECT {MESSAGE_COLS} FROM messages WHERE starred = 1
          ORDER BY ts DESC, rowid DESC LIMIT ?1"
     );
-    conn.prepare(&sql)
+    conn.prepare_cached(&sql)
         .and_then(|mut q| {
             q.query_map([limit], row_to_message)?
                 .collect::<Result<Vec<_>, _>>()
@@ -573,7 +663,7 @@ pub fn search_messages(conn: &Connection, query: &str) -> Vec<MessageRow> {
          JOIN messages m ON m.rowid = messages_fts.rowid
          WHERE messages_fts MATCH ?1 ORDER BY rank LIMIT 50"
     );
-    match conn.prepare(&sql).and_then(|mut q| {
+    match conn.prepare_cached(&sql).and_then(|mut q| {
         q.query_map([query], row_to_message)?
             .collect::<Result<Vec<_>, _>>()
     }) {
@@ -1107,6 +1197,65 @@ mod tests {
         ids.sort();
         assert_eq!(ids, vec!["future".to_string(), "plain".to_string()]);
         assert_eq!(sweep_expired(&conn, 200), 0);
+    }
+
+    /// F2a item 4: the window batches resolve quotes, reactions and canon
+    /// lookups in one query each; the single-row helpers agree with them.
+    #[test]
+    fn batch_lookups_agree_with_single_row_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for id in ["m1", "m2", "m3"] {
+            assert!(upsert_message(&conn, &msg(id)));
+        }
+        // Canon threading: the `_canon` variants see the same rows without
+        // re-resolving.
+        let canon = crate::store::chats::resolve_canonical(&conn, "chat1@s.whatsapp.net");
+        assert_eq!(
+            message_by_id_canon(&conn, &canon, "m1").map(|r| r.id),
+            Some("m1".to_string())
+        );
+        assert_eq!(
+            messages_for_ids(&conn, &canon, &["m1".into(), "m9".into()])
+                .keys()
+                .collect::<Vec<_>>(),
+            [&"m1".to_string()]
+        );
+        assert!(messages_for_ids(&conn, &canon, &[]).is_empty());
+        // Reactions: one batched query for the window, same pills per row.
+        set_reaction(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            "a@s.whatsapp.net",
+            "👍",
+            2,
+        );
+        set_reaction(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            "b@s.whatsapp.net",
+            "👍",
+            3,
+        );
+        set_reaction(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m2",
+            "a@s.whatsapp.net",
+            "❤️",
+            4,
+        );
+        assert_eq!(
+            reactions_for_canon(&conn, &canon, "m1"),
+            [("👍".to_string(), 2)]
+        );
+        let many = reactions_for_many(&conn, &canon, &["m1".into(), "m2".into(), "m3".into()]);
+        assert_eq!(many.get("m1"), Some(&vec![("👍".to_string(), 2)]));
+        assert_eq!(many.get("m2"), Some(&vec![("❤️".to_string(), 1)]));
+        assert_eq!(many.get("m3"), None);
+        assert!(reactions_for_many(&conn, &canon, &[]).is_empty());
     }
 
     #[test]

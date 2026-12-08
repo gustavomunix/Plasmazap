@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QString, QUrl};
 use cxx_qt_lib_extras::QApplication;
-use whatsappplasma::APP_ID;
 use whatsappplasma::backend::accounts::{acquire_instance_lock, data_root};
 use whatsappplasma::backend::actor::{ActorDeps, run_actor};
 use whatsappplasma::backend::keystore::Oo7Store;
@@ -13,6 +12,7 @@ use whatsappplasma::backend::messages::{Command, DomainEvent, EventSink, hub};
 use whatsappplasma::backend::session::WaLink;
 use whatsappplasma::desktop::tray::install_tray;
 use whatsappplasma::kde_shim::ffi as kde;
+use whatsappplasma::{APP_ID, DISPLAY_NAME};
 
 const HOMEPAGE: &str = "https://github.com/whatsapp-plasma/whatsapp-plasma";
 const BUG_ADDRESS: &str = "https://github.com/whatsapp-plasma/whatsapp-plasma/issues";
@@ -98,7 +98,7 @@ fn main() -> ExitCode {
         match acquire_instance_lock(&data_root()) {
             Ok(Some(lock)) => _instance_lock = lock,
             Ok(None) => {
-                eprintln!("WhatsApp-Plasma is already running");
+                eprintln!("{DISPLAY_NAME} is already running");
                 return ExitCode::SUCCESS;
             }
             Err(e) => {
@@ -133,7 +133,7 @@ fn main() -> ExitCode {
     // notes §F: KDE frameworks through our own shim
     kde::kde_set_about_data(
         &QString::from(whatsappplasma::BIN_NAME),
-        &kde::kde_i18nc("@title", "WhatsApp-Plasma"),
+        &kde::kde_i18nc("@title", DISPLAY_NAME),
         &QString::from(env!("CARGO_PKG_VERSION")),
         &kde::kde_i18nc("@info", "Unofficial WhatsApp client for Plasma"),
         &QString::from(HOMEPAGE),
@@ -143,8 +143,9 @@ fn main() -> ExitCode {
     );
     kde::kde_init_crash();
     QGuiApplication::set_desktop_file_name(&QString::from(APP_ID));
-    // Window/taskbar icon when running uninstalled: installed theme icon
-    // first, bundled SVG resource as fallback (src/app_icon.qrc).
+    // Window/taskbar icon: the bundled SVG resource first (a stale
+    // theme/flatpak icon must never shadow it), installed theme icon only
+    // as fallback (src/app_icon.qrc).
     kde::kde_set_window_icon_fallback(&QString::from(APP_ID));
 
     let mut engine = QQmlApplicationEngine::new();

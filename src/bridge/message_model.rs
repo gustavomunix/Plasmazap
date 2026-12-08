@@ -48,10 +48,10 @@ pub const ROLE_MEDIA_URL: i32 = 268;
 /// Bubble thumbnail as a `data:image/jpeg;base64,…` URL from `thumb_blob`,
 /// empty when the index carries none (P2-1).
 pub const ROLE_THUMBNAIL: i32 = 269;
-/// Thumbnails beyond this blob size never become `data:` URLs (F1b item
-/// 7.3): real JPEG thumbs are tens of KB, so anything larger is corrupt or
+/// Thumbnails beyond this blob size never become `data:` URLs (F2a item
+/// 4): real JPEG thumbs are tens of KB, so anything larger is corrupt or
 /// wasteful to base64 on the GUI thread.
-pub const THUMB_BLOB_CAP: usize = 256 * 1024;
+pub const THUMB_BLOB_CAP: usize = 48 * 1024;
 /// Integer percent of the in-flight transfer (`received`/`total` from the
 /// latest `MediaProgress`), `-1` when no transfer is tracked (P2-1).
 pub const ROLE_MEDIA_PROGRESS: i32 = 270;
@@ -174,53 +174,174 @@ fn reaction_label(emoji: &str, count: i64) -> String {
     }
 }
 
-/// Per-window memo for timeline enrichment (F1b item 7.3): one chat's 20
+/// Per-window memo for timeline enrichment (F2a item 4: one chat's 20
 /// rows repeat a few senders, so the name/avatar chain resolves once per
-/// sender, not once per row.
+/// sender, not once per row; reactions, media and quoted rows arrive in
+/// one query per window, not one per row).
 #[derive(Default)]
 pub struct RowEnrichCache {
     sender: HashMap<String, (String, String)>,
+    /// Canonical JID per seen JID: `resolve_canonical` (alias-prefix range)
+    /// runs once per distinct JID, not once per row per lookup.
+    canon: HashMap<String, String>,
+    /// Window batches (F2a item 4; r0 fix: reactions and quoted rows are
+    /// keyed by `(chat, id)` — message ids repeat across chats, so a
+    /// window-wide id key would attach one chat's reactions or quoted
+    /// preview to another chat's row. Media ids are the `media` table PK
+    /// (globally unique), so the media batch stays id-keyed).
+    reactions: HashMap<String, HashMap<String, Vec<(String, i64)>>>,
+    media: HashMap<String, crate::store::media::MediaRow>,
+    quoted: HashMap<String, HashMap<String, messages::MessageRow>>,
+    /// Chats whose three batches already ran in this window. A row from a
+    /// covered chat takes the batch result (possibly empty) with no
+    /// single-row fallback query; uncovered chats (single-row `enrich`,
+    /// `refresh_row`) still use the fallbacks.
+    batched: HashSet<String>,
+}
+
+/// Canonical JID through the window memo (F2a item 4).
+fn canon_of(conn: &Connection, cache: &mut RowEnrichCache, jid: &str) -> String {
+    cache
+        .canon
+        .entry(jid.to_string())
+        .or_insert_with(|| chats::resolve_canonical(conn, jid))
+        .clone()
+}
+
+/// `(display name, avatar URL)` for a sender through the window memo.
+fn sender_of(conn: &Connection, cache: &mut RowEnrichCache, sender_jid: &str) -> (String, String) {
+    let canon = canon_of(conn, cache, sender_jid);
+    cache
+        .sender
+        .entry(sender_jid.to_string())
+        .or_insert_with(|| {
+            let name = crate::store::names::resolve_sender_name_canon(conn, &canon);
+            let avatar = crate::store::avatars::avatar_url_for(
+                conn,
+                crate::store::avatars::AvatarOwner::Contact,
+                &canon,
+            );
+            (name, avatar)
+        })
+        .clone()
+}
+
+/// Enrich a whole window with batched lookups (F2a item 4): one
+/// reactions query, one media query and one quoted-rows query per
+/// distinct chat, sharing sender/canon memos across every row.
+fn enrich_window(
+    conn: &Connection,
+    rows: &[messages::MessageRow],
+    cache: &mut RowEnrichCache,
+) -> Vec<MessageView> {
+    let canons: Vec<String> = rows
+        .iter()
+        .map(|r| canon_of(conn, cache, &r.chat))
+        .collect();
+    let mut distinct: Vec<String> = canons.clone();
+    distinct.sort();
+    distinct.dedup();
+    for chat_canon in &distinct {
+        let ids: Vec<String> = rows
+            .iter()
+            .zip(canons.iter())
+            .filter(|(_, c)| *c == chat_canon)
+            .map(|(r, _)| r.id.clone())
+            .collect();
+        cache.reactions.insert(
+            chat_canon.clone(),
+            messages::reactions_for_many(conn, chat_canon, &ids),
+        );
+        let media_ids: Vec<String> = rows
+            .iter()
+            .zip(canons.iter())
+            .filter(|(_, c)| *c == chat_canon)
+            .filter_map(|(r, _)| r.media_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        cache
+            .media
+            .extend(crate::store::media::get_media_many(conn, &media_ids));
+        let quoted_ids: Vec<String> = rows
+            .iter()
+            .zip(canons.iter())
+            .filter(|(_, c)| *c == chat_canon)
+            .filter_map(|(r, _)| r.quoted_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        cache.quoted.insert(
+            chat_canon.clone(),
+            messages::messages_for_ids(conn, chat_canon, &quoted_ids),
+        );
+        cache.batched.insert(chat_canon.clone());
+    }
+    rows.iter()
+        .zip(canons.iter())
+        .map(|(r, c)| MessageView::enrich_cached(conn, r, c, cache))
+        .collect()
 }
 
 impl MessageView {
     /// Fill the resolved sender name, avatar, media URLs, quoted preview
     /// and aggregated reactions from the store.
     fn enrich(conn: &Connection, row: &messages::MessageRow) -> Self {
-        Self::enrich_cached(conn, row, &mut RowEnrichCache::default())
+        let chat_canon = chats::resolve_canonical(conn, &row.chat);
+        Self::enrich_cached(conn, row, &chat_canon, &mut RowEnrichCache::default())
     }
 
-    /// Same enrichment, sharing sender lookups across one window through `cache`.
+    /// Same enrichment, sharing sender lookups across one window through
+    /// `cache` (F2a item 4: `chat_canon` is resolved once per window by
+    /// [`enrich_window`], and reactions/media/quoted rows come from the
+    /// window batches with single-row fallbacks).
     fn enrich_cached(
         conn: &Connection,
         row: &messages::MessageRow,
+        chat_canon: &str,
         cache: &mut RowEnrichCache,
     ) -> Self {
         let mut v = MessageView::from(row);
-        let (name, avatar) = cache
-            .sender
-            .entry(row.sender.clone())
-            .or_insert_with(|| {
-                let name = crate::store::names::resolve_sender_name(conn, &row.sender);
-                let canon = chats::resolve_canonical(conn, &row.sender);
-                let avatar = crate::store::avatars::avatar_url_for(
-                    conn,
-                    crate::store::avatars::AvatarOwner::Contact,
-                    &canon,
-                );
-                (name, avatar)
-            })
-            .clone();
+        let (name, avatar) = sender_of(conn, cache, &row.sender);
         v.sender_name = name;
         v.avatar_url = avatar;
-        v.refresh_media(conn);
+        if let Some(id) = row.media_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(m) = cache.media.get(id) {
+                let (url, thumb, size, duration) = media_cells_from_row(m, &v.kind);
+                v.media_url = url;
+                v.thumbnail = thumb;
+                v.media_size = size;
+                v.media_duration = duration;
+            } else if !cache.batched.contains(chat_canon) {
+                // Uncovered chat (single-row path): re-read directly. A
+                // covered chat already proved the id unknown — stay empty.
+                v.refresh_media(conn);
+            }
+        }
         if let Some(qid) = row.quoted_id.as_deref().filter(|s| !s.is_empty()) {
-            let chat_canon = chats::resolve_canonical(conn, &row.chat);
-            if let Some(q) = messages::message_by_id(conn, &chat_canon, qid) {
-                v.quoted_sender = crate::store::names::resolve_sender_name(conn, &q.sender);
+            let quoted = cache
+                .quoted
+                .get(chat_canon)
+                .and_then(|m| m.get(qid))
+                .cloned()
+                .or_else(|| {
+                    (!cache.batched.contains(chat_canon))
+                        .then(|| messages::message_by_id_canon(conn, chat_canon, qid))
+                        .flatten()
+                });
+            if let Some(q) = quoted {
+                let (qsender, _) = sender_of(conn, cache, &q.sender);
+                v.quoted_sender = qsender;
                 v.quoted_body = q.body.clone();
             }
         }
-        v.reactions = messages::reactions_for(conn, &row.chat, &row.id)
+        let reactions: Vec<(String, i64)> =
+            match cache.reactions.get(chat_canon).and_then(|m| m.get(&row.id)) {
+                Some(list) => list.clone(),
+                // Covered chat, no entry: genuinely reaction-free.
+                None if cache.batched.contains(chat_canon) => Vec::new(),
+                // Uncovered chat (single-row path): look it up directly.
+                None => messages::reactions_for_canon(conn, chat_canon, &row.id),
+            };
+        v.reactions = reactions
             .iter()
             .map(|(emoji, count)| reaction_label(emoji, *count))
             .collect();
@@ -253,15 +374,25 @@ fn media_cells(
     let Some(row) = crate::store::media::get_media(conn, id) else {
         return (String::new(), String::new(), 0, 0);
     };
+    media_cells_from_row(&row, kind)
+}
+
+/// Render the (`mediaUrl`, thumbnail, size, duration) cells from an
+/// already-fetched index row (F2a item 4: the window batch fetches once).
+fn media_cells_from_row(
+    row: &crate::store::media::MediaRow,
+    kind: &str,
+) -> (String, String, i64, i64) {
     let url = row
         .local_path
+        .clone()
         .filter(|p| !p.is_empty())
         .map(|p| format!("file://{p}"))
         .unwrap_or_default();
     let visual = matches!(kind, "image" | "video" | "sticker");
-    let thumb = match row.thumb_blob {
+    let thumb = match &row.thumb_blob {
         Some(b) if visual && b.len() <= THUMB_BLOB_CAP => {
-            format!("data:image/jpeg;base64,{}", base64_encode(&b))
+            format!("data:image/jpeg;base64,{}", base64_encode(b))
         }
         _ => String::new(),
     };
@@ -414,6 +545,8 @@ impl MessageState {
     }
 
     fn is_locked(conn: &Connection, chat: &str) -> bool {
+        #[cfg(test)]
+        crate::store::test_count_query();
         conn.query_row("SELECT locked FROM chats WHERE jid = ?1", [chat], |r| {
             r.get::<_, bool>(0)
         })
@@ -449,11 +582,7 @@ impl MessageState {
         }
         let rows = messages::page_messages(conn, &canon, i64::MAX, PAGE_SIZE);
         self.has_more = rows.len() as i64 == PAGE_SIZE;
-        let mut cache = RowEnrichCache::default();
-        self.rows = rows
-            .iter()
-            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
-            .collect();
+        self.rows = enrich_window(conn, &rows, &mut RowEnrichCache::default());
     }
 
     /// Open the starred list (Task 19 Starred page): all starred messages,
@@ -468,11 +597,7 @@ impl MessageState {
         self.requested_older_for = None;
         self.has_more = false;
         let rows = messages::starred_messages(conn, STARRED_LIMIT);
-        let mut cache = RowEnrichCache::default();
-        self.rows = rows
-            .iter()
-            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
-            .collect();
+        self.rows = enrich_window(conn, &rows, &mut RowEnrichCache::default());
     }
 
     /// Re-read one held row from the store (Task 19 edits, revokes,
@@ -484,7 +609,7 @@ impl MessageState {
         let idx = self.rows.iter().position(|r| r.id == msg_id)? as i32;
         let chat = self.rows[idx as usize].chat.clone();
         let canon = chats::resolve_canonical(conn, &chat);
-        let row = messages::message_by_id(conn, &canon, msg_id)?;
+        let row = messages::message_by_id_canon(conn, &canon, msg_id)?;
         let view = MessageView::enrich(conn, &row);
         if self.starred_only && !view.starred {
             return None;
@@ -524,10 +649,9 @@ impl MessageState {
         }
         let before = self.rows.last().map(|r| r.ts).unwrap_or(i64::MAX);
         let known = self.known_ids();
-        let mut cache = RowEnrichCache::default();
-        messages::page_messages(conn, &self.chat, before, PAGE_SIZE)
-            .iter()
-            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
+        let page = messages::page_messages(conn, &self.chat, before, PAGE_SIZE);
+        enrich_window(conn, &page, &mut RowEnrichCache::default())
+            .into_iter()
             .filter(|r| !known.contains(r.id.as_str()))
             .collect()
     }
@@ -553,10 +677,9 @@ impl MessageState {
             return Vec::new();
         }
         let known = self.known_ids();
-        let mut cache = RowEnrichCache::default();
-        messages::page_messages(conn, &self.chat, i64::MAX, n as i64)
-            .iter()
-            .map(|r| MessageView::enrich_cached(conn, r, &mut cache))
+        let page = messages::page_messages(conn, &self.chat, i64::MAX, n as i64);
+        enrich_window(conn, &page, &mut RowEnrichCache::default())
+            .into_iter()
             .filter(|r| !known.contains(r.id.as_str()))
             .collect()
     }
@@ -2287,6 +2410,231 @@ mod tests {
             "file:///tmp/x/mid-big".to_string()
         );
         assert_eq!(by_id("m-big").thumbnail, String::new());
+    }
+
+    /// F2a item 4: a full 20-row window over five senders — with quotes,
+    /// reactions and contact names — enriches every row through the
+    /// window batches (same visible data as the old per-row path).
+    #[test]
+    fn open_enriches_window_with_quotes_reactions_and_names() {
+        use crate::store::contacts::{ContactRow, upsert_contact};
+        use crate::store::messages::set_reaction;
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for (n, name) in ["Ann", "Bob", "Cid", "Dan", "Eli"].iter().enumerate() {
+            upsert_contact(
+                &conn,
+                &ContactRow {
+                    jid: format!("s{n}@s.whatsapp.net"),
+                    saved_name: name.to_string(),
+                    ..ContactRow::default()
+                },
+            );
+        }
+        for ts in 1..=20 {
+            let mut m = msg(&format!("m{ts}"), ts);
+            m.sender = format!("s{}@s.whatsapp.net", ts % 5);
+            m.kind = "text".into();
+            m.body = format!("hello {ts}");
+            if ts == 20 {
+                m.quoted_id = Some("m1".into());
+            }
+            assert!(messages::upsert_message(&conn, &m));
+        }
+        set_reaction(&conn, CHAT, "m20", "s0@s.whatsapp.net", "👍", 21);
+        set_reaction(&conn, CHAT, "m20", "s1@s.whatsapp.net", "👍", 22);
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert_eq!(s.rows().len(), 20);
+        // Every sender resolved through the contact names, not the raw JID.
+        assert!(
+            s.rows()
+                .iter()
+                .all(|r| ["Ann", "Bob", "Cid", "Dan", "Eli"].contains(&r.sender_name.as_str()))
+        );
+        // Newest row carries its reactions and its quoted preview.
+        let head = &s.rows()[0];
+        assert_eq!(head.id, "m20");
+        assert_eq!(head.reactions, ["👍 2"]);
+        assert_eq!(head.quoted_body, "hello 1");
+        assert_eq!(head.quoted_sender, "Bob");
+        // Plain rows carry the minimal rich payload.
+        assert!(
+            s.rows()
+                .iter()
+                .all(|r| r.rich_data == "{\"type\":\"text\"}")
+        );
+    }
+
+    /// Review r0 (Important): window batches must stay `(chat, id)`-scoped.
+    /// The same message id in two chats must not share reactions or quoted
+    /// previews (multi-chat windows like the Starred page).
+    #[test]
+    fn starred_window_scopes_batches_per_chat() {
+        use crate::store::messages::{set_reaction, set_starred};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for chat in ["ca@s.whatsapp.net", "cb@s.whatsapp.net"] {
+            let other = if chat.starts_with("ca@") {
+                "alpha"
+            } else {
+                "beta"
+            };
+            for (id, body, ts) in [("m1", other, 1), ("m2", "filler", 2)] {
+                assert!(messages::upsert_message(
+                    &conn,
+                    &messages::MessageRow {
+                        chat: chat.into(),
+                        id: id.into(),
+                        sender: chat.into(),
+                        body: body.into(),
+                        kind: "text".into(),
+                        ts,
+                        ..Default::default()
+                    }
+                ));
+                assert!(set_starred(&conn, chat, id, true));
+            }
+            let reply = messages::MessageRow {
+                chat: chat.into(),
+                id: "r".into(),
+                sender: chat.into(),
+                body: "reply".into(),
+                kind: "text".into(),
+                quoted_chat: Some(chat.into()),
+                quoted_id: Some("m1".into()),
+                ts: 3,
+                ..Default::default()
+            };
+            assert!(messages::upsert_message(&conn, &reply));
+            assert!(set_starred(&conn, chat, "r", true));
+        }
+        set_reaction(
+            &conn,
+            "ca@s.whatsapp.net",
+            "m1",
+            "x@s.whatsapp.net",
+            "👍",
+            4,
+        );
+        set_reaction(
+            &conn,
+            "cb@s.whatsapp.net",
+            "m1",
+            "y@s.whatsapp.net",
+            "❤️",
+            5,
+        );
+        let mut s = MessageState::new();
+        s.open_starred(&conn);
+        assert_eq!(s.rows().len(), 6);
+        let row = |chat: &str, id: &str| {
+            s.rows()
+                .iter()
+                .find(|r| r.chat == chat && r.id == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row("ca@s.whatsapp.net", "m1").reactions, ["👍"]);
+        assert_eq!(row("cb@s.whatsapp.net", "m1").reactions, ["❤️"]);
+        assert_eq!(row("ca@s.whatsapp.net", "r").quoted_body, "alpha");
+        assert_eq!(row("cb@s.whatsapp.net", "r").quoted_body, "beta");
+    }
+
+    /// Review r0 + brief Tests: statement-count assertion for `open`.
+    /// Opening a window must issue a bounded number of statements that does
+    /// not grow with the row count (no per-row N+1): the same 5-sender
+    /// window costs the same for 20 and 40 stored rows. For the fixture
+    /// below (every JID pre-recorded at intake, so no alias writes during
+    /// `open`) the budget is 21 statements: chat resolve, locked check,
+    /// page query, window canon, reactions batch and quoted batch (one
+    /// each), plus per distinct sender one canon, one names and one avatar
+    /// lookup. Media/quote batch helpers issue nothing when their id list
+    /// is empty, and plain-text `rich_data` issues nothing.
+    #[test]
+    fn open_statement_count_is_bounded_and_row_independent() {
+        use crate::store::contacts::{ContactRow, upsert_contact};
+        use crate::store::messages::set_reaction;
+        use crate::store::{test_query_count, test_reset_query_count};
+        fn fixture(n: i64) -> (tempfile::TempDir, rusqlite::Connection) {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+            for (n, name) in ["Ann", "Bob", "Cid", "Dan", "Eli"].iter().enumerate() {
+                upsert_contact(
+                    &conn,
+                    &ContactRow {
+                        jid: format!("s{n}@s.whatsapp.net"),
+                        saved_name: name.to_string(),
+                        ..ContactRow::default()
+                    },
+                );
+            }
+            for ts in 1..=n {
+                let mut m = msg(&format!("m{ts}"), ts);
+                m.sender = format!("s{}@s.whatsapp.net", ts % 5);
+                m.kind = "text".into();
+                m.body = format!("hello {ts}");
+                if ts == n {
+                    m.quoted_id = Some(format!("m{}", n - 1));
+                }
+                assert!(messages::upsert_message(&conn, &m));
+            }
+            set_reaction(
+                &conn,
+                CHAT,
+                &format!("m{n}"),
+                "s0@s.whatsapp.net",
+                "👍",
+                n + 1,
+            );
+            (dir, conn)
+        }
+        let (_d, conn) = fixture(20);
+        // Quoted target exists (m19), so no fallback lookup fires.
+        test_reset_query_count();
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert_eq!(s.rows().len(), 20);
+        assert_eq!(test_query_count(), 21);
+        // Twice the stored rows, same window shape and senders: identical
+        // cost. A per-row N+1 would double it.
+        let (_d40, conn40) = fixture(40);
+        test_reset_query_count();
+        let mut s40 = MessageState::new();
+        s40.open(&conn40, CHAT);
+        assert_eq!(s40.rows().len(), 20);
+        assert_eq!(test_query_count(), 21);
+    }
+
+    /// F2a item 4: the thumbnail cap is 48 KB — a 64 KB blob (valid under
+    /// the old 256 KB cap) stays out of the `data:` URL.
+    #[test]
+    fn thumbnail_cap_is_48k() {
+        use crate::store::media::{MediaRow, insert_media};
+        assert_eq!(THUMB_BLOB_CAP, 48 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid-64k".into(),
+                mime: "image/jpeg".into(),
+                size: 64 * 1024,
+                local_path: Some("/tmp/x/mid-64k".into()),
+                thumb_blob: Some(vec![0u8; 64 * 1024]),
+                state: "cached".into(),
+                ..MediaRow::default()
+            },
+        );
+        let mut m = msg("m-64k", 1);
+        m.kind = "image".into();
+        m.media_id = Some("mid-64k".into());
+        assert!(messages::upsert_message(&conn, &m));
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        let row = s.rows().iter().find(|r| r.id == "m-64k").unwrap();
+        assert_eq!(row.thumbnail, String::new());
+        assert_eq!(row.media_url, "file:///tmp/x/mid-64k");
     }
 
     #[test]

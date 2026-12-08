@@ -50,19 +50,28 @@ pub fn is_dm_jid(jid: &str) -> bool {
 }
 
 fn lookup_alias(conn: &Connection, alias: &str) -> Result<Option<String>, rusqlite::Error> {
-    conn.query_row(
-        "SELECT canonical FROM jid_alias WHERE alias = ?1",
-        [alias],
-        |r| r.get(0),
-    )
-    .map(Some)
-    .or_else(|e| match e {
-        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-        other => Err(other),
-    })
+    #[cfg(test)]
+    super::test_count_query();
+    conn.prepare_cached("SELECT canonical FROM jid_alias WHERE alias = ?1")?
+        .query_row([alias], |r| r.get(0))
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+}
+
+/// Inclusive-exclusive range over one `user@` prefix (F2a item 4): every
+/// alias/canonical JID with this user part sorts in `[lo, hi)`, so the
+/// range scan touches only that user's rows through the `alias` PK (or the
+/// V4 `jid_alias(canonical)` index) instead of the whole table.
+fn user_prefix_range(user: &str) -> (String, String) {
+    (format!("{user}@"), format!("{user}A"))
 }
 
 fn record_alias(conn: &Connection, alias: &str, canonical: &str) -> Result<(), rusqlite::Error> {
+    #[cfg(test)]
+    super::test_count_query();
     conn.execute(
         "INSERT INTO jid_alias(alias, canonical) VALUES (?1, ?2) ON CONFLICT(alias) DO NOTHING",
         [alias, canonical],
@@ -145,15 +154,21 @@ pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
             return jid.to_string();
         }
     }
+    // F2a item 4: only aliases sharing the user part can match, so scan
+    // the `user@` prefix range through the `alias` PK instead of the whole
+    // table.
+    let user = user_part(jid);
+    let (lo, hi) = user_prefix_range(user);
+    #[cfg(test)]
+    super::test_count_query();
     let seen: Result<Vec<(String, String)>, _> = conn
-        .prepare("SELECT alias, canonical FROM jid_alias")
+        .prepare_cached("SELECT alias, canonical FROM jid_alias WHERE alias >= ?1 AND alias < ?2")
         .and_then(|mut q| {
-            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            q.query_map([lo.as_str(), hi.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()
         });
     match seen {
         Ok(pairs) => {
-            let user = user_part(jid);
             let domain = domain_part(jid);
             for (alias, canonical) in &pairs {
                 if alias == jid || user_part(alias) != user {
@@ -524,14 +539,21 @@ pub fn pn_for_lid(conn: &Connection, jid: &str) -> Option<String> {
     lid_counterpart(conn, jid)
 }
 
-/// Same-user phone JID for a LID, found by scanning learned pairs (covers
-/// mappings learned under either direction before an exact alias existed).
+/// Same-user phone JID for a LID, found in the user's prefix range
+/// (F2a item 4: indexed range through the V4 `jid_alias(canonical)` index,
+/// not a table scan). Covers mappings learned under either direction
+/// before an exact alias existed.
 fn lid_counterpart(conn: &Connection, jid: &str) -> Option<String> {
     let user = user_part(jid);
+    let (lo, hi) = user_prefix_range(user);
+    #[cfg(test)]
+    super::test_count_query();
     let pairs: Vec<(String, String)> = conn
-        .prepare("SELECT alias, canonical FROM jid_alias")
+        .prepare_cached(
+            "SELECT alias, canonical FROM jid_alias WHERE canonical >= ?1 AND canonical < ?2",
+        )
         .and_then(|mut q| {
-            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            q.query_map([lo.as_str(), hi.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()
         })
         .unwrap_or_default();
@@ -544,20 +566,26 @@ fn lid_counterpart(conn: &Connection, jid: &str) -> Option<String> {
 }
 
 /// LID JID for a phone-number JID via the learned mapping (reverse of
-/// [`pn_for_lid`]): exact reverse alias first, else the same-user scan.
+/// [`pn_for_lid`]): exact reverse alias first, else the same-user range
+/// scan (F2a item 4: indexed, not a table scan).
 /// `None` when unmapped, or when `jid` is not a `@s.whatsapp.net` JID.
 pub fn lid_for_pn(conn: &Connection, jid: &str) -> Option<String> {
     if domain_part(jid) != "s.whatsapp.net" {
         return None;
     }
+    let user = user_part(jid);
+    let (lo, hi) = user_prefix_range(user);
+    #[cfg(test)]
+    super::test_count_query();
     let pairs: Vec<(String, String)> = conn
-        .prepare("SELECT alias, canonical FROM jid_alias")
+        .prepare_cached(
+            "SELECT alias, canonical FROM jid_alias WHERE canonical >= ?1 AND canonical < ?2",
+        )
         .and_then(|mut q| {
-            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            q.query_map([lo.as_str(), hi.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()
         })
         .unwrap_or_default();
-    let user = user_part(jid);
     pairs.into_iter().find_map(|(alias, canonical)| {
         if domain_part(&alias) != "lid" || user_part(&canonical) != user {
             return None;
@@ -672,7 +700,7 @@ pub fn list_chats(conn: &Connection, filter: ChatFilter, limit: i64, offset: i64
          ORDER BY (pinned_ts > 0) DESC, pinned_ts DESC, last_ts DESC
          LIMIT ?1 OFFSET ?2"
     );
-    match conn.prepare(&sql).and_then(|mut q| {
+    match conn.prepare_cached(&sql).and_then(|mut q| {
         q.query_map([limit, offset], row_to_chat)?
             .collect::<Result<Vec<_>, _>>()
     }) {
@@ -723,6 +751,19 @@ pub fn set_pinned(conn: &Connection, jid: &str, pinned: bool, now_ts: i64) -> bo
         "UPDATE chats SET pinned_ts = ?1 WHERE jid = ?2",
         &jid,
         ts,
+    )
+}
+
+/// Set `favorite` on an existing chat row (F2a item 3: local-only, there
+/// is no server-side favorite in this client). Like the other action
+/// writers, unknown chats stay untouched.
+pub fn set_favorite(conn: &Connection, jid: &str, favorite: bool) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    update_one(
+        conn,
+        "UPDATE chats SET favorite = ?1 WHERE jid = ?2",
+        &jid,
+        favorite as i64,
     )
 }
 
@@ -846,6 +887,39 @@ mod tests {
     use crate::store::messages::{MessageRow, upsert_message};
 
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    /// F2a item 3: `set_favorite` flips the flag on an existing row only
+    /// (no stub for unknown chats), and the Favorites filter follows it.
+    #[test]
+    fn set_favorite_round_trip_and_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "c@s.whatsapp.net".to_string(),
+                ..ChatRow::default()
+            },
+        );
+        assert!(set_favorite(&conn, "c@s.whatsapp.net", true));
+        let fav: bool = conn
+            .query_row(
+                "SELECT favorite FROM chats WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(fav);
+        assert_eq!(list_chats(&conn, ChatFilter::Favorites, 10, 0).len(), 1);
+        assert!(set_favorite(&conn, "c@s.whatsapp.net", false));
+        assert!(list_chats(&conn, ChatFilter::Favorites, 10, 0).is_empty());
+        // Unknown chats stay untouched: no row planted, `false` returned.
+        assert!(!set_favorite(&conn, "ghost@s.whatsapp.net", true));
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
 
     #[test]
     fn total_unread_sums_all_rows() {
