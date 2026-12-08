@@ -23,7 +23,6 @@ import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
-import org.kde.kirigamiaddons.components as Components
 import io.github.whatsapp_plasma.WhatsAppPlasma
 
 import "../elements" as Elements
@@ -48,6 +47,10 @@ Kirigami.ScrollablePage {
 
     property string chatJid: ""
     property string chatName: ""
+    // Cached picture of the open chat (`file://` URL, "") and whether it
+    // is a group: set by ReadyPage.openChat from the row's `avatarUrl`.
+    property string chatAvatarUrl: ""
+    property bool chatIsGroup: false
     property bool peerTyping: false
     // Presence line under the name when the backend provides it
     // ("Online", "last seen …"); empty hides the subtitle.
@@ -140,10 +143,12 @@ Kirigami.ScrollablePage {
             contentItem: RowLayout {
                 spacing: Kirigami.Units.smallSpacing
 
-                Components.Avatar {
+                Elements.Avatar {
                     Layout.preferredWidth: Kirigami.Units.gridUnit * 2
                     Layout.preferredHeight: Kirigami.Units.gridUnit * 2
-                    name: page.chatName
+                    avatarUrl: page.chatAvatarUrl
+                    displayName: page.chatName
+                    isGroup: page.chatIsGroup
                     opacity: avatarActionButton.hovered ? 0.7 : 1
 
                     Behavior on opacity {
@@ -297,6 +302,7 @@ Kirigami.ScrollablePage {
         delegate: MessageDelegate {
             width: timeline.width
             locked: timelineModel.locked
+            isGroupChat: page.chatIsGroup
             showDateHeader: page.isDayBreak(index, ts)
             dateLabel: page.dayLabel(ts)
             groupBegin: page.isGroupBegin(index, sender, fromMe, ts)

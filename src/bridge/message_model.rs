@@ -34,6 +34,9 @@ pub const ROLE_TICKS: i32 = 263;
 pub const ROLE_MEDIA_ID: i32 = 264;
 pub const ROLE_QUOTED_ID: i32 = 265;
 pub const ROLE_SENDER_NAME: i32 = 266;
+/// Cached profile picture (`file://` URL, empty when unknown) of the sender
+/// (Task 5).
+pub const ROLE_AVATAR_URL: i32 = 267;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +53,9 @@ pub struct MessageView {
     /// Resolved sender display name, never empty (same chain as the chat
     /// list: contact → push → formatted phone → raw user).
     pub sender_name: String,
+    /// Cached profile picture (`file://` URL or empty) of the sender
+    /// (Task 5).
+    pub avatar_url: String,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -65,15 +71,22 @@ impl From<&messages::MessageRow> for MessageView {
             media_id: r.media_id.clone(),
             quoted_id: r.quoted_id.clone(),
             sender_name: r.sender.clone(),
+            avatar_url: String::new(),
         }
     }
 }
 
 impl MessageView {
-    /// Fill the resolved sender name from the store.
+    /// Fill the resolved sender name and avatar from the store.
     fn enrich(conn: &Connection, row: &messages::MessageRow) -> Self {
         let mut v = MessageView::from(row);
         v.sender_name = crate::store::names::resolve_sender_name(conn, &row.sender);
+        let canon = chats::resolve_canonical(conn, &row.sender);
+        v.avatar_url = crate::store::avatars::avatar_url_for(
+            conn,
+            crate::store::avatars::AvatarOwner::Contact,
+            &canon,
+        );
         v
     }
 }
@@ -287,6 +300,34 @@ impl MessageState {
         Some(op)
     }
 
+    /// Re-resolve every held row's sender avatar (Task 5); one `dataChanged`
+    /// range when anything changed, so a finished picture fetch refreshes
+    /// the visible senders without reopening the chat.
+    pub fn refresh_avatars(&mut self, conn: &Connection) -> Option<ModelOp> {
+        let mut changed: Option<(i32, i32)> = None;
+        for (idx, row) in self.rows.iter_mut().enumerate() {
+            let canon = chats::resolve_canonical(conn, &row.sender);
+            let url = crate::store::avatars::avatar_url_for(
+                conn,
+                crate::store::avatars::AvatarOwner::Contact,
+                &canon,
+            );
+            if row.avatar_url != url {
+                row.avatar_url = url;
+                let i = idx as i32;
+                changed = Some(match changed {
+                    Some((a, b)) => (a.min(i), b.max(i)),
+                    None => (i, i),
+                });
+            }
+        }
+        changed.map(|(first, last)| {
+            let op = ModelOp::DataChanged { first, last };
+            self.ops.push(op);
+            op
+        })
+    }
+
     /// Fold the `receipts` table into row statuses; one `dataChanged` range.
     pub fn refresh_ticks(&mut self, conn: &Connection) -> Option<ModelOp> {
         let mut ranks: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
@@ -339,6 +380,7 @@ impl MessageState {
             ROLE_MEDIA_ID => Cell::Text(r.media_id.clone().unwrap_or_default()),
             ROLE_QUOTED_ID => Cell::Text(r.quoted_id.clone().unwrap_or_default()),
             ROLE_SENDER_NAME => Cell::Text(r.sender_name.clone()),
+            ROLE_AVATAR_URL => Cell::Text(r.avatar_url.clone()),
             _ => Cell::Text(String::new()),
         }
     }
@@ -543,6 +585,13 @@ impl qobject::MessageModel {
                     self.as_mut().end_insert_rows();
                 }
             }
+            DomainEvent::Delta(ModelDelta::AvatarChanged { .. }) => {
+                let op = self.as_mut().rust_mut().state.refresh_avatars(conn);
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                if let Some(ModelOp::DataChanged { first, last }) = op {
+                    self.as_mut().emit_data_changed(first, last);
+                }
+            }
             DomainEvent::Delta(ModelDelta::ReceiptChanged { .. })
             | DomainEvent::ReceiptChanged { .. }
                 if chat_or_first(ev) == open =>
@@ -722,6 +771,7 @@ impl qobject::MessageModel {
         h.insert(ROLE_MEDIA_ID, QByteArray::from("mediaId"));
         h.insert(ROLE_QUOTED_ID, QByteArray::from("quotedId"));
         h.insert(ROLE_SENDER_NAME, QByteArray::from("senderName"));
+        h.insert(ROLE_AVATAR_URL, QByteArray::from("avatarUrl"));
         h
     }
 }
@@ -957,6 +1007,38 @@ mod tests {
         s.open(&conn, CHAT);
         let idx = s.rows().iter().position(|r| r.id == "bare").unwrap();
         assert_eq!(s.cell(idx, ROLE_SENDER_NAME), Cell::Text("+55 11 91776-5309".into()));
+    }
+
+    #[test]
+    fn avatar_url_role_follows_cached_sender_picture() {
+        use crate::store::avatars::{AvatarOwner, record_avatar};
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Sender rows exist in real intake (push-name sightings upsert them).
+        crate::store::contacts::upsert_contact(
+            &conn,
+            &crate::store::contacts::ContactRow {
+                jid: "peer@s.whatsapp.net".into(),
+                push_name: "peer".into(),
+                ..Default::default()
+            },
+        );
+        let mut s = open_with(&conn, 1);
+        assert_eq!(s.cell(0, ROLE_AVATAR_URL), Cell::Text(String::new()));
+        let media = dir.path().join("media");
+        let path =
+            crate::store::avatars::write_avatar(&media, "peer@s.whatsapp.net", "pic3", b"\xff\xd8x").unwrap();
+        record_avatar(&conn, AvatarOwner::Contact, "peer@s.whatsapp.net", "pic3", &path);
+        // A finished fetch refreshes the held rows in place (one op).
+        let op = s.refresh_avatars(&conn);
+        assert_eq!(op, Some(ModelOp::DataChanged { first: 0, last: 0 }));
+        assert_eq!(s.take_ops(), [ModelOp::DataChanged { first: 0, last: 0 }]);
+        let Cell::Text(url) = s.cell(0, ROLE_AVATAR_URL) else {
+            panic!("avatarUrl role must be text");
+        };
+        assert!(url.starts_with("file://"), "{url}");
+        // Nothing new cached: no op, no churn.
+        assert_eq!(s.refresh_avatars(&conn), None);
     }
 
     #[test]

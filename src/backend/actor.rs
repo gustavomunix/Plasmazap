@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -21,6 +21,22 @@ use super::messages::history::{SharedDb, persist_receipts, received_to_row};
 use crate::store::active_db::{clear_active_db, set_active_db};
 use crate::store::messages::{ensure_chat_name, upsert_message};
 use crate::store::open_p1;
+
+/// Outcome of one `LinkDriver::fetch_avatar` call (Task 5). The variants
+/// keep "gone/denied" distinct from "failed/unchanged": only `Gone` clears a
+/// cached picture; every other non-`Fresh` outcome keeps it (no flicker on
+/// transient failures, no re-download on conditional hits).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AvatarFetch {
+    /// Fresh JPEG bytes plus the server picture id: write to cache.
+    Fresh(Vec<u8>, String),
+    /// Server confirms the cached picture is current: nothing to do.
+    Unchanged,
+    /// No picture on the server or access denied: drop any cached copy.
+    Gone,
+    /// Lookup or download failed (transient or unknown JID): keep the cache.
+    Failed,
+}
 
 #[async_trait]
 pub trait LinkDriver: Send + Sync {
@@ -63,6 +79,13 @@ pub trait LinkDriver: Send + Sync {
     fn dropped_full(&self) -> u64 {
         0
     }
+    /// Preview-size profile picture for `jid` (Task 5). `known_id` carries
+    /// the cached picture id for a conditional lookup. The default
+    /// (`Failed`) keeps fakes offline-capable. Runs on a spawned backend
+    /// task, never on the UI thread.
+    async fn fetch_avatar(&self, _jid: String, _known_id: Option<String>) -> AvatarFetch {
+        AvatarFetch::Failed
+    }
 }
 
 pub struct ActorDeps {
@@ -86,6 +109,9 @@ struct Actor {
     /// LIDs already resolved against the crate's LID∼PN cache (hit or miss):
     /// each unknown-mapping LID costs one cache lookup, ever.
     looked_up_lids: HashSet<String>,
+    /// Avatars with a fetch in flight (Task 5): bulk and event refreshes
+    /// share this so a JID is never fetched twice concurrently.
+    avatar_inflight: Arc<Mutex<HashSet<String>>>,
 }
 
 pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Command>) {
@@ -96,8 +122,16 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
             Registry::default()
         }
     };
-    let mut actor =
-        Actor { deps, reg, link_rx: None, db: None, last_dropped: 0, fetched_groups: HashSet::new(), looked_up_lids: HashSet::new() };
+    let mut actor = Actor {
+        deps,
+        reg,
+        link_rx: None,
+        db: None,
+        last_dropped: 0,
+        fetched_groups: HashSet::new(),
+        looked_up_lids: HashSet::new(),
+        avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
+    };
     actor.startup().await;
     loop {
         tokio::select! {
@@ -298,6 +332,9 @@ impl Actor {
                 // fetch missing group subjects and refill fallback names, so
                 // history-era rows gain names without re-pairing.
                 self.refresh_names().await;
+                // Same trigger for avatars (Task 5): one sweep for self plus
+                // the most recent chats; the link can serve picture IQs now.
+                self.sync_avatars_bulk();
             }
             DomainEvent::HistorySynced { sync_type, progress } => {
                 // F4: surface sync progress for the history import (0-100, when
@@ -422,6 +459,8 @@ impl Actor {
             );
         }
         self.maybe_learn_lid_for(&jid).await;
+        // Profile notifications (incl. picture changes) revalidate the avatar.
+        self.refresh_avatar_for(&jid);
         self.emit(DomainEvent::ContactChanged { jid: jid.clone(), full_name, first_name, lid_jid, pn_jid });
         self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
     }
@@ -553,8 +592,85 @@ impl Actor {
             }
         }
         let subject = applied.or(subject);
+        // Group notifications (incl. picture changes) revalidate the avatar.
+        self.refresh_avatar_for(&jid);
         self.emit(DomainEvent::GroupChanged { jid: jid.clone(), subject });
         self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
+    }
+
+    /// Chats covered by the one-time post-connect avatar sweep (Task 5).
+    /// Phone-side cost is one conditional IQ per chat; bytes only move when
+    /// the picture is new or changed.
+    const AVATAR_BULK_LIMIT: i64 = 32;
+    /// Gap between two picture fetches inside one sweep (Task 5 rate limit:
+    /// sequential, one at a time, no bursts at the phone).
+    const AVATAR_FETCH_GAP: Duration = Duration::from_millis(150);
+
+    /// Queue avatar fetches for `jids` on a spawned task (Task 5). JIDs
+    /// already in flight are skipped; each task fetches sequentially with a
+    /// gap. Never blocks the event loop, never touches the UI thread: the
+    /// task writes the DB cache and emits `AvatarChanged` through the sink.
+    fn spawn_avatar_sync(&self, jids: Vec<String>) {
+        let Some(db) = self.db.clone() else { return };
+        let Some(entry) = self.active_entry() else { return };
+        let account_id = entry.id.clone();
+        let own_jid = entry.pn.clone().map(|pn| format!("{pn}@s.whatsapp.net"));
+        let media_dir = account_paths(&self.deps.root, &account_id).media;
+        let pending: Vec<String> = {
+            let mut inflight = self.avatar_inflight.lock().unwrap_or_else(|e| e.into_inner());
+            jids.into_iter().filter(|j| !j.is_empty() && inflight.insert(j.clone())).collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let link = self.deps.link.clone();
+        let sink = self.deps.sink.clone();
+        let inflight = self.avatar_inflight.clone();
+        tokio::spawn(async move {
+            for (i, jid) in pending.iter().enumerate() {
+                if i > 0 {
+                    tokio::time::sleep(Self::AVATAR_FETCH_GAP).await;
+                }
+                avatar_one(
+                    link.clone(),
+                    db.clone(),
+                    media_dir.clone(),
+                    account_id.clone(),
+                    own_jid.clone(),
+                    jid.clone(),
+                    sink.clone(),
+                )
+                .await;
+                inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(jid);
+            }
+        });
+    }
+
+    /// One-time post-connect sweep (Task 5): self plus the most recent chats.
+    /// Every sweep costs one conditional IQ per chat; cached pictures
+    /// short-circuit inside `avatar_one` before any byte download, so
+    /// repeats move no bytes.
+    fn sync_avatars_bulk(&self) {
+        let Some(db) = self.db.as_ref() else { return };
+        let own = self
+            .active_entry()
+            .and_then(|e| e.pn.clone())
+            .map(|pn| format!("{pn}@s.whatsapp.net"));
+        let mut jids: Vec<String> = own.into_iter().collect();
+        {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            jids.extend(
+                crate::store::chats::list_chats(
+                    &conn,
+                    crate::store::chats::ChatFilter::All,
+                    Self::AVATAR_BULK_LIMIT,
+                    0,
+                )
+                .into_iter()
+                .map(|r| r.jid),
+            );
+        }
+        self.spawn_avatar_sync(jids);
     }
 
     /// Fire a PDO history-sync on-demand request at the phone. The answer
@@ -592,6 +708,13 @@ impl Actor {
         }
     }
 
+    /// Refresh the avatar for one contact after a profile change (Task 5):
+    /// `ContactUpdated` carries no payload, so any profile notification
+    /// revalidates that JID's picture through the conditional lookup.
+    fn refresh_avatar_for(&self, jid: &str) {
+        self.spawn_avatar_sync(vec![jid.to_string()]);
+    }
+
     async fn logout(&mut self) {
         if let Err(e) = self.deps.link.logout().await {
             log::warn!("server logout failed, wiping locally anyway: {e}");
@@ -619,6 +742,112 @@ impl Actor {
     }
 }
 
+/// Fetch one avatar through the link and cache it (Task 5). Runs on a
+/// spawned backend task, never on the UI thread: it writes the `avatar_path`
+/// cache plus the `avatar_id` key halves, then emits `AvatarChanged` so the
+/// models re-read the row. `Unchanged`/`Failed` keep the existing cache (no
+/// flicker on transient failures); only an explicit `Gone` (server reports
+/// no picture or denies access) clears a cached copy.
+async fn avatar_one(
+    link: Arc<dyn LinkDriver>,
+    db: SharedDb,
+    media_dir: PathBuf,
+    account_id: String,
+    own_jid: Option<String>,
+    jid: String,
+    sink: Arc<dyn EventSink>,
+) {
+    use crate::store::avatars::{
+        AvatarOwner, avatar_cache_path, clear_avatar, clear_self_avatar, record_avatar,
+        record_self_avatar, stored_avatar, write_avatar,
+    };
+    let canon = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::store::chats::resolve_canonical(&conn, &jid)
+    };
+    let is_self = own_jid.as_deref() == Some(canon.as_str());
+    // Known picture id for the conditional lookup (`account` carries no
+    // picture id, so self always revalidates fully — one IQ per connect).
+    let known: Option<String> = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        if is_self {
+            None
+        } else {
+            match stored_avatar(&conn, AvatarOwner::Chat, &canon).0 {
+                Some(id) => Some(id),
+                None => stored_avatar(&conn, AvatarOwner::Contact, &canon).0,
+            }
+        }
+    };
+    match link.fetch_avatar(canon.clone(), known.clone()).await {
+        AvatarFetch::Unchanged | AvatarFetch::Failed => (),
+        AvatarFetch::Gone => {
+            // Drop the cached files (best effort) and clear the columns —
+            // but only when something was cached, otherwise stay silent.
+            let stale: Vec<String> = {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                if is_self {
+                    let stale = crate::store::avatars::self_avatar_url(&conn)
+                        .strip_prefix("file://")
+                        .map(|s| vec![s.to_string()])
+                        .unwrap_or_default();
+                    clear_self_avatar(&conn);
+                    stale
+                } else {
+                    let owners = if crate::store::chats::is_dm_jid(&canon) {
+                        [AvatarOwner::Chat, AvatarOwner::Contact].as_slice()
+                    } else {
+                        [AvatarOwner::Chat].as_slice()
+                    };
+                    let mut stale = Vec::new();
+                    for owner in owners {
+                        let (_, path) = stored_avatar(&conn, *owner, &canon);
+                        if let Some(p) = path.filter(|p| !p.is_empty()) {
+                            stale.push(p);
+                        }
+                        clear_avatar(&conn, *owner, &canon);
+                    }
+                    stale
+                }
+            };
+            if stale.is_empty() {
+                return;
+            }
+            for p in stale {
+                let _ = std::fs::remove_file(p);
+            }
+            sink.emit(DomainEvent::Delta(ModelDelta::AvatarChanged { jid: canon }));
+        }
+        AvatarFetch::Fresh(bytes, pic_id) => {
+            // Idempotent reconnects: same picture id with the file already on
+            // disk means no write and no delta.
+            if known.as_deref() == Some(pic_id.as_str())
+                && avatar_cache_path(&media_dir, &canon, &pic_id).is_some_and(|p| p.exists())
+            {
+                return;
+            }
+            let Some(path) = write_avatar(&media_dir, &canon, &pic_id, &bytes) else {
+                return;
+            };
+            {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                if is_self {
+                    record_self_avatar(&conn, &account_id, &path);
+                } else if crate::store::chats::is_dm_jid(&canon) {
+                    // DM peers resolve sender avatars from `contacts`
+                    // (message list) and row avatars from `chats` (chat
+                    // list): record both.
+                    record_avatar(&conn, AvatarOwner::Chat, &canon, &pic_id, &path);
+                    record_avatar(&conn, AvatarOwner::Contact, &canon, &pic_id, &path);
+                } else {
+                    record_avatar(&conn, AvatarOwner::Chat, &canon, &pic_id, &path);
+                }
+            }
+            sink.emit(DomainEvent::Delta(ModelDelta::AvatarChanged { jid: canon }));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,10 +865,12 @@ mod tests {
         starts: Mutex<Vec<Option<PairMode>>>,
         logouts: Mutex<usize>,
         fetches: Mutex<Vec<FetchCall>>,
+        avatar_fetches: Mutex<Vec<(String, Option<String>)>>,
         drops: Mutex<u64>,
         tx: Mutex<Option<mpsc::UnboundedSender<DomainEvent>>>,
         lid_map: Mutex<HashMap<String, String>>,
         group_subjects: Mutex<HashMap<String, String>>,
+        avatars: Mutex<HashMap<String, AvatarFetch>>,
     }
 
     #[async_trait]
@@ -679,6 +910,14 @@ mod tests {
         }
         async fn group_subject(&self, jid: String) -> Option<String> {
             self.group_subjects.lock().unwrap().get(&jid).cloned()
+        }
+        async fn fetch_avatar(
+            &self,
+            jid: String,
+            known_id: Option<String>,
+        ) -> AvatarFetch {
+            self.avatar_fetches.lock().unwrap().push((jid.clone(), known_id));
+            self.avatars.lock().unwrap().get(&jid).cloned().unwrap_or(AvatarFetch::Failed)
         }
     }
 
@@ -907,6 +1146,180 @@ mod tests {
         };
         assert_eq!(name("5511917765309@s.whatsapp.net"), "+55 11 91776-5309");
         assert_eq!(name("g@g.us"), "Family");
+    }
+
+    #[tokio::test]
+    async fn connected_caches_avatars_and_emits_avatar_delta() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        // Pair the entry so the bulk sweep covers self too.
+        let mut reg = load_registry(root.path()).unwrap();
+        reg.accounts[0].pn = Some("5511000000000".into());
+        save_registry(root.path(), &reg).unwrap();
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, last_ts) VALUES ('g@g.us','group','Family',20)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, last_ts) VALUES ('c@s.whatsapp.net','dm','C',10)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO contacts(jid, saved_name) VALUES ('c@s.whatsapp.net','Cee')", [])
+                .unwrap();
+        }
+        let h = spawn_with(root, keys);
+        h.link.avatars.lock().unwrap().insert(
+            "g@g.us".into(),
+            AvatarFetch::Fresh(b"\xff\xd8group-pic".to_vec(), "gpic1".into()),
+        );
+        h.link.avatars.lock().unwrap().insert(
+            "c@s.whatsapp.net".into(),
+            AvatarFetch::Fresh(b"\xff\xd8dm-pic".to_vec(), "cpic1".into()),
+        );
+        h.link.avatars.lock().unwrap().insert(
+            "5511000000000@s.whatsapp.net".into(),
+            AvatarFetch::Fresh(b"\xff\xd8self-pic".to_vec(), "spic1".into()),
+        );
+        h.wait_events(2).await;
+        h.link.inject(DomainEvent::Connected);
+        // Self plus both chats refresh through avatar deltas.
+        until(|| {
+            h.sink
+                .events()
+                .iter()
+                .filter(|e| matches!(e, DomainEvent::Delta(ModelDelta::AvatarChanged { .. })))
+                .count()
+                >= 3
+        })
+        .await;
+        // Conditional lookups carry the (empty) known picture id.
+        assert!(
+            h.link.avatar_fetches.lock().unwrap().iter().all(|(_, known)| known.is_none()),
+            "{:?}",
+            h.link.avatar_fetches.lock().unwrap()
+        );
+        let root = h.shutdown().await;
+        // Files land under media/avatars keyed by jid + picture id.
+        let avatars = account_paths(root.path(), "a").media.join("avatars");
+        assert!(avatars.join("g_g.us__gpic1.jpg").exists(), "{avatars:?}");
+        assert!(avatars.join("c_s.whatsapp.net__cpic1.jpg").exists(), "{avatars:?}");
+        assert!(avatars.join("5511000000000_s.whatsapp.net__spic1.jpg").exists(), "{avatars:?}");
+        // The DB records picture ids, paths and the self picture.
+        let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+        let (id, path): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT avatar_id, avatar_path FROM chats WHERE jid = 'g@g.us'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(id.as_deref(), Some("gpic1"));
+        assert!(path.is_some_and(|p| p.ends_with("g_g.us__gpic1.jpg")), "{id:?}");
+        let (cid, _): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT avatar_id, avatar_path FROM contacts WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cid.as_deref(), Some("cpic1"));
+        assert!(crate::store::avatars::self_avatar_url(&conn).ends_with("spic1.jpg"));
+    }
+
+    #[tokio::test]
+    async fn gone_picture_clears_cache_failed_keeps_it() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        let cache = |conn: &rusqlite::Connection, jid: &str, pic: &str| {
+            let media = account_paths(root.path(), "a").media;
+            let path =
+                crate::store::avatars::write_avatar(&media, jid, pic, b"\xff\xd8old").unwrap();
+            crate::store::avatars::record_avatar(
+                conn,
+                crate::store::avatars::AvatarOwner::Chat,
+                jid,
+                pic,
+                &path,
+            );
+            path
+        };
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            for (jid, subj) in [("gone@g.us", "Gone"), ("kept@g.us", "Kept")] {
+                conn.execute(
+                    "INSERT INTO chats(jid, kind, name, last_ts) VALUES (?1,'group',?2,20)",
+                    [jid, subj],
+                )
+                .unwrap();
+                cache(&conn, jid, "oldpic");
+            }
+        }
+        let h = spawn_with(root, keys);
+        h.link.avatars.lock().unwrap().insert("gone@g.us".into(), AvatarFetch::Gone);
+        // No fake entry for kept@g.us: the fake reports Failed (transient).
+        h.wait_events(2).await;
+        h.link.inject(DomainEvent::GroupChanged { jid: "gone@g.us".into(), subject: None });
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::AvatarChanged { jid }) if jid == "gone@g.us")
+            })
+        })
+        .await;
+        h.link.inject(DomainEvent::GroupChanged { jid: "kept@g.us".into(), subject: None });
+        until(|| {
+            h.link.avatar_fetches.lock().unwrap().iter().any(|(j, _)| j == "kept@g.us")
+        })
+        .await;
+        // Let the keep-path task finish past the fetch recording, then assert
+        // silence for it before the harness (and its sink) is consumed.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::AvatarChanged { jid }) if jid == "kept@g.us")
+            })
+        );
+        let root = h.shutdown().await;
+        let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+        // Gone: columns cleared and the cached file deleted.
+        let (id, path): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT avatar_id, avatar_path FROM chats WHERE jid = 'gone@g.us'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((id.as_deref(), path.as_deref()), (None, None));
+        assert!(
+            !account_paths(root.path(), "a")
+                .media
+                .join("avatars")
+                .join("gone_g.us__oldpic.jpg")
+                .exists()
+        );
+        // Failed: the cached picture survives, with no delta for it.
+        let (kid, kpath): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT avatar_id, avatar_path FROM chats WHERE jid = 'kept@g.us'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kid.as_deref(), Some("oldpic"));
+        assert!(kpath.is_some_and(|p| std::path::Path::new(&p).exists()));
     }
 
     #[tokio::test]

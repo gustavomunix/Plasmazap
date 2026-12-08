@@ -22,6 +22,8 @@ Kirigami.Page {
     // with tooltips (plan Task 11 adaptive widths).
     property bool labelled: true
     property string profileName: ""
+    // Own cached picture (`file://` URL, "") from AppController.selfAvatarUrl.
+    property string profileAvatarUrl: ""
     property bool moreExpanded: false
 
     implicitWidth: Kirigami.Units.gridUnit * (labelled ? 11 : 3)
@@ -182,6 +184,7 @@ Kirigami.Page {
             Components.Avatar {
                 Layout.preferredWidth: Kirigami.Units.iconSizes.medium
                 Layout.preferredHeight: Kirigami.Units.iconSizes.medium
+                source: rail.profileAvatarUrl
                 name: rail.profileName !== "" ? rail.profileName : i18nc("@info", "You")
             }
             QQC2.Label {
@@ -207,6 +210,7 @@ Kirigami.Page {
             Accessible.name: i18nc("@info:accessibility", "Open settings")
             onClicked: rail.sectionSelected("settings")
             contentItem: Components.Avatar {
+                source: rail.profileAvatarUrl
                 name: rail.profileName !== "" ? rail.profileName : i18nc("@info", "You")
             }
         }

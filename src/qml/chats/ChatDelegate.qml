@@ -20,14 +20,13 @@ import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
-import org.kde.kirigamiaddons.components as Components
 
 import "../elements" as Elements
 
 QQC2.ItemDelegate {
     id: delegate
 
-    signal chatOpened(string jid, string name)
+    signal chatOpened(string jid, string name, string avatarUrl, bool isGroup)
     signal unlockRequested(string jid)
     signal contextRequested(string jid, bool locked, bool pinned, bool muted, bool archived, bool favorite, bool hasUnread)
 
@@ -75,6 +74,10 @@ QQC2.ItemDelegate {
     readonly property bool lastIsOwn: delegate.model.lastMessageIsOwn ?? false
     readonly property string lastSender: delegate.model.lastMessageSenderName ?? ""
     readonly property bool isFallbackName: delegate.model.isFallbackName ?? true
+    // Cached picture (`file://` URL, "") from the Task 5 `avatarUrl` role;
+    // "" until the backend provides it. Locked rows hide it like every
+    // other preview role.
+    readonly property string avatarUrl: delegate.model.avatarUrl ?? ""
     readonly property bool isGroup: delegate.kind === "group" || delegate.kind === "community"
     readonly property bool hasRealName: !delegate.isFallbackName
 
@@ -110,23 +113,19 @@ QQC2.ItemDelegate {
     contentItem: RowLayout {
         spacing: Kirigami.Units.largeSpacing
 
-        // Real name: initials avatar (Kaidan RosterItemDelegate row size:
-        // font-relative gridUnit*2.5 so it tracks large-text settings).
-        // Fallback name: person/group icon, never initials taken from a
-        // phone number.
-        Components.Avatar {
+        // Round picture (Kaidan RosterItemDelegate row size:
+        // font-relative gridUnit*2.5 so it tracks large-text settings):
+        // cached picture when the row has one, initials for real names,
+        // person/group icon otherwise — never initials taken from a phone
+        // number. Locked rows show the lock instead.
+        Elements.Avatar {
             Layout.alignment: Qt.AlignVCenter
             Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
             Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
-            name: delegate.displayTitle
-            visible: !delegate.isLocked && delegate.hasRealName
-        }
-        Kirigami.Icon {
-            Layout.alignment: Qt.AlignVCenter
-            Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
-            Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
-            source: delegate.isGroup ? "system-users" : "user"
-            visible: !delegate.isLocked && !delegate.hasRealName
+            avatarUrl: delegate.isLocked ? "" : delegate.avatarUrl
+            displayName: delegate.hasRealName ? delegate.displayTitle : ""
+            isGroup: delegate.isGroup
+            visible: !delegate.isLocked
         }
         Kirigami.Icon {
             Layout.alignment: Qt.AlignVCenter
@@ -292,7 +291,7 @@ QQC2.ItemDelegate {
         if (delegate.isLocked)
             delegate.unlockRequested(delegate.jid);
         else
-            delegate.chatOpened(delegate.jid, delegate.displayTitle);
+            delegate.chatOpened(delegate.jid, delegate.displayTitle, delegate.avatarUrl, delegate.isGroup);
     }
     function requestContext() {
         delegate.contextRequested(delegate.jid, delegate.isLocked, delegate.pinned, delegate.isMuted, delegate.archived, delegate.favorite, delegate.unreadCount > 0);
