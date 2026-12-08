@@ -167,8 +167,13 @@ fn t28_new_chat_dialog_live_search() {
         "T28: result delegates must show the contact displayName"
     );
     assert!(
-        list.contains("chatStarted"),
-        "T28: picking a result must emit the unchanged chatStarted signal"
+        list.contains("root.openResult(model.jid, model.displayName)"),
+        "T28: picking a result must go through openResult with the row JID"
+    );
+    let open = block_after(&qml, "function openResult(jid, name)", 400);
+    assert!(
+        open.contains("root.chatStarted(jid, name)"),
+        "T28: openResult must emit the unchanged chatStarted signal"
     );
     let none = block_after(&qml, "id: noResultsLabel", 700);
     assert!(
