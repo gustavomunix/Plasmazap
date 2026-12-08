@@ -127,6 +127,38 @@ pub trait LinkDriver: Send + Sync {
     async fn chat_action(&self, _chat: String, _action: ChatAction) -> Result<(), String> {
         Err("chat actions need a live link".to_string())
     }
+    /// Create a group on the phone (Task 21): returns the new group JID.
+    /// The default keeps fakes offline-capable; `WaLink` drives
+    /// `client.groups().create_group()`.
+    async fn create_group(
+        &self,
+        _subject: String,
+        _participants: Vec<String>,
+    ) -> Result<String, String> {
+        Err("groups need a live link".to_string())
+    }
+    /// One group membership/metadata mutation on the phone (Task 21).
+    /// The default keeps fakes offline-capable; `WaLink` drives
+    /// `client.groups()`.
+    async fn group_mutate(
+        &self,
+        _chat: String,
+        _mutation: super::messages::groups::GroupMutation,
+    ) -> Result<(), String> {
+        Err("groups need a live link".to_string())
+    }
+    /// Invite link for `chat` from the phone (Task 21). The default keeps
+    /// fakes offline-capable; `WaLink` drives
+    /// `client.groups().get_invite_link()`.
+    async fn group_invite_link(&self, _chat: String) -> Result<String, String> {
+        Err("groups need a live link".to_string())
+    }
+    /// Join a group by invite code (Task 21): returns the joined group JID.
+    /// The default keeps fakes offline-capable; `WaLink` drives
+    /// `client.groups().join_with_invite_code()`.
+    async fn join_group(&self, _code: String) -> Result<String, String> {
+        Err("groups need a live link".to_string())
+    }
     /// Snapshot-replay the contact app-state collection (`critical_unblock_low`,
     /// home of the `contact` and `lid_contact` verbs): a mirror that missed
     /// the initial bootstrap (restored database, dropped events) learns every
@@ -254,6 +286,18 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 }
                 Some(Command::ClearChat { chat }) => {
                     actor.run_chat_action(chat, ChatAction::Clear).await;
+                }
+                Some(Command::CreateGroup { subject, participants }) => {
+                    actor.run_create_group(subject, participants).await;
+                }
+                Some(Command::GroupMutate { chat, mutation }) => {
+                    actor.run_group_mutate(chat, mutation).await;
+                }
+                Some(Command::FetchInviteLink { chat }) => {
+                    actor.run_fetch_invite_link(chat).await;
+                }
+                Some(Command::JoinGroup { code }) => {
+                    actor.run_join_group(code).await;
                 }
                 Some(Command::Logout) => actor.logout().await,
             },
@@ -470,7 +514,13 @@ impl Actor {
             DomainEvent::BusinessNameChanged { jid, verified_name } => {
                 self.intake_business_name(jid, verified_name).await;
             }
-            DomainEvent::GroupChanged { jid, subject } => self.intake_group(jid, subject).await,
+            DomainEvent::GroupChanged {
+                jid,
+                subject,
+                parts,
+            } => {
+                self.intake_group(jid, subject, parts).await;
+            }
             DomainEvent::Connected => {
                 // The connection is up, so the crate serves a contact
                 // snapshot now: when the mirror shows phone numbers instead
@@ -786,8 +836,15 @@ impl Actor {
 
     /// Group intake: a subject-change notification applies immediately;
     /// otherwise a subject-less group costs the phone one group-info fetch,
-    /// ever. Either way the chat list refreshes off the changed JID.
-    async fn intake_group(&mut self, jid: String, subject: Option<String>) {
+    /// ever. Membership, metadata and timeline artifacts from the translated
+    /// notification persist through the history intake path (idempotent on
+    /// re-delivery). Either way the chat list refreshes off the changed JID.
+    async fn intake_group(
+        &mut self,
+        jid: String,
+        subject: Option<String>,
+        parts: super::messages::GroupUpdateParts,
+    ) {
         let mut applied: Option<String> = None;
         if let Some(db) = self.db.as_ref() {
             let clean = subject
@@ -821,13 +878,30 @@ impl Actor {
                 }
             }
         }
+        // Membership, metadata and timeline artifacts persist through the
+        // shared history intake path (idempotent: redelivered notifications
+        // converge on the same rows).
+        let system_inserted = if let Some(db) = self.db.as_ref() {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = super::messages::history::intake_group_update(&conn, &jid, &parts);
+            outcome.system_inserted
+        } else {
+            false
+        };
         let subject = applied.or(subject);
         // Group notifications (incl. picture changes) revalidate the avatar.
         self.refresh_avatar_for(&jid);
         self.emit(DomainEvent::GroupChanged {
             jid: jid.clone(),
             subject,
+            parts,
         });
+        if system_inserted {
+            self.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                chat: jid.clone(),
+                rows: 1,
+            }));
+        }
         self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
     }
 
@@ -1011,6 +1085,64 @@ impl Actor {
             sink: self.deps.sink.clone(),
         };
         if let Err(e) = super::messages::chat_actions::execute(&deps, &chat, action).await {
+            self.error(ErrorCode::Link, e);
+        }
+    }
+
+    /// Task 21: run one outgoing group command. Failures surface as explicit
+    /// `Link`/`Storage` errors, never silently.
+    fn group_deps(&self) -> Option<super::messages::groups::GroupDeps> {
+        let db = self.db.clone()?;
+        Some(super::messages::groups::GroupDeps {
+            db,
+            link: self.deps.link.clone(),
+            sink: self.deps.sink.clone(),
+        })
+    }
+
+    async fn run_create_group(&self, subject: String, participants: Vec<String>) {
+        let Some(deps) = self.group_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        if let Err(e) = super::messages::groups::create(&deps, &subject, &participants).await {
+            self.error(ErrorCode::Link, e);
+        }
+    }
+
+    async fn run_group_mutate(
+        &self,
+        chat: String,
+        mutation: super::messages::groups::GroupMutation,
+    ) {
+        let Some(deps) = self.group_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        if let Err(e) = super::messages::groups::execute(&deps, &chat, mutation).await {
+            self.error(ErrorCode::Link, e);
+        }
+    }
+
+    async fn run_fetch_invite_link(&self, chat: String) {
+        let Some(deps) = self.group_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        match super::messages::groups::invite_link(&deps, &chat).await {
+            Ok(link) => {
+                self.emit(DomainEvent::Delta(ModelDelta::InviteLink { chat, link }));
+            }
+            Err(e) => self.error(ErrorCode::Link, e),
+        }
+    }
+
+    async fn run_join_group(&self, code: String) {
+        let Some(deps) = self.group_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        if let Err(e) = super::messages::groups::join(&deps, &code).await {
             self.error(ErrorCode::Link, e);
         }
     }
@@ -1908,6 +2040,7 @@ mod tests {
         h.link.inject(DomainEvent::GroupChanged {
             jid: "gone@g.us".into(),
             subject: None,
+            parts: Default::default(),
         });
         until(|| {
             h.sink.events().iter().any(|e| {
@@ -1918,6 +2051,7 @@ mod tests {
         h.link.inject(DomainEvent::GroupChanged {
             jid: "kept@g.us".into(),
             subject: None,
+            parts: Default::default(),
         });
         until(|| {
             h.link

@@ -363,6 +363,137 @@ impl LinkDriver for WaLink {
         .map_err(|e| e.to_string())
     }
 
+    /// Create a group on the phone (Task 21) over
+    /// `Client::groups().create_group()` (verified against v0.8.0
+    /// `src/features/groups.rs`). Returns the new group JID.
+    async fn create_group(
+        &self,
+        subject: String,
+        participants: Vec<String>,
+    ) -> Result<String, String> {
+        use whatsapp_rust::wacore::iq::groups::{GroupCreateOptions, GroupParticipantOptions};
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let mut opts = GroupCreateOptions::new(subject);
+        for p in &participants {
+            let jid: whatsapp_rust::Jid =
+                p.parse().map_err(|e| format!("invalid member JID: {e}"))?;
+            opts = opts.with_participant(GroupParticipantOptions::new(jid));
+        }
+        client
+            .groups()
+            .create_group(opts)
+            .await
+            .map(|r| r.metadata.id.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    /// One group membership/metadata mutation on the phone (Task 21) over
+    /// `Client::groups()` (verified against v0.8.0
+    /// `src/features/groups.rs`).
+    async fn group_mutate(
+        &self,
+        chat: String,
+        mutation: super::messages::groups::GroupMutation,
+    ) -> Result<(), String> {
+        use super::messages::groups::GroupMutation;
+        use whatsapp_rust::features::PreviousDescription;
+        use whatsapp_rust::wacore::iq::groups::{GroupDescription, GroupSubject};
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let jid: whatsapp_rust::Jid = chat.parse().map_err(|e| format!("invalid chat JID: {e}"))?;
+        let members = |list: &[String]| -> Result<Vec<whatsapp_rust::Jid>, String> {
+            list.iter()
+                .map(|m| m.parse().map_err(|e| format!("invalid member JID: {e}")))
+                .collect()
+        };
+        let groups = client.groups();
+        match mutation {
+            GroupMutation::AddMembers(list) => groups
+                .add_participants(&jid, &members(&list)?)
+                .await
+                .map(|_| ()),
+            GroupMutation::RemoveMembers(list) => groups
+                .remove_participants(&jid, &members(&list)?)
+                .await
+                .map(|_| ()),
+            GroupMutation::Promote(list) => groups
+                .promote_participants(&jid, &members(&list)?)
+                .await
+                .map(|_| ()),
+            GroupMutation::Demote(list) => groups
+                .demote_participants(&jid, &members(&list)?)
+                .await
+                .map(|_| ()),
+            GroupMutation::Subject(subject) => {
+                let subject =
+                    GroupSubject::new(subject).map_err(|e| format!("invalid subject: {e}"))?;
+                groups.set_subject(&jid, subject).await
+            }
+            GroupMutation::Description(description) => {
+                let description = description
+                    .map(GroupDescription::new)
+                    .transpose()
+                    .map_err(|e| format!("invalid description: {e}"))?;
+                groups
+                    .set_description(&jid, description, PreviousDescription::Resolve)
+                    .await
+            }
+            GroupMutation::Announce(announce) => groups.set_announce(&jid, announce).await,
+            GroupMutation::Locked(locked) => groups.set_locked(&jid, locked).await,
+            GroupMutation::Leave => groups.leave(&jid).await,
+        }
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    /// Invite link for `chat` from the phone (Task 21) over
+    /// `Client::groups().get_invite_link()`.
+    async fn group_invite_link(&self, chat: String) -> Result<String, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let jid: whatsapp_rust::Jid = chat.parse().map_err(|e| format!("invalid chat JID: {e}"))?;
+        client
+            .groups()
+            .get_invite_link(&jid, false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Join a group by invite code (Task 21) over
+    /// `Client::groups().join_with_invite_code()`: accepts a bare code or a
+    /// full `chat.whatsapp.com/…` link. Returns the joined group JID.
+    async fn join_group(&self, code: String) -> Result<String, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        client
+            .groups()
+            .join_with_invite_code(&code)
+            .await
+            .map(|r| r.group_jid().to_string())
+            .map_err(|e| e.to_string())
+    }
+
     /// Phone-number JID for a `@lid` JID from the crate's LID∼PN cache
     /// (`Client::get_lid_pn_entry`), or `None` when unmapped. Called once
     /// per unknown-mapping LID; hits are recorded in the store's `jid_alias`.

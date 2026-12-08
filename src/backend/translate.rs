@@ -679,16 +679,234 @@ fn business_to_domain(u: &BusinessStatusUpdate) -> Option<DomainEvent> {
 fn group_to_domain(g: &GroupUpdate) -> DomainEvent {
     // Only a subject-change action carries a new name; every other action
     // leaves naming to the stored subject / group-info fetch in the actor.
-    let subject = match g.action.as_ref() {
-        whatsapp_rust::wacore::stanza::groups::GroupNotificationAction::Subject {
-            subject, ..
-        } => Some(subject.clone()),
-        _ => None,
-    };
+    let parts = group_update_parts(g);
     DomainEvent::GroupChanged {
         jid: g.group_jid.to_string(),
-        subject,
+        subject: parts.subject.clone(),
+        parts,
     }
+}
+
+fn participant_role(
+    p: &whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo,
+) -> &'static str {
+    use whatsapp_rust::wacore::stanza::groups::GroupParticipantType;
+    match p.r#type {
+        Some(GroupParticipantType::SuperAdmin) => "superadmin",
+        Some(GroupParticipantType::Admin) => "admin",
+        _ => "member",
+    }
+}
+
+/// Pure translation of one `GroupUpdate` into its store artifacts (Task 21,
+/// P4-1): metadata, membership and timeline parts. No DB, no network.
+pub fn group_update_parts(g: &GroupUpdate) -> super::GroupUpdateParts {
+    use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as A;
+    let mut parts = super::GroupUpdateParts::default();
+    match g.action.as_ref() {
+        A::Subject { subject, .. } => parts.subject = Some(subject.clone()),
+        A::Description { description, .. } => parts.description = Some(description.clone()),
+        A::Locked { .. } => parts.locked = Some(true),
+        A::Unlocked => parts.locked = Some(false),
+        A::Announce => parts.announce = Some(true),
+        A::NotAnnounce => parts.announce = Some(false),
+        A::Ephemeral { .. } => {}
+        A::MembershipApprovalMode { enabled, .. } => {
+            parts.approval = Some(if *enabled {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            });
+        }
+        A::MemberAddMode { mode, .. } => parts.add_mode = Some(mode.clone()),
+        A::Add { participants, .. } => {
+            parts.upsert_members = participants
+                .iter()
+                .map(|p| (p.jid.to_string(), participant_role(p).to_string()))
+                .collect();
+        }
+        A::Remove { participants, .. } => {
+            parts.remove_members = participants.iter().map(|p| p.jid.to_string()).collect();
+        }
+        A::Promote { participants, .. } => {
+            parts.upsert_members = participants
+                .iter()
+                .map(|p| (p.jid.to_string(), "admin".to_string()))
+                .collect();
+        }
+        A::Demote { participants, .. } => {
+            parts.upsert_members = participants
+                .iter()
+                .map(|p| (p.jid.to_string(), "member".to_string()))
+                .collect();
+        }
+        _ => {}
+    }
+    if let Some(row) = group_update_to_system_row(g) {
+        parts.system = Some(super::GroupSystemRow {
+            id: row.id,
+            sender: row.sender,
+            ts: row.ts,
+            body: row.body,
+        });
+    }
+    parts
+}
+
+/// System timeline row for one `GroupUpdate` (Task 21, P4-1): joins, leaves,
+/// role changes and subject/description/settings changes render as `system`
+/// rows in the timeline; actions with no user-visible text (number changes,
+/// lifecycle noise) stay silent (`None`). Pure: no DB, no network.
+///
+/// The row id keys on the notification id plus the per-notification action
+/// index, so a redelivered notification upserts the same row (idempotent).
+pub fn group_update_to_system_row(g: &GroupUpdate) -> Option<MessageRow> {
+    let body = group_update_text(g)?;
+    let stamp = g
+        .notification_id
+        .clone()
+        .unwrap_or_else(|| g.timestamp.as_secs().to_string());
+    let ts = g.timestamp.as_secs();
+    Some(MessageRow {
+        chat: g.group_jid.to_string(),
+        id: format!("sys-{stamp}-{}", g.action_index),
+        sender: g
+            .participant
+            .as_ref()
+            .map(|p| p.to_string())
+            .unwrap_or_default(),
+        from_me: false,
+        ts,
+        server_ts: ts,
+        kind: "system".to_string(),
+        body,
+        status: "delivered".to_string(),
+        ..MessageRow::default()
+    })
+}
+
+/// Actor label for a system row: the server-supplied display name when
+/// present, else the actor's user part, else a generic fallback.
+fn group_actor_name(g: &GroupUpdate) -> String {
+    g.notify
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| g.participant.as_ref().map(|p| p.user.as_str().to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Someone".to_string())
+}
+
+/// Member label for a system row: the server-supplied display name when
+/// present, else the member's user part.
+fn group_member_name(p: &whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo) -> String {
+    p.display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| p.jid.user.as_str().to_string())
+}
+
+fn duration_label(secs: u32) -> String {
+    const DAY: u32 = 86_400;
+    const HOUR: u32 = 3_600;
+    const MINUTE: u32 = 60;
+    if secs.is_multiple_of(DAY) {
+        let d = secs / DAY;
+        format!("{d} day{}", if d == 1 { "" } else { "s" })
+    } else if secs.is_multiple_of(HOUR) {
+        let h = secs / HOUR;
+        format!("{h} hour{}", if h == 1 { "" } else { "s" })
+    } else if secs.is_multiple_of(MINUTE) {
+        let m = secs / MINUTE;
+        format!("{m} minute{}", if m == 1 { "" } else { "s" })
+    } else {
+        format!("{secs} seconds")
+    }
+}
+
+/// User-visible text for one group notification action, or `None` when the
+/// action carries nothing the timeline should show.
+fn group_update_text(g: &GroupUpdate) -> Option<String> {
+    use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as A;
+    use whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo;
+    let actor = group_actor_name(g);
+    let names = |members: &[GroupParticipantInfo]| {
+        members
+            .iter()
+            .map(group_member_name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // Own arrival/departure renders as join/leave; anything else names the
+    // actor explicitly.
+    let self_action = |members: &[GroupParticipantInfo]| {
+        members.len() == 1
+            && g.participant.as_ref().is_some_and(|p| {
+                members
+                    .first()
+                    .is_some_and(|m| m.jid.to_string() == p.to_string())
+            })
+    };
+    Some(match g.action.as_ref() {
+        A::Add { participants, .. } => {
+            if self_action(participants) {
+                format!("{} joined", names(participants))
+            } else {
+                format!("{} added {}", actor, names(participants))
+            }
+        }
+        A::Remove { participants, .. } => {
+            if self_action(participants) {
+                format!("{} left", names(participants))
+            } else {
+                format!("{} removed {}", actor, names(participants))
+            }
+        }
+        A::Promote { participants, .. } => {
+            format!("{} promoted {} to admin", actor, names(participants))
+        }
+        A::Demote { participants, .. } => format!("{} demoted {}", actor, names(participants)),
+        A::Subject { subject, .. } => {
+            format!("{} changed the subject to \u{201c}{subject}\u{201d}", actor)
+        }
+        A::Description {
+            id: _, description, ..
+        } => match description {
+            Some(_) => format!("{actor} changed the group description"),
+            None => format!("{actor} deleted the group description"),
+        },
+        A::Locked { .. } => format!("{actor} restricted group info editing to admins"),
+        A::Unlocked => format!("{actor} allowed all members to edit group info"),
+        A::Announce => format!("{actor} allowed only admins to send messages"),
+        A::NotAnnounce => format!("{actor} allowed all members to send messages"),
+        A::Ephemeral { expiration, .. } => {
+            if *expiration == 0 {
+                format!("{actor} turned off disappearing messages")
+            } else {
+                format!(
+                    "{} set disappearing messages to {}",
+                    actor,
+                    duration_label(*expiration)
+                )
+            }
+        }
+        A::MembershipApprovalMode { enabled, .. } => {
+            if *enabled {
+                format!("{actor} turned on member approval")
+            } else {
+                format!("{actor} turned off member approval")
+            }
+        }
+        A::MemberAddMode { mode, .. } => {
+            format!("{actor} changed who can add members ({mode})")
+        }
+        A::Invite { .. } => format!("{actor} joined via invite link"),
+        A::RevokeInvite => format!("{actor} reset the invite link"),
+        _ => return None,
+    })
 }
 
 fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
@@ -1522,5 +1740,66 @@ mod tests {
         assert_eq!(row.kind, "poll");
         assert!(!row.view_once);
         assert!(row.content_blob.is_some());
+    }
+
+    use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction, GroupParticipantInfo};
+
+    fn group_update(action: GroupNotificationAction) -> GroupUpdate {
+        GroupUpdate::builder()
+            .group_jid("123@g.us".parse::<Jid>().unwrap())
+            .timestamp(ts())
+            .is_lid_addressing_mode(false)
+            .notification_id("notif-1".to_string())
+            .participant("111@s.whatsapp.net".parse::<Jid>().unwrap())
+            .action(Box::new(action))
+            .build()
+    }
+
+    fn member(jid: &str) -> GroupParticipantInfo {
+        GroupParticipantInfo::builder()
+            .jid(jid.parse::<Jid>().unwrap())
+            .build()
+    }
+
+    fn add_action() -> GroupNotificationAction {
+        GroupNotificationAction::add()
+            .participants(vec![member("222@s.whatsapp.net")])
+            .maybe_reason(None)
+            .build()
+    }
+
+    #[test]
+    fn group_add_maps_to_system_row() {
+        let row = group_update_to_system_row(&group_update(add_action()))
+            .expect("add produces a system row");
+        assert_eq!(row.chat, "123@g.us");
+        assert_eq!(row.kind, "system");
+        assert!(row.body.contains("added"), "body: {}", row.body);
+        // Redelivery converges on the same idempotent row.
+        let again = group_update_to_system_row(&group_update(add_action())).unwrap();
+        assert_eq!(row.id, again.id);
+    }
+
+    #[test]
+    fn group_subject_maps_to_system_row() {
+        let subject = GroupNotificationAction::subject()
+            .subject("Alpine club".to_string())
+            .maybe_subject_owner(None)
+            .maybe_subject_owner_pn(None)
+            .maybe_subject_owner_username(None)
+            .maybe_subject_time(None)
+            .build();
+        let row = group_update_to_system_row(&group_update(subject))
+            .expect("subject produces a system row");
+        assert_eq!(row.kind, "system");
+        assert!(row.body.contains("Alpine club"), "body: {}", row.body);
+    }
+
+    #[test]
+    fn group_modify_stays_silent() {
+        let modify = GroupNotificationAction::modify()
+            .participants(Vec::new())
+            .build();
+        assert!(group_update_to_system_row(&group_update(modify)).is_none());
     }
 }
