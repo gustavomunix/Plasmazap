@@ -279,19 +279,56 @@ Kirigami.ScrollablePage {
 
     MessageModel {
         id: timelineModel
+        objectName: "timelineModel"
+    }
+
+    // Kaidan Main.qml secondaryBackgroundColor formula (theme roles only,
+    // so the jump button follows Breeze light/dark like Kaidan's does).
+    readonly property color secondaryBackgroundColor: {
+        const accent = Kirigami.Theme.textColor;
+        return Qt.tint(Kirigami.Theme.backgroundColor, Qt.rgba(accent.r, accent.g, accent.b, 0.05));
+    }
+
+    // Kaidan positionViewAtLatestMessage (:746-748): index 0 is the newest
+    // message under BottomToTop.
+    // NOTE: this deliberately uses positionViewAtIndex(0, End) and NOT
+    // positionViewAtBeginning(). A 200-row offscreen probe proves the
+    // latter overshoots the atYEnd threshold by ~18px (atYEnd stays false,
+    // so the jump button would stick visible), while End lands exactly on
+    // the natural open position with atYEnd true.
+    function positionViewAtLatestMessage() {
+        timeline.positionViewAtIndex(0, ListView.End);
     }
 
     // Newest-first model (index 0 = newest) shown Kaidan-style: index 0
-    // at the visual bottom, so the chat opens at the newest message.
+    // at the visual bottom, so the chat opens at the newest message; with
+    // unread messages it opens at the first unread instead (Kaidan :717-721
+    // intent: the unread rows sit below the viewport, badged on the button).
     function openNewest() {
-        page._newBelow = 0;
         page._readBaseline = 0;
         if (page.chatJid !== "")
             timelineModel.openChat(page.chatJid);
-        // The model reset returns the view to the beginning (index 0);
-        // re-assert after layout so a kept position can never strand us
-        // mid-history (Kaidan positionViewAtLatestMessage idiom).
-        Qt.callLater(() => timeline.positionViewAtBeginning());
+        // Snapshot the counter before any mark-read clears it (openChat
+        // syncs the property synchronously, so this read is the fresh value).
+        // NOTE: cxx-qt exposes qproperty names verbatim, so this is
+        // `unread_count`, not `unreadCount` (verified against plugin.qmltypes).
+        const unread = timelineModel.unread_count;
+        page._newBelow = unread;
+        // The model reset already lands on the latest end; re-assert after
+        // layout only when stranded mid-history, and move to the first
+        // unread when there is one.
+        Qt.callLater(() => {
+            if (unread > 0 && timeline.count > 0) {
+                // Center (not Kaidan's End): a 200-row offscreen probe
+                // proves End always lands on the latest end instead of
+                // showing the unread row, while Center shows it with
+                // context on both sides.
+                timeline.positionViewAtIndex(Math.min(unread - 1, timeline.count - 1), ListView.Center);
+                page._readBaseline = Math.max(0, timeline.count - unread);
+            } else if (!timeline.atYEnd) {
+                page.positionViewAtLatestMessage();
+            }
+        });
     }
 
     onChatJidChanged: {
@@ -306,6 +343,7 @@ Kirigami.ScrollablePage {
 
     ListView {
         id: timeline
+        objectName: "timeline"
         model: timelineModel
         // Tight inside sender runs; MessageDelegate adds air on groupBegin.
         spacing: Kirigami.Units.smallSpacing / 2
@@ -375,8 +413,13 @@ Kirigami.ScrollablePage {
         // Scrolling up reaches the oldest held row (the view's beginning):
         // page in the next window. Appending at the end keeps the viewport
         // stable, so the reading position is preserved.
+        // NOTE: cxx-qt exposes qproperty names verbatim (`has_more`, not
+        // `hasMore` — verified against plugin.qmltypes and a 200-row
+        // offscreen probe where `hasMore` read undefined). The camelCase
+        // spelling silently disabled all paging; this restores Task 3's
+        // evident intent.
         onAtYBeginningChanged: {
-            if (atYBeginning && timelineModel.hasMore && timeline.contentHeight > timeline.height)
+            if (atYBeginning && timelineModel.has_more && timeline.contentHeight > timeline.height)
                 timelineModel.loadOlder();
         }
 
@@ -384,22 +427,68 @@ Kirigami.ScrollablePage {
             if (!timeline.atYEnd && timeline.count > page._readBaseline)
                 page._newBelow = timeline.count - page._readBaseline;
             // A short window that cannot fill the viewport would strand
-            // hasMore with nothing to scroll: keep paging until it fills.
-            if (timeline.atYBeginning && timelineModel.hasMore && timeline.contentHeight <= timeline.height)
+            // has_more with nothing to scroll: keep paging until it fills.
+            if (timeline.atYBeginning && timelineModel.has_more && timeline.contentHeight <= timeline.height)
                 timelineModel.loadOlder();
         }
 
-        // Jump-to-bottom pill, centred (Kaidan ChatInfo + MessageCounter
-        // idiom): pending count plus a go-down affordance.
+        // Jump-to-latest button (Kaidan ChatPage :525-576, exact port):
+        // round shadow button floating over the timeline's bottom edge that
+        // slides out of view while at the latest end (bottomMargin trick),
+        // with the pending count badged on top (MessageCounter). Clicking
+        // jumps to the latest message. No `visible` binding: the slide is
+        // the hiding, like Kaidan's.
         QQC2.ItemDelegate {
+            id: jumpToLatestButton
+            objectName: "jumpToLatestButton"
+            icon.name: "go-down-symbolic"
+            icon.width: Kirigami.Units.iconSizes.small
+            background: Kirigami.ShadowedRectangle {
+                color: {
+                    if (parent.pressed)
+                        return Qt.darker(page.secondaryBackgroundColor, 1.05);
+                    return parent.hovered ? page.secondaryBackgroundColor : Kirigami.Theme.backgroundColor;
+                }
+                shadow.color: Qt.darker(color, 1.2)
+                shadow.size: 4
+                corners {
+                    topLeftRadius: height / 2
+                    topRightRadius: height / 2
+                    bottomLeftRadius: 0
+                    bottomRightRadius: 0
+                }
+
+                Behavior on color {
+                    ColorAnimation {
+                        duration: Kirigami.Units.shortDuration
+                    }
+                }
+            }
+            topPadding: Kirigami.Units.smallSpacing * 2
+            bottomPadding: topPadding
+            leftPadding: Kirigami.Units.largeSpacing * 3
+            rightPadding: leftPadding
+            topInset: 0
+            bottomInset: 0
+            leftInset: 0
+            rightInset: 0
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
-            anchors.bottomMargin: Kirigami.Units.largeSpacing
-            icon.name: "go-down-symbolic"
-            text: page._newBelow > 0 ? i18nc("@info", "%1 new messages", page._newBelow) : i18nc("@action:button", "Jump to latest")
+            anchors.bottomMargin: timeline.atYEnd ? -height - background.shadow.size - unreadBadge.height : -background.shadow.size
             Accessible.name: i18nc("@action:button", "Jump to latest messages")
-            visible: !timeline.atYEnd && timeline.count > 0
-            onClicked: timeline.positionViewAtBeginning()
+            onClicked: page.positionViewAtLatestMessage()
+
+            Behavior on anchors.bottomMargin {
+                SmoothedAnimation {}
+            }
+
+            Elements.MessageCounter {
+                id: unreadBadge
+                count: page._newBelow
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.verticalCenter: parent.top
+                anchors.verticalCenterOffset: -2
+            }
         }
     }
 

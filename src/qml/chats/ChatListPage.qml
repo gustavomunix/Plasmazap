@@ -242,6 +242,7 @@ Kirigami.ScrollablePage {
 
     ChatListModel {
         id: chatModel
+        objectName: "chatModel"
     }
 
     // Feeds `page.syncProgress` from the controller's `sync_progress`
@@ -255,6 +256,7 @@ Kirigami.ScrollablePage {
 
     ListView {
         id: roster
+        objectName: "roster"
         model: chatModel
         currentIndex: -1
 
