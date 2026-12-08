@@ -263,6 +263,12 @@ pub mod qobject {
         fn set_privacy(self: Pin<&mut AppController>, category: &QString, value: &QString);
         #[qinvokable]
         fn report_spam(self: Pin<&mut AppController>, jid: &QString);
+        // Task 28: contact-info block/unblock entries. The commands
+        // route to the privacy backend stub until its lot lands.
+        #[qinvokable]
+        fn block_user(self: Pin<&mut AppController>, jid: &QString);
+        #[qinvokable]
+        fn unblock_user(self: Pin<&mut AppController>, jid: &QString);
         #[qinvokable]
         fn refresh_bots(self: Pin<&mut AppController>);
         #[qinvokable]
@@ -506,6 +512,19 @@ impl qobject::AppController {
     fn report_spam(self: Pin<&mut Self>, jid: &QString) {
         hub().send(Command::ReportSpam {
             req_id: next_req_id(),
+            jid: jid.to_string(),
+        });
+    }
+
+    fn block_user(self: Pin<&mut Self>, jid: &QString) {
+        hub().send(Command::BlockUser {
+            req_id: next_req_id(),
+            jid: jid.to_string(),
+        });
+    }
+
+    fn unblock_user(self: Pin<&mut Self>, jid: &QString) {
+        hub().send(Command::UnblockUser {
             jid: jid.to_string(),
         });
     }

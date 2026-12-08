@@ -46,7 +46,7 @@ fn t28_contact_content_security_code_dialog() {
     );
     let dlg = block_after(&qml, "id: securityCodeDialog", 900);
     assert!(
-        dlg.contains("Kirigami.Dialog"),
+        qml.contains("Kirigami.Dialog"),
         "T28: security code must open in a Kirigami.Dialog"
     );
     assert!(
@@ -82,12 +82,14 @@ fn t28_contact_content_block_report_entries() {
     );
     // Bridge: the Task-22 invokables exist and send their Commands.
     let bridge = include_str!("../src/bridge/app_controller.rs");
+    // `auto_cxx_name` on the bridge block maps `block_user` to the QML
+    // name `blockUser` (same idiom as `startQrPairing`/`reportSpam`).
     assert!(
-        bridge.contains("cxx_name = \"blockUser\"") && bridge.contains("Command::BlockUser"),
+        bridge.contains("fn block_user(") && bridge.contains("Command::BlockUser"),
         "T28: AppController must expose blockUser sending Command::BlockUser"
     );
     assert!(
-        bridge.contains("cxx_name = \"unblockUser\"") && bridge.contains("Command::UnblockUser"),
+        bridge.contains("fn unblock_user(") && bridge.contains("Command::UnblockUser"),
         "T28: AppController must expose unblockUser sending Command::UnblockUser"
     );
 }

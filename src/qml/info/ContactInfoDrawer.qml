@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Contact/group info page over the F2a JSON contract: ChatListModel
 // contactInfo(jid) returns {jid, displayName, phone, about, avatarUrl,
-// isGroup, blocked, isBusiness, participantCount}. Until that invokable
-// lands, the typeof guard keeps this page loadable with a placeholder
-// instead of failing. Narrow shells only: wide shells open
+// isGroup, blocked, isBusiness, participantCount}. A keyless payload
+// (no database published) keeps the placeholder instead of binding
+// undefined keys. Narrow shells only: wide shells open
 // ContactInfoDialog (Kaidan openOverlay idiom) via ReadyPage.
 import QtQuick
 import QtQuick.Layouts
