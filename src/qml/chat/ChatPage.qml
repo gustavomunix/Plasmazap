@@ -38,6 +38,9 @@ Kirigami.ScrollablePage {
     signal starRequested(string chatJid, string msgId)
     signal deleteRequested(string chatJid, string msgId)
     signal e2eeInfoRequested(string chatJid)
+    // TODO(info-drawers): open the contact/group info drawer once its lot
+    // lands; unwired like forward/star/delete above.
+    signal infoRequested(string chatJid)
 
     // Marker for the ready shell's narrow/wide adaptation (Kaidan
     // showProperPageForNarrorWindow idiom): true while this page is on top.
@@ -121,30 +124,60 @@ Kirigami.ScrollablePage {
         Layout.topMargin: Kirigami.Units.smallSpacing
         Layout.bottomMargin: Kirigami.Units.smallSpacing
 
-        Components.Avatar {
-            Layout.preferredWidth: Kirigami.Units.gridUnit * 2
-            Layout.preferredHeight: Kirigami.Units.gridUnit * 2
-            name: page.chatName
-        }
-
-        ColumnLayout {
+        // Kaidan avatarActionButton idiom: avatar + name are ONE hoverable
+        // button opening the chat details, with opacity feedback, an
+        // ElideMiddle heading and the tightening negative top margin.
+        QQC2.AbstractButton {
+            id: avatarActionButton
             Layout.fillWidth: true
-            spacing: 0
+            Layout.fillHeight: true
+            Layout.topMargin: -Kirigami.Units.mediumSpacing
+            Layout.leftMargin: -Kirigami.Units.smallSpacing
+            hoverEnabled: true
+            Accessible.name: page.chatName !== "" ? i18nc("@info:accessibility", "Open details for %1", page.chatName) : i18nc("@info:accessibility", "Open chat details")
+            onClicked: page.infoRequested(page.chatJid)
 
-            QQC2.Label {
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-                font.bold: true
-                text: page.chatName !== "" ? page.chatName : i18nc("@info", "Chat")
-            }
+            contentItem: RowLayout {
+                spacing: Kirigami.Units.smallSpacing
 
-            QQC2.Label {
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-                font: Kirigami.Theme.smallFont
-                color: (page.peerTyping || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
-                text: page.subtitleText
-                visible: page.subtitleText !== ""
+                Components.Avatar {
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 2
+                    Layout.preferredHeight: Kirigami.Units.gridUnit * 2
+                    name: page.chatName
+                    opacity: avatarActionButton.hovered ? 0.7 : 1
+
+                    Behavior on opacity {
+                        NumberAnimation {
+                        }
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    Kirigami.Heading {
+                        Layout.fillWidth: true
+                        level: 2
+                        elide: Text.ElideMiddle
+                        text: page.chatName !== "" ? page.chatName : i18nc("@info", "Chat")
+                        opacity: avatarActionButton.hovered ? 0.7 : 1
+
+                        Behavior on opacity {
+                            NumberAnimation {
+                            }
+                        }
+                    }
+
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        font: Kirigami.Theme.smallFont
+                        color: (page.peerTyping || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
+                        text: page.subtitleText
+                        visible: page.subtitleText !== ""
+                    }
+                }
             }
         }
 
@@ -267,7 +300,10 @@ Kirigami.ScrollablePage {
             showDateHeader: page.isDayBreak(index, ts)
             dateLabel: page.dayLabel(ts)
             groupBegin: page.isGroupBegin(index, sender, fromMe, ts)
-            onReplyRequested: (msgId) => composer.replyToBody = msgId
+            onReplyRequested: (msgId, senderName) => {
+                composer.replyToBody = msgId;
+                composer.replyToSender = senderName;
+            }
             onEditRequested: (msgId, body) => composer.editingBody = body
             onForwardRequested: (msgId) => page.forwardRequested(page.chatJid, msgId)
             onStarRequested: (msgId) => page.starRequested(page.chatJid, msgId)
