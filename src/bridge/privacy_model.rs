@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString};
+use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QString};
 use rusqlite::Connection;
 
 use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub, next_req_id};
@@ -506,9 +506,6 @@ mod tests {
         assert!(matches!(s.cell(0, ROLE_BLOCKED_TS_MS), Cell::Int(ts) if ts > 0));
         assert_eq!(s.setting("last"), "contacts");
         assert_eq!(s.setting("online"), "");
-        assert_eq!(
-            s.settings(),
-            [("last".to_string(), "contacts".to_string())]
-        );
+        assert_eq!(s.settings(), [("last".to_string(), "contacts".to_string())]);
     }
 }

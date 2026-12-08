@@ -139,10 +139,7 @@ async fn run(
             Ok(Some(ModelDelta::BlocklistChanged))
         }
         Command::RefreshBlocklist { .. } => {
-            let entries = link
-                .get_blocklist()
-                .await
-                .map_err(|_| ErrorCode::Link)?;
+            let entries = link.get_blocklist().await.map_err(|_| ErrorCode::Link)?;
             let jids: Vec<String> = entries.into_iter().map(|(jid, _ts_ms)| jid).collect();
             {
                 let conn = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -240,7 +237,10 @@ mod tests {
         async fn stop(&self) {}
         async fn block_user(&self, jid: String) -> Result<(), String> {
             self.calls.lock().unwrap().push("block".to_string());
-            self.blocked.lock().unwrap().push((jid, Some(1_700_000_000_000)));
+            self.blocked
+                .lock()
+                .unwrap()
+                .push((jid, Some(1_700_000_000_000)));
             Ok(())
         }
         async fn unblock_user(&self, jid: String) -> Result<(), String> {
@@ -256,11 +256,7 @@ mod tests {
             self.calls.lock().unwrap().push("fetch_privacy".to_string());
             Ok(self.privacy.lock().unwrap().clone())
         }
-        async fn set_privacy_setting(
-            &self,
-            category: String,
-            value: String,
-        ) -> Result<(), String> {
+        async fn set_privacy_setting(&self, category: String, value: String) -> Result<(), String> {
             self.calls
                 .lock()
                 .unwrap()
@@ -303,25 +299,23 @@ mod tests {
         assert_eq!(blocked_jids(&store), [JID]);
 
         // A group JID is rejected before any IQ.
-        assert!(handle_command(
-            Command::BlockUser {
-                req_id: 2,
-                jid: "123@g.us".to_string(),
-            },
-            &driver,
-            &store,
-        )
-        .is_err());
+        assert!(
+            handle_command(
+                Command::BlockUser {
+                    req_id: 2,
+                    jid: "123@g.us".to_string(),
+                },
+                &driver,
+                &store,
+            )
+            .is_err()
+        );
         assert_eq!(link.calls(), ["block"]);
 
         // Refresh pulls the server list (mock now holds JID, mutated below).
         link.blocked.lock().unwrap().push((OTHER.to_string(), None));
-        let delta = handle_command(
-            Command::RefreshBlocklist { req_id: 3 },
-            &driver,
-            &store,
-        )
-        .unwrap();
+        let delta =
+            handle_command(Command::RefreshBlocklist { req_id: 3 }, &driver, &store).unwrap();
         assert_eq!(delta, Some(ModelDelta::BlocklistChanged));
         let mut jids = blocked_jids(&store);
         jids.sort();
@@ -344,8 +338,7 @@ mod tests {
     async fn privacy_fetch_and_set_mock() {
         let (_dir, store) = temp_store();
         let link = Arc::new(MockLink::new());
-        *link.privacy.lock().unwrap() =
-            vec![("online".to_string(), "all".to_string())];
+        *link.privacy.lock().unwrap() = vec![("online".to_string(), "all".to_string())];
         let driver: Arc<dyn LinkDriver> = link.clone();
 
         // Valid combo reaches the link and lands in the cache.
@@ -370,36 +363,35 @@ mod tests {
         }
 
         // Invalid value for the category: rejected before the IQ (no call).
-        assert!(handle_command(
-            Command::SetPrivacy {
-                req_id: 2,
-                category: "readreceipts".to_string(),
-                value: "contacts".to_string(),
-            },
-            &driver,
-            &store,
-        )
-        .is_err());
+        assert!(
+            handle_command(
+                Command::SetPrivacy {
+                    req_id: 2,
+                    category: "readreceipts".to_string(),
+                    value: "contacts".to_string(),
+                },
+                &driver,
+                &store,
+            )
+            .is_err()
+        );
         // Unknown category: also rejected before the IQ.
-        assert!(handle_command(
-            Command::SetPrivacy {
-                req_id: 3,
-                category: "bogus".to_string(),
-                value: "all".to_string(),
-            },
-            &driver,
-            &store,
-        )
-        .is_err());
+        assert!(
+            handle_command(
+                Command::SetPrivacy {
+                    req_id: 3,
+                    category: "bogus".to_string(),
+                    value: "all".to_string(),
+                },
+                &driver,
+                &store,
+            )
+            .is_err()
+        );
         assert_eq!(link.calls(), ["set_privacy:last=contacts"]);
 
         // Fetch caches the server settings.
-        let delta = handle_command(
-            Command::RefreshPrivacy { req_id: 4 },
-            &driver,
-            &store,
-        )
-        .unwrap();
+        let delta = handle_command(Command::RefreshPrivacy { req_id: 4 }, &driver, &store).unwrap();
         assert_eq!(delta, Some(ModelDelta::PrivacyChanged));
         let conn = store.as_ref().unwrap().lock().unwrap();
         assert_eq!(

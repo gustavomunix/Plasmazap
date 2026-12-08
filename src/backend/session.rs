@@ -807,9 +807,7 @@ impl LinkDriver for WaLink {
             .as_ref()
             .map(|h| h.client())
             .ok_or("not connected")?;
-        let jid: whatsapp_rust::Jid = jid
-            .parse()
-            .map_err(|e| format!("invalid block JID: {e}"))?;
+        let jid: whatsapp_rust::Jid = jid.parse().map_err(|e| format!("invalid block JID: {e}"))?;
         client
             .blocking()
             .block(&jid)
@@ -827,9 +825,7 @@ impl LinkDriver for WaLink {
             .as_ref()
             .map(|h| h.client())
             .ok_or("not connected")?;
-        let jid: whatsapp_rust::Jid = jid
-            .parse()
-            .map_err(|e| format!("invalid block JID: {e}"))?;
+        let jid: whatsapp_rust::Jid = jid.parse().map_err(|e| format!("invalid block JID: {e}"))?;
         client
             .blocking()
             .unblock(&jid)
@@ -858,11 +854,8 @@ impl LinkDriver for WaLink {
                     .map(|e| {
                         (
                             e.jid.to_string(),
-                            e.timestamp.map(|t| {
-                                i64::try_from(t)
-                                    .unwrap_or(i64::MAX)
-                                    .saturating_mul(1000)
-                            }),
+                            e.timestamp
+                                .map(|t| i64::try_from(t).unwrap_or(i64::MAX).saturating_mul(1000)),
                         )
                     })
                     .collect()
@@ -895,11 +888,7 @@ impl LinkDriver for WaLink {
     /// Set one privacy setting (Task 29) over `set_privacy_setting()`
     /// (`client/iq_ops.rs:130`). The backend validates the combination
     /// first; an `Other` parse here means the caller skipped that.
-    async fn set_privacy_setting(
-        &self,
-        category: String,
-        value: String,
-    ) -> Result<(), String> {
+    async fn set_privacy_setting(&self, category: String, value: String) -> Result<(), String> {
         use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
         let client = self
             .handle

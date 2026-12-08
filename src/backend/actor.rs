@@ -218,11 +218,7 @@ pub trait LinkDriver: Send + Sync {
     /// Set one privacy setting by wire names (Task 29): `WaLink` drives
     /// `client.set_privacy_setting()`. Callers validate the combination
     /// with `PrivacyCategory::is_valid_value` before calling.
-    async fn set_privacy_setting(
-        &self,
-        _category: String,
-        _value: String,
-    ) -> Result<(), String> {
+    async fn set_privacy_setting(&self, _category: String, _value: String) -> Result<(), String> {
         Err("privacy settings need a live link".to_string())
     }
 }

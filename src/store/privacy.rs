@@ -38,9 +38,8 @@ fn sync_contact_blocked(conn: &Connection, jid: &str, blocked: bool) {
 /// Every blocked row, newest first (ties broken by JID for stability).
 /// Read failures yield an empty list (models treat that as "no cache").
 pub fn blocked_all(conn: &Connection) -> Vec<BlockedRow> {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT jid, ts_ms FROM blocked ORDER BY ts_ms DESC, jid ASC",
-    ) else {
+    let Ok(mut stmt) = conn.prepare("SELECT jid, ts_ms FROM blocked ORDER BY ts_ms DESC, jid ASC")
+    else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], |r| {
