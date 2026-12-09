@@ -15,6 +15,7 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 
 import "../elements" as Elements
 import "../chat/content" as Rich
+import "../chat/media" as Media
 
 Kirigami.ScrollablePage {
     id: page
@@ -56,22 +57,9 @@ Kirigami.ScrollablePage {
         objectName: "channelNewsletterModel"
     }
 
-    // First-seen row per day drives the date pills (ChatPage idiom).
-    property var _firstIndexForDay: ({})
-
-    function dayKey(ts) {
-        return Qt.formatDate(new Date(ts * 1000), Qt.locale(), "yyyy-MM-dd");
-    }
-
-    function isDayBreak(index, ts) {
-        const key = page.dayKey(ts);
-        if (page._firstIndexForDay[key] === undefined) {
-            page._firstIndexForDay[key] = index;
-            return true;
-        }
-        return page._firstIndexForDay[key] === index;
-    }
-
+    // Day pills and group air come from the model's dayBreak/
+    // groupBegin roles (F5c), not from delegate-side side effects:
+    // pooled delegates made first-seen bookkeeping order-dependent.
     function dayLabel(ts) {
         const day = new Date(ts * 1000);
         const midnight = new Date();
@@ -94,7 +82,6 @@ Kirigami.ScrollablePage {
         if (page._openedJid === page.channelJid)
             return;
         page._openedJid = page.channelJid;
-        page._firstIndexForDay = ({});
         if (page.channelJid === "")
             return;
         timelineModel.openChat(page.channelJid);
@@ -304,6 +291,15 @@ Kirigami.ScrollablePage {
             readonly property bool edited: model.edited ?? false
             readonly property bool revoked: model.revoked ?? false
             readonly property bool hasPollOptions: (richData.options ?? []).length > 0
+            readonly property bool dayBreak: model.dayBreak ?? false
+            readonly property bool groupBegin: model.groupBegin ?? false
+            readonly property string mediaId: model.mediaId ?? ""
+            readonly property string mediaUrl: model.mediaUrl ?? ""
+            readonly property string mediaThumbnail: model.thumbnail ?? ""
+            readonly property int mediaProgress: model.mediaProgress ?? -1
+            readonly property int mediaDuration: model.mediaDuration ?? 0
+            readonly property double mediaSize: model.mediaSize ?? 0
+            readonly property bool isMediaKind: kind === "image" || kind === "video" || kind === "audio" || kind === "document" || kind === "sticker"
 
             width: timeline.width
             height: postColumn.implicitHeight
@@ -316,11 +312,12 @@ Kirigami.ScrollablePage {
                 Item {
                     Layout.fillWidth: true
                     Layout.preferredHeight: Kirigami.Units.largeSpacing / 2
+                    visible: groupBegin
                 }
 
                 Elements.ChatInfo {
                     Layout.alignment: Qt.AlignHCenter
-                    visible: page.isDayBreak(index, ts)
+                    visible: dayBreak
                     text: page.dayLabel(ts)
                 }
 
@@ -337,7 +334,7 @@ Kirigami.ScrollablePage {
                             id: tailBackground
                             anchors.fill: parent
                             isOwn: false
-                            showTail: true
+                            showTail: groupBegin
                         }
 
                         ColumnLayout {
@@ -349,15 +346,18 @@ Kirigami.ScrollablePage {
                             anchors.bottomMargin: Kirigami.Units.largeSpacing
                             spacing: Kirigami.Units.smallSpacing
 
+                            // Poll options stay disabled in-channel:
+                            // the vote send has no backend surface yet
+                            // (backlog), so taps must not fake a ballot.
                             Rich.PollContent {
                                 Layout.fillWidth: true
                                 visible: kind === "poll" && hasPollOptions && !revoked
+                                enabled: false
                                 question: body
                                 options: richData.options ?? []
                                 counts: richData.counts ?? []
                                 totalVotes: richData.total ?? 0
                                 myVote: richData.myVote ?? -1
-                                onVoteRequested: (voteIndex) => page.pollVoteRequested(msgId, voteIndex)
                             }
 
                             // Plain tally fallback: a poll row without
@@ -370,10 +370,62 @@ Kirigami.ScrollablePage {
                                 text: (richData.total ?? 0) > 0 ? i18nc("@info", "%1 — %2 votes", body, richData.total) : body
                             }
 
+                            // Media posts reuse the chat media bubbles
+                            // read-only (download via the timeline
+                            // model's downloadMedia); the body doubles
+                            // as caption / file name there.
+                            Media.ImageContent {
+                                Layout.fillWidth: true
+                                visible: !revoked && kind === "image"
+                                mediaUrl: mediaUrl
+                                thumbnail: mediaThumbnail
+                                mediaProgress: mediaProgress
+                                caption: body
+                                onDownloadRequested: timelineModel.downloadMedia(mediaId)
+                            }
+
+                            Media.VideoContent {
+                                Layout.fillWidth: true
+                                visible: !revoked && kind === "video"
+                                mediaUrl: mediaUrl
+                                thumbnail: mediaThumbnail
+                                mediaProgress: mediaProgress
+                                mediaDuration: mediaDuration
+                                caption: body
+                                onDownloadRequested: timelineModel.downloadMedia(mediaId)
+                            }
+
+                            Media.AudioContent {
+                                Layout.fillWidth: true
+                                visible: !revoked && kind === "audio"
+                                mediaUrl: mediaUrl
+                                mediaProgress: mediaProgress
+                                mediaDuration: mediaDuration
+                                onDownloadRequested: timelineModel.downloadMedia(mediaId)
+                            }
+
+                            Media.FileContent {
+                                Layout.fillWidth: true
+                                visible: !revoked && kind === "document"
+                                fileName: body
+                                mediaSize: mediaSize
+                                mediaProgress: mediaProgress
+                                cached: mediaUrl !== ""
+                                onDownloadRequested: timelineModel.downloadMedia(mediaId)
+                            }
+
+                            Media.StickerContent {
+                                visible: !revoked && kind === "sticker"
+                                mediaUrl: mediaUrl
+                                thumbnail: mediaThumbnail
+                                mediaProgress: mediaProgress
+                                onDownloadRequested: timelineModel.downloadMedia(mediaId)
+                            }
+
                             QQC2.Label {
                                 Layout.fillWidth: true
                                 wrapMode: Text.Wrap
-                                visible: kind !== "poll"
+                                visible: revoked || (kind !== "poll" && !isMediaKind)
                                 text: {
                                     if (revoked)
                                         return i18nc("@info", "This post was deleted");
