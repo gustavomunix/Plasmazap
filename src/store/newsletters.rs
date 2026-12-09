@@ -225,6 +225,28 @@ mod tests {
     }
 
     #[test]
+    fn ensure_kind_corrects_preexisting_dm_stub() {
+        let (_dir, conn) = open();
+        // A stub landed by ordinary message intake before any follow.
+        conn.execute(
+            "INSERT INTO chats(jid, kind, name, last_ts) VALUES ('111@newsletter', 'dm', '', 55)",
+            [],
+        )
+        .unwrap();
+        ensure_newsletter_chat(&conn, "111@newsletter", "Daily Wire");
+        let (kind, name, last_ts): (String, String, i64) = conn
+            .query_row(
+                "SELECT kind, name, last_ts FROM chats WHERE jid = '111@newsletter'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "newsletter");
+        assert_eq!(name, "Daily Wire");
+        assert_eq!(last_ts, 55);
+    }
+
+    #[test]
     fn delete_removes_newsletter_chat_and_messages() {
         let (_dir, conn) = open();
         upsert_newsletter(&conn, &row("111@newsletter"));

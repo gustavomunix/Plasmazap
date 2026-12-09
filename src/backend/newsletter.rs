@@ -233,8 +233,12 @@ fn role_str(role: &Option<NewsletterRole>) -> &'static str {
 
 /// Crate metadata → cache row. `picture_id` carries the metadata
 /// `picture_url` (a CDN direct path, the only picture handle the
-/// facade exposes); `role` is `""` when the server sent none.
-fn row_from_metadata(m: &NewsletterMetadata) -> NewsletterRow {
+/// facade exposes). The viewer role is optional in the crate parser:
+/// when the server sent none, `role_fallback` stands in (join knows
+/// the viewer is a subscriber, create knows the viewer is the owner,
+/// update keeps the stored role) instead of storing `""` and locking
+/// the legitimate owner out of the admin gate until a refresh.
+fn row_from_metadata(m: &NewsletterMetadata, role_fallback: &str) -> NewsletterRow {
     NewsletterRow {
         jid: m.jid.to_string(),
         name: m.name.clone(),
@@ -242,16 +246,79 @@ fn row_from_metadata(m: &NewsletterMetadata) -> NewsletterRow {
         invite_code: m.invite_code.clone(),
         subscribers: i64::try_from(m.subscriber_count).unwrap_or(i64::MAX),
         picture_id: m.picture_url.clone(),
-        role: role_str(&m.role).to_string(),
+        role: match &m.role {
+            Some(_) => role_str(&m.role).to_string(),
+            None => role_fallback.to_string(),
+        },
     }
 }
 
 /// Persist one metadata snapshot: cache row plus its newsletter-kind
 /// chat row (named from the metadata).
-fn persist_metadata(conn: &rusqlite::Connection, m: &NewsletterMetadata) {
-    let row = row_from_metadata(m);
+fn persist_metadata(conn: &rusqlite::Connection, m: &NewsletterMetadata, role_fallback: &str) {
+    let row = row_from_metadata(m, role_fallback);
     newsletters::upsert_newsletter(conn, &row);
     newsletters::ensure_newsletter_chat(conn, &row.jid, &row.name);
+}
+
+/// A channel counts as known when a cache row or a chat row exists
+/// (live pushes and history/react commands only serve known channels).
+fn channel_known(conn: &rusqlite::Connection, jid: &str) -> bool {
+    let canon = crate::store::chats::resolve_canonical(conn, jid);
+    newsletters::get_newsletter(conn, &canon).is_some()
+        || conn
+            .query_row("SELECT 1 FROM chats WHERE jid = ?1", [&canon], |_| Ok(()))
+            .is_ok()
+}
+
+/// Schedule one live-subscription renewal: sleep until shortly before
+/// the server window expires, re-subscribe while the channel is still
+/// known, and chain on success. Any failure (or leaving the channel)
+/// stops the chain; a later follow/refresh/create re-subscribes anyway.
+fn schedule_renewal(deps: &NewsletterDeps, jid: &str, window_secs: u64) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let db = deps.db.clone();
+    let link = deps.link.clone();
+    let jid = jid.to_string();
+    handle.spawn(async move {
+        // Renew a little early; clamp so a zero/garbage window can
+        // never spin (and tests cancel the sleeper immediately).
+        let wait = window_secs.saturating_sub(15).clamp(30, 3600);
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        let parsed = match parse_newsletter_jid(&jid) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let known = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            channel_known(&conn, &jid)
+        };
+        if !known {
+            return;
+        }
+        match link.subscribe_live_updates(&parsed).await {
+            Ok(next) => {
+                let deps = NewsletterDeps {
+                    db,
+                    link,
+                    sink: Arc::new(HubSink),
+                };
+                schedule_renewal(&deps, &jid, next);
+            }
+            Err(e) => log::warn!("newsletter live renewal failed for {jid}: {e}"),
+        }
+    });
+}
+
+/// Best-effort live subscription (failure only delays counter
+/// refreshes; the operation that preceded it already landed).
+async fn subscribe_best_effort(deps: &NewsletterDeps, parsed: &Jid) {
+    match deps.link.subscribe_live_updates(parsed).await {
+        Ok(window) => schedule_renewal(deps, &parsed.to_string(), window),
+        Err(e) => log::warn!("newsletter live subscription failed for {parsed}: {e}"),
+    }
 }
 
 fn emit_changed(deps: &NewsletterDeps, jid: &str) {
@@ -270,11 +337,9 @@ pub async fn follow(deps: &NewsletterDeps, jid: &str) -> Result<(), String> {
     let jid = meta.jid.to_string();
     {
         let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
-        persist_metadata(&conn, &meta);
+        persist_metadata(&conn, &meta, "subscriber");
     }
-    if let Err(e) = deps.link.subscribe_live_updates(&parsed).await {
-        log::warn!("newsletter live subscription failed for {jid}: {e}");
-    }
+    subscribe_best_effort(deps, &parsed).await;
     emit_changed(deps, &jid);
     Ok(())
 }
@@ -294,26 +359,34 @@ pub async fn leave(deps: &NewsletterDeps, jid: &str) -> Result<(), String> {
 }
 
 /// Refresh the followed/owned set from the phone: upsert every listed
-/// channel and sweep cache rows the server no longer lists (left from
-/// another device, or deleted channels).
+/// channel, re-subscribe live updates for each (so the live path
+/// survives restarts), and sweep cache rows the server no longer
+/// lists (left from another device, or deleted channels). An empty
+/// server list never sweeps: a truncated answer must not erase local
+/// history irrecoverably.
 pub async fn refresh(deps: &NewsletterDeps) -> Result<(), String> {
     let list = deps.link.list_subscribed().await?;
     let mut changed: Vec<String> = Vec::new();
     {
         let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
         for m in &list {
-            persist_metadata(&conn, m);
+            persist_metadata(&conn, m, "");
             changed.push(m.jid.to_string());
         }
-        let server: std::collections::HashSet<String> = changed.iter().cloned().collect();
-        let mut swept: Vec<String> = Vec::new();
-        for local in newsletters::list_newsletters(&conn) {
-            if !server.contains(&local.jid) {
-                newsletters::delete_newsletter(&conn, &local.jid);
-                swept.push(local.jid);
+        if !list.is_empty() {
+            let server: std::collections::HashSet<String> = changed.iter().cloned().collect();
+            let mut swept: Vec<String> = Vec::new();
+            for local in newsletters::list_newsletters(&conn) {
+                if !server.contains(&local.jid) {
+                    newsletters::delete_newsletter(&conn, &local.jid);
+                    swept.push(local.jid);
+                }
             }
+            changed.extend(swept);
         }
-        changed.extend(swept);
+    }
+    for m in &list {
+        subscribe_best_effort(deps, &m.jid).await;
     }
     for jid in changed {
         emit_changed(deps, &jid);
@@ -325,11 +398,11 @@ pub async fn refresh(deps: &NewsletterDeps) -> Result<(), String> {
 pub async fn fetch_metadata(deps: &NewsletterDeps, jid: &str) -> Result<NewsletterRow, String> {
     let parsed = parse_newsletter_jid(jid)?;
     let meta = deps.link.get_metadata(&parsed).await?;
-    let row = row_from_metadata(&meta);
+    let row = row_from_metadata(&meta, "");
     let jid = row.jid.clone();
     {
         let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
-        persist_metadata(&conn, &meta);
+        persist_metadata(&conn, &meta, "");
     }
     emit_changed(deps, &jid);
     Ok(row)
@@ -352,8 +425,9 @@ pub async fn create(
     let jid = meta.jid.to_string();
     {
         let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
-        persist_metadata(&conn, &meta);
+        persist_metadata(&conn, &meta, "owner");
     }
+    subscribe_best_effort(deps, &meta.jid).await;
     emit_changed(deps, &jid);
     Ok(jid)
 }
@@ -368,7 +442,7 @@ pub async fn update(
     description: &str,
 ) -> Result<(), String> {
     let parsed = parse_newsletter_jid(jid)?;
-    {
+    let stored_role = {
         let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
         let Some(row) = newsletters::get_newsletter(&conn, &parsed.to_string()) else {
             return Err("unknown newsletter".to_string());
@@ -376,9 +450,13 @@ pub async fn update(
         if row.role != "owner" && row.role != "admin" {
             return Err("only newsletter admins can edit channel details".to_string());
         }
-    }
+        row.role
+    };
     let name = name.trim();
     let description = description.trim();
+    if name.is_empty() && description.is_empty() {
+        return Err("nothing to update".to_string());
+    }
     let meta = deps
         .link
         .update(
@@ -390,7 +468,7 @@ pub async fn update(
     let jid = meta.jid.to_string();
     {
         let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
-        persist_metadata(&conn, &meta);
+        persist_metadata(&conn, &meta, &stored_role);
     }
     emit_changed(deps, &jid);
     Ok(())
@@ -399,6 +477,8 @@ pub async fn update(
 /// History cursor for one page back from `before_ts_ms` (command
 /// units are milliseconds, store `ts` is seconds): the newest server
 /// id strictly older than the watermark, or `None` for a first page.
+/// Live placeholders (`ts = 0`) are excluded: they satisfy every real
+/// watermark and would pin the cursor to the newest page forever.
 fn history_cursor(conn: &rusqlite::Connection, chat: &str, before_ts_ms: i64) -> Option<u64> {
     if before_ts_ms <= 0 {
         return None;
@@ -406,7 +486,7 @@ fn history_cursor(conn: &rusqlite::Connection, chat: &str, before_ts_ms: i64) ->
     let canon = crate::store::chats::resolve_canonical(conn, chat);
     conn.query_row(
         "SELECT MAX(CAST(id AS INTEGER)) FROM messages
-         WHERE chat = ?1 AND ts * 1000 < ?2",
+         WHERE chat = ?1 AND ts > 0 AND ts * 1000 < ?2",
         rusqlite::params![canon, before_ts_ms],
         |r| r.get::<_, Option<i64>>(0),
     )
@@ -522,6 +602,9 @@ pub async fn load_messages(
     };
     let before = {
         let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
+        if !channel_known(&conn, &parsed.to_string()) {
+            return Err("unknown newsletter".to_string());
+        }
         history_cursor(&conn, &parsed.to_string(), before_ts_ms)
     };
     let messages = deps.link.get_messages(&parsed, count, before).await?;
@@ -560,6 +643,12 @@ pub async fn react(
         .trim()
         .parse()
         .map_err(|_| "newsletter reactions target a server message id".to_string())?;
+    {
+        let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
+        if !channel_known(&conn, &parsed.to_string()) {
+            return Err("unknown newsletter".to_string());
+        }
+    }
     deps.link.send_reaction_raw(&parsed, server_id, emoji).await
 }
 
@@ -637,11 +726,7 @@ pub fn on_newsletter_live_update(
     let jid = ev.newsletter_jid.to_string();
     let conn = store.lock().unwrap_or_else(|e| e.into_inner());
     let canon = crate::store::chats::resolve_canonical(&conn, &jid);
-    let known = newsletters::get_newsletter(&conn, &canon).is_some()
-        || conn
-            .query_row("SELECT 1 FROM chats WHERE jid = ?1", [&canon], |_| Ok(()))
-            .is_ok();
-    if !known {
+    if !channel_known(&conn, &canon) {
         return None;
     }
     newsletters::ensure_newsletter_chat(&conn, &canon, "");
@@ -729,6 +814,17 @@ mod tests {
         }
     }
 
+    /// Metadata without a viewer role (server omitted it).
+    fn meta_no_role(jid: &str, name: &str) -> NewsletterMetadata {
+        NewsletterMetadata::builder()
+            .jid(jid.parse().unwrap())
+            .name(name.to_string())
+            .subscriber_count(7)
+            .verification(NewsletterVerification::Unverified)
+            .state(NewsletterState::Active)
+            .build()
+    }
+
     #[derive(Default)]
     struct FakeState {
         joined: Vec<String>,
@@ -739,6 +835,9 @@ mod tests {
         live_subscribed: Vec<String>,
         subscribed: Vec<NewsletterMetadata>,
         history: Vec<NewsletterMessage>,
+        omit_role: bool,
+        before_args: Vec<Option<u64>>,
+        history_calls: usize,
     }
 
     struct FakeNewsletterLink {
@@ -776,7 +875,11 @@ mod tests {
         }
         async fn join(&self, jid: &whatsapp_rust::Jid) -> Result<NewsletterMetadata, String> {
             self.state().joined.push(jid.to_string());
-            Ok(meta(&jid.to_string(), "Daily", NewsletterRole::Subscriber))
+            Ok(if self.state().omit_role {
+                meta_no_role(&jid.to_string(), "Daily")
+            } else {
+                meta(&jid.to_string(), "Daily", NewsletterRole::Subscriber)
+            })
         }
         async fn leave(&self, jid: &whatsapp_rust::Jid) -> Result<(), String> {
             self.state().left.push(jid.to_string());
@@ -791,7 +894,11 @@ mod tests {
                 name.to_string(),
                 description.unwrap_or_default().to_string(),
             ));
-            Ok(meta("999@newsletter", name, NewsletterRole::Owner))
+            Ok(if self.state().omit_role {
+                meta_no_role("999@newsletter", name)
+            } else {
+                meta("999@newsletter", name, NewsletterRole::Owner)
+            })
         }
         async fn update(
             &self,
@@ -818,9 +925,12 @@ mod tests {
             &self,
             _jid: &whatsapp_rust::Jid,
             _count: u32,
-            _before: Option<u64>,
+            before: Option<u64>,
         ) -> Result<Vec<NewsletterMessage>, String> {
-            Ok(self.state().history.clone())
+            let mut st = self.state();
+            st.history_calls += 1;
+            st.before_args.push(before);
+            Ok(st.history.clone())
         }
         async fn send_reaction_raw(
             &self,
@@ -873,6 +983,8 @@ mod tests {
     async fn newsletter_join_live_leave_mock() {
         let fake = Arc::new(FakeNewsletterLink::new());
         let (_dir, deps, _sink) = open_deps(fake.clone());
+        // A stray live push for a channel we do not know is ignored.
+        assert_eq!(on_newsletter_live_update(&live_update(42), &deps.db), None);
         // Join persists metadata + a newsletter-kind chat and goes live.
         follow(&deps, JID).await.expect("follow");
         assert_eq!(fake.state().joined, vec![JID.to_string()]);
@@ -944,6 +1056,12 @@ mod tests {
                 .expect("owned row");
             assert_eq!(owned.role, "owner");
         }
+        // Refresh re-subscribes live updates for every listed channel,
+        // so the live path survives restarts (follow alone is not enough).
+        assert_eq!(
+            fake.state().live_subscribed,
+            vec![JID.to_string(), "222@newsletter".to_string()]
+        );
         // Single-channel metadata fetch persists the same shape.
         let fetched = fetch_metadata(&deps, "333@newsletter")
             .await
@@ -951,8 +1069,17 @@ mod tests {
         assert_eq!(fetched.jid, "333@newsletter");
         assert_eq!(fetched.role, "subscriber");
         assert_eq!(fetched.subscribers, 7);
+        // An empty server list never sweeps local history away.
+        fake.state().subscribed.clear();
+        refresh(&deps).await.expect("refresh empty");
+        {
+            let conn = deps.db.lock().unwrap();
+            assert_eq!(crate::store::newsletters::list_newsletters(&conn).len(), 3);
+        }
         // A later refresh sweeps channels the server no longer lists.
-        fake.state().subscribed.retain(|m| m.jid.to_string() == JID);
+        fake.state()
+            .subscribed
+            .push(meta(JID, "Daily", NewsletterRole::Subscriber));
         refresh(&deps).await.expect("refresh 2");
         let conn = deps.db.lock().unwrap();
         let all = crate::store::newsletters::list_newsletters(&conn);
@@ -964,6 +1091,12 @@ mod tests {
     async fn newsletter_reaction_mock() {
         let fake = Arc::new(FakeNewsletterLink::new());
         let (_dir, deps, _sink) = open_deps(fake.clone());
+        // Unknown channels are rejected before the link (react + load).
+        assert!(react(&deps, "404@newsletter", "42", "👍").await.is_err());
+        assert!(load_messages(&deps, "404@newsletter", 0, 50).await.is_err());
+        assert!(fake.state().reactions.is_empty());
+        assert_eq!(fake.state().history_calls, 0);
+        follow(&deps, JID).await.expect("follow");
         react(&deps, JID, "42", "👍").await.expect("react");
         assert_eq!(
             fake.state().reactions,
@@ -1067,12 +1200,20 @@ mod tests {
                 },
             );
         }
+        // An all-empty update changes nothing and must not reach the link.
+        assert!(update(&deps, JID, "  ", " ").await.is_err());
         update(&deps, JID, "Renamed", "fresh")
             .await
             .expect("update");
         assert_eq!(
             fake.state().updated,
             vec![(JID.to_string(), "Renamed".to_string(), "fresh".to_string())]
+        );
+        // Create goes live for the new owned channel too.
+        assert!(
+            fake.state()
+                .live_subscribed
+                .contains(&"999@newsletter".to_string())
         );
         let conn = deps.db.lock().unwrap();
         assert_eq!(
@@ -1081,5 +1222,113 @@ mod tests {
                 .name,
             "Renamed"
         );
+    }
+
+    #[tokio::test]
+    async fn pagination_cursor_ignores_live_placeholders() {
+        let fake = Arc::new(FakeNewsletterLink::new());
+        let (_dir, deps, _sink) = open_deps(fake.clone());
+        follow(&deps, JID).await.expect("follow");
+        // Newest server id arrives live only (ts=0 placeholder).
+        let _ = on_newsletter_live_update(&live_update(999), &deps.db);
+        load_messages(&deps, JID, 0, 50).await.expect("load newest");
+        // Page back from just after the 1700s message: the cursor must
+        // be that message's server id, never the ts=0 placeholder's.
+        load_messages(&deps, JID, 1_701_000, 50)
+            .await
+            .expect("load older");
+        assert_eq!(fake.state().before_args, vec![None, Some(42)]);
+    }
+
+    #[tokio::test]
+    async fn create_without_role_in_response_defaults_owner() {
+        let fake = Arc::new(FakeNewsletterLink::new());
+        fake.state().omit_role = true;
+        let (_dir, deps, _sink) = open_deps(fake.clone());
+        let jid = create(&deps, "Mine", "").await.expect("create");
+        {
+            let conn = deps.db.lock().unwrap();
+            let row = crate::store::newsletters::get_newsletter(&conn, &jid).expect("row");
+            assert_eq!(row.role, "owner");
+        }
+        // The admin gate therefore accepts the legitimate owner at once.
+        update(&deps, &jid, "Mine II", "").await.expect("update");
+        // Same default on join: subscriber, not "".
+        follow(&deps, JID).await.expect("follow");
+        let conn = deps.db.lock().unwrap();
+        assert_eq!(
+            crate::store::newsletters::get_newsletter(&conn, JID)
+                .expect("row")
+                .role,
+            "subscriber"
+        );
+    }
+
+    /// Minimal `LinkDriver` serving the fake newsletter facade.
+    struct FakeDriver {
+        nl: Arc<FakeNewsletterLink>,
+    }
+
+    #[async_trait::async_trait]
+    impl LinkDriver for FakeDriver {
+        async fn start(
+            &self,
+            _paths: &crate::backend::accounts::AccountPaths,
+            _key: &crate::backend::keystore::DbKey,
+            _mode: Option<crate::backend::messages::PairMode>,
+            _events: tokio::sync::mpsc::UnboundedSender<DomainEvent>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn fetch_history(
+            &self,
+            _chat: String,
+            _oldest_msg_id: String,
+            _from_me: bool,
+            _ts_ms: i64,
+            _count: i32,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn logout(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn stop(&self) {}
+        async fn newsletter_link(&self) -> Option<Arc<dyn NewsletterLink>> {
+            let nl: Arc<dyn NewsletterLink> = self.nl.clone();
+            Some(nl)
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_command_follow_spawns_and_persists() {
+        let fake = Arc::new(FakeNewsletterLink::new());
+        let driver: Arc<dyn LinkDriver> = Arc::new(FakeDriver { nl: fake.clone() });
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let db: SharedDb = Arc::new(Mutex::new(conn));
+        let accepted = handle_command(
+            Command::FollowNewsletter {
+                req_id: 7,
+                jid: JID.to_string(),
+            },
+            &driver,
+            &Some(db.clone()),
+        );
+        assert!(matches!(accepted, Ok(None)));
+        // The spawned execution lands asynchronously on the same runtime.
+        let mut persisted = false;
+        for _ in 0..200 {
+            {
+                let conn = db.lock().unwrap();
+                persisted = crate::store::newsletters::get_newsletter(&conn, JID).is_some();
+            }
+            if persisted {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(persisted, "spawned follow never persisted");
+        assert_eq!(fake.state().joined, vec![JID.to_string()]);
     }
 }

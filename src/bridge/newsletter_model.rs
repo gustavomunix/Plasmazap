@@ -90,7 +90,7 @@ impl NewsletterState {
                     COALESCE(n.picture_id, ''),
                     n.role,
                     COALESCE(c.last_ts, 0),
-                    COALESCE((SELECT body FROM messages WHERE chat = n.jid
+                    COALESCE((SELECT body FROM messages WHERE chat = n.jid AND revoked = 0
                               ORDER BY ts DESC, rowid DESC LIMIT 1), '')
              FROM newsletters n
              LEFT JOIN chats c ON c.jid = n.jid
@@ -716,5 +716,49 @@ mod tests {
             NewsletterPlan::Missing
         ));
         assert!(s.contains("111@newsletter"));
+    }
+
+    #[test]
+    fn equal_activity_tiebreaks_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn, "111@newsletter", "beta", "subscriber", 1);
+        seed(&conn, "222@newsletter", "Alpha", "subscriber", 1);
+        seed_message(&conn, "111@newsletter", "1", 100, "b");
+        seed_message(&conn, "222@newsletter", "1", 100, "a");
+        let mut s = NewsletterState::new();
+        s.replace(&conn);
+        assert_eq!(
+            s.rows().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["Alpha", "beta"]
+        );
+        // A third channel at the same instant inserts between them.
+        seed(&conn, "333@newsletter", "alpha-2", "subscriber", 1);
+        seed_message(&conn, "333@newsletter", "1", 100, "a2");
+        let plan = s.plan_change(&conn, "333@newsletter");
+        assert!(matches!(plan, NewsletterPlan::Insert { pos: 1, .. }));
+    }
+
+    #[test]
+    fn preview_skips_revoked_newest_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn, "111@newsletter", "Daily", "subscriber", 1);
+        seed_message(&conn, "111@newsletter", "1", 100, "kept post");
+        conn.execute(
+            "INSERT INTO messages(chat, id, sender, ts, kind, body, revoked)
+             VALUES ('111@newsletter', '2', '111@newsletter', 200, 'text', '', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE chats SET last_ts = 200 WHERE jid = '111@newsletter'",
+            [],
+        )
+        .unwrap();
+        let mut s = NewsletterState::new();
+        s.replace(&conn);
+        assert_eq!(s.cell(0, ROLE_PREVIEW), Cell::Text("kept post".into()));
+        assert_eq!(s.cell(0, ROLE_LAST_TS_MS), Cell::Int(200_000));
     }
 }
