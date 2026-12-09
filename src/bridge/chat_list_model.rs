@@ -25,7 +25,7 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
 use rusqlite::Connection;
 
-use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
+use crate::backend::messages::{Command, DomainEvent, ErrorCode, EventSink, Hub, ModelDelta, hub};
 use crate::desktop::tray;
 use crate::store::CachedConn;
 use crate::store::chats::{self, CHAT_COLS, ChatFilter, ChatRow};
@@ -1029,6 +1029,34 @@ pub(crate) fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Report a dropped bridge→backend send where the user can see it (M-I14):
+/// an `Error` domain event reaches the AppController's `errorText` banner
+/// through the ordinary hub subscription — the same route pairing errors
+/// take (`app_controller.rs` `set_error`). The message is a fixed, i18n'd
+/// string: no chat, phone or message content ever rides it. Always
+/// returns `false` so callers can hand it straight back to QML.
+pub(crate) fn report_send_failed(h: &Hub) -> bool {
+    let message =
+        crate::kde_shim::ffi::kde_i18nc("@info", "The backend is not available; nothing was sent.");
+    h.emit(DomainEvent::Error {
+        code: ErrorCode::Internal,
+        message: message.to_string(),
+    });
+    false
+}
+
+/// Send one command through `h`, reporting a dropped send via
+/// [`report_send_failed`] (M-I14). Returns the hub result so invokables
+/// named in the F5c→F5d contract (`sendText`, `forwardMessage`, …) can
+/// hand the outcome to QML.
+pub(crate) fn send_or_report(h: &Hub, cmd: Command) -> bool {
+    if h.send(cmd) {
+        true
+    } else {
+        report_send_failed(h)
+    }
+}
+
 pub(crate) fn cell_to_variant(cell: Cell) -> QVariant {
     match cell {
         Cell::Text(s) => QVariant::from(&QString::from(&s)),
@@ -1340,42 +1368,45 @@ impl qobject::ChatListModel {
     /// Task 13 row-menu actions: fire-and-forget `Command`s on the hub (the
     /// actor executes them against the link, then the store, then the list).
     fn archive_chat(mut self: Pin<&mut Self>, jid: &QString, archived: bool) {
-        hub().send(archive_command(&jid.to_string(), archived));
+        send_or_report(hub(), archive_command(&jid.to_string(), archived));
         self.as_mut().flush_backlog();
     }
 
     fn pin_chat(mut self: Pin<&mut Self>, jid: &QString, pinned: bool) {
-        hub().send(pin_command(&jid.to_string(), pinned));
+        send_or_report(hub(), pin_command(&jid.to_string(), pinned));
         self.as_mut().flush_backlog();
     }
 
     fn mute_chat(mut self: Pin<&mut Self>, jid: &QString, duration_secs: i64) {
-        hub().send(mute_command(&jid.to_string(), duration_secs, now_secs()));
+        send_or_report(
+            hub(),
+            mute_command(&jid.to_string(), duration_secs, now_secs()),
+        );
         self.as_mut().flush_backlog();
     }
 
     fn unmute_chat(mut self: Pin<&mut Self>, jid: &QString) {
-        hub().send(unmute_command(&jid.to_string()));
+        send_or_report(hub(), unmute_command(&jid.to_string()));
         self.as_mut().flush_backlog();
     }
 
     fn lock_chat(mut self: Pin<&mut Self>, jid: &QString, locked: bool) {
-        hub().send(lock_command(&jid.to_string(), locked));
+        send_or_report(hub(), lock_command(&jid.to_string(), locked));
         self.as_mut().flush_backlog();
     }
 
     fn mark_chat_read(mut self: Pin<&mut Self>, jid: &QString, read: bool) {
-        hub().send(mark_chat_read_command(&jid.to_string(), read));
+        send_or_report(hub(), mark_chat_read_command(&jid.to_string(), read));
         self.as_mut().flush_backlog();
     }
 
     fn delete_chat(mut self: Pin<&mut Self>, jid: &QString) {
-        hub().send(delete_command(&jid.to_string()));
+        send_or_report(hub(), delete_command(&jid.to_string()));
         self.as_mut().flush_backlog();
     }
 
     fn clear_chat(mut self: Pin<&mut Self>, jid: &QString) {
-        hub().send(clear_command(&jid.to_string()));
+        send_or_report(hub(), clear_command(&jid.to_string()));
         self.as_mut().flush_backlog();
     }
 
@@ -2439,6 +2470,40 @@ mod tests {
         assert_eq!(arr[0]["body"], "Hello");
         assert_eq!(arr[1]["shortcut"], "thanks");
         assert_eq!(arr[1]["body"], "Thank you!");
+    }
+
+    #[test]
+    fn send_or_report_surfaces_failure_on_the_error_event() {
+        // M-I14: a dropped hub send must reach subscribers as an `Error`
+        // event (the AppController banner path), never vanish silently.
+        use crate::backend::messages::{ErrorCode, Hub};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingSink {
+            errors: AtomicUsize,
+        }
+        impl crate::backend::messages::EventSink for CountingSink {
+            fn emit(&self, ev: DomainEvent) -> bool {
+                if matches!(ev, DomainEvent::Error { .. }) {
+                    self.errors.fetch_add(1, Ordering::SeqCst);
+                }
+                true
+            }
+        }
+        let hub = Hub::new();
+        let sink = Arc::new(CountingSink {
+            errors: AtomicUsize::new(0),
+        });
+        hub.subscribe(sink.clone());
+        // No command receiver: false + one Error event, no identifiers in it.
+        assert!(!send_or_report(&hub, Command::Logout));
+        assert_eq!(sink.errors.load(Ordering::SeqCst), 1);
+        // With a receiver: true, the command lands, no error event.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.set_command_sender(tx);
+        assert!(send_or_report(&hub, Command::Logout));
+        assert_eq!(rx.try_recv(), Ok(Command::Logout));
+        assert_eq!(sink.errors.load(Ordering::SeqCst), 1);
+        let _ = ErrorCode::Internal;
     }
 
     #[test]

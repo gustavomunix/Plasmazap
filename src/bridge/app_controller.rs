@@ -10,6 +10,7 @@ use cxx_qt_lib::QString;
 use crate::backend::messages::{
     Command, DomainEvent, EventSink, ModelDelta, PairMode, hub, next_req_id,
 };
+use crate::bridge::chat_list_model::send_or_report;
 use crate::bridge::qr_image::qr_matrix;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -411,7 +412,7 @@ impl qobject::AppController {
     fn start_qr_pairing(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().ctl.qr_exhausted = false;
         self.as_mut().set_error(String::new());
-        hub().send(Command::StartPairing(PairMode::Qr));
+        send_or_report(hub(), Command::StartPairing(PairMode::Qr));
     }
 
     fn start_code_pairing(mut self: Pin<&mut Self>, phone: &QString) -> bool {
@@ -425,18 +426,17 @@ impl qobject::AppController {
         };
         self.as_mut().rust_mut().ctl.pair_code.clear();
         self.as_mut().set_error(String::new());
-        hub().send(Command::StartPairing(PairMode::Code { phone }));
-        true
+        send_or_report(hub(), Command::StartPairing(PairMode::Code { phone }))
     }
 
     fn logout(self: Pin<&mut Self>) {
-        hub().send(Command::Logout);
+        send_or_report(hub(), Command::Logout);
     }
 
     fn retry(mut self: Pin<&mut Self>) {
         retry_reset(&mut self.as_mut().rust_mut().ctl);
         self.sync();
-        hub().send(Command::Retry);
+        send_or_report(hub(), Command::Retry);
     }
 
     fn clear_error(self: Pin<&mut Self>) {
@@ -451,10 +451,13 @@ impl qobject::AppController {
         let name = name.to_string();
         self.as_mut().rust_mut().ctl.self_name = name.clone();
         self.sync();
-        hub().send(Command::SetSelfName {
-            req_id: next_req_id(),
-            name,
-        });
+        send_or_report(
+            hub(),
+            Command::SetSelfName {
+                req_id: next_req_id(),
+                name,
+            },
+        );
     }
 
     fn set_self_about(mut self: Pin<&mut Self>, about: &QString) {
@@ -462,81 +465,114 @@ impl qobject::AppController {
         self.as_mut().rust_mut().ctl.self_about = about.clone();
         self.as_mut().rust_mut().ctl.self_status_text = about.clone();
         self.sync();
-        hub().send(Command::SetSelfAbout {
-            req_id: next_req_id(),
-            about,
-        });
+        send_or_report(
+            hub(),
+            Command::SetSelfAbout {
+                req_id: next_req_id(),
+                about,
+            },
+        );
     }
 
     fn set_self_photo(self: Pin<&mut Self>, url: &QString) {
         let raw = url.to_string();
         let path = raw.strip_prefix("file://").unwrap_or(&raw).to_string();
-        hub().send(Command::SetSelfPhoto {
-            req_id: next_req_id(),
-            path,
-        });
+        send_or_report(
+            hub(),
+            Command::SetSelfPhoto {
+                req_id: next_req_id(),
+                path,
+            },
+        );
     }
 
     fn remove_self_photo(self: Pin<&mut Self>) {
-        hub().send(Command::RemoveSelfPhoto {
-            req_id: next_req_id(),
-        });
+        send_or_report(
+            hub(),
+            Command::RemoveSelfPhoto {
+                req_id: next_req_id(),
+            },
+        );
     }
 
     fn security_code(self: Pin<&mut Self>, jid: &QString) {
-        hub().send(Command::SecurityCode {
-            jid: jid.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::SecurityCode {
+                jid: jid.to_string(),
+            },
+        );
     }
 
     fn refresh_blocklist(self: Pin<&mut Self>) {
-        hub().send(Command::RefreshBlocklist {
-            req_id: next_req_id(),
-        });
+        send_or_report(
+            hub(),
+            Command::RefreshBlocklist {
+                req_id: next_req_id(),
+            },
+        );
     }
 
     fn refresh_privacy(self: Pin<&mut Self>) {
-        hub().send(Command::RefreshPrivacy {
-            req_id: next_req_id(),
-        });
+        send_or_report(
+            hub(),
+            Command::RefreshPrivacy {
+                req_id: next_req_id(),
+            },
+        );
     }
 
     fn set_privacy(self: Pin<&mut Self>, category: &QString, value: &QString) {
-        hub().send(Command::SetPrivacy {
-            req_id: next_req_id(),
-            category: category.to_string(),
-            value: value.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::SetPrivacy {
+                req_id: next_req_id(),
+                category: category.to_string(),
+                value: value.to_string(),
+            },
+        );
     }
 
     fn report_spam(self: Pin<&mut Self>, jid: &QString) {
-        hub().send(Command::ReportSpam {
-            req_id: next_req_id(),
-            jid: jid.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::ReportSpam {
+                req_id: next_req_id(),
+                jid: jid.to_string(),
+            },
+        );
     }
 
     fn block_user(self: Pin<&mut Self>, jid: &QString) {
-        hub().send(Command::BlockUser {
-            req_id: next_req_id(),
-            jid: jid.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::BlockUser {
+                req_id: next_req_id(),
+                jid: jid.to_string(),
+            },
+        );
     }
 
     fn unblock_user(self: Pin<&mut Self>, jid: &QString) {
-        hub().send(Command::UnblockUser {
-            jid: jid.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::UnblockUser {
+                jid: jid.to_string(),
+            },
+        );
     }
 
     fn refresh_bots(self: Pin<&mut Self>) {
-        hub().send(Command::RefreshBots {
-            req_id: next_req_id(),
-        });
+        send_or_report(
+            hub(),
+            Command::RefreshBots {
+                req_id: next_req_id(),
+            },
+        );
     }
 
     fn set_link_previews_disabled(self: Pin<&mut Self>, disabled: bool) {
-        hub().send(Command::SetLinkPreviewsDisabled { disabled });
+        send_or_report(hub(), Command::SetLinkPreviewsDisabled { disabled });
     }
 
     // Custom property writers (see the `WRITE =` flags above): set the

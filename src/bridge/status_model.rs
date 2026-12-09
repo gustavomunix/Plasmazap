@@ -17,7 +17,9 @@ use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QString};
 use rusqlite::Connection;
 
 use crate::backend::messages::{Command, DomainEvent, EventSink, hub, next_req_id};
-use crate::bridge::chat_list_model::{COALESCE_WINDOW, Cell, SinkGate, cell_to_variant};
+use crate::bridge::chat_list_model::{
+    COALESCE_WINDOW, Cell, SinkGate, cell_to_variant, send_or_report,
+};
 use crate::store::CachedConn;
 use crate::store::status::{self, StatusRow};
 
@@ -578,13 +580,16 @@ impl qobject::StatusModel {
         font: i32,
         privacy: &QString,
     ) {
-        hub().send(Command::PostStatusText {
-            req_id: next_req_id(),
-            body: body.to_string(),
-            background_argb: background_argb as u32,
-            font,
-            privacy: privacy.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::PostStatusText {
+                req_id: next_req_id(),
+                body: body.to_string(),
+                background_argb: background_argb as u32,
+                font,
+                privacy: privacy.to_string(),
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
@@ -594,12 +599,15 @@ impl qobject::StatusModel {
         caption: &QString,
         privacy: &QString,
     ) {
-        hub().send(Command::PostStatusImage {
-            req_id: next_req_id(),
-            media_id: media_id.to_string(),
-            caption: caption.to_string(),
-            privacy: privacy.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::PostStatusImage {
+                req_id: next_req_id(),
+                media_id: media_id.to_string(),
+                caption: caption.to_string(),
+                privacy: privacy.to_string(),
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
@@ -609,28 +617,37 @@ impl qobject::StatusModel {
         caption: &QString,
         privacy: &QString,
     ) {
-        hub().send(Command::PostStatusVideo {
-            req_id: next_req_id(),
-            media_id: media_id.to_string(),
-            caption: caption.to_string(),
-            privacy: privacy.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::PostStatusVideo {
+                req_id: next_req_id(),
+                media_id: media_id.to_string(),
+                caption: caption.to_string(),
+                privacy: privacy.to_string(),
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
     fn revoke(mut self: Pin<&mut Self>, status_id: &QString) {
-        hub().send(Command::RevokeStatus {
-            req_id: next_req_id(),
-            status_id: status_id.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::RevokeStatus {
+                req_id: next_req_id(),
+                status_id: status_id.to_string(),
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
     fn set_mute(mut self: Pin<&mut Self>, jid: &QString, muted: bool) {
-        hub().send(Command::SetStatusMute {
-            jid: jid.to_string(),
-            muted,
-        });
+        send_or_report(
+            hub(),
+            Command::SetStatusMute {
+                jid: jid.to_string(),
+                muted,
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
@@ -669,12 +686,15 @@ impl qobject::StatusModel {
         self.as_mut().rust_mut().pending_since = Some(Instant::now());
         self.as_mut().set_uploaded_media_id(QString::default());
         self.as_mut().set_upload_pending(true);
-        hub().send(Command::UploadMedia {
-            req_id,
-            path: path.to_string(),
-            kind: kind.to_string(),
-            mime: mime.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::UploadMedia {
+                req_id,
+                path: path.to_string(),
+                kind: kind.to_string(),
+                mime: mime.to_string(),
+            },
+        );
         self.as_mut().flush_backlog();
     }
 

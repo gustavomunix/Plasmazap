@@ -16,8 +16,12 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString};
 use rusqlite::Connection;
 
-use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub, next_req_id};
-use crate::bridge::chat_list_model::{COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant};
+use crate::backend::messages::{
+    Command, DomainEvent, EventSink, Hub, ModelDelta, hub, next_req_id,
+};
+use crate::bridge::chat_list_model::{
+    COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant, send_or_report,
+};
 use crate::store::{CachedConn, chats, messages};
 
 /// Rows per window (matches the plan's 20 + 10 paging shape).
@@ -919,6 +923,16 @@ pub fn send_command(chat: &str, body: &str, quoted_id: &str) -> Option<Command> 
     })
 }
 
+/// Composer send against an explicit hub (M-I14): `false` when the body
+/// carries nothing or the hub drops the command, so QML only clears the
+/// composer after a send the backend actually accepted.
+pub fn try_send_text(h: &Hub, chat: &str, body: &str, quoted_id: &str) -> bool {
+    match send_command(chat, body, quoted_id) {
+        Some(cmd) => send_or_report(h, cmd),
+        None => false,
+    }
+}
+
 /// Build the edit for one own message (Task 19; `req_id` from the shared
 /// process-global counter, M-I13).
 pub fn edit_command(chat: &str, target_id: &str, body: &str) -> Command {
@@ -1053,6 +1067,8 @@ pub mod qobject {
         fn open_chat(self: Pin<&mut MessageModel>, jid: &QString);
         /// Composer send (F1b; F1c calls `timelineModel.sendText(...)`):
         /// blank bodies are ignored, otherwise one `Command::SendText`.
+        /// Returns false when nothing was dispatched (blank body or a
+        /// dropped hub send, M-I14) so QML keeps the composer text.
         #[qinvokable]
         #[cxx_name = "sendText"]
         fn send_text(
@@ -1060,7 +1076,7 @@ pub mod qobject {
             chat_jid: &QString,
             body: &QString,
             quoted_id: &QString,
-        );
+        ) -> bool;
         /// Mark `chat` read up to the newest row (F1b).
         #[qinvokable]
         #[cxx_name = "markChatRead"]
@@ -1118,7 +1134,7 @@ pub mod qobject {
             to_chat_jid: &QString,
             from_chat_jid: &QString,
             target_id: &QString,
-        );
+        ) -> bool;
     }
 
     impl cxx_qt::Threading for MessageModel {}
@@ -1453,7 +1469,7 @@ impl qobject::MessageModel {
         // earlier is now stale: mark read (fire-and-forget) when the chat
         // has unread rows and is not locked.
         if let Some(cmd) = open_mark_read_command(conn, &jid) {
-            hub().send(cmd);
+            send_or_report(hub(), cmd);
         }
     }
 
@@ -1462,22 +1478,25 @@ impl qobject::MessageModel {
         chat_jid: &QString,
         body: &QString,
         quoted_id: &QString,
-    ) {
-        if let Some(cmd) = send_command(
+    ) -> bool {
+        let sent = try_send_text(
+            hub(),
             &chat_jid.to_string(),
             &body.to_string(),
             &quoted_id.to_string(),
-        ) {
-            hub().send(cmd);
-        }
+        );
         self.as_mut().flush_backlog();
+        sent
     }
 
     fn mark_chat_read(mut self: Pin<&mut Self>, chat_jid: &QString) {
-        hub().send(Command::MarkRead {
-            chat: chat_jid.to_string(),
-            up_to_ts: i64::MAX,
-        });
+        send_or_report(
+            hub(),
+            Command::MarkRead {
+                chat: chat_jid.to_string(),
+                up_to_ts: i64::MAX,
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
@@ -1502,13 +1521,16 @@ impl qobject::MessageModel {
                 return;
             };
             let chat = self.as_mut().rust_mut().state.chat().to_string();
-            hub().send(Command::FetchOlderHistory {
-                chat,
-                oldest_msg_id: oldest_id,
-                from_me,
-                ts_ms: ts.saturating_mul(1000),
-                count: PAGE_SIZE as i32,
-            });
+            send_or_report(
+                hub(),
+                Command::FetchOlderHistory {
+                    chat,
+                    oldest_msg_id: oldest_id,
+                    from_me,
+                    ts_ms: ts.saturating_mul(1000),
+                    count: PAGE_SIZE as i32,
+                },
+            );
             return;
         }
         let first = self.as_mut().rust().state.rows().len() as i32;
@@ -1556,49 +1578,72 @@ impl qobject::MessageModel {
     }
 
     fn edit_message(&self, chat_jid: &QString, target_id: &QString, body: &QString) {
-        hub().send(edit_command(
-            &chat_jid.to_string(),
-            &target_id.to_string(),
-            &body.to_string(),
-        ));
+        send_or_report(
+            hub(),
+            edit_command(
+                &chat_jid.to_string(),
+                &target_id.to_string(),
+                &body.to_string(),
+            ),
+        );
     }
 
     fn revoke_message(&self, chat_jid: &QString, target_id: &QString) {
-        hub().send(Command::RevokeMessage {
-            chat: chat_jid.to_string(),
-            target_id: target_id.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::RevokeMessage {
+                chat: chat_jid.to_string(),
+                target_id: target_id.to_string(),
+            },
+        );
     }
 
     fn delete_message_for_me(&self, chat_jid: &QString, target_id: &QString) {
-        hub().send(Command::DeleteMessageForMe {
-            chat: chat_jid.to_string(),
-            target_id: target_id.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::DeleteMessageForMe {
+                chat: chat_jid.to_string(),
+                target_id: target_id.to_string(),
+            },
+        );
     }
 
     fn react_to_message(&self, chat_jid: &QString, target_id: &QString, emoji: &QString) {
-        hub().send(Command::ReactToMessage {
-            chat: chat_jid.to_string(),
-            target_id: target_id.to_string(),
-            emoji: emoji.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::ReactToMessage {
+                chat: chat_jid.to_string(),
+                target_id: target_id.to_string(),
+                emoji: emoji.to_string(),
+            },
+        );
     }
 
     fn star_message(&self, chat_jid: &QString, target_id: &QString, starred: bool) {
-        hub().send(Command::StarMessage {
-            chat: chat_jid.to_string(),
-            target_id: target_id.to_string(),
-            starred,
-        });
+        send_or_report(
+            hub(),
+            Command::StarMessage {
+                chat: chat_jid.to_string(),
+                target_id: target_id.to_string(),
+                starred,
+            },
+        );
     }
 
-    fn forward_message(&self, to_chat_jid: &QString, from_chat_jid: &QString, target_id: &QString) {
-        hub().send(forward_command(
-            &to_chat_jid.to_string(),
-            &from_chat_jid.to_string(),
-            &target_id.to_string(),
-        ));
+    fn forward_message(
+        &self,
+        to_chat_jid: &QString,
+        from_chat_jid: &QString,
+        target_id: &QString,
+    ) -> bool {
+        send_or_report(
+            hub(),
+            forward_command(
+                &to_chat_jid.to_string(),
+                &from_chat_jid.to_string(),
+                &target_id.to_string(),
+            ),
+        )
     }
 
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
@@ -2346,6 +2391,22 @@ mod tests {
             let fwd = forward_command("b@s.whatsapp.net", "a@s.whatsapp.net", "m1");
             assert!(seen.insert(req_of(&fwd)), "forward id reused");
         }
+    }
+
+    #[test]
+    fn send_text_reports_false_without_a_hub_receiver() {
+        // M-I14: with no backend command receiver the composer send must
+        // report failure (QML keeps the text) instead of dropping it.
+        use crate::backend::messages::Hub;
+        let hub = Hub::new();
+        assert!(!try_send_text(&hub, "a@s.whatsapp.net", "hi", ""));
+        // Blank bodies never dispatch, receiver or not.
+        assert!(!try_send_text(&hub, "a@s.whatsapp.net", "  ", ""));
+        // With a receiver the command lands and the result is success.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.set_command_sender(tx);
+        assert!(try_send_text(&hub, "a@s.whatsapp.net", "hi", ""));
+        assert!(matches!(rx.try_recv(), Ok(Command::SendText { .. })));
     }
 
     #[test]

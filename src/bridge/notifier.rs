@@ -15,6 +15,7 @@ use rusqlite::Connection;
 use crate::backend::messages::{
     Command, DomainEvent, EventSink, ReceivedMessage, hub, next_req_id,
 };
+use crate::bridge::chat_list_model::send_or_report;
 use crate::store::{chats, names};
 
 /// Build the send for an inline notification reply, or `None` when the text
@@ -163,14 +164,17 @@ impl qobject::NotifierBridge {
         else {
             return;
         };
-        hub().send(cmd);
+        send_or_report(hub(), cmd);
     }
 
     fn mark_read(self: Pin<&mut Self>, chat_jid: &QString) {
-        hub().send(mark_read_command(
-            &chat_jid.to_string(),
-            crate::bridge::chat_list_model::now_secs(),
-        ));
+        send_or_report(
+            hub(),
+            mark_read_command(
+                &chat_jid.to_string(),
+                crate::bridge::chat_list_model::now_secs(),
+            ),
+        );
     }
 
     /// Fan inbound messages out to QML: resolve each survivor against the
