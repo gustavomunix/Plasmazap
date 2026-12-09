@@ -1043,6 +1043,12 @@ async fn recv_link(rx: &mut Option<mpsc::UnboundedReceiver<DomainEvent>>) -> Opt
     }
 }
 
+/// True when `path` exists and holds bytes (M-C4 key-loss guard): a
+/// zero-byte placeholder is not existing data, a non-empty file is.
+fn db_file_has_data(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
 /// True when some DM row still shows an empty or phone-fallback name: the
 /// mirror missed contact sources (restored database, dropped events) and a
 /// contact-collection snapshot may repair it. Group rows resolve through
@@ -1223,8 +1229,30 @@ impl Actor {
     /// names are backfilled once here, so they gain names without re-pairing.
     /// Also retains the key bytes for the P2-1 encrypted media cache.
     async fn prepare(&mut self, paths: &AccountPaths, id: &str) -> Option<(DbKey, SharedDb)> {
-        let key = match get_or_create_key(self.deps.keys.as_ref(), id).await {
-            Ok(k) => k,
+        // M-C4 (F5a): never mint over existing data. A lost keystore entry
+        // with non-empty `app.db`/`whatsapp.db` on disk means the account
+        // already holds history sealed under the lost key; minting a new
+        // one would fail `WrongKey` forever. Surface a distinct KeyLost
+        // error instead — fresh pairing (no data files yet) still mints.
+        let key = match self.deps.keys.get(id).await {
+            Ok(Some(k)) => k,
+            Ok(None) => {
+                if db_file_has_data(&paths.app_db) || db_file_has_data(&paths.whatsapp_db) {
+                    self.error(
+                        ErrorCode::Keystore,
+                        "database key missing for existing account data; \
+                         refusing to mint a new key",
+                    );
+                    return None;
+                }
+                match get_or_create_key(self.deps.keys.as_ref(), id).await {
+                    Ok(k) => k,
+                    Err(e) => {
+                        self.error(ErrorCode::Keystore, e.to_string());
+                        return None;
+                    }
+                }
+            }
             Err(e) => {
                 self.error(ErrorCode::Keystore, e.to_string());
                 return None;
@@ -2711,6 +2739,55 @@ mod tests {
         assert_eq!(h.wait_events(1).await[0], DomainEvent::NeedsOnboarding);
         let root = h.shutdown().await;
         assert!(!root.path().join("accounts").exists());
+    }
+
+    /// M-C4 (F5a): a paired account whose keystore lost the key but whose
+    /// databases still hold data must fail with an explicit Keystore error
+    /// — minting a fresh key would seal the old data forever behind
+    /// `WrongKey`. The store stays empty and no link starts.
+    #[tokio::test]
+    async fn missing_key_over_existing_db_is_key_lost_not_reminted() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("acc1", true)], "acc1");
+        let paths = account_paths(root.path(), "acc1");
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        std::fs::write(&paths.app_db, b"existing encrypted data").unwrap();
+        let h = spawn_with(root, MemoryStore::default());
+        let events = h.wait_events(1).await;
+        assert!(
+            matches!(&events[0], DomainEvent::Error { code: ErrorCode::Keystore, message } if message.contains("key")),
+            "expected KeyLost Keystore error, got {events:?}"
+        );
+        assert!(
+            h.keys.get("acc1").await.unwrap().is_none(),
+            "no key may be minted over existing data"
+        );
+        assert!(
+            h.link.starts.lock().unwrap().is_empty(),
+            "link must not start without the real key"
+        );
+        h.shutdown().await;
+    }
+
+    /// M-C4 (F5a): the same guard keys off `whatsapp.db`; an empty (0-byte)
+    /// placeholder file is not existing data, so fresh pairing still mints.
+    #[tokio::test]
+    async fn missing_key_over_empty_db_files_still_mints() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("acc1", true)], "acc1");
+        let paths = account_paths(root.path(), "acc1");
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        std::fs::write(&paths.app_db, b"").unwrap();
+        std::fs::write(&paths.whatsapp_db, b"").unwrap();
+        let h = spawn_with(root, MemoryStore::default());
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        assert!(
+            h.keys.get("acc1").await.unwrap().is_some(),
+            "fresh pairing with only empty placeholders must mint"
+        );
+        h.shutdown().await;
     }
 
     #[tokio::test]
