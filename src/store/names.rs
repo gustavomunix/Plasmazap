@@ -395,7 +395,7 @@ pub fn note_push_name(conn: &Connection, jid: &str, push_name: &str) {
          ON CONFLICT(jid) DO UPDATE SET push_name = excluded.push_name",
         rusqlite::params![canon, push],
     ) {
-        log::warn!("note_push_name contact failed for {canon}: {e}");
+        log::warn!("note_push_name contact failed: {e}");
     }
     set_chat_name(conn, &canon, push, NAME_RANK_PUSH);
 }
@@ -440,7 +440,7 @@ pub fn note_contact_name(
              ON CONFLICT(jid) DO UPDATE SET saved_name = excluded.saved_name",
             rusqlite::params![canon, saved],
         ) {
-            log::warn!("note_contact_name contact failed for {canon}: {e}");
+            log::warn!("note_contact_name contact failed: {e}");
         }
         // The materialized chat name follows the computed saved name (not the
         // raw sighting): ties rewrite the same value, never a stale one.
@@ -464,7 +464,7 @@ pub fn note_business_name(conn: &Connection, jid: &str, verified_name: &str) {
          ON CONFLICT(jid) DO UPDATE SET business_name = excluded.business_name",
         rusqlite::params![canon, name],
     ) {
-        log::warn!("note_business_name contact failed for {canon}: {e}");
+        log::warn!("note_business_name contact failed: {e}");
     }
     set_chat_name(conn, &canon, name, NAME_RANK_BUSINESS);
 }
@@ -493,7 +493,7 @@ pub fn set_chat_name(conn: &Connection, jid: &str, candidate: &str, rank: i64) {
         "UPDATE chats SET name = ?2 WHERE jid = ?1",
         rusqlite::params![canon, candidate],
     ) {
-        log::warn!("set_chat_name failed for {canon}: {e}");
+        log::warn!("set_chat_name failed: {e}");
     }
 }
 
@@ -524,7 +524,7 @@ pub fn note_group_subject(conn: &Connection, jid: &str, subject: &str) {
          ON CONFLICT(jid) DO UPDATE SET subject = excluded.subject",
         rusqlite::params![canon, subject],
     ) {
-        log::warn!("note_group_subject failed for {canon}: {e}");
+        log::warn!("note_group_subject failed: {e}");
     }
     set_chat_name(conn, &canon, subject, NAME_RANK_SUBJECT);
 }
@@ -561,7 +561,7 @@ pub fn backfill_chat_names(conn: &Connection) -> Vec<String> {
         ) {
             Ok(1) => changed.push(jid),
             Ok(_) => {}
-            Err(e) => log::warn!("backfill_chat_names failed for {jid}: {e}"),
+            Err(e) => log::warn!("backfill_chat_names failed: {e}"),
         }
     }
     changed

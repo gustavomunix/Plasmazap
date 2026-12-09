@@ -82,17 +82,17 @@ pub fn write_avatar(
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
-        log::warn!("write_avatar: cannot create {}: {e}", parent.display());
+        log::warn!("write_avatar: cannot create dir: {e}");
         return None;
     }
     let tmp = path.with_extension("tmp");
     if let Err(e) = std::fs::write(&tmp, bytes) {
-        log::warn!("write_avatar: cannot stage {}: {e}", tmp.display());
+        log::warn!("write_avatar: cannot stage file: {e}");
         return None;
     }
     if let Err(e) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
-        log::warn!("write_avatar: cannot cache {}: {e}", path.display());
+        log::warn!("write_avatar: cannot cache file: {e}");
         return None;
     }
     Some(path)
@@ -129,7 +129,7 @@ pub fn record_avatar(
         &sql,
         rusqlite::params![picture_id, path.to_string_lossy(), jid],
     ) {
-        log::warn!("record_avatar failed for {jid} in {table}: {e}");
+        log::warn!("record_avatar failed in {table}: {e}");
     }
 }
 
@@ -139,7 +139,7 @@ pub fn clear_avatar(conn: &Connection, owner: AvatarOwner, jid: &str) {
     let table = owner_table(owner);
     let sql = format!("UPDATE {table} SET avatar_id = NULL, avatar_path = NULL WHERE jid = ?1");
     if let Err(e) = conn.execute(&sql, [jid]) {
-        log::warn!("clear_avatar failed for {jid} in {table}: {e}");
+        log::warn!("clear_avatar failed in {table}: {e}");
     }
 }
 
@@ -183,7 +183,7 @@ pub fn record_self_avatar(conn: &Connection, account_id: &str, path: &Path) -> O
          ON CONFLICT(id) DO UPDATE SET avatar_path = excluded.avatar_path",
         rusqlite::params![account_id, path],
     ) {
-        log::warn!("record_self_avatar failed for {account_id}: {e}");
+        log::warn!("record_self_avatar failed: {e}");
         return None;
     }
     Some(path)

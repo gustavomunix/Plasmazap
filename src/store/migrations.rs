@@ -4,10 +4,10 @@
 use rusqlite::Connection;
 
 use super::StoreError;
-use super::schema::{V2_SCHEMA, V3_DELTA, V4_DELTA, V5_DELTA};
+use super::schema::{V2_SCHEMA, V3_DELTA, V4_DELTA, V5_DELTA, V6_DELTA};
 
 /// Current schema version stamped in `PRAGMA user_version`.
-pub const CURRENT_VERSION: i64 = 5;
+pub const CURRENT_VERSION: i64 = 6;
 
 /// Bring `conn` from any older version up to [`CURRENT_VERSION`], idempotently.
 pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
@@ -40,7 +40,12 @@ pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
     }
     if version <= 4 {
         conn.execute_batch(&format!(
-            "BEGIN;\n{V5_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
+            "BEGIN;\n{V5_DELTA}\nPRAGMA user_version = 5;\nCOMMIT;"
+        ))?;
+    }
+    if version <= 5 {
+        conn.execute_batch(&format!(
+            "BEGIN;\n{V6_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
         ))?;
     }
     Ok(())
@@ -53,14 +58,47 @@ mod tests {
 
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
+    /// M-I3 (F5b): v6 adds the `deleted_chats` tombstone table; the
+    /// runner stays idempotent on re-run.
     #[test]
-    fn fresh_db_is_v5_with_avatar_columns() {
+    fn v6_adds_deleted_chats_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'deleted_chats'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "missing table deleted_chats");
+        for col in ["jid", "deleted_ts"] {
+            let n: i64 = conn
+                .query_row(
+                    &format!(
+                        "SELECT count(*) FROM pragma_table_info('deleted_chats') WHERE name = '{col}'"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "deleted_chats lacks {col}");
+        }
+        apply_migrations(&conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_VERSION);
+    }
+
+    #[test]
+    fn fresh_db_is_v6_with_avatar_columns() {
         let dir = tempfile::tempdir().unwrap();
         let conn = open_p1(&dir.path().join("app.db"), KEY).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert_eq!(version, CURRENT_VERSION);
         for table in ["chats", "contacts"] {
             let n: i64 = conn

@@ -277,6 +277,18 @@ CREATE TABLE IF NOT EXISTS settings_kv(
 );
 ";
 
+/// v6 delta (M-I3/F5b intake tombstones): chats the user deleted stay
+/// remembered so a stale history-sync replay cannot resurrect them.
+/// `deleted_ts` is the wall-clock second of [`super::chats::delete_chat_row`];
+/// intake rows at or before it are skipped (see `chat_intake_blocked`).
+/// `CREATE TABLE IF NOT EXISTS` keeps re-runs idempotent.
+pub const V6_DELTA: &str = "
+CREATE TABLE IF NOT EXISTS deleted_chats(
+  jid TEXT PRIMARY KEY,
+  deleted_ts INTEGER NOT NULL DEFAULT 0
+);
+";
+
 /// Every table `V2_SCHEMA` must create (checked by `schema_v1_creates_all_tables`).
 pub const V2_TABLES: &[&str] = &[
     "account",

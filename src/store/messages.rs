@@ -35,45 +35,87 @@ pub struct MessageRow {
 /// (non-`from_me`) message at or past the chat watermark — older replays
 /// against a zeroed counter never re-inflate it, and duplicates never
 /// double-count (see `touch_chat_for_message`).
+///
+/// Thin bool wrapper over [`try_upsert_message`] for non-critical
+/// callers; storage failures degrade to `false` (and a warning).
 pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
+    match try_upsert_message(conn, msg) {
+        Ok(inserted) => inserted,
+        Err(e) => {
+            log::warn!("upsert_message failed: {e}");
+            false
+        }
+    }
+}
+
+/// Checked form of [`upsert_message`] (M-C2/F5b): `Ok(true)` = inserted,
+/// `Ok(false)` = duplicate key or intake skipped by a clear/delete
+/// tombstone (M-I3, see [`super::chats::chat_intake_blocked`]), and
+/// `Err` = storage failure, so critical callers (history ingest) can
+/// tell a real failure from a duplicate and roll back instead of ACK-ing
+/// a chunk that never landed. The blocked check reads the chat row on
+/// this same connection before the stub insert, so a skipped row never
+/// resurrects a cleared/deleted chat.
+///
+/// Expiry stamping (M-I4/F5b): when the chat row carries
+/// `ephemeral_secs` and the caller left `expires_at` unset, the row is
+/// stored with `expires_at = ts + ephemeral_secs` so
+/// [`sweep_expired`] can purge it. Intake `ts` is the documented
+/// approximation of the read time (the true read receipt lands later,
+/// if at all); an explicit caller-provided `expires_at` always wins.
+pub fn try_upsert_message(conn: &Connection, msg: &MessageRow) -> Result<bool, rusqlite::Error> {
     let chat = super::chats::resolve_canonical(conn, &msg.chat);
     let sender = super::chats::resolve_canonical(conn, &msg.sender);
-    if let Err(e) = conn.execute(
+    if super::chats::chat_intake_blocked(conn, &chat, msg.ts) {
+        return Ok(false);
+    }
+    conn.execute(
         "INSERT INTO chats(jid) VALUES (?1) ON CONFLICT(jid) DO NOTHING",
         [&chat],
-    ) {
-        log::warn!("upsert_message stub chat failed for {chat}: {e}");
-        return false;
-    }
+    )?;
     // The `media_id` FK requires the index row first: stub a `pending`
     // entry when the transfer lot has not indexed this id yet, so intake
     // never drops a media row (dangling ids used to fail the insert and —
     // on the hook path — roll back the whole batch). Existing index rows
     // are never touched (`DO NOTHING` keeps their CDN columns intact).
-    if let Some(media_id) = msg.media_id.as_deref()
-        && let Err(e) = conn.execute(
+    if let Some(media_id) = msg.media_id.as_deref() {
+        conn.execute(
             "INSERT INTO media(id, state) VALUES (?1, 'pending') ON CONFLICT(id) DO NOTHING",
             [media_id],
-        )
-    {
-        log::warn!("upsert_message media stub failed for {chat}: {e}");
-        return false;
+        )?;
     }
     // Signal traffic (`poll_vote`/`event_response` rows from translate):
     // fold the ballot/response into its table and keep no timeline row, so
     // every intake path (live + history sync) stays clean with no actor
     // changes. The parent id rides `body`, the voter is `sender`.
     if msg.kind == "poll_vote" {
-        let changed = record_poll_vote(conn, &chat, &msg.body, &sender, "", msg.ts);
+        // Checked recorder (review r0): a storage failure propagates as
+        // Err instead of masquerading as a duplicate ballot.
+        let changed = try_record_poll_vote(conn, &chat, &msg.body, &sender, "", msg.ts)?;
         touch_chat_for_message(conn, &chat, msg.ts, changed && !msg.from_me);
-        return changed;
+        return Ok(changed);
     }
     if msg.kind == "event_response" {
-        let changed = record_event_response(conn, &chat, &msg.body, &sender, "", msg.ts);
+        let changed = try_record_event_response(conn, &chat, &msg.body, &sender, "", msg.ts)?;
         touch_chat_for_message(conn, &chat, msg.ts, changed && !msg.from_me);
-        return changed;
+        return Ok(changed);
     }
-    let inserted = match conn.execute(
+    // M-I4 (F5b): stamp the disappearing-timer deadline from the chat
+    // row when the caller did not provide one (see the fn doc).
+    let expires_at = msg.expires_at.or_else(|| {
+        let ephemeral_secs: Option<i64> = conn
+            .query_row(
+                "SELECT ephemeral_secs FROM chats WHERE jid = ?1",
+                [&chat],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        ephemeral_secs
+            .filter(|secs| *secs > 0)
+            .map(|secs| msg.ts + secs)
+    });
+    let inserted = conn.execute(
         "INSERT INTO messages(chat, id, sender, from_me, ts, server_ts, kind, body,
             content_blob, quoted_chat, quoted_id, edited_ts, revoked, status,
             starred, view_once, expires_at, media_id)
@@ -96,18 +138,12 @@ pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
             msg.status,
             msg.starred,
             msg.view_once,
-            msg.expires_at,
+            expires_at,
             msg.media_id,
         ],
-    ) {
-        Ok(n) => n == 1,
-        Err(e) => {
-            log::warn!("upsert_message failed for {}:{}: {e}", chat, msg.id);
-            return false;
-        }
-    };
+    )? == 1;
     touch_chat_for_message(conn, &chat, msg.ts, inserted && !msg.from_me);
-    inserted
+    Ok(inserted)
 }
 
 /// Advance the chat row for one message intake: `last_ts` is the newest seen
@@ -130,7 +166,7 @@ fn touch_chat_for_message(conn: &Connection, chat: &str, ts: i64, count_unread: 
          WHERE jid = ?1",
         rusqlite::params![chat, ts, if count_unread { 1 } else { 0 }],
     ) {
-        log::warn!("touch_chat_for_message failed for {chat}: {e}");
+        log::warn!("touch_chat_for_message failed: {e}");
     }
 }
 
@@ -195,7 +231,7 @@ pub fn page_messages(conn: &Connection, chat: &str, before_ts: i64, limit: i64) 
     }) {
         Ok(rows) => rows,
         Err(e) => {
-            log::warn!("page_messages failed for {chat}: {e}");
+            log::warn!("page_messages failed: {e}");
             Vec::new()
         }
     }
@@ -215,34 +251,42 @@ pub fn record_poll_vote(
     options_hash: &str,
     ts: i64,
 ) -> bool {
+    match try_record_poll_vote(conn, chat, poll_id, voter, options_hash, ts) {
+        Ok(changed) => changed,
+        Err(e) => {
+            log::warn!("record_poll_vote failed: {e}");
+            false
+        }
+    }
+}
+
+/// Checked form of [`record_poll_vote`] (review r0): storage failures
+/// surface as `Err` instead of a duplicate-looking `false`, so
+/// [`try_upsert_message`]'s signal branch keeps the checked contract.
+pub fn try_record_poll_vote(
+    conn: &Connection,
+    chat: &str,
+    poll_id: &str,
+    voter: &str,
+    options_hash: &str,
+    ts: i64,
+) -> Result<bool, rusqlite::Error> {
     let chat = super::chats::resolve_canonical(conn, chat);
     let voter = super::chats::resolve_canonical(conn, voter);
-    let new = match conn.execute(
+    let new = conn.execute(
         "INSERT INTO poll_votes(chat, poll_id, voter, options_hash, ts)
          VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(chat, poll_id, voter) DO NOTHING",
         rusqlite::params![chat, poll_id, voter, options_hash, ts],
-    ) {
-        Ok(n) => n == 1,
-        Err(e) => {
-            log::warn!("record_poll_vote failed for {chat}:{poll_id}: {e}");
-            return false;
-        }
-    };
+    )? == 1;
     if new {
-        return true;
+        return Ok(true);
     }
-    match conn.execute(
+    Ok(conn.execute(
         "UPDATE poll_votes SET options_hash = ?4, ts = ?5
          WHERE chat = ?1 AND poll_id = ?2 AND voter = ?3
            AND options_hash != ?4",
         rusqlite::params![chat, poll_id, voter, options_hash, ts],
-    ) {
-        Ok(n) => n == 1,
-        Err(e) => {
-            log::warn!("record_poll_vote update failed for {chat}:{poll_id}: {e}");
-            false
-        }
-    }
+    )? == 1)
 }
 
 /// `(options_hash, ballots)` per hash for one poll, sealed `""` included.
@@ -258,7 +302,7 @@ pub fn poll_vote_counts(conn: &Connection, chat: &str, poll_id: &str) -> Vec<(St
             .map(|rows| rows.collect::<Result<Vec<_>, _>>().unwrap_or_default())
             .unwrap_or_default(),
         Err(e) => {
-            log::warn!("poll_vote_counts failed for {chat}:{poll_id}: {e}");
+            log::warn!("poll_vote_counts failed: {e}");
             Vec::new()
         }
     }
@@ -275,35 +319,42 @@ pub fn record_event_response(
     response: &str,
     ts: i64,
 ) -> bool {
+    match try_record_event_response(conn, chat, event_id, participant, response, ts) {
+        Ok(changed) => changed,
+        Err(e) => {
+            log::warn!("record_event_response failed: {e}");
+            false
+        }
+    }
+}
+
+/// Checked form of [`record_event_response`] (review r0): storage
+/// failures surface as `Err` instead of a duplicate-looking `false`.
+pub fn try_record_event_response(
+    conn: &Connection,
+    chat: &str,
+    event_id: &str,
+    participant: &str,
+    response: &str,
+    ts: i64,
+) -> Result<bool, rusqlite::Error> {
     let chat = super::chats::resolve_canonical(conn, chat);
     let participant = super::chats::resolve_canonical(conn, participant);
-    let new = match conn.execute(
+    let new = conn.execute(
         "INSERT INTO event_responses(chat, event_id, participant, response, ts)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(chat, event_id, participant) DO NOTHING",
         rusqlite::params![chat, event_id, participant, response, ts],
-    ) {
-        Ok(n) => n == 1,
-        Err(e) => {
-            log::warn!("record_event_response failed for {chat}:{event_id}: {e}");
-            return false;
-        }
-    };
+    )? == 1;
     if new {
-        return true;
+        return Ok(true);
     }
-    match conn.execute(
+    Ok(conn.execute(
         "UPDATE event_responses SET response = ?4, ts = ?5
          WHERE chat = ?1 AND event_id = ?2 AND participant = ?3
            AND response != ?4",
         rusqlite::params![chat, event_id, participant, response, ts],
-    ) {
-        Ok(n) => n == 1,
-        Err(e) => {
-            log::warn!("record_event_response update failed for {chat}:{event_id}: {e}");
-            false
-        }
-    }
+    )? == 1)
 }
 
 /// `(response, count)` per response string for one event.
@@ -319,7 +370,7 @@ pub fn event_response_counts(conn: &Connection, chat: &str, event_id: &str) -> V
             .map(|rows| rows.collect::<Result<Vec<_>, _>>().unwrap_or_default())
             .unwrap_or_default(),
         Err(e) => {
-            log::warn!("event_response_counts failed for {chat}:{event_id}: {e}");
+            log::warn!("event_response_counts failed: {e}");
             Vec::new()
         }
     }
@@ -348,7 +399,7 @@ pub fn consume_view_once(
         "UPDATE messages SET body = '', media_id = NULL WHERE chat = ?1 AND id = ?2",
         rusqlite::params![chat, id],
     ) {
-        log::warn!("consume_view_once failed for {chat}:{id}: {e}");
+        log::warn!("consume_view_once failed: {e}");
         return None;
     }
     Some((body, media_id))
@@ -381,14 +432,14 @@ pub fn set_ephemeral_secs(conn: &Connection, chat: &str, secs: Option<i64>) {
         "INSERT INTO chats(jid) VALUES (?1) ON CONFLICT(jid) DO NOTHING",
         [&chat],
     ) {
-        log::warn!("set_ephemeral_secs stub failed for {chat}: {e}");
+        log::warn!("set_ephemeral_secs stub failed: {e}");
         return;
     }
     if let Err(e) = conn.execute(
         "UPDATE chats SET ephemeral_secs = ?2 WHERE jid = ?1",
         rusqlite::params![chat, secs],
     ) {
-        log::warn!("set_ephemeral_secs failed for {chat}: {e}");
+        log::warn!("set_ephemeral_secs failed: {e}");
     }
 }
 
@@ -409,8 +460,34 @@ pub fn set_receipt(
            kind = excluded.kind, ts = excluded.ts",
         (chat, msg_id, participant, kind, ts),
     ) {
-        log::warn!("set_receipt failed for {chat}:{msg_id}: {e}");
+        log::warn!("set_receipt failed: {e}");
     }
+}
+
+/// Unreceipted inbound rows of `chat` at or before `up_to_ts`, oldest
+/// first, as `(sender, id)` pairs — the read-receipt watermark query
+/// (M-I9/F5b). A row counts as receipted once any `receipts` row exists
+/// for `(chat, id)` (anti-join), so re-running `mark_read` only re-sends
+/// what the phone has not acknowledged yet; F5a batches the sends.
+/// Storage errors surface as `Err` (never a fake empty watermark).
+pub fn unreceipted_inbound(
+    conn: &Connection,
+    chat: &str,
+    up_to_ts: i64,
+) -> Result<Vec<(String, String)>, rusqlite::Error> {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    let mut stmt = conn.prepare_cached(
+        "SELECT sender, id FROM messages
+         WHERE chat = ?1 AND from_me = 0 AND ts <= ?2
+           AND NOT EXISTS (
+             SELECT 1 FROM receipts r
+             WHERE r.chat = messages.chat AND r.msg_id = messages.id)
+         ORDER BY ts, rowid",
+    )?;
+    let rows = stmt.query_map((canon, up_to_ts), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    rows.collect()
 }
 
 /// One message row by `(chat, id)` (Task 19: the message-ops target
@@ -484,7 +561,7 @@ pub fn apply_edit(
          WHERE chat = ?1 AND id = ?2 AND (edited_ts IS NULL OR edited_ts <= ?5)",
         rusqlite::params![canon, target_id, body, kind, ts],
     ) {
-        log::warn!("apply_edit failed for {canon}:{target_id}: {e}");
+        log::warn!("apply_edit failed: {e}");
         return false;
     }
     let _ = conn.execute(
@@ -503,7 +580,7 @@ pub fn apply_revoke(conn: &Connection, chat: &str, target_id: &str) -> bool {
         "UPDATE messages SET revoked = 1, kind = 'revoked' WHERE chat = ?1 AND id = ?2",
         rusqlite::params![canon, target_id],
     ) {
-        log::warn!("apply_revoke failed for {canon}:{target_id}: {e}");
+        log::warn!("apply_revoke failed: {e}");
         return false;
     }
     message_by_id(conn, &canon, target_id).is_some()
@@ -539,7 +616,7 @@ pub fn set_reaction(
         .map(|_| ())
     };
     if let Err(e) = out {
-        log::warn!("set_reaction failed for {canon}:{msg_id}: {e}");
+        log::warn!("set_reaction failed: {e}");
     }
 }
 
@@ -619,7 +696,7 @@ pub fn set_starred(conn: &Connection, chat: &str, msg_id: &str, starred: bool) -
         "UPDATE messages SET starred = ?3 WHERE chat = ?1 AND id = ?2",
         rusqlite::params![canon, msg_id, starred],
     ) {
-        log::warn!("set_starred failed for {canon}:{msg_id}: {e}");
+        log::warn!("set_starred failed: {e}");
         return false;
     }
     message_by_id(conn, &canon, msg_id).is_some()
@@ -649,7 +726,7 @@ pub fn delete_message_local(conn: &Connection, chat: &str, msg_id: &str) -> bool
     ) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("delete_message_local failed for {canon}:{msg_id}: {e}");
+            log::warn!("delete_message_local failed: {e}");
             false
         }
     }
@@ -1281,5 +1358,211 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v, None);
+    }
+
+    /// M-C2 (F5b): the checked upsert distinguishes inserted / duplicate /
+    /// storage failure; the bool wrapper keeps the old contract.
+    #[test]
+    fn try_upsert_distinguishes_insert_duplicate_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut m = msg("checked1");
+        m.ts = 100;
+        assert!(try_upsert_message(&conn, &m).unwrap());
+        assert!(!try_upsert_message(&conn, &m).unwrap());
+        assert!(!upsert_message(&conn, &m));
+        // Storage failure surfaces as Err (never a fake duplicate) and
+        // the wrapper degrades to false.
+        conn.execute_batch("DROP TABLE messages").unwrap();
+        let mut broken = msg("checked2");
+        broken.ts = 200;
+        assert!(try_upsert_message(&conn, &broken).is_err());
+        assert!(!upsert_message(&conn, &broken));
+    }
+
+    /// Review r0 (M-C2 remainder): signal kinds (`poll_vote` /
+    /// `event_response`) must surface storage failures as `Err` from the
+    /// checked upsert, never fake a duplicate `Ok(false)`.
+    #[test]
+    fn try_upsert_signal_kinds_propagate_storage_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Happy path + duplicate ballot still distinguishable.
+        let mut ballot = msg("ballot1");
+        ballot.kind = "poll_vote".to_string();
+        ballot.body = "poll1".to_string();
+        ballot.ts = 100;
+        assert!(try_upsert_message(&conn, &ballot).unwrap());
+        assert!(!try_upsert_message(&conn, &ballot).unwrap());
+        // Storage failure on the signal table must be Err, not Ok(false).
+        conn.execute_batch("DROP TABLE poll_votes").unwrap();
+        let mut ballot2 = msg("ballot2");
+        ballot2.kind = "poll_vote".to_string();
+        ballot2.body = "poll1".to_string();
+        ballot2.ts = 200;
+        assert!(try_upsert_message(&conn, &ballot2).is_err());
+        assert!(!upsert_message(&conn, &ballot2));
+        assert!(try_record_poll_vote(&conn, "chat1@s.whatsapp.net", "poll1", "v", "", 1).is_err());
+        assert!(!record_poll_vote(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "poll1",
+            "v",
+            "",
+            1
+        ));
+
+        // Same contract for event responses.
+        let mut rsvp = msg("rsvp1");
+        rsvp.kind = "event_response".to_string();
+        rsvp.body = "event1".to_string();
+        rsvp.ts = 100;
+        assert!(try_upsert_message(&conn, &rsvp).unwrap());
+        assert!(!try_upsert_message(&conn, &rsvp).unwrap());
+        conn.execute_batch("DROP TABLE event_responses").unwrap();
+        let mut rsvp2 = msg("rsvp2");
+        rsvp2.kind = "event_response".to_string();
+        rsvp2.body = "event1".to_string();
+        rsvp2.ts = 200;
+        assert!(try_upsert_message(&conn, &rsvp2).is_err());
+        assert!(!upsert_message(&conn, &rsvp2));
+        assert!(
+            try_record_event_response(&conn, "chat1@s.whatsapp.net", "event1", "v", "", 1).is_err()
+        );
+        assert!(!record_event_response(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "event1",
+            "v",
+            "",
+            1
+        ));
+    }
+
+    /// M-I3 (F5b): intake at or before a clear (or delete tombstone) is
+    /// skipped without resurrecting the chat or its counters; fresh rows
+    /// land, and a re-added chat accepts rows again.
+    #[test]
+    fn upsert_skips_cleared_and_deleted_intake() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let chat = "chat1@s.whatsapp.net";
+        let mut first = msg("m1");
+        first.ts = 1000;
+        assert!(upsert_message(&conn, &first));
+        assert!(crate::store::chats::clear_chat_row(&conn, chat, 5000));
+        for (id, ts) in [("stale", 4000), ("boundary", 5000)] {
+            let mut m = msg(id);
+            m.ts = ts;
+            assert!(
+                !try_upsert_message(&conn, &m).unwrap(),
+                "{id} at {ts} must be skipped"
+            );
+            assert!(message_by_id(&conn, chat, id).is_none());
+        }
+        // Skipped rows never advanced the counters the clear zeroed.
+        assert_eq!(chat_meta(&conn, chat).1, 0);
+        let mut fresh = msg("fresh");
+        fresh.ts = 5001;
+        assert!(try_upsert_message(&conn, &fresh).unwrap());
+        assert!(message_by_id(&conn, chat, "fresh").is_some());
+        // Delete: stale rows stay out and the chat row is not resurrected
+        // by the stub insert.
+        assert!(crate::store::chats::delete_chat_row(&conn, chat));
+        let mut stale2 = msg("stale2");
+        stale2.ts = 1000;
+        assert!(!try_upsert_message(&conn, &stale2).unwrap());
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chats, 0);
+        // Re-add clears the tombstone; new rows land again.
+        crate::store::chats::upsert_chat(
+            &conn,
+            &crate::store::chats::ChatRow {
+                jid: chat.to_string(),
+                ..Default::default()
+            },
+        );
+        let mut after = msg("after-readd");
+        after.ts = 6000;
+        assert!(try_upsert_message(&conn, &after).unwrap());
+    }
+
+    /// M-I9 (F5b): the watermark query returns only unreceipted inbound
+    /// rows at or before `up_to_ts`, oldest first; storage errors surface.
+    #[test]
+    fn unreceipted_inbound_excludes_receipted_and_future_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let chat = "chat1@s.whatsapp.net";
+        for (id, ts, from_me) in [
+            ("m1", 100, false),
+            ("m2", 200, false),
+            ("m3", 300, false),
+            ("m4", 150, true),
+        ] {
+            let mut m = msg(id);
+            m.ts = ts;
+            m.from_me = from_me;
+            assert!(upsert_message(&conn, &m));
+        }
+        set_receipt(&conn, chat, "m2", "other@s.whatsapp.net", "read", 250);
+        assert_eq!(
+            unreceipted_inbound(&conn, chat, 250).unwrap(),
+            [("other@s.whatsapp.net".to_string(), "m1".to_string())]
+        );
+        assert_eq!(
+            unreceipted_inbound(&conn, chat, 300).unwrap(),
+            [
+                ("other@s.whatsapp.net".to_string(), "m1".to_string()),
+                ("other@s.whatsapp.net".to_string(), "m3".to_string()),
+            ]
+        );
+        set_receipt(&conn, chat, "m1", "other@s.whatsapp.net", "read", 400);
+        set_receipt(&conn, chat, "m3", "other@s.whatsapp.net", "read", 400);
+        assert!(unreceipted_inbound(&conn, chat, 300).unwrap().is_empty());
+        conn.execute_batch("DROP TABLE receipts").unwrap();
+        assert!(unreceipted_inbound(&conn, chat, 300).is_err());
+    }
+
+    /// M-I4 (F5b): intake stamps `expires_at = ts + ephemeral_secs` from
+    /// the chat row; chats without a timer store NULL, and an explicit
+    /// caller-provided deadline is respected.
+    #[test]
+    fn expires_at_stamped_from_chat_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        set_ephemeral_secs(&conn, "chat1@s.whatsapp.net", Some(60));
+        let mut timed = msg("timed");
+        timed.ts = 1000;
+        assert!(upsert_message(&conn, &timed));
+        assert_eq!(
+            message_by_id(&conn, "chat1@s.whatsapp.net", "timed")
+                .unwrap()
+                .expires_at,
+            Some(1060)
+        );
+        let mut explicit = msg("explicit");
+        explicit.ts = 1000;
+        explicit.expires_at = Some(9999);
+        assert!(upsert_message(&conn, &explicit));
+        assert_eq!(
+            message_by_id(&conn, "chat1@s.whatsapp.net", "explicit")
+                .unwrap()
+                .expires_at,
+            Some(9999)
+        );
+        // No timer on this chat: expires_at stays NULL.
+        let mut plain = msg("plain");
+        plain.chat = "plain@s.whatsapp.net".to_string();
+        plain.ts = 1000;
+        assert!(upsert_message(&conn, &plain));
+        assert_eq!(
+            message_by_id(&conn, "plain@s.whatsapp.net", "plain")
+                .unwrap()
+                .expires_at,
+            None
+        );
     }
 }

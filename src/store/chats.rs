@@ -112,7 +112,7 @@ pub fn ensure_dm_chat(conn: &Connection, input: &str, saved_name: &str) -> Optio
         "INSERT INTO chats(jid, kind) VALUES (?1, 'dm') ON CONFLICT(jid) DO NOTHING",
         [&jid],
     ) {
-        log::warn!("ensure_dm_chat stub failed for {jid}: {e}");
+        log::warn!("ensure_dm_chat stub failed: {e}");
         return None;
     }
     let wanted = saved_name.trim();
@@ -215,7 +215,13 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
         ],
     );
     if let Err(e) = r {
-        log::warn!("upsert_chat failed for {jid}: {e}");
+        log::warn!("upsert_chat failed: {e}");
+        return;
+    }
+    // M-I3 (F5b): a genuine re-add clears any `deleted_chats` tombstone
+    // so intake for the chat flows again (see `delete_chat_row`).
+    if let Err(e) = conn.execute("DELETE FROM deleted_chats WHERE jid = ?1", [&jid]) {
+        log::warn!("upsert_chat tombstone clear failed: {e}");
     }
 }
 
@@ -231,7 +237,7 @@ pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
         Ok(Some(canonical)) => return canonical,
         Ok(None) => {}
         Err(e) => {
-            log::warn!("resolve_canonical lookup failed for {jid}: {e}");
+            log::warn!("resolve_canonical lookup failed: {e}");
             return jid.to_string();
         }
     }
@@ -269,17 +275,17 @@ pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
                     continue;
                 }
                 if let Err(e) = record_alias(conn, jid, canonical) {
-                    log::warn!("resolve_canonical record failed for {jid}: {e}");
+                    log::warn!("resolve_canonical record failed: {e}");
                 }
                 return canonical.clone();
             }
             if let Err(e) = record_alias(conn, jid, jid) {
-                log::warn!("resolve_canonical record failed for {jid}: {e}");
+                log::warn!("resolve_canonical record failed: {e}");
             }
             jid.to_string()
         }
         Err(e) => {
-            log::warn!("resolve_canonical scan failed for {jid}: {e}");
+            log::warn!("resolve_canonical scan failed: {e}");
             jid.to_string()
         }
     }
@@ -302,7 +308,7 @@ pub fn link_alias(conn: &Connection, alias: &str, canonical: &str) {
          ON CONFLICT(alias) DO UPDATE SET canonical = excluded.canonical",
         [alias, canonical],
     ) {
-        log::warn!("link_alias failed for {alias}: {e}");
+        log::warn!("link_alias failed: {e}");
         return;
     }
     migrate_alias_data(conn, alias, canonical);
@@ -315,11 +321,11 @@ fn move_column(conn: &Connection, table: &str, column: &str, alias: &str, canoni
     let update = format!("UPDATE OR IGNORE {table} SET {column} = ?2 WHERE {column} = ?1");
     let delete = format!("DELETE FROM {table} WHERE {column} = ?1");
     if let Err(e) = conn.execute(&update, [alias, canonical]) {
-        log::warn!("migrate {table}.{column} failed for {alias}: {e}");
+        log::warn!("migrate {table}.{column} failed: {e}");
         return;
     }
     if let Err(e) = conn.execute(&delete, [alias]) {
-        log::warn!("migrate {table}.{column} cleanup failed for {alias}: {e}");
+        log::warn!("migrate {table}.{column} cleanup failed: {e}");
     }
 }
 
@@ -372,7 +378,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
             [canonical],
         )
     {
-        log::warn!("migrate canonical stub failed for {canonical}: {e}");
+        log::warn!("migrate canonical stub failed: {e}");
         return;
     }
     // Side tables move first: the chats merge below deletes the alias row,
@@ -451,7 +457,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
             },
         );
         if let Err(e) = conn.execute("DELETE FROM contacts WHERE jid = ?1", [alias]) {
-            log::warn!("migrate contacts cleanup failed for {alias}: {e}");
+            log::warn!("migrate contacts cleanup failed: {e}");
         }
     }
     // Chats: merge into one canonical row. Without a canonical row the
@@ -552,7 +558,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
         if upsert_merged_chat(conn, &merged).is_ok()
             && let Err(e) = conn.execute("DELETE FROM chats WHERE jid = ?1", [alias])
         {
-            log::warn!("migrate chats cleanup failed for {alias}: {e}");
+            log::warn!("migrate chats cleanup failed: {e}");
         }
     }
 }
@@ -597,7 +603,7 @@ fn upsert_merged_chat(conn: &Connection, chat: &ChatRow) -> Result<(), rusqlite:
         ],
     );
     if let Err(e) = &r {
-        log::warn!("upsert_merged_chat failed for {}: {e}", chat.jid);
+        log::warn!("upsert_merged_chat failed: {e}");
     }
     r.map(|_| ())
 }
@@ -612,7 +618,7 @@ pub fn pn_for_lid(conn: &Connection, jid: &str) -> Option<String> {
     match lookup_alias(conn, jid) {
         Ok(Some(canon)) if domain_part(&canon) == "s.whatsapp.net" => return Some(canon),
         Err(e) => {
-            log::warn!("pn_for_lid lookup failed for {jid}: {e}");
+            log::warn!("pn_for_lid lookup failed: {e}");
             return None;
         }
         _ => {}
@@ -806,7 +812,7 @@ fn update_one(conn: &Connection, sql: &str, jid: &str, value: i64) -> bool {
     match conn.execute(sql, rusqlite::params![value, jid]) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("chat action write failed for {jid}: {e}");
+            log::warn!("chat action write failed: {e}");
             false
         }
     }
@@ -882,23 +888,72 @@ pub fn set_chat_read(conn: &Connection, jid: &str, read: bool) -> bool {
     match conn.execute(sql, rusqlite::params![0, jid]) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("set_chat_read failed for {jid}: {e}");
+            log::warn!("set_chat_read failed: {e}");
             false
         }
     }
 }
 
 /// Delete a chat row; its messages follow (`ON DELETE CASCADE`). Returns
-/// whether a row existed.
+/// whether a row existed. Also writes a `deleted_chats` tombstone stamped
+/// with the current wall-clock second (M-I3/F5b): stale intake replayed
+/// afterwards (history sync) must not resurrect the chat. The tombstone
+/// is written even when no row existed — the delete intent is what
+/// matters — and is cleared by a genuine re-add via [`upsert_chat`].
 pub fn delete_chat_row(conn: &Connection, jid: &str) -> bool {
     let jid = resolve_canonical(conn, jid);
-    match conn.execute("DELETE FROM chats WHERE jid = ?1", [jid.as_str()]) {
+    let existed = match conn.execute("DELETE FROM chats WHERE jid = ?1", [jid.as_str()]) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("delete_chat_row failed for {jid}: {e}");
-            false
+            log::warn!("delete_chat_row failed: {e}");
+            return false;
         }
+    };
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Err(e) = conn.execute(
+        "INSERT INTO deleted_chats(jid, deleted_ts) VALUES (?1, ?2)
+         ON CONFLICT(jid) DO UPDATE SET deleted_ts = excluded.deleted_ts",
+        rusqlite::params![jid, now_ts],
+    ) {
+        log::warn!("delete_chat_row tombstone failed: {e}");
     }
+    existed
+}
+
+/// Whether message intake for `chat` at `ts` must be skipped because the
+/// user already cleared or deleted the chat at or after `ts`
+/// (M-I3/F5b): `ts <= cleared_ts` on a cleared chat row, or
+/// `ts <= deleted_ts` on a `deleted_chats` tombstone. A never-cleared
+/// chat has `cleared_ts = 0` (the column default) and blocks nothing.
+/// Storage errors fail open (not blocked) so traffic still persists,
+/// matching the store-wide swallow-and-continue convention; F5a's
+/// history path consults this before replaying old chunks.
+pub fn chat_intake_blocked(conn: &Connection, chat: &str, ts: i64) -> bool {
+    let canon = resolve_canonical(conn, chat);
+    let cleared_ts: Option<i64> = conn
+        .query_row(
+            "SELECT cleared_ts FROM chats WHERE jid = ?1",
+            [&canon],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(cleared) = cleared_ts
+        && cleared > 0
+        && ts <= cleared
+    {
+        return true;
+    }
+    let deleted_ts: Option<i64> = conn
+        .query_row(
+            "SELECT deleted_ts FROM deleted_chats WHERE jid = ?1",
+            [&canon],
+            |r| r.get(0),
+        )
+        .ok();
+    deleted_ts.is_some_and(|deleted| ts <= deleted)
 }
 
 /// Clear a chat's messages but keep the row: counters reset, `cleared_ts`
@@ -917,7 +972,7 @@ pub fn clear_chat_row(conn: &Connection, jid: &str, now_ts: i64) -> bool {
         return false;
     }
     if let Err(e) = conn.execute("DELETE FROM messages WHERE chat = ?1", [jid.as_str()]) {
-        log::warn!("clear_chat_row messages failed for {jid}: {e}");
+        log::warn!("clear_chat_row messages failed: {e}");
         return false;
     }
     match conn.execute(
@@ -926,7 +981,7 @@ pub fn clear_chat_row(conn: &Connection, jid: &str, now_ts: i64) -> bool {
     ) {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("clear_chat_row counters failed for {jid}: {e}");
+            log::warn!("clear_chat_row counters failed: {e}");
             false
         }
     }
@@ -1613,5 +1668,80 @@ mod tests {
             )
             .unwrap();
         assert_eq!((push.as_str(), saved.as_str()), ("PhoneName", "Ann"));
+    }
+
+    /// M-I3 (F5b): after a clear at T, intake at or before T reports
+    /// blocked; strictly newer intake is allowed. A never-cleared chat
+    /// (`cleared_ts = 0`, the column default) blocks nothing.
+    #[test]
+    fn intake_blocked_after_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "c@s.whatsapp.net".to_string(),
+                ..ChatRow::default()
+            },
+        );
+        assert!(!chat_intake_blocked(&conn, "c@s.whatsapp.net", 0));
+        assert!(clear_chat_row(&conn, "c@s.whatsapp.net", 5000));
+        assert!(chat_intake_blocked(&conn, "c@s.whatsapp.net", 4000));
+        assert!(chat_intake_blocked(&conn, "c@s.whatsapp.net", 5000));
+        assert!(!chat_intake_blocked(&conn, "c@s.whatsapp.net", 5001));
+    }
+
+    /// M-I3 (F5b): deleting a chat writes a tombstone that blocks intake
+    /// at or before the deletion; rows newer than the tombstone still
+    /// land, and a genuine re-add (`upsert_chat`) clears the tombstone.
+    #[test]
+    fn delete_writes_tombstone_and_readd_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "c@s.whatsapp.net".to_string(),
+                ..ChatRow::default()
+            },
+        );
+        assert!(delete_chat_row(&conn, "c@s.whatsapp.net"));
+        let deleted_ts: i64 = conn
+            .query_row(
+                "SELECT deleted_ts FROM deleted_chats WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(deleted_ts > 0);
+        assert!(chat_intake_blocked(&conn, "c@s.whatsapp.net", 1000));
+        assert!(chat_intake_blocked(&conn, "c@s.whatsapp.net", deleted_ts));
+        assert!(!chat_intake_blocked(
+            &conn,
+            "c@s.whatsapp.net",
+            deleted_ts + 1_000_000
+        ));
+        // Deleting an unknown chat still tombstones it (stale history
+        // sync must not resurrect a chat the user removed), but reports
+        // that no row existed.
+        assert!(!delete_chat_row(&conn, "ghost@s.whatsapp.net"));
+        assert!(chat_intake_blocked(&conn, "ghost@s.whatsapp.net", 1000));
+        // A genuine re-add clears the tombstone.
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: "c@s.whatsapp.net".to_string(),
+                ..ChatRow::default()
+            },
+        );
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM deleted_chats WHERE jid = 'c@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(!chat_intake_blocked(&conn, "c@s.whatsapp.net", 1000));
     }
 }

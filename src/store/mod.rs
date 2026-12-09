@@ -78,6 +78,12 @@ pub fn open_app_db(path: &Path, key_hex: &str) -> Result<Connection, StoreError>
     }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // M-C2 (F5b): three connections write this one file (backend actor,
+    // session hooks, GUI models); wait up to 5 s for the write lock
+    // instead of failing instantly with SQLITE_BUSY. rusqlite already
+    // defaults to 5000 on open, but the guarantee belongs to this
+    // function, not to a library default.
+    conn.pragma_update(None, "busy_timeout", "5000")?;
     // F2a item 4: set once per connection (SQLCipher ignores `mmap_size`,
     // so failures here must never break the open).
     conn.pragma_update(None, "cache_size", "-16384").ok();
@@ -390,6 +396,51 @@ mod tests {
         );
         a.clear();
         b.clear();
+    }
+
+    /// M-C2 (F5b): a fresh connection reports busy_timeout 5000.
+    #[test]
+    fn busy_timeout_is_5000() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open_app_db(&d.path().join("app.db"), KEY).unwrap();
+        let v: i64 = c
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 5000);
+    }
+
+    /// M-C2 (F5b): a writer blocked by a held write lock waits (up to the
+    /// timeout) and then succeeds — never an instant fake success or a
+    /// spurious instant Busy while the lock is about to free.
+    #[test]
+    fn busy_timeout_waits_for_the_write_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("app.db");
+        drop(open_app_db(&path, KEY).unwrap());
+        let holder_path = path.clone();
+        // Signal once the write lock is actually held (review r0 minor):
+        // a fixed sleep could let the writer win the lock under load and
+        // flake the elapsed assertion below.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let c = open_app_db(&holder_path, KEY).unwrap();
+            c.execute_batch("BEGIN IMMEDIATE; INSERT INTO settings VALUES ('held', '1')")
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            c.execute_batch("COMMIT").unwrap();
+        });
+        locked_rx.recv().expect("holder takes the write lock");
+        let start = std::time::Instant::now();
+        let c = open_app_db(&path, KEY).unwrap();
+        c.execute("INSERT INTO settings VALUES ('waited', '1')", [])
+            .unwrap();
+        let elapsed = start.elapsed();
+        holder.join().unwrap();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(200),
+            "write must have waited for the lock, took {elapsed:?}"
+        );
     }
 
     #[test]

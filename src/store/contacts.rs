@@ -41,7 +41,7 @@ pub fn upsert_contact(conn: &rusqlite::Connection, contact: &ContactRow) {
             contact.is_on_wa,
         ],
     ) {
-        log::warn!("upsert_contact failed for {}: {e}", contact.jid);
+        log::warn!("upsert_contact failed: {e}");
     }
 }
 

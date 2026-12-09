@@ -89,9 +89,22 @@ pub fn write_media_file(
             .encrypt(&nonce, plaintext)
             .map_err(|_| MediaCacheError::Crypto)?,
     );
-    let tmp = dir.join(format!(".{media_id}.tmp"));
-    std::fs::write(&tmp, &out).map_err(|e| MediaCacheError::Io(e.to_string()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| MediaCacheError::Io(e.to_string()))?;
+    // M-I7 (F5b): stage through a per-attempt unique tmp name — a fixed
+    // `.{id}.tmp` let concurrent writers to the same id share (and
+    // truncate/rename out from under) each other's staging file. The
+    // counter is process-wide; the pid separates processes sharing a
+    // cache dir. On any failure the tmp file is cleaned up.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{media_id}.{}.{seq}.tmp", std::process::id()));
+    let staged = (|| -> std::io::Result<()> {
+        std::fs::write(&tmp, &out)?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(MediaCacheError::Io(e.to_string()));
+    }
     Ok(path)
 }
 
@@ -110,7 +123,7 @@ pub fn mark_media_cached(
          WHERE id = ?4",
         rusqlite::params![local_path, size, thumb, id],
     ) {
-        log::warn!("mark_media_cached failed for {id}: {e}");
+        log::warn!("mark_media_cached failed: {e}");
     }
 }
 
@@ -240,7 +253,7 @@ pub fn update_media_state(conn: &rusqlite::Connection, id: &str, state: &str) {
         "UPDATE media SET state = ?1 WHERE id = ?2",
         rusqlite::params![state, id],
     ) {
-        log::warn!("update_media_state failed for {id}: {e}");
+        log::warn!("update_media_state failed: {e}");
     }
 }
 
@@ -262,7 +275,7 @@ pub fn update_media_cdn(
             enc_sha256 = ?4, size = ?5 WHERE id = ?6",
         rusqlite::params![direct_path, media_key, sha256, enc_sha256, size, id,],
     ) {
-        log::warn!("update_media_cdn failed for {id}: {e}");
+        log::warn!("update_media_cdn failed: {e}");
     }
 }
 
@@ -297,7 +310,7 @@ pub fn insert_media(conn: &rusqlite::Connection, media: &MediaRow) {
             media.state,
         ],
     ) {
-        log::warn!("insert_media failed for {}: {e}", media.id);
+        log::warn!("insert_media failed: {e}");
     }
 }
 
@@ -513,5 +526,37 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
         let _ = MediaRow::default();
+    }
+
+    /// M-I7 (F5b): concurrent writers to the same cache id each stage
+    /// through their own tmp file; the final file is one intact write
+    /// and no tmp files are left behind.
+    #[test]
+    fn concurrent_writers_same_id_leave_valid_file_and_no_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let media_dir = dir.path().join("media");
+        let payloads: Vec<Vec<u8>> = (0..8)
+            .map(|i| vec![b'A' + i as u8; 4096 * (i + 1)])
+            .collect();
+        std::thread::scope(|scope| {
+            for payload in &payloads {
+                let media_dir = media_dir.clone();
+                scope.spawn(move || {
+                    write_media_file(&media_dir, &FILE_KEY, "shared-id", payload).unwrap();
+                });
+            }
+        });
+        let loaded = load_media_file(&media_dir, &FILE_KEY, "shared-id").unwrap();
+        assert!(
+            payloads.iter().any(|p| p == &loaded),
+            "final file must be exactly one intact write, got {} bytes",
+            loaded.len()
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&media_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "tmp leftovers: {leftovers:?}");
     }
 }
