@@ -474,6 +474,63 @@ TestCase {
         ctx.window.destroy();
     }
 
+    Component {
+        id: viewerWindowComponent
+        Window {
+            property alias viewer: viewer
+            width: 400
+            height: 300
+            visible: true
+            Chat.MediaViewer {
+                id: viewer
+                anchors.fill: parent
+                imageUrl: "file:///tmp/x.png"
+            }
+        }
+    }
+
+    // M-I22: Escape closes the viewer (focus is forced on open, so the
+    // shell's Esc-to-close-chat cannot fire while it is up).
+    function test_mediaviewer_escape_closes() {
+        const win = viewerWindowComponent.createObject(null);
+        verify(win !== null, "MediaViewer window failed to instantiate");
+        wait(50);
+        let closed = 0;
+        win.viewer.closed.connect(function() {
+            closed++;
+        });
+        win.viewer.visible = true;
+        wait(50);
+        keyClick(Qt.Key_Escape, 0, 50);
+        wait(50);
+        compare(closed, 1, "Escape must emit closed");
+        win.destroy();
+    }
+
+    // M-I24 (ChatPage half): header menu Mute/Clear drive the chat-list
+    // model's invokables; Media/Search stay honestly disabled.
+    function test_chatpage_header_mute_clear_reach_model() {
+        const ctx = makePage();
+        const chats = findByName(ctx.page, "chatListModel");
+        verify(chats !== null, "chatListModel probe must exist");
+        const mute = findByIcon(ctx.page, "audio-volume-muted");
+        verify(mute !== null, "header Mute item must exist");
+        verify(mute.enabled === true, "header Mute item must be enabled");
+        const clear = findByIcon(ctx.page, "edit-delete");
+        verify(clear !== null, "header Clear item must exist");
+        verify(clear.enabled === true, "header Clear item must be enabled");
+        mute.triggered();
+        clear.triggered();
+        const mutes = callsNamed(chats, "muteChat");
+        const clears = callsNamed(chats, "clearChat");
+        verify(mutes.length === 1, "muteChat must be called once, got: " + JSON.stringify(chats.calls));
+        compare(mutes[0][1], "a@s.whatsapp.net");
+        compare(mutes[0][2], 0);
+        verify(clears.length === 1, "clearChat must be called once, got: " + JSON.stringify(chats.calls));
+        compare(clears[0][1], "a@s.whatsapp.net");
+        ctx.window.destroy();
+    }
+
     // M-I14: sendText() -> false keeps the composer text and the reply
     // strip (and emits no page sendRequested); true clears as before.
     function test_chatpage_send_text_false_keeps_composer() {

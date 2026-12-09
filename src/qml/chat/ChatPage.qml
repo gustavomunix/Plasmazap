@@ -227,9 +227,9 @@ Kirigami.ScrollablePage {
 
                 QQC2.Menu {
                     id: headerMenu
-                    // TODO(backend/info-drawers): every entry below awaits its
-                    // target (media overview, in-chat search, mute,
-                    // clear-chat); disabled until those land. View contact
+                    // Mute/Clear drive the own ChatListModel below (the
+                    // invokables the chat-list context menu uses, M-I24).
+                    // Media/search stay disabled (backlog). View contact
                     // opens the info page (F2b wiring + F2a payload).
                     QQC2.MenuItem {
                         icon.name: "user"
@@ -249,13 +249,15 @@ Kirigami.ScrollablePage {
                     QQC2.MenuItem {
                         icon.name: "audio-volume-muted"
                         text: i18nc("@action:button", "Mute notifications")
-                        enabled: false
+                        enabled: page.chatJid !== ""
+                        onTriggered: chatListModel.muteChat(page.chatJid, 0)
                     }
                     QQC2.MenuSeparator {}
                     QQC2.MenuItem {
                         icon.name: "edit-delete"
                         text: i18nc("@action:button", "Clear chat")
-                        enabled: false
+                        enabled: page.chatJid !== ""
+                        onTriggered: chatListModel.clearChat(page.chatJid)
                     }
                 }
             }
