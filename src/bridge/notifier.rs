@@ -8,7 +8,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use cxx_qt::{CxxQtThread, Threading};
+use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use rusqlite::Connection;
 
@@ -16,7 +16,7 @@ use crate::backend::messages::{
     Command, DomainEvent, EventSink, ReceivedMessage, hub, next_req_id,
 };
 use crate::bridge::chat_list_model::send_or_report;
-use crate::store::{chats, names};
+use crate::store::{CachedConn, chats, names};
 
 /// Build the send for an inline notification reply, or `None` when the text
 /// carries nothing: blank replies never reach the hub.
@@ -155,8 +155,20 @@ impl cxx_qt::Initialize for qobject::NotifierBridge {
     }
 }
 
+/// The payload-decidable half of the suppression rules (M-I11): own
+/// messages never notify, so `announce` filters on this before opening
+/// the database at all — a batch of only own messages costs no DB work.
+pub fn notify_candidates<'a>(messages: &'a [ReceivedMessage]) -> Vec<&'a ReceivedMessage> {
+    messages.iter().filter(|m| !m.from_me).collect()
+}
+
 #[derive(Default)]
-pub struct NotifierBridgeRust;
+pub struct NotifierBridgeRust {
+    /// Reused handle for the published database (M-I11): configured
+    /// from `store::active_db` per announce; same-database announces
+    /// ride the shared slot instead of paying `open_p1` per batch.
+    db: CachedConn,
+}
 
 impl qobject::NotifierBridge {
     fn reply(self: Pin<&mut Self>, chat_jid: &QString, text: &QString) {
@@ -184,17 +196,31 @@ impl qobject::NotifierBridge {
         let DomainEvent::MessageReceived { messages } = ev else {
             return;
         };
+        // M-I11: payload-decidable suppression first — a batch of only
+        // own messages returns before any database work.
+        let candidates = notify_candidates(messages);
+        if candidates.is_empty() {
+            return;
+        }
         let Some((db_path, key_hex)) = crate::store::active_db::active_db() else {
             log::warn!("announce: no active database; notification dropped");
             return;
         };
-        let Ok(conn) = crate::store::open_p1(&db_path, &key_hex) else {
+        self.as_mut()
+            .rust_mut()
+            .db
+            .set(&db_path.to_string_lossy(), &key_hex);
+        let Some(ptr) = self.as_mut().rust_mut().db.ptr() else {
             log::warn!("announce: cannot open database; notification dropped");
             return;
         };
+        // SAFETY: `ptr` is this bridge's cached handle; emitting signals
+        // below never calls `db.set`/`db.clear`, and the handle is only
+        // used inside this call.
+        let conn: &Connection = unsafe { &*ptr };
         let now = crate::bridge::chat_list_model::now_secs();
-        for msg in messages {
-            let Some(payload) = notification_for_message(&conn, msg, now) else {
+        for msg in candidates {
+            let Some(payload) = notification_for_message(conn, msg, now) else {
                 continue;
             };
             self.as_mut().message_arrived(
@@ -448,6 +474,23 @@ mod tests {
             .expect("group message must notify");
         assert_eq!(payload.title, "Family");
         assert_eq!(payload.body, "Bob: dinner?");
+    }
+
+    #[test]
+    fn announce_candidates_drop_own_messages_before_any_db_work() {
+        // M-I11: the payload-decidable suppression (own messages) runs
+        // before the database opens; a batch of only own messages needs
+        // no connection at all.
+        let mut own = inbound("peer@s.whatsapp.net", "mine");
+        own.from_me = true;
+        let batch = vec![own.clone(), inbound("peer@s.whatsapp.net", "theirs")];
+        let got: Vec<&str> = notify_candidates(&batch)
+            .iter()
+            .map(|m| m.body.as_str())
+            .collect();
+        assert_eq!(got, ["theirs"]);
+        assert!(notify_candidates(&[own]).is_empty());
+        assert!(notify_candidates(&[]).is_empty());
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use rusqlite::Connection;
 
 use crate::backend::messages::{
     Command, DomainEvent, EventSink, ModelDelta, PairMode, hub, next_req_id,
@@ -329,30 +330,49 @@ impl Default for AppControllerRust {
     }
 }
 
+/// Reused handle for the published database (M-I11): `open_p1` pays the
+/// key KDF plus migrations, so consecutive self-field reads configure
+/// this `CachedConn` from `store::active_db` and ride the shared slot
+/// instead of reopening per event.
+thread_local! {
+    static SELF_DB: std::cell::RefCell<crate::store::CachedConn> =
+        std::cell::RefCell::new(crate::store::CachedConn::new());
+}
+
+/// Run `f` against the published database through the reused handle,
+/// or `None` when no database is published or it fails to open.
+fn with_active_db<T>(f: impl FnOnce(&Connection) -> T) -> Option<T> {
+    let (path, key) = crate::store::active_db::active_db()?;
+    SELF_DB.with(|cell| {
+        let mut db = cell.borrow_mut();
+        db.set(&path.to_string_lossy(), &key);
+        let ptr = db.ptr()?;
+        // SAFETY: `ptr` is the shared slot's handle for this (path, key);
+        // `f` runs before any further `set`/`clear` on this thread, and
+        // the slot is only replaced by a different database's `set`.
+        Some(f(unsafe { &*ptr }))
+    })
+}
+
 /// The paired account's own picture from the published database (`""` when
 /// no database is published yet or no picture is cached). Read on database
 /// and avatar events only — never per frame, never through QML.
 pub fn read_self_avatar_url() -> String {
-    let Some((path, key)) = crate::store::active_db::active_db() else {
-        return String::new();
-    };
-    let Ok(conn) = crate::store::open_p1(&path, &key) else {
-        return String::new();
-    };
-    crate::store::avatars::self_avatar_url(&conn)
+    with_active_db(crate::store::avatars::self_avatar_url).unwrap_or_default()
 }
 
 /// The paired account's own `(avatar_url, push_name, about)` from
-/// the published database, read through ONE connection (the previous
-/// shape opened the DB separately per field). `None` when no database
-/// is published or it fails to open — callers keep their current
-/// in-memory values instead of being overwritten with empties.
+/// the published database, read through ONE reused connection (M-I11;
+/// the shape before it opened the DB separately per field, then per
+/// read). `None` when no database is published or it fails to open —
+/// callers keep their current in-memory values instead of being
+/// overwritten with empties.
 pub fn read_self_fields() -> Option<(String, String, String)> {
-    let (path, key) = crate::store::active_db::active_db()?;
-    let conn = crate::store::open_p1(&path, &key).ok()?;
-    let avatar = crate::store::avatars::self_avatar_url(&conn);
-    let (name, about) = crate::store::contacts::get_self_profile(&conn);
-    Some((avatar, name, about))
+    with_active_db(|conn| {
+        let avatar = crate::store::avatars::self_avatar_url(conn);
+        let (name, about) = crate::store::contacts::get_self_profile(conn);
+        (avatar, name, about)
+    })
 }
 
 impl qobject::AppController {
@@ -968,6 +988,39 @@ mod tests {
         assert_eq!(about, "busy");
         clear_active_db();
         assert_eq!(read_self_fields(), None);
+    }
+
+    #[test]
+    fn read_self_fields_reuses_one_connection() {
+        // M-I11: consecutive reads ride ONE cached connection. Probe: once
+        // the fields are read, unlink the database files — a fresh
+        // `open_p1` per call would mint an empty database and lose the
+        // fields, while the reused handle keeps serving the open inode.
+        use crate::store::active_db::{
+            clear_active_db, lock_registry_for_test_blocking, set_active_db,
+        };
+        let _guard = lock_registry_for_test_blocking();
+        clear_active_db();
+        let dir = tempfile::tempdir().unwrap();
+        let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let db_path = dir.path().join("app.db");
+        {
+            let conn = crate::store::open_p1(&db_path, key).unwrap();
+            set_active_db(&db_path, key);
+            crate::store::contacts::set_self_name(&conn, "acc1", "Me Myself");
+            crate::store::contacts::set_self_about(&conn, "acc1", "busy");
+        }
+        let first = read_self_fields().expect("fields on first read");
+        assert_eq!(first.1, "Me Myself");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+        let second = read_self_fields().expect("fields on second read");
+        assert_eq!(
+            first, second,
+            "second read must reuse the cached connection"
+        );
+        clear_active_db();
     }
 
     #[test]
