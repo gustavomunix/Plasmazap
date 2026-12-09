@@ -4,7 +4,7 @@
 
 Same run, fix waves F1–F5 and wave 4. Every agent ran on Muse (`muse-spark-1.3-contributor` up to F3,
 `muse-ember-1.1` effort max from F4 on); the orchestrator gated every merge. Gate on the merged tree:
-fmt, build, clippy `-D warnings`, 537 tests, offscreen smokes (Main, ChatListPage, ChatPage,
+fmt, build, clippy `-D warnings`, 535 tests, offscreen smokes (Main, ChatListPage, ChatPage,
 EmptyChatPage, ReadyPage) with zero QML warnings.
 
 ### Fixed after live testing (F1–F4)
