@@ -313,7 +313,7 @@ pub async fn send_text(
                      WHERE chat = ? AND id = ? AND from_me = 1",
                     rusqlite::params![server_id, STATUS_SENT, now_secs(), canonical, local_id],
                 ) {
-                    log::warn!("send_text adopt id failed for {canonical}:{local_id}: {e}");
+                    log::warn!("send_text adopt id failed: {e}");
                 }
             }
             deps.sink
@@ -338,7 +338,7 @@ pub async fn send_text(
                     "UPDATE messages SET status = ? WHERE chat = ? AND id = ? AND from_me = 1",
                     rusqlite::params![STATUS_FAILED, canonical, local_id],
                 ) {
-                    log::warn!("send_text mark failed for {canonical}:{local_id}: {db_e}");
+                    log::warn!("send_text mark failed: {db_e}");
                 }
             }
             deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
@@ -378,7 +378,7 @@ pub async fn mark_read(deps: &SendDeps, chat: &str, up_to_ts: i64) -> Result<(),
             "UPDATE chats SET unread = 0, unread_mention = 0 WHERE jid = ?",
             rusqlite::params![canonical],
         ) {
-            log::warn!("mark_read clear unread failed for {canonical}: {e}");
+            log::warn!("mark_read clear unread failed: {e}");
         }
     }
     deps.sink
@@ -413,7 +413,7 @@ fn set_status_if(conn: &Connection, chat: &str, msg_id: &str, next: &str, from: 
     let mut params: Vec<&str> = vec![next, chat, msg_id];
     params.extend_from_slice(from);
     if let Err(e) = conn.execute(&sql, rusqlite::params_from_iter(params)) {
-        log::warn!("set_status_if failed for {chat}:{msg_id} -> {next}: {e}");
+        log::warn!("set_status_if failed -> {next}: {e}");
     }
 }
 

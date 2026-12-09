@@ -1307,7 +1307,7 @@ impl Actor {
         let paths = account_paths(&self.deps.root, &id);
         let Some((key, db)) = self.prepare(&paths, &id).await else {
             if created && let Err(e) = remove_account(&self.deps.root, &mut self.reg, &id) {
-                log::warn!("could not remove account {id} after failure: {e}");
+                log::warn!("could not remove account after failure: {e}");
             }
             return;
         };
@@ -1555,11 +1555,11 @@ impl Actor {
         // fields — refetch about/business via `get_user_info` and upsert.
         if full_name.is_none()
             && first_name.is_none()
-            && let Err(e) =
+            && let Err(_e) =
                 crate::backend::contacts::refresh_about(&self.deps.link, &self.db, &jid).await
         {
-            // No JID/name in the log: profile fields stay private.
-            log::warn!("contact about refresh failed: {e:?}");
+            // No JID/name/error detail in the log: profile fields stay private.
+            log::warn!("contact about refresh failed");
         }
         // Profile notifications (incl. picture changes) revalidate the avatar.
         self.refresh_avatar_for(&jid);
@@ -1609,8 +1609,8 @@ impl Actor {
             return;
         }
         match self.deps.link.resync_contact_names().await {
-            Ok(summary) => {
-                log::info!("contact resync requested: {summary}");
+            Ok(_summary) => {
+                log::info!("contact resync requested");
                 self.contact_resync_done = true;
             }
             Err(_) => log::warn!("contact resync failed; will retry on next connect"),
@@ -2222,7 +2222,7 @@ impl Actor {
                 "UPDATE chats SET unread = ?1, unread_mention = 0 WHERE jid = ?2",
                 rusqlite::params![unread, canon],
             ) {
-                log::warn!("read-self clear unread failed for {canon}: {e}");
+                log::warn!("read-self clear unread failed: {e}");
             }
             self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid: canon }));
         }
@@ -2260,7 +2260,7 @@ impl Actor {
             self.error(ErrorCode::Storage, e.to_string());
         }
         if let Err(e) = self.deps.keys.delete(&id).await {
-            log::warn!("could not delete key of account {id}: {e}");
+            log::warn!("could not delete account key: {e}");
         }
         self.emit(DomainEvent::LoggedOut { account_id: id });
         self.emit(DomainEvent::NeedsOnboarding);

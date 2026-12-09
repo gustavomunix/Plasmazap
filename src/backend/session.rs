@@ -831,7 +831,7 @@ impl LinkDriver for WaLink {
         if let Some(h) = self.handle.lock().await.take() {
             let report = h.shutdown().await;
             if !report.is_clean() {
-                log::warn!("WhatsApp client shut down uncleanly: {report:?}");
+                log::warn!("WhatsApp client shut down uncleanly");
             }
         }
         self.events.lock().unwrap_or_else(|e| e.into_inner()).take();
