@@ -217,6 +217,57 @@ TestCase {
         ctx.window.destroy();
     }
 
+    function appendRow(model, overrides) {
+        model.append(Object.assign({
+            msgId: "m1", sender: "x@s.whatsapp.net", fromMe: false,
+            ts: 1700000000, kind: "text", body: "hi", status: "sent",
+            ticks: 2, mediaId: "", quotedId: "", dayBreak: true,
+            groupBegin: true, senderName: "", avatarUrl: "", edited: false,
+            revoked: false, starred: false, reactions: [], quotedSender: "",
+            quotedBody: "", mediaUrl: "", thumbnail: "", mediaProgress: -1,
+            mediaSize: 0, mediaDuration: 0, richData: "", orderId: "",
+            orderStatus: ""
+        }, overrides || {}));
+    }
+
+    function findTimelineDelegate(p, msgId) {
+        return findDeep(p, function(it) {
+            return it.msgId === msgId && it.showDateHeader !== undefined && it.mediaDownloadRequested !== undefined;
+        });
+    }
+
+    // M-I15: Forward opens the chat picker; picking a chat calls
+    // timelineModel.forwardMessage(target, chatJid, msgId) and the page
+    // signal follows only a successful forward.
+    function test_chatpage_forward_pick_calls_model() {
+        const ctx = makePage();
+        appendRow(ctx.model);
+        wait(50);
+        const chats = findByName(ctx.page, "chatListModel");
+        verify(chats !== null, "ChatPage must own a ChatListModel probe for the picker");
+        chats.append({ jid: "b@s.whatsapp.net", name: "b", displayName: "Bee" });
+        let pageForwards = 0;
+        ctx.page.forwardRequested.connect(function() {
+            pageForwards++;
+        });
+        const d = findTimelineDelegate(ctx.page, "m1");
+        verify(d !== null, "timeline delegate must exist");
+        d.forwardRequested("m1");
+        wait(80);
+        const row = findDeep(ctx.page, function(it) {
+            return it.jid === "b@s.whatsapp.net" || (it.model && it.model.jid === "b@s.whatsapp.net");
+        });
+        verify(row !== null, "forward picker must list the target chat");
+        row.clicked();
+        const calls = callsNamed(ctx.model, "forwardMessage");
+        verify(calls.length === 1, "forwardMessage must be called once, got: " + JSON.stringify(ctx.model.calls));
+        compare(calls[0][1], "b@s.whatsapp.net");
+        compare(calls[0][2], "a@s.whatsapp.net");
+        compare(calls[0][3], "m1");
+        compare(pageForwards, 1, "page forwardRequested must fire after a successful forward");
+        ctx.window.destroy();
+    }
+
     // M-I14: sendText() -> false keeps the composer text and the reply
     // strip (and emits no page sendRequested); true clears as before.
     function test_chatpage_send_text_false_keeps_composer() {

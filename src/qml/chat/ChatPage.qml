@@ -37,9 +37,9 @@ Kirigami.ScrollablePage {
     signal mediaOpenRequested(string chatJid, string msgId, string kind, string mediaId, string mediaUrl, string caption)
     signal mediaDownloadRequested(string chatJid, string mediaId)
     signal mediaSendRequested(string chatJid, string kind, string fileUrl)
-    // TODO(backend): forward needs a chat picker; it stays a page signal
-    // until that lot lands. Star/delete/react/revoke/edit drive the
-    // MessageModel invokables directly below.
+    // Forward routes through the picker below (M-I15); the signal
+    // stays for outside observers. Star/delete/react/revoke/edit drive
+    // the MessageModel invokables directly.
     signal forwardRequested(string chatJid, string msgId)
     signal e2eeInfoRequested(string chatJid)
     // TODO(info-drawers): open the contact/group info drawer once its lot
@@ -309,6 +309,17 @@ Kirigami.ScrollablePage {
         objectName: "scheduledModel"
     }
 
+    // Own chat-list model (NewChatDialog idiom): the forward picker
+    // lists chats from it, and the header menu's Mute/Clear drive it
+    // (the invokables ChatListPage's context menu uses).
+    ChatListModel {
+        id: chatListModel
+        objectName: "chatListModel"
+    }
+
+    // Message awaiting its forward target in the picker below.
+    property string _forwardMsgId: ""
+
     // Kaidan Main.qml secondaryBackgroundColor formula (theme roles only,
     // so the jump button follows Breeze light/dark like Kaidan's does).
     readonly property color secondaryBackgroundColor: {
@@ -418,7 +429,10 @@ Kirigami.ScrollablePage {
                 composer.editingBody = body;
             }
             onReactRequested: (msgId, emoji) => timelineModel.reactToMessage(page.chatJid, msgId, emoji)
-            onForwardRequested: (msgId) => page.forwardRequested(page.chatJid, msgId)
+            onForwardRequested: (msgId) => {
+                page._forwardMsgId = msgId;
+                forwardDialog.open();
+            }
             onStarRequested: (msgId) => timelineModel.starMessage(page.chatJid, msgId, !starred)
             onRevokeRequested: (msgId) => timelineModel.revokeMessage(page.chatJid, msgId)
             onDeleteRequested: (msgId) => timelineModel.deleteMessageForMe(page.chatJid, msgId)
@@ -622,6 +636,75 @@ Kirigami.ScrollablePage {
             composer.replyToSender = "";
             composer.editingBody = "";
             composer.editingMsgId = "";
+        }
+    }
+
+    // Forward picker (M-I15, NewChatDialog idiom): chats from the own
+    // ChatListModel; picking one forwards through forwardMessage.
+    // Media forwards are refused backend-side (F5a) and surface on the
+    // shared error banner — never a fake success here.
+    Kirigami.Dialog {
+        id: forwardDialog
+        title: i18nc("@title", "Forward message")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 22
+        maximumWidth: preferredWidth
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            ListView {
+                id: forwardList
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(count * Kirigami.Units.gridUnit * 3, Kirigami.Units.gridUnit * 12)
+                clip: true
+                model: chatListModel
+
+                delegate: QQC2.ItemDelegate {
+                    required property var model
+                    required property int index
+
+                    width: ListView.view.width
+                    // The open chat is not a forward target.
+                    visible: model.jid !== page.chatJid
+                    height: visible ? implicitHeight : 0
+                    Accessible.name: i18nc("@info:accessibility", "Forward to %1", (model.displayName ?? "") !== "" ? model.displayName : ((model.name ?? "") !== "" ? model.name : model.jid))
+                    onClicked: {
+                        if (timelineModel.forwardMessage(model.jid, page.chatJid, page._forwardMsgId))
+                            page.forwardRequested(page.chatJid, page._forwardMsgId);
+                        forwardDialog.close();
+                    }
+
+                    contentItem: RowLayout {
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Elements.Avatar {
+                            Layout.alignment: Qt.AlignVCenter
+                            avatarUrl: model.avatarUrl ?? ""
+                            displayName: (model.displayName ?? "") !== "" ? model.displayName : ((model.name ?? "") !== "" ? model.name : model.jid)
+                            isGroup: (model.kind ?? "") === "group" || (model.kind ?? "") === "community"
+                        }
+
+                        Kirigami.Heading {
+                            Layout.fillWidth: true
+                            level: 4
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
+                            text: (model.displayName ?? "") !== "" ? model.displayName : ((model.name ?? "") !== "" ? model.name : model.jid)
+                        }
+                    }
+                }
+            }
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                color: Kirigami.Theme.disabledTextColor
+                visible: forwardList.count === 0
+                text: i18nc("@info", "No chats yet")
+            }
         }
     }
 
