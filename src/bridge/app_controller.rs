@@ -263,6 +263,12 @@ pub mod qobject {
         fn set_privacy(self: Pin<&mut AppController>, category: &QString, value: &QString);
         #[qinvokable]
         fn report_spam(self: Pin<&mut AppController>, jid: &QString);
+        // Task 28: contact-info block/unblock entries. The commands
+        // route to the privacy backend stub until its lot lands.
+        #[qinvokable]
+        fn block_user(self: Pin<&mut AppController>, jid: &QString);
+        #[qinvokable]
+        fn unblock_user(self: Pin<&mut AppController>, jid: &QString);
         #[qinvokable]
         fn refresh_bots(self: Pin<&mut AppController>);
         #[qinvokable]
@@ -335,6 +341,19 @@ pub fn read_self_avatar_url() -> String {
     crate::store::avatars::self_avatar_url(&conn)
 }
 
+/// The paired account's own `(avatar_url, push_name, about)` from
+/// the published database, read through ONE connection (the previous
+/// shape opened the DB separately per field). `None` when no database
+/// is published or it fails to open — callers keep their current
+/// in-memory values instead of being overwritten with empties.
+pub fn read_self_fields() -> Option<(String, String, String)> {
+    let (path, key) = crate::store::active_db::active_db()?;
+    let conn = crate::store::open_p1(&path, &key).ok()?;
+    let avatar = crate::store::avatars::self_avatar_url(&conn);
+    let (name, about) = crate::store::contacts::get_self_profile(&conn);
+    Some((avatar, name, about))
+}
+
 impl qobject::AppController {
     fn sync(mut self: Pin<&mut Self>) {
         let c = self.ctl.clone();
@@ -362,13 +381,24 @@ impl qobject::AppController {
         reduce(&mut self.as_mut().rust_mut().ctl, ev);
         // The own picture lands after connect (bulk sweep) and on later
         // picture changes: re-read the store copy on exactly those events.
+        // Task 27: `SelfProfileChanged` likewise re-reads avatar +
+        // name/about from the store (another device's edit, or the ack
+        // of our own, replaces the optimistic mirror with the truth).
         if matches!(
             ev,
             DomainEvent::DatabaseReady
                 | DomainEvent::Connected
                 | DomainEvent::Delta(ModelDelta::AvatarChanged { .. })
-        ) {
-            self.as_mut().rust_mut().ctl.self_avatar_url = read_self_avatar_url();
+                | DomainEvent::Delta(ModelDelta::SelfProfileChanged)
+        ) && let Some((avatar, name, about)) = read_self_fields()
+        {
+            self.as_mut().rust_mut().ctl.self_avatar_url = avatar;
+            self.as_mut().rust_mut().ctl.self_name = name;
+            // `selfStatusText` is the Task-22 declared mirror of
+            // the about/status text: keep it populated from the
+            // same stored value, never dead.
+            self.as_mut().rust_mut().ctl.self_status_text = about.clone();
+            self.as_mut().rust_mut().ctl.self_about = about;
         }
         self.sync();
     }
@@ -430,6 +460,7 @@ impl qobject::AppController {
     fn set_self_about(mut self: Pin<&mut Self>, about: &QString) {
         let about = about.to_string();
         self.as_mut().rust_mut().ctl.self_about = about.clone();
+        self.as_mut().rust_mut().ctl.self_status_text = about.clone();
         self.sync();
         hub().send(Command::SetSelfAbout {
             req_id: next_req_id(),
@@ -481,6 +512,19 @@ impl qobject::AppController {
     fn report_spam(self: Pin<&mut Self>, jid: &QString) {
         hub().send(Command::ReportSpam {
             req_id: next_req_id(),
+            jid: jid.to_string(),
+        });
+    }
+
+    fn block_user(self: Pin<&mut Self>, jid: &QString) {
+        hub().send(Command::BlockUser {
+            req_id: next_req_id(),
+            jid: jid.to_string(),
+        });
+    }
+
+    fn unblock_user(self: Pin<&mut Self>, jid: &QString) {
+        hub().send(Command::UnblockUser {
             jid: jid.to_string(),
         });
     }
@@ -864,6 +908,30 @@ mod tests {
         assert_eq!(read_self_avatar_url(), format!("file://{}", path.display()));
         clear_active_db();
         assert_eq!(read_self_avatar_url(), "");
+    }
+
+    #[test]
+    fn self_profile_reads_published_database() {
+        use crate::store::active_db::{
+            clear_active_db, lock_registry_for_test_blocking, set_active_db,
+        };
+        let _guard = lock_registry_for_test_blocking();
+        clear_active_db();
+        assert_eq!(read_self_fields(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let db_path = dir.path().join("app.db");
+        let conn = crate::store::open_p1(&db_path, key).unwrap();
+        set_active_db(&db_path, key);
+        crate::store::contacts::set_self_name(&conn, "acc1", "Me Myself");
+        crate::store::contacts::set_self_about(&conn, "acc1", "busy");
+        drop(conn);
+        let (avatar, name, about) = read_self_fields().expect("fields");
+        assert_eq!(avatar, "");
+        assert_eq!(name, "Me Myself");
+        assert_eq!(about, "busy");
+        clear_active_db();
+        assert_eq!(read_self_fields(), None);
     }
 
     #[test]
