@@ -192,6 +192,17 @@ pub trait LinkDriver: Send + Sync {
     async fn resync_contact_names(&self) -> Result<String, String> {
         Ok("skipped".to_string())
     }
+    /// The bot directory as display rows (Task 35): `WaLink` drives
+    /// `client.bots().list()` and maps every flattened entry through
+    /// `bots::bot_entry_from_crate`. The default keeps fakes offline.
+    async fn bots_list(&self) -> Result<Vec<super::bots::BotEntry>, String> {
+        Err("bots need a live link".to_string())
+    }
+    /// Report `jid` as spam on the phone (Task 35): `WaLink` drives
+    /// `client.send_spam_report()`. The default keeps fakes offline.
+    async fn report_spam(&self, _jid: String) -> Result<(), String> {
+        Err("spam report needs a live link".to_string())
+    }
 }
 
 pub struct ActorDeps {
@@ -837,32 +848,17 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                         |_| None,
                     );
                 }
+                // Task 35: bots directory + spam report (async over the
+                // link; the handlers always answer their delta, success
+                // or failure, so a waiting page never hangs).
                 Some(Command::ReportSpam { req_id, jid }) => {
-                    let cmd = Command::ReportSpam { req_id, jid };
-                    actor.dispatch_w4(
-                        crate::backend::bots::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
+                    let delta =
+                        crate::backend::bots::report_spam(&actor.deps.link, req_id, &jid).await;
+                    actor.emit(DomainEvent::Delta(delta));
                 }
                 Some(Command::RefreshBots { req_id }) => {
-                    let cmd = Command::RefreshBots { req_id };
-                    actor.dispatch_w4(
-                        crate::backend::bots::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        move |e| {
-                            Some(ModelDelta::BotsChanged {
-                                req_id,
-                                error: Some(e),
-                            })
-                        },
-                    );
+                    let delta = crate::backend::bots::refresh_bots(&actor.deps.link, req_id).await;
+                    actor.emit(DomainEvent::Delta(delta));
                 }
                 Some(Command::FetchBusinessProfile { jid }) => {
                     let cmd = Command::FetchBusinessProfile { jid };

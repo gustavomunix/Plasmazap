@@ -796,6 +796,60 @@ impl LinkDriver for WaLink {
         let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
         Some(Arc::new(super::send::ClientLink::new(client)))
     }
+
+    /// Bot directory (Task 35) over `Client::bots().list()` (pinned
+    /// v0.8.0 `features/bots.rs:37`): every flattened entry (sections
+    /// in order, default bot first when unlisted) maps to a display
+    /// row via `bots::bot_entry_from_crate`.
+    async fn bots_list(&self) -> Result<Vec<super::bots::BotEntry>, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let list = client.bots().list().await.map_err(|e| e.to_string())?;
+        Ok(list
+            .flatten()
+            .iter()
+            .map(super::bots::bot_entry_from_crate)
+            .collect())
+    }
+
+    /// Spam report (Task 35) over `Client::send_spam_report()` (pinned
+    /// v0.8.0 `spam_report.rs:34`).
+    ///
+    /// Choice of report type: `Command::ReportSpam` carries only
+    /// `(req_id, jid)` — the Task 28 contact-info button passes the
+    /// contact JID and no message context — so the request names the
+    /// sender with `from_jid` and uses the crate default flow,
+    /// `SpamFlow::default()` (`MessageMenu`, the wire-default variant
+    /// in `wacore::types::spam_report`). Message id/timestamp/raw
+    /// fields keep their `Default` (empty/0/none): there is no
+    /// message to attach. The JID is never logged.
+    async fn report_spam(&self, jid: String) -> Result<(), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let reported: whatsapp_rust::Jid = jid
+            .parse()
+            .map_err(|e| format!("invalid report JID: {e}"))?;
+        let request = whatsapp_rust::SpamReportRequest {
+            from_jid: Some(reported.to_non_ad()),
+            spam_flow: whatsapp_rust::SpamFlow::default(),
+            ..Default::default()
+        };
+        client
+            .send_spam_report(request)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
