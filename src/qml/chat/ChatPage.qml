@@ -301,6 +301,13 @@ Kirigami.ScrollablePage {
         objectName: "timelineModel"
     }
 
+    // Local scheduled sends (Task 33): the composer clock button
+    // reports (body, quotedId, dueTsMs); this page owns the chat JID.
+    ScheduledModel {
+        id: scheduledModel
+        objectName: "scheduledModel"
+    }
+
     // Kaidan Main.qml secondaryBackgroundColor formula (theme roles only,
     // so the jump button follows Breeze light/dark like Kaidan's does).
     readonly property color secondaryBackgroundColor: {
@@ -579,6 +586,11 @@ Kirigami.ScrollablePage {
             composer.replyToSender = "";
             composer.editingBody = "";
             composer.editingMsgId = "";
+        }
+        onScheduleRequested: (body, quotedId, dueTsMs) => {
+            scheduledModel.schedule(page.chatJid, body, quotedId, dueTsMs);
+            composer.replyToBody = "";
+            composer.replyToSender = "";
         }
         onEditConfirmRequested: (msgId, body) => {
             timelineModel.editMessage(page.chatJid, msgId, body);

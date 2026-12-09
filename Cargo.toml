@@ -47,3 +47,6 @@ cmake-package = "0.3.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# Task 33: paused-time sweep tests (`start_paused`/`advance`); test-only
+# feature, never in the production build.
+tokio = { version = "1.54.1", features = ["test-util"] }

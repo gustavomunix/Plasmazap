@@ -335,6 +335,11 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
         avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
     };
     actor.startup().await;
+    // Local scheduled messages (Task 33): 1 s sweep tick; the first tick
+    // is immediate, so rows that fell due while the app was closed send
+    // on launch. The pass itself lives in `backend::scheduled`.
+    let mut scheduled_tick = tokio::time::interval(Duration::from_secs(1));
+    scheduled_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             cmd = commands.recv() => match cmd {
@@ -936,7 +941,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                             cmd,
                             &actor.deps.link,
                             &actor.db,
-                        ),
+                        )
+                        .await,
                         |_| None,
                     );
                 }
@@ -947,7 +953,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                             cmd,
                             &actor.deps.link,
                             &actor.db,
-                        ),
+                        )
+                        .await,
                         |_| None,
                     );
                 }
@@ -1003,6 +1010,7 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 }
                 Some(Command::Logout) => actor.logout().await,
             },
+            _ = scheduled_tick.tick() => actor.run_scheduled_sweep().await,
             ev = recv_link(&mut actor.link_rx) => match ev {
                 Some(ev) => actor.on_link_event(ev).await,
                 None => actor.link_rx = None,
@@ -1998,6 +2006,29 @@ impl Actor {
         if let Err(e) = super::send::mark_read(&deps, &chat, up_to_ts).await {
             self.error(ErrorCode::Link, e.to_string());
         }
+    }
+
+    /// Task 33: one local-scheduled sweep pass (see
+    /// `backend::scheduled::run_due_sweep`). No database yet
+    /// (onboarding): nothing to sweep.
+    async fn run_scheduled_sweep(&self) {
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        // Idle ticks stay cheap: no due rows, no link resolution.
+        let any_due = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            !crate::store::scheduled::due_rows(&conn, crate::backend::scheduled::now_ms())
+                .is_empty()
+        };
+        if !any_due {
+            return;
+        }
+        let Some(deps) = self.send_deps().await else {
+            return;
+        };
+        crate::backend::scheduled::run_due_sweep(&db, &deps, crate::backend::scheduled::now_ms())
+            .await;
     }
 
     /// `Command::SubscribePresence` (F1a): subscribe; failures surface as
@@ -3627,6 +3658,54 @@ mod tests {
             events.contains(&DomainEvent::Delta(ModelDelta::ChatUpserted {
                 jid: "c@s.whatsapp.net".into(),
             }))
+        );
+        h.shutdown().await;
+    }
+
+    /// Task 33 review r0 (Minor): the production actor tick sends an
+    /// overdue scheduled row with no command involved — the
+    /// closed-at-due-time, send-on-next-launch path through `run_actor`.
+    #[tokio::test]
+    async fn scheduled_overdue_sends_via_actor_tick() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let link = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        // Overdue row exactly as a previous session left it.
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("key created at startup")
+            .to_hex();
+        {
+            let conn = open_p1(&paths.app_db, &key).unwrap();
+            assert!(crate::store::scheduled::insert_scheduled(
+                &conn,
+                &crate::store::scheduled::ScheduledRow {
+                    id: "scheduled-old".into(),
+                    chat: "c@s.whatsapp.net".into(),
+                    body: "while away".into(),
+                    quoted_id: None,
+                    due_ts_ms: crate::backend::scheduled::now_ms() - 5000,
+                    done: false,
+                },
+            ));
+        }
+        until(|| !link.texts.lock().unwrap().is_empty()).await;
+        assert_eq!(
+            *link.texts.lock().unwrap(),
+            [(
+                "c@s.whatsapp.net".to_string(),
+                "while away".to_string(),
+                None
+            )]
         );
         h.shutdown().await;
     }
