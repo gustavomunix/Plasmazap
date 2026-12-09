@@ -102,9 +102,7 @@ pub async fn execute(deps: &OpDeps, chat: &str, target_id: &str, op: MsgOp) -> R
     // text (the session arm would send `body` as a text message). Refuse
     // before the link call so nothing is sent and nothing is inserted;
     // the actor surfaces this as an explicit `Link` error.
-    if matches!(op, MsgOp::Forward { .. })
-        && (row.media_id.is_some() || row.kind != "text")
-    {
+    if matches!(op, MsgOp::Forward { .. }) && (row.media_id.is_some() || row.kind != "text") {
         return Err("cannot forward media yet".to_string());
     }
     let call = MsgOpCall {

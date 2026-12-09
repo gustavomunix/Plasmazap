@@ -1973,23 +1973,22 @@ impl Actor {
         tokio::spawn(async move {
             // M-I7 (F5a): stat + cap before reading — an over-cap file
             // errors here, before any bytes move to the CDN.
-            let data = match super::media::read_upload_capped(std::path::Path::new(&path), &kind)
-                .await
-            {
-                Ok(d) => d,
-                Err(e) => {
-                    let code = e.error_code();
-                    sink.emit(DomainEvent::Error {
-                        code: code.clone(),
-                        message: format!("media upload {req_id} cannot read sender file"),
-                    });
-                    sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
-                        req_id,
-                        error: Some(code),
-                    }));
-                    return;
-                }
-            };
+            let data =
+                match super::media::read_upload_capped(std::path::Path::new(&path), &kind).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let code = e.error_code();
+                        sink.emit(DomainEvent::Error {
+                            code: code.clone(),
+                            message: format!("media upload {req_id} cannot read sender file"),
+                        });
+                        sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                            req_id,
+                            error: Some(code),
+                        }));
+                        return;
+                    }
+                };
             let error =
                 super::media::upload_new(&link, &db, &media_dir, &key, data, &mime, &kind, &sink)
                     .await
@@ -2037,21 +2036,17 @@ impl Actor {
         let driver = self.deps.link.clone();
         let sink = self.deps.sink.clone();
         tokio::spawn(async move {
-            let data = match super::media::read_upload_capped(
-                std::path::Path::new(&path),
-                &kind,
-            )
-            .await
-            {
-                Ok(d) => d,
-                Err(e) => {
-                    sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
-                        req_id,
-                        error: Some(e.error_code()),
-                    }));
-                    return;
-                }
-            };
+            let data =
+                match super::media::read_upload_capped(std::path::Path::new(&path), &kind).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                            req_id,
+                            error: Some(e.error_code()),
+                        }));
+                        return;
+                    }
+                };
             let row = match super::media::upload_new(
                 &transport, &db, &media_dir, &key, data, &mime, &kind, &sink,
             )
@@ -2135,17 +2130,11 @@ impl Actor {
             crate::store::messages::message_by_id(&conn, &chat, &msg_id)
         };
         let Some(row) = row else {
-            self.error(
-                ErrorCode::Internal,
-                "cannot retry: message not found",
-            );
+            self.error(ErrorCode::Internal, "cannot retry: message not found");
             return;
         };
         if row.status != super::send::STATUS_FAILED {
-            self.error(
-                ErrorCode::Internal,
-                "cannot retry: message is not failed",
-            );
+            self.error(ErrorCode::Internal, "cannot retry: message is not failed");
             return;
         }
         let Some(deps) = self.send_deps().await else {
@@ -2162,10 +2151,7 @@ impl Actor {
                 .as_ref()
                 .and_then(super::media::uploaded_from_media_row);
             let Some(uploaded) = uploaded else {
-                self.error(
-                    ErrorCode::Internal,
-                    "cannot retry: media data missing",
-                );
+                self.error(ErrorCode::Internal, "cannot retry: media data missing");
                 return;
             };
             let media_row = media_row.expect("checked above");
@@ -2559,10 +2545,7 @@ async fn learn_lid(
             crate::store::chats::link_alias(&conn, lid, &pn);
         }
         None => {
-            looked
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(lid);
+            looked.lock().unwrap_or_else(|e| e.into_inner()).remove(lid);
         }
     }
 }
@@ -2571,11 +2554,7 @@ async fn learn_lid(
 /// looks stale (M-I1 spawnable form of `maybe_resync_contacts`): a
 /// failure keeps the flag clear so the next connect retries; success (or
 /// a healthy mirror) sets it. Error detail stays out of the log.
-async fn resync_if_stale(
-    db: &SharedDb,
-    link: &Arc<dyn LinkDriver>,
-    done: &Arc<Mutex<bool>>,
-) {
+async fn resync_if_stale(db: &SharedDb, link: &Arc<dyn LinkDriver>, done: &Arc<Mutex<bool>>) {
     if *done.lock().unwrap_or_else(|e| e.into_inner()) {
         return;
     }
@@ -2618,7 +2597,8 @@ async fn refresh_names_inner(
                  UNION SELECT jid FROM contacts WHERE jid LIKE '%@lid'",
             )
             .and_then(|mut q| {
-                q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()
+                q.query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()
             })
             .unwrap_or_default();
         for jid in candidates {
@@ -2633,12 +2613,17 @@ async fn refresh_names_inner(
         let chats: Vec<String> = conn
             .prepare("SELECT jid FROM chats WHERE kind IN ('group', 'community')")
             .and_then(|mut q| {
-                q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()
+                q.query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()
             })
             .unwrap_or_default();
         let groups: Vec<String> = chats
             .into_iter()
-            .filter(|j| crate::store::names::group_subject(&conn, j).trim().is_empty())
+            .filter(|j| {
+                crate::store::names::group_subject(&conn, j)
+                    .trim()
+                    .is_empty()
+            })
             .collect();
         (lids, groups)
     };
@@ -3505,9 +3490,8 @@ mod tests {
         h.wait_events(2).await;
         let mut m1 = received("12345@lid", "L1");
         m1.sender = "12345@lid".into();
-        h.link.inject(DomainEvent::MessageReceived {
-            messages: vec![m1],
-        });
+        h.link
+            .inject(DomainEvent::MessageReceived { messages: vec![m1] });
         until(|| h.link.lid_calls.lock().unwrap().len() == 1).await;
         h.link
             .lid_map
@@ -3516,12 +3500,17 @@ mod tests {
             .insert("12345@lid".into(), "5511917765309@s.whatsapp.net".into());
         let mut m2 = received("12345@lid", "L2");
         m2.sender = "12345@lid".into();
-        h.link.inject(DomainEvent::MessageReceived {
-            messages: vec![m2],
-        });
+        h.link
+            .inject(DomainEvent::MessageReceived { messages: vec![m2] });
         until(|| h.link.lid_calls.lock().unwrap().len() == 2).await;
         let paths = account_paths(h.root.path(), "a");
-        let key = h.keys.get("a").await.unwrap().expect("startup key").to_hex();
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("startup key")
+            .to_hex();
         let conn = open_p1(&paths.app_db, &key).unwrap();
         assert_eq!(
             crate::store::chats::pn_for_lid(&conn, "12345@lid").as_deref(),
@@ -4039,7 +4028,10 @@ mod tests {
             h.sink.events().iter().any(|e| {
                 matches!(
                     e,
-                    DomainEvent::Delta(ModelDelta::SendResult { req_id: 5, error: Some(_) })
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: 5,
+                        error: Some(_)
+                    })
                 )
             })
         })
@@ -4087,7 +4079,10 @@ mod tests {
             h.sink.events().iter().any(|e| {
                 matches!(
                     e,
-                    DomainEvent::Delta(ModelDelta::SendResult { req_id: 21, error: None })
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: 21,
+                        error: None
+                    })
                 )
             })
         })
@@ -4102,7 +4097,13 @@ mod tests {
             )]
         );
         let paths = account_paths(h.root.path(), "a");
-        let key = h.keys.get("a").await.unwrap().expect("startup key").to_hex();
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("startup key")
+            .to_hex();
         let conn = open_p1(&paths.app_db, &key).unwrap();
         let row = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "SERVER1")
             .expect("adopted media row");
@@ -4142,7 +4143,10 @@ mod tests {
             h.sink.events().iter().any(|e| {
                 matches!(
                     e,
-                    DomainEvent::Delta(ModelDelta::SendResult { req_id: 23, error: Some(_) })
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: 23,
+                        error: Some(_)
+                    })
                 )
             })
         })
@@ -4186,9 +4190,8 @@ mod tests {
         let mut m = received("c@s.whatsapp.net", "IMG1");
         m.kind = "image".into();
         m.media_id = Some("mid-auto".into());
-        h.link.inject(DomainEvent::MessageReceived {
-            messages: vec![m],
-        });
+        h.link
+            .inject(DomainEvent::MessageReceived { messages: vec![m] });
         until(|| {
             h.sink.events().iter().any(|e| {
                 matches!(e, DomainEvent::Delta(ModelDelta::MediaReady { media_id }) if media_id == "mid-auto")
@@ -4228,7 +4231,10 @@ mod tests {
             h.sink.events().iter().any(|e| {
                 matches!(
                     e,
-                    DomainEvent::Delta(ModelDelta::SendResult { req_id: 31, error: Some(ErrorCode::Link) })
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: 31,
+                        error: Some(ErrorCode::Link)
+                    })
                 )
             })
         })
@@ -4256,15 +4262,20 @@ mod tests {
             ]
         );
         let paths = account_paths(h.root.path(), "a");
-        let key = h.keys.get("a").await.unwrap().expect("startup key").to_hex();
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("startup key")
+            .to_hex();
         let conn = open_p1(&paths.app_db, &key).unwrap();
         let sent = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "SERVER1")
             .expect("retried row adopted");
         assert_eq!(sent.status, "sent");
         assert_eq!(sent.body, "hello again");
-        let failed =
-            crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "pending-31")
-                .expect("failed row stays as history");
+        let failed = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "pending-31")
+            .expect("failed row stays as history");
         assert_eq!(failed.status, "failed");
         h.shutdown().await;
     }
@@ -4302,7 +4313,10 @@ mod tests {
             h.sink.events().iter().any(|e| {
                 matches!(
                     e,
-                    DomainEvent::Delta(ModelDelta::SendResult { req_id: 41, error: None })
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: 41,
+                        error: None
+                    })
                 )
             })
         })

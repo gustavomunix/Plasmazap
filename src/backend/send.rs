@@ -366,9 +366,7 @@ pub fn build_media_message(
             msg.sticker_message = MessageField::some(m);
         }
         other => {
-            return Err(SendError::Link(format!(
-                "unsupported media kind: {other}"
-            )));
+            return Err(SendError::Link(format!("unsupported media kind: {other}")));
         }
     }
     Ok(msg)
@@ -1059,7 +1057,9 @@ mod tests {
     #[tokio::test]
     async fn send_with_quote_passes_stanza_id() {
         let h = harness();
-        send_text(&h.deps, 1, "peer@s.whatsapp.net", "reply", Some("Q1")).await.unwrap();
+        send_text(&h.deps, 1, "peer@s.whatsapp.net", "reply", Some("Q1"))
+            .await
+            .unwrap();
         assert_eq!(
             h.link.calls(),
             [Call::SendText {
@@ -1112,11 +1112,7 @@ mod tests {
             let conn = lock_db(&h.deps);
             assert!(upsert_message(
                 &conn,
-                &outbound_row(
-                    "peer@s.whatsapp.net",
-                    "SERVERID1",
-                    STATUS_SERVER_ACK,
-                )
+                &outbound_row("peer@s.whatsapp.net", "SERVERID1", STATUS_SERVER_ACK,)
             ));
         }
         let outcome = send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None).await;
@@ -1141,12 +1137,14 @@ mod tests {
             Some(STATUS_SERVER_ACK),
             "status comes from the echo row"
         );
-        assert!(h.sink.events().contains(&DomainEvent::Delta(
-            ModelDelta::SendResult {
-                req_id: 9,
-                error: None,
-            }
-        )));
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id: 9,
+                    error: None,
+                }))
+        );
     }
 
     /// M-I8 (F5a): a real adoption failure (UPDATE error, no echo row)
@@ -1167,12 +1165,14 @@ mod tests {
         }
         let outcome = send_text(&h.deps, 11, "peer@s.whatsapp.net", "hi", None).await;
         assert!(matches!(outcome, Err(SendError::Storage(_))), "{outcome:?}");
-        assert!(h.sink.events().contains(&DomainEvent::Delta(
-            ModelDelta::SendResult {
-                req_id: 11,
-                error: Some(ErrorCode::Storage),
-            }
-        )));
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id: 11,
+                    error: Some(ErrorCode::Storage),
+                }))
+        );
         assert_eq!(
             row_status(&h.deps, "peer@s.whatsapp.net", "pending-11").as_deref(),
             Some(STATUS_FAILED)
@@ -1241,12 +1241,14 @@ mod tests {
                 media_id: hex_of(&[7u8; 32]),
             }]
         );
-        assert!(h.sink.events().contains(&DomainEvent::Delta(
-            ModelDelta::SendResult {
-                req_id: 21,
-                error: None,
-            }
-        )));
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id: 21,
+                    error: None,
+                }))
+        );
     }
 
     /// M-C1 (F5a): the live proto builder carries the CDN coordinates and
@@ -1368,7 +1370,9 @@ mod tests {
     async fn failure_marks_failed_with_retry() {
         let h = harness();
         *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = Some("boom".to_string());
-        send_text(&h.deps, 8, "peer@s.whatsapp.net", "hi", None).await.unwrap_err();
+        send_text(&h.deps, 8, "peer@s.whatsapp.net", "hi", None)
+            .await
+            .unwrap_err();
         assert_eq!(
             row_status(&h.deps, "peer@s.whatsapp.net", "pending-8").as_deref(),
             Some(STATUS_FAILED)
@@ -1384,7 +1388,9 @@ mod tests {
         // Retry is a fresh send: the failed row stays as history, the retry
         // adopts the server id.
         *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None).await.unwrap();
+        send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None)
+            .await
+            .unwrap();
         assert_eq!(
             row_status(&h.deps, "peer@s.whatsapp.net", "SERVERID1").as_deref(),
             Some(STATUS_SENT)
@@ -1503,7 +1509,9 @@ mod tests {
                 100,
             );
         }
-        mark_read(&h.deps, "peer@s.whatsapp.net", 220).await.unwrap();
+        mark_read(&h.deps, "peer@s.whatsapp.net", 220)
+            .await
+            .unwrap();
         let sent: Vec<(String, String)> = h
             .link
             .calls()
@@ -1522,7 +1530,9 @@ mod tests {
             ]
         );
         // Watermark advanced locally: re-marking sends nothing more.
-        mark_read(&h.deps, "peer@s.whatsapp.net", 220).await.unwrap();
+        mark_read(&h.deps, "peer@s.whatsapp.net", 220)
+            .await
+            .unwrap();
         let sent2: usize = h
             .link
             .calls()
