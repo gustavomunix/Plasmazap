@@ -219,8 +219,10 @@ pub fn labels_for_chats(
              WHERE c.chat IN ({marks}) AND l.deleted = 0
              ORDER BY c.chat, l.name COLLATE NOCASE, l.id"
         );
-        let params: Vec<&dyn rusqlite::ToSql> =
-            chunk.iter().map(|jid| jid as &dyn rusqlite::ToSql).collect();
+        let params: Vec<&dyn rusqlite::ToSql> = chunk
+            .iter()
+            .map(|jid| jid as &dyn rusqlite::ToSql)
+            .collect();
         match conn.prepare(&sql) {
             Ok(mut q) => match q.query_map(params.as_slice(), |r| {
                 Ok((
@@ -502,7 +504,11 @@ mod tests {
                 deleted: true,
             },
         );
-        set_chat_labels(&conn, "a@s.whatsapp.net", &["1".into(), "2".into(), "3".into()]);
+        set_chat_labels(
+            &conn,
+            "a@s.whatsapp.net",
+            &["1".into(), "2".into(), "3".into()],
+        );
         set_chat_labels(&conn, "b@s.whatsapp.net", &["2".into()]);
         let jids = [
             "a@s.whatsapp.net".to_string(),

@@ -96,10 +96,7 @@ pub fn write_media_file(
     // cache dir. On any failure the tmp file is cleaned up.
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        ".{media_id}.{}.{seq}.tmp",
-        std::process::id()
-    ));
+    let tmp = dir.join(format!(".{media_id}.{}.{seq}.tmp", std::process::id()));
     let staged = (|| -> std::io::Result<()> {
         std::fs::write(&tmp, &out)?;
         std::fs::rename(&tmp, &path)
