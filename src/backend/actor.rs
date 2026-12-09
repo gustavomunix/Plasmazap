@@ -76,6 +76,14 @@ pub trait LinkDriver: Send + Sync {
     async fn send_link(&self) -> Option<Arc<dyn super::send::SendLink>> {
         None
     }
+    /// Live status path (Task 23 fix round): the
+    /// [`StatusLink`](super::status::StatusLink) driving
+    /// `Client::status()` posts/revokes and status mutes; `None` (default)
+    /// while no link runs — the actor then falls back to the sync status
+    /// shim, which answers `Unsupported` for post/revoke explicitly.
+    async fn status_link(&self) -> Option<Arc<dyn super::status::StatusLink>> {
+        None
+    }
     /// Group subject for `jid` from the phone's group info
     /// (`Client::groups().fetch_metadata`), or `None` when unknown. Used
     /// once per group missing a subject; the default (`None`) keeps fakes
@@ -388,20 +396,15 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                         font,
                         privacy,
                     };
-                    actor.dispatch_w4(
-                        crate::backend::status::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        move |e| {
+                    actor
+                        .run_status(cmd, move |e| {
                             Some(ModelDelta::StatusPosted {
                                 req_id,
                                 status_id: None,
                                 error: Some(e),
                             })
-                        },
-                    );
+                        })
+                        .await;
                 }
                 Some(Command::PostStatusImage {
                     req_id,
@@ -415,20 +418,15 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                         caption,
                         privacy,
                     };
-                    actor.dispatch_w4(
-                        crate::backend::status::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        move |e| {
+                    actor
+                        .run_status(cmd, move |e| {
                             Some(ModelDelta::StatusPosted {
                                 req_id,
                                 status_id: None,
                                 error: Some(e),
                             })
-                        },
-                    );
+                        })
+                        .await;
                 }
                 Some(Command::PostStatusVideo {
                     req_id,
@@ -442,68 +440,46 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                         caption,
                         privacy,
                     };
-                    actor.dispatch_w4(
-                        crate::backend::status::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        move |e| {
+                    actor
+                        .run_status(cmd, move |e| {
                             Some(ModelDelta::StatusPosted {
                                 req_id,
                                 status_id: None,
                                 error: Some(e),
                             })
-                        },
-                    );
+                        })
+                        .await;
                 }
                 Some(Command::RevokeStatus { req_id, status_id }) => {
                     let cmd = Command::RevokeStatus {
                         req_id,
                         status_id: status_id.clone(),
                     };
-                    actor.dispatch_w4(
-                        crate::backend::status::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        move |e| {
+                    actor
+                        .run_status(cmd, move |e| {
                             Some(ModelDelta::StatusPosted {
                                 req_id,
                                 status_id: Some(status_id),
                                 error: Some(e),
                             })
-                        },
-                    );
+                        })
+                        .await;
                 }
                 Some(Command::SetStatusPrivacy { req_id, privacy }) => {
                     let cmd = Command::SetStatusPrivacy { req_id, privacy };
-                    actor.dispatch_w4(
-                        crate::backend::status::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        move |e| {
+                    actor
+                        .run_status(cmd, move |e| {
                             Some(ModelDelta::StatusPosted {
                                 req_id,
                                 status_id: None,
                                 error: Some(e),
                             })
-                        },
-                    );
+                        })
+                        .await;
                 }
                 Some(Command::SetStatusMute { jid, muted }) => {
                     let cmd = Command::SetStatusMute { jid, muted };
-                    actor.dispatch_w4(
-                        crate::backend::status::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
+                    actor.run_status(cmd, |_| None).await;
                 }
                 Some(Command::FollowNewsletter { req_id, jid }) => {
                     let cmd = Command::FollowNewsletter { req_id, jid };
@@ -967,6 +943,53 @@ impl Actor {
         });
     }
 
+    /// Task 23 live status dispatch: run the async status handler against
+    /// the link's [`StatusLink`](super::status::StatusLink) when one is
+    /// live, else fall back to the sync shim (local mute/privacy persists,
+    /// explicit `Unsupported` for post/revoke — the Task-22 stub contract
+    /// the core dispatch test pins). Results surface exactly like
+    /// `dispatch_w4` (correlated `StatusPosted` on error).
+    async fn run_status(
+        &mut self,
+        cmd: Command,
+        on_err: impl FnOnce(ErrorCode) -> Option<ModelDelta>,
+    ) {
+        if let Some(deps) = self.status_deps().await {
+            let result = crate::backend::status::run_status_command(&deps, cmd).await;
+            self.dispatch_w4(result, on_err);
+            return;
+        }
+        let link = self.deps.link.clone();
+        let db = self.db.clone();
+        self.dispatch_w4(
+            crate::backend::status::handle_command(cmd, &link, &db),
+            on_err,
+        );
+    }
+
+    /// `StatusDeps` for the live path: shared DB + status link + own PN
+    /// JID + retained media key/dir (media posts decrypt the local cache).
+    /// `None` while unprepared, unlinked, or the account has no PN yet.
+    async fn status_deps(&self) -> Option<crate::backend::status::StatusDeps> {
+        let db = self.db.clone()?;
+        let link = self.deps.link.status_link().await?;
+        let entry = self.active_entry()?;
+        let pn = entry.pn.as_ref()?;
+        let own_jid = if pn.contains('@') {
+            pn.clone()
+        } else {
+            format!("{pn}@s.whatsapp.net")
+        };
+        let paths = account_paths(&self.deps.root, &entry.id);
+        Some(crate::backend::status::StatusDeps {
+            db,
+            link,
+            own_jid,
+            file_key: self.file_key,
+            media_dir: Some(paths.media),
+        })
+    }
+
     /// Task 22 dispatch for wave-4 stub commands: run the owning backend
     /// module's `handle_command` and surface its result. `on_err` maps the
     /// stub's `ErrorCode` onto the correlated delta for commands whose
@@ -1251,25 +1274,33 @@ impl Actor {
             let mut received: HashMap<&str, usize> = HashMap::new();
             let mut changed: Vec<(String, String)> = Vec::new();
             for m in &messages {
-                // Backstop for paths where the hook did not run (e.g. direct
-                // event injection): idempotent, and a no-op when the hook
-                // already committed the row. Chat metadata (`last_ts`/`unread`)
-                // only moves on actual inserts inside `upsert_message`.
-                // Task 19: edits/revokes/reactions apply in place and refresh
-                // off `MessageChanged`; only fresh traffic counts as inserted.
-                match super::messages::message_ops::intake_received(&conn, m) {
-                    None if m.op == super::messages::ReceivedOp::Insert => {
-                        *received.entry(m.chat.as_str()).or_default() += 1;
+                // Task 23: `status@broadcast` traffic folds into
+                // `store::status` below, never into the chat timeline.
+                let is_status = m.chat == crate::backend::status::STATUS_BROADCAST_JID;
+                if !is_status {
+                    // Backstop for paths where the hook did not run (e.g. direct
+                    // event injection): idempotent, and a no-op when the hook
+                    // already committed the row. Chat metadata (`last_ts`/`unread`)
+                    // only moves on actual inserts inside `upsert_message`.
+                    // Task 19: edits/revokes/reactions apply in place and refresh
+                    // off `MessageChanged`; only fresh traffic counts as inserted.
+                    match super::messages::message_ops::intake_received(&conn, m) {
+                        None if m.op == super::messages::ReceivedOp::Insert => {
+                            *received.entry(m.chat.as_str()).or_default() += 1;
+                        }
+                        None => {}
+                        Some((chat, msg_id)) => changed.push((chat, msg_id)),
                     }
-                    None => {}
-                    Some((chat, msg_id)) => changed.push((chat, msg_id)),
                 }
                 // Inbound senders only (own messages carry our own push
                 // name): ranked chain fills an empty or fallback DM chat
                 // name, never a better one, and the push name lands on the
-                // sender's contact row too.
+                // sender's contact row too. Status senders keep the push
+                // name but never name the broadcast chat.
                 if !m.from_me {
-                    ensure_chat_name(&conn, &m.chat, &m.push_name);
+                    if !is_status {
+                        ensure_chat_name(&conn, &m.chat, &m.push_name);
+                    }
                     crate::store::names::note_push_name(&conn, &m.sender, &m.push_name);
                 }
                 for jid in [&m.chat, &m.sender] {
@@ -1293,6 +1324,20 @@ impl Actor {
                     chat,
                     msg_id,
                 }));
+            }
+            // Task 23: fold this batch's status traffic into the status
+            // store; each changed sender refreshes the Updates model.
+            let status_messages: Vec<ReceivedMessage> = messages
+                .iter()
+                .filter(|m| m.chat == crate::backend::status::STATUS_BROADCAST_JID)
+                .cloned()
+                .collect();
+            if !status_messages.is_empty() {
+                for sender in
+                    crate::backend::status::intake_status_messages(&conn, &status_messages)
+                {
+                    self.emit(DomainEvent::Delta(ModelDelta::StatusChanged { sender }));
+                }
             }
         }
         for lid in lids {
@@ -2159,6 +2204,7 @@ mod tests {
         media_expired: Mutex<bool>,
         media_reupload_to: Mutex<Option<String>>,
         media_upload: Mutex<Option<UploadedMedia>>,
+        status_link: Mutex<Option<Arc<dyn crate::backend::status::StatusLink>>>,
     }
 
     #[async_trait]
@@ -2199,6 +2245,9 @@ mod tests {
                 .unwrap()
                 .clone()
                 .map(|l| l as Arc<dyn crate::backend::send::SendLink>)
+        }
+        async fn status_link(&self) -> Option<Arc<dyn crate::backend::status::StatusLink>> {
+            self.status_link.lock().unwrap().clone()
         }
         fn dropped_full(&self) -> u64 {
             *self.drops.lock().unwrap()
@@ -3900,6 +3949,193 @@ mod tests {
                 }))
         })
         .await;
+        h.shutdown().await;
+    }
+
+    /// Recording [`StatusLink`](crate::backend::status::StatusLink) behind
+    /// the fake driver: the Task-23 live-path test observes exactly what
+    /// the actor drove over the link.
+    #[derive(Default)]
+    struct RecordingStatusLink {
+        texts: Mutex<Vec<(String, Vec<String>)>>,
+        revokes: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    #[async_trait]
+    impl crate::backend::status::StatusLink for RecordingStatusLink {
+        async fn post_text(
+            &self,
+            body: &str,
+            _bg: u32,
+            _font: i32,
+            _privacy: &str,
+            recipients: Vec<String>,
+        ) -> Result<String, String> {
+            self.texts
+                .lock()
+                .unwrap()
+                .push((body.to_string(), recipients));
+            Ok("ACTOR-ID".to_string())
+        }
+        async fn post_image(
+            &self,
+            _data: Vec<u8>,
+            _thumb: Vec<u8>,
+            _caption: &str,
+            _privacy: &str,
+            _recipients: Vec<String>,
+        ) -> Result<String, String> {
+            Ok("ACTOR-IMG".to_string())
+        }
+        async fn post_video(
+            &self,
+            _data: Vec<u8>,
+            _thumb: Vec<u8>,
+            _duration: u32,
+            _caption: &str,
+            _privacy: &str,
+            _recipients: Vec<String>,
+        ) -> Result<String, String> {
+            Ok("ACTOR-VID".to_string())
+        }
+        async fn revoke(
+            &self,
+            status_id: &str,
+            _privacy: &str,
+            recipients: Vec<String>,
+        ) -> Result<(), String> {
+            self.revokes
+                .lock()
+                .unwrap()
+                .push((status_id.to_string(), recipients));
+            Ok(())
+        }
+        async fn set_mute(&self, _jid: &str, _muted: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Task 23 fix round: with a live status link, `PostStatusText` flows
+    /// Command → actor async dispatch → link → store (+ `StatusPosted`),
+    /// and incoming `status@broadcast` traffic folds through actor intake
+    /// (+ `StatusChanged`, store row, revoke) without touching the chat
+    /// timeline.
+    #[tokio::test]
+    async fn status_post_and_incoming_flow_through_actor() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::backend::messages::ReceivedOp;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        create_account_dir(root.path(), "a").unwrap();
+        save_registry(
+            root.path(),
+            &Registry {
+                version: 1,
+                active: Some("a".into()),
+                accounts: vec![AccountEntry {
+                    id: "a".into(),
+                    pn: Some("5511000000000".into()),
+                    paired: true,
+                    created_unix: 1,
+                }],
+            },
+        )
+        .unwrap();
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind) VALUES ('peer@s.whatsapp.net', 'dm')",
+                [],
+            )
+            .unwrap();
+        }
+        let h = spawn_with(root, keys);
+        let recording = Arc::new(RecordingStatusLink::default());
+        *h.link.status_link.lock().unwrap() = Some(recording.clone());
+        h.wait_events(2).await;
+        h.tx.send(Command::PostStatusText {
+            req_id: 5,
+            body: "hello".into(),
+            background_argb: 0,
+            font: 0,
+            privacy: "contacts".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::StatusPosted {
+                    req_id: 5,
+                    status_id: Some("ACTOR-ID".into()),
+                    error: None,
+                }))
+        })
+        .await;
+        assert_eq!(
+            *recording.texts.lock().unwrap(),
+            vec![("hello".to_string(), vec!["peer@s.whatsapp.net".to_string()])]
+        );
+        let status_row = |id: &str| -> Option<crate::store::status::StatusRow> {
+            let conn = open_p1(&account_paths(h.root.path(), "a").app_db, &key_hex).ok()?;
+            crate::store::status::get_status(&conn, id)
+        };
+        let posted = status_row("ACTOR-ID").expect("posted row persisted");
+        assert_eq!(posted.sender_jid, "5511000000000@s.whatsapp.net");
+        assert_eq!(posted.recipients, vec!["peer@s.whatsapp.net".to_string()]);
+        // Incoming status traffic folds into the status store only.
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let incoming = ReceivedMessage {
+            chat: "status@broadcast".into(),
+            msg_id: "IN1".into(),
+            sender: "peer@s.whatsapp.net".into(),
+            from_me: false,
+            ts: now_secs - 60,
+            kind: "text".into(),
+            body: "story".into(),
+            media_id: None,
+            quoted_id: None,
+            push_name: "Peer".into(),
+            view_once: false,
+            content_blob: None,
+            op: ReceivedOp::Insert,
+        };
+        h.link.inject(DomainEvent::MessageReceived {
+            messages: vec![incoming.clone()],
+        });
+        until(|| {
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::StatusChanged {
+                    sender: "peer@s.whatsapp.net".into(),
+                }))
+        })
+        .await;
+        until(|| status_row("IN1").is_some_and(|r| r.body == "story")).await;
+        {
+            let conn = open_p1(&account_paths(h.root.path(), "a").app_db, &key_hex).unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM messages WHERE chat = 'status@broadcast'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "status traffic must not enter the timeline");
+        }
+        let mut revoke = incoming;
+        revoke.op = ReceivedOp::Revoke {
+            target_id: "IN1".into(),
+        };
+        h.link.inject(DomainEvent::MessageReceived {
+            messages: vec![revoke],
+        });
+        until(|| status_row("IN1").is_some_and(|r| r.revoked)).await;
         h.shutdown().await;
     }
 }

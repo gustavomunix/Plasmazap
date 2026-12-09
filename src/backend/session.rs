@@ -855,6 +855,15 @@ impl LinkDriver for WaLink {
         let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
         Some(Arc::new(super::send::ClientLink::new(client)))
     }
+
+    /// Live status path (Task 23 fix round), mirroring `send_link` above:
+    /// the connected `Client` behind a
+    /// [`ClientStatusLink`](super::status::ClientStatusLink). `None` while
+    /// no handle runs.
+    async fn status_link(&self) -> Option<Arc<dyn super::status::StatusLink>> {
+        let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
+        Some(Arc::new(super::status::ClientStatusLink::new(client)))
+    }
 }
 
 #[cfg(test)]

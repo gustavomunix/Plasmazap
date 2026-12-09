@@ -71,6 +71,33 @@ impl IntakeHooks {
             // Task 19: edits/revokes/reactions apply in place off the same
             // outcome the actor notifies from; only fresh traffic inserts.
             match inbound_outcome(m) {
+                super::translate::IntakeOutcome::Insert(row)
+                    if row.chat == crate::backend::status::STATUS_BROADCAST_JID =>
+                {
+                    // Task 23 (r1 N1): statuses fold into the status store,
+                    // never the chat timeline/chat list (the actor backstop
+                    // folds again, idempotently; MAX-protected upserts make
+                    // the double fold converge). Expired traffic is durable
+                    // enough to ACK: nothing to store, nothing to fail.
+                    if let Some(status_row) = crate::backend::status::translate_status_row(&row)
+                        && !crate::store::status::upsert_status(conn, &status_row)
+                    {
+                        failed = true;
+                        break;
+                    }
+                    if !row.from_me {
+                        crate::store::names::note_push_name(
+                            conn,
+                            &row.sender,
+                            m.info.push_name.as_ref(),
+                        );
+                    }
+                }
+                super::translate::IntakeOutcome::Revoke { chat, target_id }
+                    if chat == crate::backend::status::STATUS_BROADCAST_JID =>
+                {
+                    crate::store::status::revoke_status(conn, &target_id);
+                }
                 super::translate::IntakeOutcome::Insert(row) => {
                     if !upsert_message(conn, &row) && !message_exists(conn, &row) {
                         failed = true;
@@ -882,6 +909,58 @@ mod tests {
         let replay = [inbound("5511999999999@s.whatsapp.net", "M1", "hi")];
         assert_eq!(IntakeHooks::persist_batch(&conn, &replay), Ok(()));
         assert_eq!(row_count(&conn), 1);
+    }
+
+    /// Task 23 (r1 N1): the production durability hook routes
+    /// `status@broadcast` inserts to the status store — zero timeline
+    /// rows, no phantom broadcast chat — while ordinary traffic still
+    /// commits to the timeline.
+    #[test]
+    fn persist_batch_routes_broadcast_to_status_store() {
+        let (_dir, conn) = test_db();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(TS);
+        let mut msg = whatsapp_rust::waproto::whatsapp::Message::default();
+        msg.conversation = Some("story".to_string());
+        let info = MessageInfo {
+            source: MessageSource {
+                chat: "status@broadcast".parse().unwrap(),
+                sender: "peer@s.whatsapp.net".parse().unwrap(),
+                is_from_me: false,
+                is_group: false,
+                ..Default::default()
+            },
+            id: "ST1".into(),
+            timestamp: Timestamp::from_secs(now_secs).unwrap(),
+            ..Default::default()
+        };
+        let batch = [InboundMessage::builder()
+            .message(StdArc::new(msg))
+            .info(StdArc::new(info))
+            .build()];
+        assert_eq!(IntakeHooks::persist_batch(&conn, &batch), Ok(()));
+        assert_eq!(row_count(&conn), 0, "no timeline rows for statuses");
+        let chats: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chats WHERE jid = 'status@broadcast'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chats, 0, "no phantom broadcast chat");
+        let status_row =
+            crate::store::status::get_status(&conn, "ST1").expect("status stored by hook");
+        assert_eq!(status_row.sender_jid, "peer@s.whatsapp.net");
+        assert_eq!(status_row.body, "story");
+        // Replay converges: still no timeline row, still one status.
+        assert_eq!(IntakeHooks::persist_batch(&conn, &batch), Ok(()));
+        assert_eq!(row_count(&conn), 0);
+        assert_eq!(
+            crate::store::status::list_statuses(&conn, now_secs * 1000).len(),
+            1
+        );
     }
 
     #[test]
