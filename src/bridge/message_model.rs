@@ -524,12 +524,58 @@ fn rank_to_status(rank: i64) -> &'static str {
     }
 }
 
+/// Recompute the M-I21 grouping flags over a newest-first window: each
+/// row compares against index-1 (its newer neighbour, the row above in
+/// the BottomToTop timeline); row 0 always begins its day and group.
+fn compute_breaks(rows: &mut [MessageView]) {
+    let mut prev: Option<(String, bool, i64)> = None;
+    for row in rows.iter_mut() {
+        let day = local_day(row.ts);
+        let (day_break, group_begin) = match &prev {
+            None => (true, true),
+            Some((sender, from_me, prev_day)) => {
+                let day_break = day != *prev_day;
+                (
+                    day_break,
+                    day_break || *from_me != row.from_me || *sender != row.sender,
+                )
+            }
+        };
+        row.day_break = day_break;
+        row.group_begin = group_begin;
+        prev = Some((row.sender.clone(), row.from_me, day));
+    }
+}
+
+/// One chat window loaded off the GUI thread (PERF-3): everything
+/// [`MessageState::open`] used to compute inline, as plain `Send` data
+/// a reader thread can hand back. `locked` means rows are withheld
+/// (chat locked and not in the authed set); `mark_read` is the
+/// open-time mark-read command (already `None` for locked chats).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedWindow {
+    pub canon: String,
+    pub rows: Vec<MessageView>,
+    pub has_more: bool,
+    pub locked: bool,
+    pub mark_read: Option<Command>,
+}
+
 pub struct MessageState {
     chat: String,
     rows: Vec<MessageView>,
     has_more: bool,
     peer_typing: bool,
     authed: HashSet<String>,
+    /// PERF-3: monotonically increasing open generation. `begin_open`
+    /// bumps it; a `finish_open` carrying an older generation is a
+    /// stale worker result (the user switched chats, starred, or
+    /// logged out meanwhile) and drops without touching state.
+    generation: u64,
+    /// PERF-3: a `begin_open` whose window has not been installed yet.
+    /// Timeline backlog events hold while this is set (see
+    /// `flush_backlog` in the Qt face).
+    loading: bool,
     /// Starred mode (Starred page): rows span chats, loaded once off
     /// `starred_messages` instead of a chat window (Task 19).
     starred_only: bool,
@@ -556,6 +602,8 @@ impl MessageState {
             has_more: false,
             peer_typing: false,
             authed: HashSet::new(),
+            generation: 0,
+            loading: false,
             starred_only: false,
             ops: Vec::new(),
             media_progress: std::collections::HashMap::new(),
@@ -563,8 +611,11 @@ impl MessageState {
         }
     }
 
-    /// Drop the open chat and all rows (logout/account wipe).
+    /// Drop the open chat and all rows (logout/account wipe). Bumps the
+    /// generation so an in-flight worker load drops on arrival.
     pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.loading = false;
         self.chat.clear();
         self.rows.clear();
         self.has_more = false;
@@ -597,6 +648,18 @@ impl MessageState {
         self.peer_typing
     }
 
+    /// Current open generation (PERF-3): the value `begin_open`
+    /// returned for the latest open, bumped again by `clear`.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether a `begin_open` window is still waiting to be installed
+    /// by `finish_open` (PERF-3).
+    pub fn loading(&self) -> bool {
+        self.loading
+    }
+
     pub fn set_typing(&mut self, typing: bool) {
         self.peer_typing = typing;
     }
@@ -626,31 +689,57 @@ impl MessageState {
         Some((oldest.id.clone(), oldest.from_me, oldest.ts))
     }
 
-    /// Open (or re-open) a chat: canonicalise, clear, and load the head
-    /// window unless the chat is locked and not yet authed (P1 enforcement:
-    /// locked rows stay unloadable until `unlockChat`).
-    pub fn open(&mut self, conn: &Connection, jid: &str) {
-        let canon = chats::resolve_canonical(conn, jid);
-        self.chat = canon.clone();
+    /// Begin opening a chat (PERF-3 GUI-thread half): clear the held
+    /// window and bump the generation, returning it for the matching
+    /// `load_window`/`finish_open` pair. No store access: `chat` holds
+    /// the raw `jid` until `finish_open` installs the canonical JID
+    /// from the loaded window.
+    pub fn begin_open(&mut self, jid: &str) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.chat = jid.to_string();
         self.starred_only = false;
         self.rows.clear();
+        self.has_more = false;
         self.peer_typing = false;
         self.media_progress.clear();
         self.requested_older_for = None;
-        if Self::is_locked(conn, &canon) && !self.authed.contains(&canon) {
-            self.has_more = false;
-            return;
+        self.loading = true;
+        self.generation
+    }
+
+    /// Install a worker-loaded window (PERF-3): `false` and no change
+    /// at all when `generation` is stale (a newer `begin_open`, an
+    /// `open_starred`, or a `clear` already superseded it).
+    pub fn finish_open(&mut self, generation: u64, window: LoadedWindow) -> bool {
+        if generation != self.generation {
+            return false;
         }
-        let rows = messages::page_messages(conn, &canon, i64::MAX, PAGE_SIZE);
-        self.has_more = rows.len() as i64 == PAGE_SIZE;
-        self.rows = enrich_window(conn, &rows, &mut RowEnrichCache::default());
+        self.chat = window.canon;
+        self.rows = window.rows;
+        self.has_more = window.has_more;
         self.recompute_breaks();
+        self.loading = false;
+        true
+    }
+
+    /// Open (or re-open) a chat synchronously: `begin_open` +
+    /// [`load_window`] + `finish_open`. The Qt face loads on a reader
+    /// thread instead (PERF-3); this wrapper stays for tests and the
+    /// synchronous fallback.
+    pub fn open(&mut self, conn: &Connection, jid: &str) {
+        let generation = self.begin_open(jid);
+        let window = load_window(conn, jid, &self.authed);
+        let _ = self.finish_open(generation, window);
     }
 
     /// Open the starred list (Task 19 Starred page): all starred messages,
     /// newest first. No paging (capped at `STARRED_LIMIT`); refresh deltas
     /// re-read held rows in place.
     pub fn open_starred(&mut self, conn: &Connection) {
+        // Supersede any in-flight chat load (PERF-3 generation): its
+        // late result must not overwrite the starred list.
+        self.generation = self.generation.wrapping_add(1);
+        self.loading = false;
         self.chat.clear();
         self.starred_only = true;
         self.rows.clear();
@@ -669,23 +758,7 @@ impl MessageState {
     /// always begins its day and group — the exact semantics the old
     /// QML `isDayBreak`/`isGroupBegin` computed side-effectfully.
     fn recompute_breaks(&mut self) {
-        let mut prev: Option<(String, bool, i64)> = None;
-        for row in self.rows.iter_mut() {
-            let day = local_day(row.ts);
-            let (day_break, group_begin) = match &prev {
-                None => (true, true),
-                Some((sender, from_me, prev_day)) => {
-                    let day_break = day != *prev_day;
-                    (
-                        day_break,
-                        day_break || *from_me != row.from_me || *sender != row.sender,
-                    )
-                }
-            };
-            row.day_break = day_break;
-            row.group_begin = group_begin;
-            prev = Some((row.sender.clone(), row.from_me, day));
-        }
+        compute_breaks(&mut self.rows);
     }
 
     /// Re-read one held row from the store (Task 19 edits, revokes,
@@ -993,6 +1066,63 @@ impl MessageState {
     }
 }
 
+/// Load one chat window on any thread (PERF-3): canonicalise, lock
+/// check, head page (`PAGE_SIZE`), enrichment, grouping flags, and
+/// the open-time mark-read command — everything the old synchronous
+/// `MessageState::open` + `open_chat` tail computed, as `Send` data.
+/// Pure over `conn`: run it on the reader thread with that thread's
+/// own connection, never the GUI thread's.
+pub fn load_window(conn: &Connection, jid: &str, authed: &HashSet<String>) -> LoadedWindow {
+    let canon = chats::resolve_canonical(conn, jid);
+    // One statement for both gate inputs (locked + unread): the same
+    // count the old `is_locked` + mark-read pair spent on the lock.
+    #[cfg(test)]
+    crate::store::test_count_query();
+    let (locked_db, unread): (bool, i64) = conn
+        .query_row(
+            "SELECT locked, unread FROM chats WHERE jid = ?1",
+            [&canon],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((false, 0));
+    let mark_read = mark_read_command_for(&canon, locked_db, unread);
+    let locked = locked_db && !authed.contains(&canon);
+    if locked {
+        return LoadedWindow {
+            canon,
+            rows: Vec::new(),
+            has_more: false,
+            locked,
+            mark_read,
+        };
+    }
+    let page = messages::page_messages(conn, &canon, i64::MAX, PAGE_SIZE);
+    let has_more = page.len() as i64 == PAGE_SIZE;
+    let mut rows = enrich_window(conn, &page, &mut RowEnrichCache::default());
+    compute_breaks(&mut rows);
+    LoadedWindow {
+        canon,
+        rows,
+        has_more,
+        locked,
+        mark_read,
+    }
+}
+
+/// The mark-read command for an opened chat, or `None` when opening
+/// must not clear anything (locked in the store, or nothing unread).
+/// `i64::MAX` covers every inbound row (the actor filters by
+/// `ts <= up_to_ts`).
+fn mark_read_command_for(canon: &str, locked: bool, unread: i64) -> Option<Command> {
+    if locked || unread <= 0 {
+        return None;
+    }
+    Some(Command::MarkRead {
+        chat: canon.to_string(),
+        up_to_ts: i64::MAX,
+    })
+}
+
 /// Build the send for the composer, or `None` when the body carries
 /// nothing: blank sends never reach the hub (mirrors the notifier
 /// `reply_command` rule). An empty `quoted_id` means no quote.
@@ -1184,13 +1314,7 @@ pub fn open_mark_read_command(conn: &Connection, jid: &str) -> Option<Command> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok()?;
-    if locked || unread <= 0 {
-        return None;
-    }
-    Some(Command::MarkRead {
-        chat: canon,
-        up_to_ts: i64::MAX,
-    })
+    mark_read_command_for(&canon, locked, unread)
 }
 
 /// Build the presence subscription for an opened chat (M-I5), or `None`
@@ -3350,6 +3474,85 @@ mod tests {
         let row = s.rows().iter().find(|r| r.id == "m-64k").unwrap();
         assert_eq!(row.thumbnail, String::new());
         assert_eq!(row.media_url, "file:///tmp/x/mid-64k");
+    }
+
+    /// PERF-3: `load_window` (the worker-runnable half of `open`) must
+    /// produce exactly the window the synchronous `open` installs —
+    /// same rows (grouping flags included), `has_more`, canonical JID —
+    /// plus the mark-read command `open_chat` used to build afterwards.
+    #[test]
+    fn load_window_matches_sync_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn, 25);
+        conn.execute("UPDATE chats SET unread = 3 WHERE jid = ?1", [CHAT])
+            .unwrap();
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        let w = load_window(&conn, CHAT, &HashSet::new());
+        assert_eq!(w.canon, CHAT);
+        assert_eq!(w.rows, s.rows().to_vec());
+        assert_eq!(w.has_more, s.has_more());
+        assert!(w.has_more);
+        assert!(!w.locked);
+        assert_eq!(w.mark_read, open_mark_read_command(&conn, CHAT));
+        assert!(w.mark_read.is_some(), "unread chat must build mark-read");
+    }
+
+    /// PERF-3: a window loaded for a chat the user has already switched
+    /// away from must not overwrite the newer open: `finish_open`
+    /// refuses stale generations without touching state.
+    #[test]
+    fn finish_open_drops_stale_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn, 2);
+        let mut other = msg("x1", 7);
+        other.chat = "other@s.whatsapp.net".into();
+        other.sender = "other@s.whatsapp.net".into();
+        assert!(messages::upsert_message(&conn, &other));
+        let mut s = MessageState::new();
+        let g1 = s.begin_open(CHAT);
+        assert!(s.loading());
+        assert!(s.rows().is_empty());
+        let g2 = s.begin_open("other@s.whatsapp.net");
+        assert_ne!(g1, g2);
+        let stale = load_window(&conn, CHAT, &HashSet::new());
+        assert!(!s.finish_open(g1, stale), "stale generation must drop");
+        assert!(s.rows().is_empty());
+        assert!(s.loading(), "still waiting on the current generation");
+        let fresh = load_window(&conn, "other@s.whatsapp.net", &HashSet::new());
+        assert!(s.finish_open(g2, fresh));
+        assert!(!s.loading());
+        assert_eq!(s.chat(), "other@s.whatsapp.net");
+        assert_eq!(s.rows().len(), 1);
+        assert_eq!(s.rows()[0].id, "x1");
+    }
+
+    /// PERF-3: the lock gate rides inside the loaded window — rows stay
+    /// withheld until the chat JID is in the authed set.
+    #[test]
+    fn locked_chat_window_is_empty_until_authed() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn, 3);
+        conn.execute("UPDATE chats SET locked = 1 WHERE jid = ?1", [CHAT])
+            .unwrap();
+        let w = load_window(&conn, CHAT, &HashSet::new());
+        assert!(w.locked);
+        assert!(w.rows.is_empty());
+        assert!(!w.has_more);
+        assert_eq!(w.mark_read, None);
+        let authed: HashSet<String> = [CHAT.into()].into();
+        let w2 = load_window(&conn, CHAT, &authed);
+        assert!(!w2.locked);
+        assert_eq!(w2.rows.len(), 3);
+        // The gated window also installs cleanly (empty + not loading).
+        let mut s = MessageState::new();
+        let g = s.begin_open(CHAT);
+        assert!(s.finish_open(g, w));
+        assert!(s.rows().is_empty());
+        assert!(!s.loading());
     }
 
     #[test]
