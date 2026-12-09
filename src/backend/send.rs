@@ -429,29 +429,40 @@ fn mark_pending_failed(deps: &SendDeps, canonical: &str, local_id: &str) {
     }
 }
 
+/// Receipts per link call when marking a chat read (M-I9, F5a): a long
+/// unread backlog goes out in bounded batches, not one giant stanza.
+pub const READ_RECEIPT_BATCH: usize = 100;
+
 /// Mark `chat` read up to `up_to_ts`: receipt the inbound rows, then clear
 /// the counters. Counters clear only after the link accepts the receipts, so
 /// an offline tap never pretends the phone knows.
+///
+/// M-I9 (F5a): only unreceipted inbound rows at or before `up_to_ts` are
+/// sent (the store watermark query anti-joins `receipts`), in batches of
+/// [`READ_RECEIPT_BATCH`]; receipts the link accepted are then recorded
+/// locally so the watermark advances and a re-mark sends nothing twice.
 pub async fn mark_read(deps: &SendDeps, chat: &str, up_to_ts: i64) -> Result<(), SendError> {
     let (canonical, pending): (String, Vec<(String, String)>) = {
         let conn = lock_db(deps);
         let canonical = resolve_canonical(&conn, chat);
-        let mut stmt = conn
-            .prepare(
-                "SELECT sender, id FROM messages
-                 WHERE chat = ? AND ts <= ? AND from_me = 0 ORDER BY ts",
-            )
-            .map_err(|e| SendError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(rusqlite::params![canonical, up_to_ts], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| SendError::Storage(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
+        let rows = crate::store::messages::unreceipted_inbound(&conn, &canonical, up_to_ts)
             .map_err(|e| SendError::Storage(e.to_string()))?;
         (canonical, rows)
     };
-    deps.link.send_read_receipt(&canonical, pending).await?;
+    let mut sent_any = false;
+    for batch in pending.chunks(READ_RECEIPT_BATCH) {
+        deps.link
+            .send_read_receipt(&canonical, batch.to_vec())
+            .await?;
+        sent_any = true;
+    }
+    if sent_any {
+        let conn = lock_db(deps);
+        let now = now_secs();
+        for (sender, id) in &pending {
+            crate::store::messages::set_receipt(&conn, &canonical, id, sender, "read", now);
+        }
+    }
     {
         let conn = lock_db(deps);
         if let Err(e) = conn.execute(
@@ -1043,6 +1054,86 @@ mod tests {
                     chat: "peer@s.whatsapp.net".to_string(),
                 }))
         );
+    }
+
+    /// M-I9 (F5a): only unreceipted inbound rows at or before the
+    /// watermark are receipted — an already-receipted old row and a
+    /// future row stay out, and a second mark-read sends nothing new
+    /// (the accepted receipts advance the local watermark).
+    #[tokio::test]
+    async fn mark_read_receipts_only_unreceipted_inbound() {
+        let h = harness();
+        {
+            let conn = lock_db(&h.deps);
+            crate::store::chats::upsert_chat(
+                &conn,
+                &crate::store::chats::ChatRow {
+                    jid: "peer@s.whatsapp.net".to_string(),
+                    unread: 5,
+                    ..crate::store::chats::ChatRow::default()
+                },
+            );
+            for (id, ts) in [
+                ("old", 100),
+                ("n1", 200),
+                ("n2", 210),
+                ("n3", 220),
+                ("future", 999),
+            ] {
+                assert!(upsert_message(
+                    &conn,
+                    &MessageRow {
+                        chat: "peer@s.whatsapp.net".to_string(),
+                        id: id.to_string(),
+                        sender: "peer@s.whatsapp.net".to_string(),
+                        ts,
+                        server_ts: ts,
+                        kind: "text".to_string(),
+                        body: id.to_string(),
+                        status: STATUS_DELIVERED.to_string(),
+                        ..MessageRow::default()
+                    }
+                ));
+            }
+            crate::store::messages::set_receipt(
+                &conn,
+                "peer@s.whatsapp.net",
+                "old",
+                "peer@s.whatsapp.net",
+                "read",
+                100,
+            );
+        }
+        mark_read(&h.deps, "peer@s.whatsapp.net", 220).await.unwrap();
+        let sent: Vec<(String, String)> = h
+            .link
+            .calls()
+            .iter()
+            .flat_map(|c| match c {
+                Call::ReadReceipt { ids, .. } => ids.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("peer@s.whatsapp.net".to_string(), "n1".to_string()),
+                ("peer@s.whatsapp.net".to_string(), "n2".to_string()),
+                ("peer@s.whatsapp.net".to_string(), "n3".to_string()),
+            ]
+        );
+        // Watermark advanced locally: re-marking sends nothing more.
+        mark_read(&h.deps, "peer@s.whatsapp.net", 220).await.unwrap();
+        let sent2: usize = h
+            .link
+            .calls()
+            .iter()
+            .map(|c| match c {
+                Call::ReadReceipt { ids, .. } => ids.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(sent2, 3);
     }
 
     #[tokio::test]
