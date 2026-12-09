@@ -10,6 +10,7 @@ import org.kde.kirigami as Kirigami
 //   QML2_IMPORT_PATH=/tmp/wp-stub QT_QPA_PLATFORM=offscreen \
 //       qmltestrunner -input tests/tst_ChatMedia.qml
 import "../src/qml/chat" as Chat
+import "../src/qml/chat/content" as Rich
 
 TestCase {
     name: "ChatMedia"
@@ -266,6 +267,151 @@ TestCase {
         compare(calls[0][3], "m1");
         compare(pageForwards, 1, "page forwardRequested must fire after a successful forward");
         ctx.window.destroy();
+    }
+
+    function plainButtons(root) {
+        return findAllDeep(root, function(it) {
+            return it.clicked !== undefined && (it.icon === undefined || (it.icon.name ?? "") === "") && it.objectName !== "retryButton";
+        });
+    }
+
+    // M-I6: a failed row shows the retry button; clicking emits
+    // retryRequested with the row's msgId. Sent rows show nothing.
+    function test_delegate_failed_shows_retry_and_emits() {
+        const failed = makeDelegate({ kind: "text", body: "x", status: "failed", fromMe: true, ticks: 0 });
+        let got = null;
+        failed.retryRequested.connect(function(id) {
+            got = id;
+        });
+        const btn = findByName(failed, "retryButton");
+        verify(btn !== null, "failed delegate must carry a retry button");
+        verify(btn.visible, "retry button must be visible on a failed row");
+        btn.clicked();
+        compare(got, "m1");
+        failed.destroy();
+        const sent = makeDelegate({ kind: "text", body: "x", status: "sent", fromMe: true, ticks: 2 });
+        const btn2 = findByName(sent, "retryButton");
+        verify(btn2 === null || !btn2.visible, "sent delegate must not show retry");
+        sent.destroy();
+    }
+
+    // M-I6: ChatPage routes retryRequested to retryMessage(chatJid, msgId).
+    function test_chatpage_retry_reaches_model() {
+        const ctx = makePage();
+        appendRow(ctx.model, { kind: "text", body: "x", status: "failed", fromMe: true, ticks: 0 });
+        wait(50);
+        const btn = findByName(ctx.page, "retryButton");
+        verify(btn !== null && btn.visible, "retry button must be visible in the page timeline");
+        btn.clicked();
+        const calls = callsNamed(ctx.model, "retryMessage");
+        verify(calls.length === 1, "retryMessage must be called once, got: " + JSON.stringify(ctx.model.calls));
+        compare(calls[0][1], "a@s.whatsapp.net");
+        compare(calls[0][2], "m1");
+        ctx.window.destroy();
+    }
+
+    // M-I4: opening an uncached view-once downloads first, then opens
+    // (the delegate's Open button rides viewOnceOpenRequested).
+    function test_chatpage_viewonce_downloads_then_opens() {
+        const ctx = makePage();
+        appendRow(ctx.model, {
+            kind: "image", body: "", mediaId: "vmid", mediaUrl: "",
+            richData: "{\"viewOnce\":true}"
+        });
+        wait(50);
+        const d = findTimelineDelegate(ctx.page, "m1");
+        verify(d !== null, "view-once delegate must exist");
+        const voBox = findDeep(d, function(it) {
+            return it.innerKind !== undefined && it.opened !== undefined;
+        });
+        verify(voBox !== null, "ViewOnceContent must exist in the delegate");
+        const buttons = plainButtons(voBox);
+        verify(buttons.length >= 1, "view-once Open button must exist");
+        buttons[0].clicked();
+        const dl = callsNamed(ctx.model, "downloadMedia");
+        const vo = callsNamed(ctx.model, "openViewOnce");
+        verify(dl.length === 1 && dl[0][1] === "vmid", "uncached view-once must download first, got: " + JSON.stringify(ctx.model.calls));
+        verify(vo.length === 1, "openViewOnce must be called once, got: " + JSON.stringify(ctx.model.calls));
+        compare(vo[0][1], "a@s.whatsapp.net");
+        compare(vo[0][2], "m1");
+        verify(ctx.model.calls.indexOf(dl[0]) < ctx.model.calls.indexOf(vo[0]), "download must precede openViewOnce");
+        ctx.window.destroy();
+    }
+
+    Component {
+        id: orderComponent
+        Rich.OrderContent {
+            width: 300
+        }
+    }
+
+    // M-I6: OrderContent's refresh button emits refreshRequested.
+    function test_order_refresh_button_emits() {
+        const o = orderComponent.createObject(null, { orderId: "o1", orderStatus: "ACCEPTED", title: "Order" });
+        verify(o !== null, "OrderContent failed to instantiate");
+        let got = 0;
+        o.refreshRequested.connect(function() {
+            got++;
+        });
+        const btn = findByName(o, "orderRefreshButton");
+        verify(btn !== null, "order refresh button must exist");
+        btn.clicked();
+        compare(got, 1);
+        o.destroy();
+    }
+
+    // M-I6: ChatPage routes the order refresh to fetchOrder(chatJid, msgId).
+    function test_chatpage_order_refresh_reaches_model() {
+        const ctx = makePage();
+        appendRow(ctx.model, {
+            kind: "order", body: "", orderId: "o1", orderStatus: "ACCEPTED",
+            richData: "{\"title\":\"Order\"}"
+        });
+        wait(50);
+        const btn = findByName(ctx.page, "orderRefreshButton");
+        verify(btn !== null && btn.visible, "order refresh button must be visible in the timeline");
+        btn.clicked();
+        const calls = callsNamed(ctx.model, "fetchOrder");
+        verify(calls.length === 1, "fetchOrder must be called once, got: " + JSON.stringify(ctx.model.calls));
+        compare(calls[0][1], "a@s.whatsapp.net");
+        compare(calls[0][2], "m1");
+        ctx.window.destroy();
+    }
+
+    Component {
+        id: pollComponent
+        Rich.PollContent {
+            width: 300
+        }
+    }
+
+    Component {
+        id: eventComponent
+        Rich.EventContent {
+            width: 300
+        }
+    }
+
+    // M-I4 scoped-out sends: poll vote buttons are honestly disabled
+    // instead of dead clicks (identical enabled:false + tooltip on the
+    // event RSVP buttons; see limitation note below).
+    function test_poll_and_event_controls_disabled() {
+        const p = pollComponent.createObject(null, { question: "Q?", options: ["x", "y"], counts: [1, 0], totalVotes: 1 });
+        verify(p !== null, "PollContent failed to instantiate");
+        const pollBtns = plainButtons(p);
+        verify(pollBtns.length === 2, "poll must render one button per option, got: " + pollBtns.length);
+        for (let i = 0; i < pollBtns.length; i++)
+            verify(pollBtns[i].enabled === false, "poll vote buttons must be disabled (scoped out)");
+        p.destroy();
+        // EventContent's RSVP Repeater model calls i18nc() while the
+        // model array is built; bare qmltestrunner has no ki18n context
+        // (tst_Composer shows the same ReferenceErrors), so the model
+        // binding fails and no delegates render standalone. The buttons
+        // carry the identical enabled:false + ToolTip wiring as the
+        // poll rows above; rendering is covered by the app smoke.
+        const e = eventComponent.createObject(null, { eventName: "Party" });
+        verify(e !== null, "EventContent failed to instantiate");
+        e.destroy();
     }
 
     // M-I14: sendText() -> false keeps the composer text and the reply

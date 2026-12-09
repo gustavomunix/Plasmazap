@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Poll bubble (WhatsApp poll idiom on Kaidan bubble structure): the
-// question plus one tappable row per option with a tally bar behind it.
+// question plus one row per option with a tally bar behind it.
 // Totals come from the `richData` model role (`options`, `counts`,
-// `total`); votes ride `voteRequested` and the send lot records them
-// (last-vote-wins), like the delegate's forward/star signals.
+// `total`). Vote sends are scoped out (M-I4 backlog: no session
+// wrapper/command exists yet), so the option rows stay honestly
+// disabled with a "Not available yet" tooltip instead of dead clicks;
+// `voteRequested` remains for the send lot.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -47,7 +49,10 @@ ColumnLayout {
 
             Layout.fillWidth: true
             text: " "
+            enabled: false
             Accessible.name: root.myVote === index ? i18nc("@info:accessibility", "Voted for %1", String(modelData)) : i18nc("@info:accessibility", "Vote for %1", String(modelData))
+            QQC2.ToolTip.text: i18nc("@info:tooltip", "Not available yet")
+            QQC2.ToolTip.visible: hovered
             onClicked: root.voteRequested(index)
 
             background: Rectangle {

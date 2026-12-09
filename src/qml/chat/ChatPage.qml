@@ -60,13 +60,14 @@ Kirigami.ScrollablePage {
     // is a group: set by ReadyPage.openChat from the row's `avatarUrl`.
     property string chatAvatarUrl: ""
     property bool chatIsGroup: false
-    property bool peerTyping: false
     // Presence line under the name when the backend provides it
-    // ("Online", "last seen …"); empty hides the subtitle.
+    // ("Online", "last seen …"); empty hides the subtitle. Typing
+    // comes from the model (`peer_typing`, verbatim snake_case prop;
+    // SubscribePresence fires on openChat, M-I6).
     property bool peerOnline: false
     property string presenceText: ""
 
-    readonly property string subtitleText: page.peerTyping ? i18nc("@info", "typing…") : (page.peerOnline ? i18nc("@info", "Online") : page.presenceText)
+    readonly property string subtitleText: timelineModel.peer_typing ? i18nc("@info", "typing…") : (page.peerOnline ? i18nc("@info", "Online") : page.presenceText)
 
     title: page.chatName !== "" ? page.chatName : i18nc("@title", "Chat")
 
@@ -210,7 +211,7 @@ Kirigami.ScrollablePage {
                             Layout.fillWidth: true
                             elide: Text.ElideRight
                             font: Kirigami.Theme.smallFont
-                            color: (page.peerTyping || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
+                            color: (timelineModel.peer_typing || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
                             text: page.subtitleText
                             visible: page.subtitleText !== ""
                         }
@@ -443,6 +444,16 @@ Kirigami.ScrollablePage {
                 if (timelineModel.downloadMedia(mediaId))
                     page.mediaDownloadRequested(page.chatJid, mediaId);
             }
+            onViewOnceOpenRequested: (msgId) => {
+                // M-I4: download first when uncached (the M-C1 path),
+                // then consume exactly once; a refused download leaves
+                // the row untouched for another try.
+                if (mediaId !== "" && mediaUrl === "" && !timelineModel.downloadMedia(mediaId))
+                    return;
+                timelineModel.openViewOnce(page.chatJid, msgId);
+            }
+            onRetryRequested: (msgId) => timelineModel.retryMessage(page.chatJid, msgId)
+            onOrderRefreshRequested: (msgId) => timelineModel.fetchOrder(page.chatJid, msgId)
             onMediaOpenRequested: (msgId, kind, mediaId, mediaUrl, caption) => {
                 page.mediaOpenRequested(page.chatJid, msgId, kind, mediaId, mediaUrl, caption);
                 if (kind === "image" || kind === "sticker") {

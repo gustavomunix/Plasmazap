@@ -39,6 +39,10 @@ Item {
     // `caption` is the message body (empty for stickers/voice notes).
     signal mediaOpenRequested(string msgId, string kind, string mediaId, string mediaUrl, string caption)
     signal mediaDownloadRequested(string mediaId)
+    // Failed outbound rows (M-I6): the retry affordance in the meta row.
+    signal retryRequested(string msgId)
+    // Order card refresh (M-I6): OrderContent's button redelivered.
+    signal orderRefreshRequested(string msgId)
 
     required property string msgId
     required property string sender
@@ -357,6 +361,7 @@ Item {
                         message: message.richData.message ?? ""
                         itemCount: message.richData.itemCount ?? 0
                         totalText: message.richData.totalText ?? ""
+                        onRefreshRequested: message.orderRefreshRequested(message.msgId)
                     }
 
                     Rich.ViewOnceContent {
@@ -425,6 +430,18 @@ Item {
                             color: Kirigami.Theme.disabledTextColor
                             font: Kirigami.Theme.smallFont
                             text: i18nc("@info", "(edited)")
+                        }
+
+                        // Failed-send retry (M-I6): only failed rows
+                        // carry it; ChatPage drives retryMessage.
+                        QQC2.ToolButton {
+                            objectName: "retryButton"
+                            visible: message.status === "failed" && !message.locked
+                            icon.name: "view-refresh"
+                            text: i18nc("@action:button", "Retry")
+                            display: QQC2.AbstractButton.IconOnly
+                            Accessible.name: i18nc("@info:accessibility", "Retry sending this message")
+                            onClicked: message.retryRequested(message.msgId)
                         }
 
                         // WA double-tick read model on Kaidan's delivery icon:
