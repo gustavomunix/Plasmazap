@@ -158,7 +158,7 @@ impl cxx_qt::Initialize for qobject::NotifierBridge {
 /// The payload-decidable half of the suppression rules (M-I11): own
 /// messages never notify, so `announce` filters on this before opening
 /// the database at all — a batch of only own messages costs no DB work.
-pub fn notify_candidates<'a>(messages: &'a [ReceivedMessage]) -> Vec<&'a ReceivedMessage> {
+pub fn notify_candidates(messages: &[ReceivedMessage]) -> Vec<&ReceivedMessage> {
     messages.iter().filter(|m| !m.from_me).collect()
 }
 

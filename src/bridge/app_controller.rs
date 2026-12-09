@@ -345,10 +345,10 @@ fn prop_differs(cur: &QString, new: &str) -> bool {
     cur.to_string() != new
 }
 
-/// Reused handle for the published database (M-I11): `open_p1` pays the
-/// key KDF plus migrations, so consecutive self-field reads configure
-/// this `CachedConn` from `store::active_db` and ride the shared slot
-/// instead of reopening per event.
+// Reused handle for the published database (M-I11): `open_p1` pays the
+// key KDF plus migrations, so consecutive self-field reads configure
+// this `CachedConn` from `store::active_db` and ride the shared slot
+// instead of reopening per event.
 thread_local! {
     static SELF_DB: std::cell::RefCell<crate::store::CachedConn> =
         std::cell::RefCell::new(crate::store::CachedConn::new());
