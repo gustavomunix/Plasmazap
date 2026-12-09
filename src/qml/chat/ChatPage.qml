@@ -31,8 +31,9 @@ Kirigami.ScrollablePage {
     id: page
 
     signal sendRequested(string chatJid, string body, string quotedId)
-    // P2-4 media plumbing (Task 11 commands run behind these; the send
-    // lot routes them to the backend, like sendRequested above).
+    // P2-4 media plumbing: this page routes them to the MessageModel
+    // invokables below (downloadMedia/sendMedia, M-C1); the signals
+    // stay for outside observers.
     signal mediaOpenRequested(string chatJid, string msgId, string kind, string mediaId, string mediaUrl, string caption)
     signal mediaDownloadRequested(string chatJid, string mediaId)
     signal mediaSendRequested(string chatJid, string kind, string fileUrl)
@@ -422,7 +423,11 @@ Kirigami.ScrollablePage {
             onRevokeRequested: (msgId) => timelineModel.revokeMessage(page.chatJid, msgId)
             onDeleteRequested: (msgId) => timelineModel.deleteMessageForMe(page.chatJid, msgId)
             onMediaDownloadRequested: (mediaId) => {
-                page.mediaDownloadRequested(page.chatJid, mediaId);
+                // M-C1: route to the backend download; the bridge reports
+                // a refused build on the shared error surface, so the
+                // page signal only follows a queued download.
+                if (timelineModel.downloadMedia(mediaId))
+                    page.mediaDownloadRequested(page.chatJid, mediaId);
             }
             onMediaOpenRequested: (msgId, kind, mediaId, mediaUrl, caption) => {
                 page.mediaOpenRequested(page.chatJid, msgId, kind, mediaId, mediaUrl, caption);
@@ -580,7 +585,15 @@ Kirigami.ScrollablePage {
         // sendRequested stays for outside observers (ReadyPage owns no
         // timeline, so ChatPage drives MessageModel.sendText directly).
         onSendRequested: (body) => {
-            timelineModel.sendText(page.chatJid, body, composer.replyToBody);
+            // M-I14: sendText() -> bool; only a dispatched send clears
+            // the reply/edit strip. Composer.trySend already cleared
+            // its field, so restore the text on false and keep the
+            // strip for a retry (the bridge reports the failure on
+            // the shared error surface).
+            if (!timelineModel.sendText(page.chatJid, body, composer.replyToBody)) {
+                composer.fieldText = body;
+                return;
+            }
             page.sendRequested(page.chatJid, body, composer.replyToBody);
             composer.replyToBody = "";
             composer.replyToSender = "";
@@ -597,7 +610,13 @@ Kirigami.ScrollablePage {
             composer.editingBody = "";
             composer.editingMsgId = "";
         }
-        onFileChosen: (kind, fileUrl) => page.mediaSendRequested(page.chatJid, kind, fileUrl)
+        // M-C1: attach/drop/paste funnel into sendMedia; the page
+        // signal (and the bridge's shared error surface on false)
+        // follows the model outcome, never a fake success.
+        onFileChosen: (kind, fileUrl) => {
+            if (timelineModel.sendMedia(page.chatJid, kind, fileUrl))
+                page.mediaSendRequested(page.chatJid, kind, fileUrl);
+        }
         onPreviewDismissed: {
             composer.replyToBody = "";
             composer.replyToSender = "";

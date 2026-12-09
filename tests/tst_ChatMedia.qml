@@ -1,0 +1,245 @@
+import QtTest
+import QtQuick
+import org.kde.kirigami as Kirigami
+
+// F5d chat-media wiring proofs. ChatPage.qml cannot load under a bare
+// qmltestrunner (its WhatsAppPlasma types register in-process in the
+// app), so this test runs against a probe module: stub MessageModel /
+// ScheduledModel / ChatListModel QML types that record invokable calls
+// (recipe: task-F5d-report.md). Run:
+//   QML2_IMPORT_PATH=/tmp/wp-stub QT_QPA_PLATFORM=offscreen \
+//       qmltestrunner -input tests/tst_ChatMedia.qml
+import "../src/qml/chat" as Chat
+
+TestCase {
+    name: "ChatMedia"
+
+    // Walk visual children, the `data` list (non-visual children such
+    // as the page's model objects) and contentItem reparents.
+    function childItems(item) {
+        let out = [];
+        const kids = item.children || [];
+        for (let i = 0; i < kids.length; i++)
+            out.push(kids[i]);
+        const data = item.data || [];
+        for (let i = 0; i < data.length; i++) {
+            if (out.indexOf(data[i]) === -1)
+                out.push(data[i]);
+        }
+        if (item.contentItem && out.indexOf(item.contentItem) === -1)
+            out.push(item.contentItem);
+        return out;
+    }
+
+    function findDeep(item, pred) {
+        if (!item)
+            return null;
+        if (pred(item))
+            return item;
+        const kids = childItems(item);
+        for (let i = 0; i < kids.length; i++) {
+            const found = findDeep(kids[i], pred);
+            if (found)
+                return found;
+        }
+        return null;
+    }
+
+    function findAllDeep(item, pred, out) {
+        out = out || [];
+        if (!item)
+            return out;
+        if (pred(item))
+            out.push(item);
+        const kids = childItems(item);
+        for (let i = 0; i < kids.length; i++)
+            findAllDeep(kids[i], pred, out);
+        return out;
+    }
+
+    function findByIcon(item, iconName) {
+        return findDeep(item, function(it) {
+            return it.icon && it.icon.name === iconName;
+        });
+    }
+
+    function findByName(item, name) {
+        return findDeep(item, function(it) {
+            return it.objectName === name;
+        });
+    }
+
+    function fakeModel(overrides) {
+        const base = {
+            senderName: "",
+            avatarUrl: "",
+            edited: false,
+            revoked: false,
+            starred: false,
+            reactions: [],
+            quotedSender: "",
+            quotedBody: "",
+            mediaUrl: "",
+            thumbnail: "",
+            mediaProgress: -1,
+            mediaSize: 0,
+            mediaDuration: 0,
+            richData: "",
+            orderId: "",
+            orderStatus: ""
+        };
+        return Object.assign(base, overrides || {});
+    }
+
+    Component {
+        id: delegateComponent
+        Chat.MessageDelegate {
+            width: 400
+        }
+    }
+
+    // The page needs a window: windowless, the ListView never lays out
+    // and creates no delegates.
+    Component {
+        id: pageComponent
+        Window {
+            property alias chatPage: page
+            width: 600
+            height: 800
+            visible: true
+            Chat.ChatPage {
+                id: page
+                anchors.fill: parent
+                chatJid: "a@s.whatsapp.net"
+                chatName: "A"
+            }
+        }
+    }
+
+    function makeDelegate(props) {
+        const base = {
+            msgId: "m1",
+            sender: "x@s.whatsapp.net",
+            fromMe: false,
+            ts: 1700000000,
+            kind: "image",
+            body: "cap",
+            status: "sent",
+            ticks: 2,
+            mediaId: "mid1",
+            quotedId: "",
+            model: fakeModel(),
+            index: 0
+        };
+        const d = delegateComponent.createObject(null, Object.assign(base, props || {}));
+        verify(d !== null, "MessageDelegate failed to instantiate");
+        return d;
+    }
+
+    function makePage() {
+        const win = pageComponent.createObject(null);
+        verify(win !== null, "ChatPage failed to instantiate");
+        wait(50);
+        const p = win.chatPage;
+        const model = findByName(p, "timelineModel");
+        verify(model !== null, "timelineModel probe must exist");
+        return { page: p, model: model, window: win };
+    }
+
+    function callsNamed(model, name) {
+        return model.calls.filter(function(c) {
+            return c[0] === name;
+        });
+    }
+
+    // M-C1: the image download affordance emits mediaDownloadRequested
+    // with the row's media id.
+    function test_delegate_download_emits_media_id() {
+        const d = makeDelegate();
+        let got = null;
+        d.mediaDownloadRequested.connect(function(id) {
+            got = id;
+        });
+        const btn = findByIcon(d, "download");
+        verify(btn !== null, "download affordance must exist for uncached media");
+        btn.clicked();
+        compare(got, "mid1");
+        d.destroy();
+    }
+
+    // M-C1: ChatPage routes the delegate download signal to
+    // timelineModel.downloadMedia(mediaId).
+    function test_chatpage_download_reaches_model() {
+        const ctx = makePage();
+        ctx.model.append({
+            msgId: "m1", sender: "x@s.whatsapp.net", fromMe: false,
+            ts: 1700000000, kind: "image", body: "cap", status: "sent",
+            ticks: 2, mediaId: "mid1", quotedId: "", dayBreak: true,
+            groupBegin: true, senderName: "", avatarUrl: "", edited: false,
+            revoked: false, starred: false, reactions: [], quotedSender: "",
+            quotedBody: "", mediaUrl: "", thumbnail: "", mediaProgress: -1,
+            mediaSize: 0, mediaDuration: 0, richData: "", orderId: "",
+            orderStatus: ""
+        });
+        wait(50);
+        const btn = findByIcon(ctx.page, "download");
+        verify(btn !== null, "download affordance must exist in the page timeline");
+        btn.clicked();
+        const calls = callsNamed(ctx.model, "downloadMedia");
+        verify(calls.length === 1, "downloadMedia must be called once, got: " + JSON.stringify(ctx.model.calls));
+        compare(calls[0][1], "mid1");
+        ctx.window.destroy();
+    }
+
+    function findComposer(p) {
+        return findDeep(p, function(it) {
+            return it.fieldText !== undefined && it.replyToBody !== undefined;
+        });
+    }
+
+    // M-C1: a chosen file reaches timelineModel.sendMedia(chatJid, kind,
+    // fileUrl); the page signal follows only a successful send.
+    function test_chatpage_send_media_reaches_model() {
+        const ctx = makePage();
+        const composer = findComposer(ctx.page);
+        verify(composer !== null, "composer must exist in ChatPage");
+        let sentSignal = null;
+        ctx.page.mediaSendRequested.connect(function(chatJid, kind, fileUrl) {
+            sentSignal = [chatJid, kind, fileUrl];
+        });
+        composer.fileChosen("photos", "file:///tmp/x.jpg");
+        const calls = callsNamed(ctx.model, "sendMedia");
+        verify(calls.length === 1, "sendMedia must be called once, got: " + JSON.stringify(ctx.model.calls));
+        compare(calls[0][1], "a@s.whatsapp.net");
+        compare(calls[0][2], "photos");
+        compare(calls[0][3], "file:///tmp/x.jpg");
+        verify(sentSignal !== null, "mediaSendRequested must fire after a successful sendMedia");
+        ctx.window.destroy();
+    }
+
+    // M-I14: sendText() -> false keeps the composer text and the reply
+    // strip (and emits no page sendRequested); true clears as before.
+    function test_chatpage_send_text_false_keeps_composer() {
+        const ctx = makePage();
+        const composer = findComposer(ctx.page);
+        verify(composer !== null, "composer must exist in ChatPage");
+        let pageSends = 0;
+        ctx.page.sendRequested.connect(function() {
+            pageSends++;
+        });
+        composer.replyToBody = "q1";
+        composer.replyToSender = "X";
+        composer.fieldText = "hello";
+        ctx.model.sendTextResult = false;
+        composer.trySend();
+        compare(composer.fieldText, "hello", "failed sendText must keep the composer text");
+        compare(composer.replyToBody, "q1", "failed sendText must keep the reply strip");
+        compare(pageSends, 0, "failed sendText must not emit page sendRequested");
+        ctx.model.sendTextResult = true;
+        composer.trySend();
+        compare(composer.fieldText, "", "successful sendText clears the field (Composer.trySend)");
+        compare(composer.replyToBody, "", "successful sendText clears the reply strip");
+        compare(pageSends, 1, "successful sendText emits page sendRequested once");
+        ctx.window.destroy();
+    }
+}

@@ -78,13 +78,17 @@ ColumnLayout {
     function trySend() {
         if (field.text === "")
             return;
+        // Clear before emitting (M-I14): the host decides success
+        // (MessageModel.sendText -> bool) and restores the text on
+        // false; clearing after the emit would undo that restore.
+        const body = field.text;
+        field.text = "";
         // Edit mode confirms against the target instead of sending: the
         // strip clears with the field, like a send.
         if (composer.editingMsgId !== "")
-            composer.editConfirmRequested(composer.editingMsgId, field.text);
+            composer.editConfirmRequested(composer.editingMsgId, body);
         else
-            composer.sendRequested(field.text);
-        field.text = "";
+            composer.sendRequested(body);
     }
 
     function handleReturn(event) {
