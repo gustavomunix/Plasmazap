@@ -9,17 +9,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString};
 use rusqlite::Connection;
 
-use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
+use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub, next_req_id};
 use crate::bridge::chat_list_model::{COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant};
 use crate::store::{CachedConn, chats, messages};
 
@@ -906,15 +903,6 @@ impl MessageState {
     }
 }
 
-/// Process-wide send id source (F1b; replaces the per-model and notifier
-/// counters once `crate::backend::messages::next_req_id` lands in F1a).
-static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Monotonic id for every outgoing send (`SendText`/`EditMessage`/`ForwardMessage`).
-pub(crate) fn next_req_id() -> u64 {
-    NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
-}
-
 /// Build the send for the composer, or `None` when the body carries
 /// nothing: blank sends never reach the hub (mirrors the notifier
 /// `reply_command` rule). An empty `quoted_id` means no quote.
@@ -929,6 +917,28 @@ pub fn send_command(chat: &str, body: &str, quoted_id: &str) -> Option<Command> 
         body: body.to_string(),
         quoted_id: (!quoted_id.is_empty()).then(|| quoted_id.to_string()),
     })
+}
+
+/// Build the edit for one own message (Task 19; `req_id` from the shared
+/// process-global counter, M-I13).
+pub fn edit_command(chat: &str, target_id: &str, body: &str) -> Command {
+    Command::EditMessage {
+        req_id: next_req_id(),
+        chat: chat.to_string(),
+        target_id: target_id.to_string(),
+        body: body.to_string(),
+    }
+}
+
+/// Build the forward of `target_id` from `from_chat` to `to_chat`
+/// (Task 19; `req_id` from the shared process-global counter, M-I13).
+pub fn forward_command(to_chat: &str, from_chat: &str, target_id: &str) -> Command {
+    Command::ForwardMessage {
+        req_id: next_req_id(),
+        to_chat: to_chat.to_string(),
+        from_chat: from_chat.to_string(),
+        target_id: target_id.to_string(),
+    }
 }
 
 /// Build the mark-read for an opened chat, or `None` when opening must not
@@ -1526,12 +1536,6 @@ impl qobject::MessageModel {
         self.as_mut().flush_backlog();
     }
 
-    /// Monotonic id source for `EditMessage`/`ForwardMessage` `req_id`s
-    /// (shares the module counter with `send_command`).
-    fn next_req_id() -> u64 {
-        next_req_id()
-    }
-
     fn open_starred(mut self: Pin<&mut Self>) {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
@@ -1552,12 +1556,11 @@ impl qobject::MessageModel {
     }
 
     fn edit_message(&self, chat_jid: &QString, target_id: &QString, body: &QString) {
-        hub().send(Command::EditMessage {
-            req_id: Self::next_req_id(),
-            chat: chat_jid.to_string(),
-            target_id: target_id.to_string(),
-            body: body.to_string(),
-        });
+        hub().send(edit_command(
+            &chat_jid.to_string(),
+            &target_id.to_string(),
+            &body.to_string(),
+        ));
     }
 
     fn revoke_message(&self, chat_jid: &QString, target_id: &QString) {
@@ -1591,12 +1594,11 @@ impl qobject::MessageModel {
     }
 
     fn forward_message(&self, to_chat_jid: &QString, from_chat_jid: &QString, target_id: &QString) {
-        hub().send(Command::ForwardMessage {
-            req_id: Self::next_req_id(),
-            to_chat: to_chat_jid.to_string(),
-            from_chat: from_chat_jid.to_string(),
-            target_id: target_id.to_string(),
-        });
+        hub().send(forward_command(
+            &to_chat_jid.to_string(),
+            &from_chat_jid.to_string(),
+            &target_id.to_string(),
+        ));
     }
 
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
@@ -2317,6 +2319,33 @@ mod tests {
         };
         assert_eq!(quoted_id, Some("q1".to_string()));
         assert!(r2 > r1, "req ids must increase: {r1} then {r2}");
+    }
+
+    #[test]
+    fn req_ids_are_distinct_across_send_edit_and_forward_paths() {
+        // M-I13: the composer, edit and forward paths must draw from the
+        // one process-global counter (`backend::messages::next_req_id`),
+        // interleaved with direct global draws, so `pending-{req_id}` row
+        // ids can never collide across paths.
+        fn req_of(cmd: &Command) -> u64 {
+            match cmd {
+                Command::SendText { req_id, .. }
+                | Command::EditMessage { req_id, .. }
+                | Command::ForwardMessage { req_id, .. } => *req_id,
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        let mut seen = HashSet::new();
+        for _ in 0..3 {
+            let send = send_command("a@s.whatsapp.net", "hi", "").unwrap();
+            assert!(seen.insert(req_of(&send)), "composer id reused");
+            let direct = crate::backend::messages::next_req_id();
+            assert!(seen.insert(direct), "global id reused");
+            let edit = edit_command("a@s.whatsapp.net", "m1", "edited");
+            assert!(seen.insert(req_of(&edit)), "edit id reused");
+            let fwd = forward_command("b@s.whatsapp.net", "a@s.whatsapp.net", "m1");
+            assert!(seen.insert(req_of(&fwd)), "forward id reused");
+        }
     }
 
     #[test]
