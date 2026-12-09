@@ -1028,7 +1028,7 @@ mod tests {
             "SendResult must not emit before the link resolves"
         );
         h.link.gate.notify_one();
-        task.await.unwrap();
+        assert_eq!(task.await.unwrap(), Ok(()));
         assert_eq!(
             row_status(&h.deps, "peer@s.whatsapp.net", "SERVERID1").as_deref(),
             Some(STATUS_SENT)
