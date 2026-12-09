@@ -95,6 +95,49 @@ fn chat_page_resets_transient_state_on_switch() {
     );
 }
 
+/// PERF-3: the timeline window now loads on the reader thread, so
+/// ChatPage must position on `chatLoaded` (not right after the
+/// `openChat` call) using the unread count captured at open time.
+#[test]
+fn chat_page_positions_on_chat_loaded() {
+    let qml = include_str!("../src/qml/chat/ChatPage.qml");
+    assert!(
+        qml.contains("function onChatLoaded()"),
+        "PERF-3: ChatPage must handle timelineModel.chatLoaded"
+    );
+    assert!(
+        qml.contains("target: timelineModel"),
+        "PERF-3: the chatLoaded handler must target timelineModel"
+    );
+    // openNewest captures the unread count before openChat returns
+    // control, and no longer positions inline.
+    let open = block_after(qml, "function openNewest()", 800);
+    let capture_at = open
+        .find("_openUnread =")
+        .expect("PERF-3: openNewest must capture the unread count");
+    let call_at = open
+        .find("timelineModel.openChat(")
+        .expect("PERF-3: openNewest must still call openChat");
+    assert!(
+        capture_at < call_at,
+        "PERF-3: unread must be captured before openChat (async load)"
+    );
+    assert!(
+        !open.contains("positionViewAtIndex"),
+        "PERF-3: positioning must move out of openNewest into onChatLoaded"
+    );
+    // The handler positions from the captured count.
+    let handler = block_after(qml, "function onChatLoaded()", 900);
+    assert!(
+        handler.contains("_openUnread"),
+        "PERF-3: onChatLoaded must use the captured unread count"
+    );
+    assert!(
+        handler.contains("positionViewAtIndex"),
+        "PERF-3: onChatLoaded must position the timeline"
+    );
+}
+
 #[test]
 fn composer_resets_per_chat_state() {
     let qml = include_str!("../src/qml/chat/Composer.qml");

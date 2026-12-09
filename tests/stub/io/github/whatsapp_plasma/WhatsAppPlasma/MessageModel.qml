@@ -9,6 +9,8 @@ ListModel {
     property bool locked: false
     property bool has_more: false
     property bool peer_typing: false
+    property bool loading: false
+    signal chatLoaded()
     property bool sendTextResult: true
     property bool sendMediaResult: true
     property bool downloadMediaResult: true
@@ -21,6 +23,9 @@ ListModel {
     function openChat(jid) {
         calls.push(["openChat", jid]);
         chat_jid = jid;
+        // The real model emits chatLoaded once its reader-thread
+        // window lands; the stub is synchronous, so emit inline.
+        chatLoaded();
     }
     function sendText(chatJid, body, quotedId) {
         calls.push(["sendText", chatJid, body, quotedId]);
