@@ -2,8 +2,9 @@
 // Composer (Kaidan ChatPageSendingPane structure): reply/edit preview strip
 // plus an expanding field with attach grid, emoji, voice and send actions on
 // one themed surface. Enter sends, Shift+Enter inserts a newline; the mic
-// becomes send while the field holds text. Attach kinds, emoji and voice
-// land in later lots; their buttons report intents.
+// becomes send while the field holds text. Emoji picker and voice
+// recording are backlog (M-I18): their buttons stay honestly disabled
+// with a tooltip instead of emitting into the void.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -17,18 +18,19 @@ ColumnLayout {
     // Editing an own message confirms here (with the target id) instead of
     // sending: ChatPage drives it through `editMessage`.
     signal editConfirmRequested(string msgId, string body)
-    // Attach intents: "file"/"photos" open their dialogs inline, "poll",
-    // "event", "contact" and "location" emit for the creation dialogs the
-    // send lot provides (Task 20).
+    // Attach intents: "file"/"photos" open their dialogs inline.
+    // Poll/event/contact/location creation dialogs are backlog
+    // (M-I18): they left the attach menu instead of emitting into
+    // the void; `attachPicked` remains for that lot.
     signal attachPicked(string kind)
     // Chosen local file for the Task 11 `UploadMedia` command (kind is
     // "file" or "photos", fileUrl is the picked `file://` URL).
     signal fileChosen(string kind, string fileUrl)
-    // Clipboard paste: the backend lot reads the image off the clipboard.
-    signal pasteRequested()
-    // TODO(ui): no emoji picker yet.
+    // Backlog (M-I18): no emoji picker yet — the button is disabled;
+    // the signal remains for the picker lot.
     signal emojiRequested()
-    // TODO(backend): push-to-talk recording (P2).
+    // Backlog (M-I18): push-to-talk recording (P2) — the button is
+    // disabled; the signal remains for that lot.
     signal voiceRequested()
     // Local scheduled send (Task 33): the clock button opens the
     // schedule dialog; the host persists via ScheduledModel for the
@@ -297,10 +299,15 @@ ColumnLayout {
             spacing: Kirigami.Units.smallSpacing
 
             QQC2.ToolButton {
+                objectName: "emojiButton"
                 icon.name: "face-smile"
                 text: i18nc("@action:button", "Emoji")
                 display: QQC2.AbstractButton.IconOnly
+                // M-I18 honest MVP scope: no picker yet (backlog).
+                enabled: false
                 Accessible.name: i18nc("@action:button", "Insert emoji")
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Not available yet")
+                QQC2.ToolTip.visible: hovered
                 onClicked: composer.emojiRequested()
             }
             // Kaidan ChatPageSendingPane.messageArea idiom: no frame of its
@@ -458,25 +465,36 @@ ColumnLayout {
                     }
 
                     GridLayout {
-                        columns: 4
+                        columns: 2
                         rowSpacing: Kirigami.Units.smallSpacing
                         columnSpacing: Kirigami.Units.largeSpacing
 
                         // Media kinds open a file dialog straight away (P2-4).
-                        // Poll/event/contact/location emit `attachPicked`;
-                        // their creation dialogs land with the send lot.
+                        // Poll/event/contact/location left the menu with
+                        // M-I18: their creation dialogs are backlog, and
+                        // dead entries must not pretend otherwise.
                         Repeater {
+                            // Labels resolve in the delegate (not the
+                            // model array) so a missing i18n context can
+                            // never take the whole grid down with it.
                             model: [
-                                { kind: "file", label: i18nc("@action:button", "File"), icon: "document-new", ready: true },
-                                { kind: "photos", label: i18nc("@action:button", "Photos and videos"), icon: "image-x-generic", ready: true },
-                                { kind: "poll", label: i18nc("@action:button", "Poll"), icon: "view-statistics", ready: true },
-                                { kind: "event", label: i18nc("@action:button", "Event"), icon: "appointment-new", ready: true },
-                                { kind: "contact", label: i18nc("@action:button", "Contact"), icon: "contact-new", ready: true },
-                                { kind: "location", label: i18nc("@action:button", "Location"), icon: "mark-location", ready: true }
+                                { kind: "file", icon: "document-new" },
+                                { kind: "photos", icon: "image-x-generic" }
                             ]
                             delegate: ColumnLayout {
                                 required property var modelData
                                 spacing: Kirigami.Units.smallSpacing
+
+                                function labelFor(kind) {
+                                    switch (kind) {
+                                    case "file":
+                                        return i18nc("@action:button", "File");
+                                    case "photos":
+                                        return i18nc("@action:button", "Photos and videos");
+                                    default:
+                                        return "";
+                                    }
+                                }
 
                                 QQC2.ToolButton {
                                     Layout.alignment: Qt.AlignHCenter
@@ -485,10 +503,9 @@ ColumnLayout {
                                     icon.name: modelData.icon
                                     icon.width: Kirigami.Units.iconSizes.medium
                                     icon.height: Kirigami.Units.iconSizes.medium
-                                    text: modelData.label
+                                    text: parent.labelFor(modelData.kind)
                                     display: QQC2.AbstractButton.IconOnly
-                                    Accessible.name: modelData.label
-                                    enabled: modelData.ready
+                                    Accessible.name: parent.labelFor(modelData.kind)
                                     background: Rectangle {
                                         radius: width / 2
                                         color: Kirigami.Theme.alternateBackgroundColor
@@ -509,7 +526,7 @@ ColumnLayout {
                                     horizontalAlignment: Text.AlignHCenter
                                     wrapMode: Text.Wrap
                                     font: Kirigami.Theme.smallFont
-                                    text: modelData.label
+                                    text: parent.labelFor(modelData.kind)
                                 }
                             }
                         }
@@ -520,11 +537,16 @@ ColumnLayout {
 
             QQC2.ToolButton {
                 id: micButton
+                objectName: "micButton"
                 visible: field.text === ""
                 icon.name: "audio-input-microphone"
                 text: i18nc("@action:button", "Voice message")
                 display: QQC2.AbstractButton.IconOnly
+                // M-I18 honest MVP scope: no recording yet (backlog).
+                enabled: false
                 Accessible.name: i18nc("@action:button", "Record a voice message")
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Not available yet")
+                QQC2.ToolTip.visible: hovered
                 onClicked: composer.voiceRequested()
             }
 
@@ -546,16 +568,10 @@ ColumnLayout {
 
     }
 
-    // Pasted images cannot ride the text field: hand them to the backend
-    // lot, which reads the clipboard itself and ignores non-image
-    // content (the field still pastes text as usual). Gated on the
-    // composer's enabled state so locked chats cannot paste-send:
-    // shortcuts do not inherit the parent's disabled state.
-    Shortcut {
-        sequences: [StandardKey.Paste]
-        enabled: composer.enabled
-        onActivated: composer.pasteRequested()
-    }
+    // No paste Shortcut (M-I18): it intercepted Ctrl+V for a backend
+    // lot that never landed, starving the text field of text paste.
+    // Clipboard-image paste lands with that backlog item, which will
+    // hook the field itself instead of a global shortcut.
 
     // Schedule-send dialog (Task 33): accepting schedules the field
     // text (with any quoted id) and clears the field like a send.

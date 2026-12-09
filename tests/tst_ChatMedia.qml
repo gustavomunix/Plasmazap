@@ -414,6 +414,41 @@ TestCase {
         e.destroy();
     }
 
+    Component {
+        id: composerComponent
+        Chat.Composer {
+            width: 600
+        }
+    }
+
+    // M-I18: emoji and mic are honestly disabled (picker/recording are
+    // backlog); the attach menu keeps only file/photos, and the paste
+    // Shortcut is gone so Ctrl+V reaches the text field again.
+    function test_composer_honest_disabled_controls() {
+        const c = composerComponent.createObject(null);
+        verify(c !== null, "Composer failed to instantiate");
+        wait(30);
+        const emoji = findByIcon(c, "face-smile");
+        verify(emoji !== null, "emoji button must exist");
+        verify(emoji.enabled === false, "emoji button must be disabled (no picker yet)");
+        const mic = findByIcon(c, "audio-input-microphone");
+        verify(mic !== null, "mic button must exist");
+        verify(mic.enabled === false, "mic button must be disabled (no recording yet)");
+        verify(findByIcon(c, "document-new") !== null, "attach menu must keep the File entry");
+        verify(findByIcon(c, "image-x-generic") !== null, "attach menu must keep the Photos entry");
+        verify(findByIcon(c, "view-statistics") === null, "attach menu must drop Poll");
+        verify(findByIcon(c, "appointment-new") === null, "attach menu must drop Event");
+        verify(findByIcon(c, "contact-new") === null, "attach menu must drop Contact");
+        verify(findByIcon(c, "mark-location") === null, "attach menu must drop Location");
+        // Popup-internal Escape shortcuts are legitimate; only a
+        // Ctrl+V paste shortcut may not exist.
+        const shortcut = findDeep(c, function(it) {
+            return it.sequences !== undefined && String(it.sequences).indexOf("Ctrl+V") !== -1;
+        });
+        verify(shortcut === null, "paste Shortcut must be removed (Ctrl+V belongs to the field)");
+        c.destroy();
+    }
+
     // M-I14: sendText() -> false keeps the composer text and the reply
     // strip (and emits no page sendRequested); true clears as before.
     function test_chatpage_send_text_false_keeps_composer() {
