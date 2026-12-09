@@ -158,7 +158,7 @@ impl IntakeHooks {
             log::warn!("history chunk did not decode; admitting without rows");
             return Ok(0);
         };
-        Ok(import_history_sync(&conn, super::hub(), &sync))
+        import_history_sync(&conn, super::hub(), &sync)
     }
 }
 
@@ -185,11 +185,12 @@ pub fn decode_history_sync(compressed: &[u8]) -> Option<wa::HistorySync> {
 /// message rows, so a replayed chunk imports 0. Every conversation chat and
 /// every backfill-refilled chat emits one `ChatUpserted` delta (deduped), so
 /// name-only arrivals refresh the list without a restart.
+#[allow(clippy::result_unit_err)]
 pub fn import_history_sync(
     conn: &Connection,
     sink: &dyn EventSink,
     sync: &wa::HistorySync,
-) -> usize {
+) -> Result<usize, ()> {
     let (chats, outcomes) = history_sync_to_rows(sync);
     for chat in &chats {
         upsert_chat(conn, chat);
@@ -233,7 +234,9 @@ pub fn import_history_sync(
     let mut inserted = 0usize;
     for chat in &order {
         let rows = by_chat.get(chat).expect("inserted above");
-        inserted += ingest_batch(conn, sink, chat, rows, total);
+        // M-C2 (F5a): a failed chunk aborts the import (and the ACK);
+        // in-place ops below never run against a half-landed sync.
+        inserted += ingest_batch(conn, sink, chat, rows, total)?;
     }
     for op in &ops {
         if let Some((chat, msg_id)) = super::message_ops::intake_outcome(conn, op) {
@@ -243,7 +246,7 @@ pub fn import_history_sync(
             }));
         }
     }
-    inserted
+    Ok(inserted)
 }
 
 impl Default for IntakeHooks {
@@ -446,26 +449,50 @@ fn import_history_names(conn: &Connection, sync: &wa::HistorySync) {
 /// transactions, emitting one `ModelDelta::MessagesInserted` plus one
 /// `SyncProgress{done, total}` per chunk. Returns newly inserted rows, so a
 /// replayed batch inserts 0.
+///
+/// M-C2 (F5a): any chunk failure (BEGIN, a row write via the checked
+/// `try_upsert_message`, or COMMIT) rolls that chunk back and returns
+/// `Err` — never a silent partial insert the capture hook would ACK.
+/// Duplicates and tombstone-skipped rows are durable outcomes, not
+/// failures. Chunks committed before the failure stay committed (their
+/// deltas already fired); the caller withholds the ACK so the phone
+/// redelivers the remainder. The `Result<_, ()>` shape matches the Task 5
+/// hook contract (see [`IntakeHooks::persist_batch`]).
+#[allow(clippy::result_unit_err)]
 pub fn ingest_batch(
     conn: &Connection,
     sink: &dyn EventSink,
     chat: &str,
     rows: &[MessageRow],
     total: u64,
-) -> usize {
+) -> Result<usize, ()> {
     let mut inserted = 0usize;
     let mut done = 0u64;
     for chunk in rows.chunks(INTAKE_CHUNK) {
         if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
-            break;
+            return Err(());
         }
+        let mut failed = false;
         for row in chunk {
-            if upsert_message(conn, row) {
-                inserted += 1;
+            match crate::store::messages::try_upsert_message(conn, row) {
+                Ok(true) => inserted += 1,
+                Ok(false) => {}
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
             }
         }
+        if failed {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(());
+        }
         if conn.execute_batch("COMMIT").is_err() {
-            break;
+            // Wedged-transaction case: a failed COMMIT can leave the
+            // transaction open; roll back so the connection stays usable
+            // and the chunk is not half-applied.
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(());
         }
         done += chunk.len() as u64;
         sink.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
@@ -474,7 +501,7 @@ pub fn ingest_batch(
         }));
         sink.emit(DomainEvent::SyncProgress { done, total });
     }
-    inserted
+    Ok(inserted)
 }
 
 #[async_trait]
@@ -735,7 +762,7 @@ mod tests {
         sync.conversations = vec![conv];
         sync.phone_number_to_lid_mappings = vec![mapping];
         sync.pushnames = vec![push];
-        assert_eq!(import_history_sync(&conn, &sink, &sync), 0);
+        assert_eq!(import_history_sync(&conn, &sink, &sync), Ok(0));
         assert_eq!(
             crate::store::chats::pn_for_lid(&conn, "12345@lid"),
             Some("5511917765309@s.whatsapp.net".to_string())
@@ -800,7 +827,7 @@ mod tests {
         conv.messages = vec![peer, own];
         let mut sync = wa::HistorySync::default();
         sync.conversations = vec![conv];
-        import_history_sync(&conn, &sink, &sync);
+        import_history_sync(&conn, &sink, &sync).expect("import succeeds");
         let push: String = conn
             .query_row(
                 "SELECT push_name FROM contacts WHERE jid = 'bob@s.whatsapp.net'",
@@ -832,11 +859,64 @@ mod tests {
         conv.new_jid = Some("5511988887777@s.whatsapp.net".to_string());
         let mut sync = wa::HistorySync::default();
         sync.conversations = vec![conv];
-        import_history_sync(&conn, &sink, &sync);
+        import_history_sync(&conn, &sink, &sync).expect("import succeeds");
         assert_eq!(
             crate::store::chats::resolve_canonical(&conn, "5511911112222@s.whatsapp.net"),
             "5511988887777@s.whatsapp.net".to_string()
         );
+    }
+
+    /// M-C2 (F5a): a row failure mid-chunk rolls the whole chunk back and
+    /// surfaces `Err` (never a silent partial insert the caller would ACK);
+    /// the connection stays usable afterwards (no wedged transaction).
+    #[test]
+    fn ingest_batch_row_failure_rolls_back_and_errors() {
+        let (_dir, conn) = test_db();
+        let sink = VecSink(std::sync::Mutex::new(Vec::new()));
+        conn.execute_batch(
+            "CREATE TRIGGER fail_bad BEFORE INSERT ON messages
+             WHEN NEW.id = 'bad'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        let rows = vec![
+            row("c@s.whatsapp.net", "good1", TS),
+            row("c@s.whatsapp.net", "bad", TS + 1),
+            row("c@s.whatsapp.net", "good2", TS + 2),
+        ];
+        assert_eq!(
+            ingest_batch(&conn, &sink, "c@s.whatsapp.net", &rows, 3),
+            Err(())
+        );
+        assert_eq!(row_count(&conn), 0, "chunk must roll back entirely");
+        assert!(
+            conn.is_autocommit(),
+            "failed ingest must not wedge the connection in a transaction"
+        );
+        conn.execute_batch("DROP TRIGGER fail_bad").unwrap();
+        assert_eq!(
+            ingest_batch(&conn, &sink, "c@s.whatsapp.net", &rows, 3),
+            Ok(3)
+        );
+        assert_eq!(row_count(&conn), 3);
+    }
+
+    /// M-C2 (F5a): `import_history_sync` propagates an ingest failure as
+    /// `Err` so the capture hook withholds the ACK instead of confirming a
+    /// chunk that never landed.
+    #[test]
+    fn import_history_sync_failure_errors() {
+        let (_dir, conn) = test_db();
+        let sink = VecSink(std::sync::Mutex::new(Vec::new()));
+        conn.execute_batch(
+            "CREATE TRIGGER fail_h1 BEFORE INSERT ON messages
+             WHEN NEW.id = 'H1'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        let decoded = decode_history_sync(&compressed_fixture()).expect("chunk decodes");
+        assert_eq!(import_history_sync(&conn, &sink, &decoded), Err(()));
+        assert_eq!(row_count(&conn), 0);
     }
 
     #[test]
@@ -847,10 +927,10 @@ mod tests {
             .map(|i| row("c@s.whatsapp.net", &format!("M{i}"), TS + i))
             .collect();
         let first = ingest_batch(&conn, &sink, "c@s.whatsapp.net", &rows, 10);
-        assert_eq!(first, 10);
+        assert_eq!(first, Ok(10));
         assert_eq!(row_count(&conn), 10);
         let second = ingest_batch(&conn, &sink, "c@s.whatsapp.net", &rows, 10);
-        assert_eq!(second, 0);
+        assert_eq!(second, Ok(0));
         assert_eq!(row_count(&conn), 10);
     }
 
@@ -862,7 +942,7 @@ mod tests {
             .map(|i| row("c@s.whatsapp.net", &format!("M{i:04}"), TS + i))
             .collect();
         let inserted = ingest_batch(&conn, &sink, "c@s.whatsapp.net", &rows, 1200);
-        assert_eq!(inserted, 1200);
+        assert_eq!(inserted, Ok(1200));
         let events = sink.0.lock().unwrap().clone();
         let deltas: Vec<(String, usize)> = events
             .iter()
@@ -1054,7 +1134,7 @@ mod tests {
         let sink = VecSink(std::sync::Mutex::new(Vec::new()));
         let decoded = decode_history_sync(&compressed_fixture()).expect("chunk decodes");
         assert_eq!(decoded.conversations.len(), 1);
-        assert_eq!(import_history_sync(&conn, &sink, &decoded), 2);
+        assert_eq!(import_history_sync(&conn, &sink, &decoded), Ok(2));
         assert_eq!(chat_count(&conn), 1);
         assert_eq!(row_count(&conn), 2);
         let body: String = conn
@@ -1084,8 +1164,8 @@ mod tests {
         let (_dir, conn) = test_db();
         let sink = VecSink(std::sync::Mutex::new(Vec::new()));
         let decoded = decode_history_sync(&compressed_fixture()).expect("chunk decodes");
-        assert_eq!(import_history_sync(&conn, &sink, &decoded), 2);
-        assert_eq!(import_history_sync(&conn, &sink, &decoded), 0);
+        assert_eq!(import_history_sync(&conn, &sink, &decoded), Ok(2));
+        assert_eq!(import_history_sync(&conn, &sink, &decoded), Ok(0));
         assert_eq!(chat_count(&conn), 1);
         assert_eq!(row_count(&conn), 2);
     }
