@@ -1159,6 +1159,13 @@ impl LinkDriver for WaLink {
         let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
         Some(Arc::new(super::business::ClientBusinessLink::new(client)))
     }
+
+    async fn newsletter_link(&self) -> Option<Arc<dyn super::newsletter::NewsletterLink>> {
+        let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
+        Some(Arc::new(super::newsletter::ClientNewsletterLink::new(
+            client,
+        )))
+    }
 }
 
 #[cfg(test)]
