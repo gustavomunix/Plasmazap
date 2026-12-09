@@ -266,6 +266,11 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
         avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
     };
     actor.startup().await;
+    // Local scheduled messages (Task 33): 1 s sweep tick; the first tick
+    // is immediate, so rows that fell due while the app was closed send
+    // on launch. The pass itself lives in `backend::scheduled`.
+    let mut scheduled_tick = tokio::time::interval(Duration::from_secs(1));
+    scheduled_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             cmd = commands.recv() => match cmd {
@@ -810,7 +815,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                             cmd,
                             &actor.deps.link,
                             &actor.db,
-                        ),
+                        )
+                        .await,
                         |_| None,
                     );
                 }
@@ -821,7 +827,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                             cmd,
                             &actor.deps.link,
                             &actor.db,
-                        ),
+                        )
+                        .await,
                         |_| None,
                     );
                 }
@@ -898,6 +905,7 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 }
                 Some(Command::Logout) => actor.logout().await,
             },
+            _ = scheduled_tick.tick() => actor.run_scheduled_sweep().await,
             ev = recv_link(&mut actor.link_rx) => match ev {
                 Some(ev) => actor.on_link_event(ev).await,
                 None => actor.link_rx = None,
@@ -1846,6 +1854,29 @@ impl Actor {
         if let Err(e) = super::send::mark_read(&deps, &chat, up_to_ts).await {
             self.error(ErrorCode::Link, e.to_string());
         }
+    }
+
+    /// Task 33: one local-scheduled sweep pass (see
+    /// `backend::scheduled::run_due_sweep`). No database yet
+    /// (onboarding): nothing to sweep.
+    async fn run_scheduled_sweep(&self) {
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        // Idle ticks stay cheap: no due rows, no link resolution.
+        let any_due = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            !crate::store::scheduled::due_rows(&conn, crate::backend::scheduled::now_ms())
+                .is_empty()
+        };
+        if !any_due {
+            return;
+        }
+        let Some(deps) = self.send_deps().await else {
+            return;
+        };
+        crate::backend::scheduled::run_due_sweep(&db, &deps, crate::backend::scheduled::now_ms())
+            .await;
     }
 
     /// `Command::SubscribePresence` (F1a): subscribe; failures surface as

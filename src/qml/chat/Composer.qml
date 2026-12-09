@@ -30,6 +30,10 @@ ColumnLayout {
     signal emojiRequested()
     // TODO(backend): push-to-talk recording (P2).
     signal voiceRequested()
+    // Local scheduled send (Task 33): the clock button opens the
+    // schedule dialog; the host persists via ScheduledModel for the
+    // open chat (Composer owns no chat JID).
+    signal scheduleRequested(string body, string quotedId, real dueTsMs)
     signal previewDismissed()
 
     property string replyToSender: ""
@@ -410,6 +414,22 @@ ColumnLayout {
                     }
                 }
             }
+            // Schedule send (Task 33): only with text to schedule, and
+            // never while editing (an edit cannot be deferred).
+            QQC2.ToolButton {
+                id: scheduleButton
+                objectName: "scheduleButton"
+                visible: field.text !== "" && composer.editingMsgId === ""
+                icon.name: "view-time-schedule"
+                text: i18nc("@action:button", "Schedule send")
+                display: QQC2.AbstractButton.IconOnly
+                Accessible.name: i18nc("@action:button", "Schedule send")
+                onClicked: {
+                    scheduleDialog.body = field.text;
+                    scheduleDialog.quotedId = composer.replyToBody;
+                    scheduleDialog.open();
+                }
+            }
             QQC2.ToolButton {
                 id: attachButton
                 icon.name: "list-add"
@@ -531,6 +551,16 @@ ColumnLayout {
         sequences: [StandardKey.Paste]
         enabled: composer.enabled
         onActivated: composer.pasteRequested()
+    }
+
+    // Schedule-send dialog (Task 33): accepting schedules the field
+    // text (with any quoted id) and clears the field like a send.
+    ScheduleDialog {
+        id: scheduleDialog
+        onScheduleAccepted: (dueTsMs) => {
+            composer.scheduleRequested(scheduleDialog.body, scheduleDialog.quotedId, dueTsMs);
+            field.text = "";
+        }
     }
 
     FileDialog {
