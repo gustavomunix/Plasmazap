@@ -113,6 +113,12 @@ pub const ROLE_IS_FALLBACK_NAME: i32 = 270;
 /// Cached profile picture (`file://` URL, empty when unknown) for the row's
 /// avatar (Task 5).
 pub const ROLE_AVATAR_URL: i32 = 271;
+/// Display names of the labels associated with the chat (Task 31),
+/// parallel to [`ROLE_LABEL_COLORS`].
+pub const ROLE_LABEL_NAMES: i32 = 272;
+/// Palette-index texts of the same labels (Task 31), parallel to
+/// [`ROLE_LABEL_NAMES`].
+pub const ROLE_LABEL_COLORS: i32 = 273;
 
 /// Plain-data chat row for the model (store order: pinned first, then recency).
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +146,10 @@ pub struct ChatRowView {
     pub last_message_sender_name: String,
     /// Cached profile picture (`file://` URL or empty) for this row (Task 5).
     pub avatar_url: String,
+    /// Names of the labels on this chat, by label name (Task 31).
+    pub label_names: Vec<String>,
+    /// Palette-index texts parallel to `label_names` (Task 31).
+    pub label_colors: Vec<String>,
 }
 
 impl From<&ChatRow> for ChatRowView {
@@ -161,6 +171,8 @@ impl From<&ChatRow> for ChatRowView {
             last_message_is_own: false,
             last_message_sender_name: String::new(),
             avatar_url: String::new(),
+            label_names: Vec::new(),
+            label_colors: Vec::new(),
         }
     }
 }
@@ -209,6 +221,10 @@ impl ChatRowView {
                 )
             })
             .clone();
+        // Label chips (Task 31): names + palette texts, by label name.
+        let chat_labels = crate::store::labels::labels_for_chat(conn, &canon);
+        v.label_names = chat_labels.iter().map(|l| l.name.clone()).collect();
+        v.label_colors = chat_labels.iter().map(|l| l.color.clone()).collect();
         v
     }
 }
@@ -404,6 +420,93 @@ pub fn contact_info_json(conn: &Connection, jid: &str) -> String {
     .to_string()
 }
 
+/// Chats carrying `label_id` (Task 31), in `list_chats` order (pinned
+/// first, then recency). Mirrors the `All` chip over the association
+/// table: archived rows stay listed, exactly like the unfiltered roster.
+fn list_chats_with_label(
+    conn: &Connection,
+    label_id: &str,
+    limit: i64,
+    offset: i64,
+) -> Vec<ChatRow> {
+    let sql = format!(
+        "SELECT {CHAT_COLS} FROM chats
+         WHERE jid IN (SELECT chat FROM chat_labels WHERE label = ?1)
+         ORDER BY (pinned_ts > 0) DESC, pinned_ts DESC, last_ts DESC
+         LIMIT ?2 OFFSET ?3"
+    );
+    match conn.prepare_cached(&sql).and_then(|mut q| {
+        q.query_map(rusqlite::params![label_id, limit, offset], |r| {
+            Ok(ChatRow {
+                jid: r.get(0)?,
+                kind: r.get(1)?,
+                name: r.get(2)?,
+                avatar_id: r.get(3)?,
+                last_msg_key: r.get(4)?,
+                last_ts: r.get(5)?,
+                unread: r.get(6)?,
+                unread_mention: r.get(7)?,
+                pinned_ts: r.get(8)?,
+                muted_until: r.get(9)?,
+                archived: r.get(10)?,
+                locked: r.get(11)?,
+                favorite: r.get(12)?,
+                ephemeral_secs: r.get(13)?,
+                draft: r.get(14)?,
+                parent_community: r.get(15)?,
+                read_only: r.get(16)?,
+                cleared_ts: r.get(17)?,
+            })
+        })
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+    }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("label-filtered chat list failed: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Every live label as JSON (Task 31, the `labels()` invokable):
+/// `[{"id":…,"name":…,"color":…}]` from `store::labels::list_labels`.
+/// QML re-reads it after a `LabelsChanged` delta (the model also
+/// reloads its window on that delta; see `flush_backlog`).
+pub fn labels_json(conn: &Connection) -> String {
+    let items: Vec<serde_json::Value> = crate::store::labels::list_labels(conn)
+        .iter()
+        .map(|l| {
+            serde_json::json!({
+                "id": l.id,
+                "name": l.name,
+                "color": l.color,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
+}
+
+/// Every quick reply as JSON (Task 32, the `quickReplies()` invokable):
+/// `[{"id":…,"shortcut":…,"body":…}]` in the store's shortcut order.
+/// The brief asked for a QVariantList return; pinned cxx-qt 0.8.1
+/// rejects `QList<QVariant>` invokable returns ("Type not supported by
+/// CXX-Qt!") and exposes no `QVariantValue` for `QVariantMap`, so the
+/// shape matches `labels_json` (verified against the cxx-qt-lib 0.8.1
+/// sources in the cargo registry).
+pub fn quick_replies_json(conn: &Connection) -> String {
+    let items: Vec<serde_json::Value> = crate::store::labels::quick_reply_list(conn)
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "shortcut": r.shortcut,
+                "body": r.body,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
+}
+
 /// Planned single-row upsert: computed before any Qt signal so the wrapper can
 /// `begin_insert_rows` first, then commit, then `end_insert_rows`.
 #[derive(Debug, Clone)]
@@ -419,6 +522,10 @@ pub enum UpsertPlan {
 pub struct ChatListState {
     rows: Vec<ChatRowView>,
     filter: ChatFilter,
+    /// Active label filter (Task 31): a label id, empty for none. While
+    /// set it wins over the chip `filter` in [`Self::replace`] /
+    /// [`Self::plan_fetch`] (the UI drives one filter at a time).
+    label_filter: String,
     authed: HashSet<String>,
     /// A full first window means older rows may exist (loaded on `fetchMore`).
     has_more: bool,
@@ -436,6 +543,7 @@ impl ChatListState {
         Self {
             rows: Vec::new(),
             filter: ChatFilter::All,
+            label_filter: String::new(),
             authed: HashSet::new(),
             has_more: false,
             ops: Vec::new(),
@@ -458,6 +566,18 @@ impl ChatListState {
         self.filter = filter;
     }
 
+    /// Active label-filter id (Task 31); empty means no label filter.
+    pub fn label_filter(&self) -> &str {
+        &self.label_filter
+    }
+
+    /// Set (or clear, with `""`) the label filter (Task 31). Takes
+    /// effect on the next [`Self::replace`]; while set it wins over the
+    /// chip filter.
+    pub fn set_label_filter(&mut self, label_id: &str) {
+        self.label_filter = label_id.to_string();
+    }
+
     pub fn total_unread(&self) -> i64 {
         self.rows.iter().map(|r| r.unread).sum()
     }
@@ -465,6 +585,7 @@ impl ChatListState {
     /// Drop all rows (logout/account wipe); the next auto-open reloads.
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.label_filter.clear();
         self.authed.clear();
         self.has_more = false;
         self.ops.clear();
@@ -530,6 +651,16 @@ impl ChatListState {
             } else {
                 r.avatar_url.clone()
             }),
+            ROLE_LABEL_NAMES => Cell::List(if hidden {
+                Vec::new()
+            } else {
+                r.label_names.clone()
+            }),
+            ROLE_LABEL_COLORS => Cell::List(if hidden {
+                Vec::new()
+            } else {
+                r.label_colors.clone()
+            }),
             _ => Cell::Text(String::new()),
         }
     }
@@ -537,9 +668,20 @@ impl ChatListState {
     /// Full reload honoring the filter (Qt wraps it in begin/end reset):
     /// the first `CHAT_WINDOW` rows only — older windows load on
     /// `fetchMore`, so one reload never enriches the whole account.
+    /// One window of store rows for the active filters: the label
+    /// filter (Task 31) wins over the chip filter while set.
+    fn window(&self, conn: &Connection, offset: i64) -> Vec<ChatRow> {
+        if self.label_filter.is_empty() {
+            chats::list_chats(conn, self.filter, CHAT_WINDOW, offset)
+        } else {
+            list_chats_with_label(conn, &self.label_filter, CHAT_WINDOW, offset)
+        }
+    }
+
     pub fn replace(&mut self, conn: &Connection) {
         let mut cache = EnrichCache::default();
-        self.rows = chats::list_chats(conn, self.filter, CHAT_WINDOW, 0)
+        self.rows = self
+            .window(conn, 0)
             .iter()
             .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
             .collect();
@@ -552,7 +694,7 @@ impl ChatListState {
             return Vec::new();
         }
         let mut cache = EnrichCache::default();
-        chats::list_chats(conn, self.filter, CHAT_WINDOW, self.rows.len() as i64)
+        self.window(conn, self.rows.len() as i64)
             .iter()
             .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
             .collect()
@@ -786,6 +928,22 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "requestChatFilter"]
         fn request_chat_filter(self: Pin<&mut ChatListModel>, filter: i32);
+        /// Task 31: filter the roster to chats carrying `label_id`
+        /// (`""` clears). While set it wins over the chip filter.
+        #[qinvokable]
+        #[cxx_name = "setLabelFilter"]
+        fn set_label_filter(self: Pin<&mut ChatListModel>, label_id: &QString);
+        /// Task 31: every live label as JSON (`[{id,name,color}]`, see
+        /// [`super::labels_json`]); QML re-reads it on `LabelsChanged`.
+        #[qinvokable]
+        #[cxx_name = "labels"]
+        fn labels(self: Pin<&mut ChatListModel>) -> QString;
+        /// Task 32: every quick reply as JSON (`[{id,shortcut,body}]`,
+        /// see [`super::quick_replies_json`]); the composer popup
+        /// re-reads it when a `/shortcut` token opens.
+        #[qinvokable]
+        #[cxx_name = "quickReplies"]
+        fn quick_replies(self: Pin<&mut ChatListModel>) -> QString;
         #[qinvokable]
         #[cxx_name = "unlockChat"]
         fn unlock_chat(self: Pin<&mut ChatListModel>, jid: &QString);
@@ -1071,7 +1229,15 @@ impl qobject::ChatListModel {
         let deleted = events
             .iter()
             .any(|ev| matches!(ev, DomainEvent::ChatDeleted { .. }));
-        let needs_reset = self.as_mut().rust_mut().state.filter() != ChatFilter::All || deleted;
+        // A label change (Task 31) can add/drop chips on any row (and
+        // membership in the label filter), so it reloads like a delete.
+        let labels_changed = events
+            .iter()
+            .any(|ev| matches!(ev, DomainEvent::Delta(ModelDelta::LabelsChanged)));
+        let needs_reset = self.as_mut().rust_mut().state.filter() != ChatFilter::All
+            || !self.as_mut().rust_mut().state.label_filter().is_empty()
+            || deleted
+            || labels_changed;
         if needs_reset {
             self.as_mut().reload_reset(conn);
             return;
@@ -1099,6 +1265,8 @@ impl qobject::ChatListModel {
     }
 
     fn request_chat_filter(mut self: Pin<&mut Self>, filter: i32) {
+        // One filter at a time: a chip pick clears the label filter.
+        self.as_mut().rust_mut().state.set_label_filter("");
         self.as_mut()
             .rust_mut()
             .state
@@ -1112,6 +1280,49 @@ impl qobject::ChatListModel {
         // never calls `db.set`/`db.clear`.
         let conn: &Connection = unsafe { &*ptr };
         self.as_mut().reload_reset(conn);
+    }
+
+    /// Task 31: set/clear the label filter and reload the window
+    /// (mirrors `request_chat_filter`).
+    fn set_label_filter(mut self: Pin<&mut Self>, label_id: &QString) {
+        self.as_mut()
+            .rust_mut()
+            .state
+            .set_label_filter(&label_id.to_string());
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return;
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
+    }
+
+    /// Task 31: every live label as JSON (see [`super::labels_json`]).
+    /// Without a database the caller gets an empty array.
+    fn labels(mut self: Pin<&mut Self>) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        // SAFETY: `ptr` is this model's cached handle; nothing below
+        // calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&labels_json(conn))
+    }
+
+    /// Task 32: every quick reply as JSON (see the Qt face). Without a
+    /// database the caller gets an empty array.
+    fn quick_replies(mut self: Pin<&mut Self>) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        // SAFETY: `ptr` is this model's cached handle; nothing below
+        // calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&quick_replies_json(conn))
     }
 
     fn unlock_chat(mut self: Pin<&mut Self>, jid: &QString) {
@@ -1301,6 +1512,8 @@ impl qobject::ChatListModel {
         );
         h.insert(ROLE_IS_FALLBACK_NAME, QByteArray::from("isFallbackName"));
         h.insert(ROLE_AVATAR_URL, QByteArray::from("avatarUrl"));
+        h.insert(ROLE_LABEL_NAMES, QByteArray::from("labelNames"));
+        h.insert(ROLE_LABEL_COLORS, QByteArray::from("labelColors"));
         h
     }
 }
@@ -2105,6 +2318,127 @@ mod tests {
         assert_eq!(g["isGroup"], true);
         assert_eq!(g["participantCount"], 2);
         assert_eq!(g["phone"], "");
+    }
+
+    fn seed_label(conn: &Connection, id: &str, name: &str, color: &str, jid: &str) {
+        crate::store::labels::upsert_label(
+            conn,
+            &crate::store::labels::LabelRow {
+                id: id.into(),
+                name: name.into(),
+                color: color.into(),
+                deleted: false,
+            },
+        );
+        let mut ids = crate::store::labels::chat_label_ids(conn, jid);
+        ids.push(id.to_string());
+        crate::store::labels::set_chat_labels(conn, jid, &ids);
+    }
+
+    #[test]
+    fn label_roles_carry_names_and_colors() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn);
+        seed_label(&conn, "1", "Work", "3", "a@x");
+        seed_label(&conn, "2", "Trips", "7", "a@x");
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        // Row 0 is the newest seeded chat (a@x, ts 30).
+        assert_eq!(s.rows()[0].jid, "a@x");
+        assert_eq!(
+            s.cell(0, ROLE_LABEL_NAMES, 0),
+            Cell::List(vec!["Trips".into(), "Work".into()])
+        );
+        assert_eq!(
+            s.cell(0, ROLE_LABEL_COLORS, 0),
+            Cell::List(vec!["7".into(), "3".into()])
+        );
+        // Unlabelled rows carry empty lists.
+        assert_eq!(s.cell(1, ROLE_LABEL_NAMES, 0), Cell::List(Vec::new()));
+        assert_eq!(s.cell(1, ROLE_LABEL_COLORS, 0), Cell::List(Vec::new()));
+        // Locked rows hide their labels until authed (like the name).
+        let mut locked = chat("l@x", 0, 99);
+        locked.locked = true;
+        chats::upsert_chat(&conn, &locked);
+        seed_label(&conn, "3", "Secret", "1", "l@x");
+        s.replace(&conn);
+        assert_eq!(s.rows()[0].jid, "l@x");
+        assert_eq!(s.cell(0, ROLE_LABEL_NAMES, 0), Cell::List(Vec::new()));
+        s.unlock("l@x");
+        assert_eq!(
+            s.cell(0, ROLE_LABEL_NAMES, 0),
+            Cell::List(vec!["Secret".into()])
+        );
+    }
+
+    #[test]
+    fn label_filter_shows_only_labelled_chats() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn);
+        seed_label(&conn, "1", "Work", "3", "b@x");
+        let mut s = ChatListState::new();
+        s.set_label_filter("1");
+        s.replace(&conn);
+        assert_eq!(
+            s.rows().iter().map(|r| r.jid.clone()).collect::<Vec<_>>(),
+            ["b@x"]
+        );
+        s.set_label_filter("");
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 3);
+    }
+
+    #[test]
+    fn labels_json_lists_live_labels_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed_label(&conn, "1", "Work", "3", "a@x");
+        seed_label(&conn, "2", "Gone", "0", "a@x");
+        crate::store::labels::delete_label(&conn, "2");
+        let v: serde_json::Value = serde_json::from_str(&labels_json(&conn)).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], "1");
+        assert_eq!(arr[0]["name"], "Work");
+        assert_eq!(arr[0]["color"], "3");
+    }
+
+    #[test]
+    fn quick_replies_json_lists_store_rows_by_shortcut() {
+        // Task 32: the `quickReplies()` invokable carries every store
+        // row as a JSON array in shortcut order, so the composer popup
+        // can parse `{id,shortcut,body}` per element. (A QVariantList
+        // return is rejected by pinned cxx-qt 0.8.1 — "Type not
+        // supported by CXX-Qt!" for QList<QVariant> — so the shape
+        // matches `labels_json` above.)
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::labels::quick_reply_upsert(
+            &conn,
+            &crate::store::labels::QuickReplyRow {
+                id: "2".into(),
+                shortcut: "thanks".into(),
+                body: "Thank you!".into(),
+            },
+        );
+        crate::store::labels::quick_reply_upsert(
+            &conn,
+            &crate::store::labels::QuickReplyRow {
+                id: "1".into(),
+                shortcut: "hi".into(),
+                body: "Hello".into(),
+            },
+        );
+        let v: serde_json::Value = serde_json::from_str(&quick_replies_json(&conn)).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], "1");
+        assert_eq!(arr[0]["shortcut"], "hi");
+        assert_eq!(arr[0]["body"], "Hello");
+        assert_eq!(arr[1]["shortcut"], "thanks");
+        assert_eq!(arr[1]["body"], "Thank you!");
     }
 
     #[test]

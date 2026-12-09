@@ -182,6 +182,13 @@ pub trait LinkDriver: Send + Sync {
     async fn join_group(&self, _code: String) -> Result<String, String> {
         Err("groups need a live link".to_string())
     }
+    /// One outgoing label/quick-reply mutation (Task 31): create/rename/
+    /// recolor/delete a label, apply a chat-label diff, set/delete a quick
+    /// reply. The default keeps fakes offline-capable; `WaLink` drives
+    /// `client.labels()`/`client.quick_replies()` (session.rs).
+    async fn label_op(&self, _op: crate::backend::labels::LabelOp) -> Result<(), String> {
+        Err("labels need a live link".to_string())
+    }
     /// Snapshot-replay the contact app-state collection (`critical_unblock_low`,
     /// home of the `contact` and `lid_contact` verbs): a mirror that missed
     /// the initial bootstrap (restored database, dropped events) learns every
@@ -751,7 +758,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                             cmd,
                             &actor.deps.link,
                             &actor.db,
-                        ),
+                        )
+                        .await,
                         |_| None,
                     );
                 }
@@ -762,7 +770,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                             cmd,
                             &actor.deps.link,
                             &actor.db,
-                        ),
+                        )
+                        .await,
                         |_| None,
                     );
                 }
@@ -773,7 +782,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                             cmd,
                             &actor.deps.link,
                             &actor.db,
-                        ),
+                        )
+                        .await,
                         |_| None,
                     );
                 }
@@ -788,7 +798,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                             cmd,
                             &actor.deps.link,
                             &actor.db,
-                        ),
+                        )
+                        .await,
                         |_| None,
                     );
                 }
@@ -799,7 +810,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                             cmd,
                             &actor.deps.link,
                             &actor.db,
-                        ),
+                        )
+                        .await,
                         |_| None,
                     );
                 }

@@ -80,6 +80,11 @@ QQC2.ItemDelegate {
     // "" until the backend provides it. Locked rows hide it like every
     // other preview role.
     readonly property string avatarUrl: delegate.model.avatarUrl ?? ""
+    // Label chips (Task 32): the Task 31 `labelNames`/`labelColors` roles,
+    // parallel QStringLists. Locked rows hide them like every other role
+    // (the model empties them too; the guard here keeps probes honest).
+    readonly property var labelNames: delegate.isLocked ? [] : (delegate.model.labelNames ?? [])
+    readonly property var labelColors: delegate.isLocked ? [] : (delegate.model.labelColors ?? [])
     readonly property bool isGroup: delegate.kind === "group" || delegate.kind === "community"
     readonly property bool hasRealName: !delegate.isFallbackName
 
@@ -104,6 +109,17 @@ QQC2.ItemDelegate {
         default:
             return "";
         }
+    }
+
+    // Label dot colour: the wire carries only a palette index (0..21,
+    // no RGB), so the dot cycles Theme roles instead of hardcoding the
+    // WhatsApp palette (repo rule: colours come from Kirigami.Theme).
+    function labelDotColor(colorText) {
+        const roles = [Kirigami.Theme.highlightColor, Kirigami.Theme.positiveTextColor, Kirigami.Theme.textColor, Kirigami.Theme.disabledTextColor, Kirigami.Theme.negativeTextColor];
+        let idx = parseInt(colorText ?? "", 10);
+        if (isNaN(idx))
+            idx = 0;
+        return roles[Math.abs(idx) % roles.length];
     }
 
     visible: searchVisible
@@ -264,6 +280,68 @@ QQC2.ItemDelegate {
                     muted: delegate.isMuted
                     maxCount: 99
                     Accessible.name: delegate.isLocked ? "" : i18nc("@info:accessibility", "%1 unread messages", Math.round(delegate.unreadCount))
+                }
+            }
+
+            // Label chips (Task 32, WhatsApp macOS: colour dot + name):
+            // pill rows per Kaidan ChatInfo/MessageCounter idiom (radius
+            // height/2, Theme roles, smallFont). Capped at three chips
+            // plus a "+N more" tail so a heavily labelled row keeps its
+            // height. Hidden entirely without labels.
+            RowLayout {
+                id: labelChips
+                objectName: "labelChips"
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                visible: delegate.labelNames.length > 0
+
+                Repeater {
+                    model: delegate.labelNames.slice(0, 3)
+                    delegate: Rectangle {
+                        required property string modelData
+                        required property int index
+                        objectName: "labelChip"
+                        property string chipText: modelData
+                        radius: height / 2
+                        color: Kirigami.Theme.alternateBackgroundColor
+                        implicitWidth: chipInner.implicitWidth + Kirigami.Units.smallSpacing * 2
+                        implicitHeight: chipInner.implicitHeight + Kirigami.Units.smallSpacing
+                        Accessible.name: i18nc("@info:accessibility", "Label %1", modelData)
+
+                        RowLayout {
+                            id: chipInner
+                            anchors.fill: parent
+                            anchors.leftMargin: Kirigami.Units.smallSpacing
+                            anchors.rightMargin: Kirigami.Units.smallSpacing
+                            spacing: Kirigami.Units.smallSpacing
+
+                            Rectangle {
+                                Layout.preferredWidth: Kirigami.Units.smallSpacing
+                                Layout.preferredHeight: Kirigami.Units.smallSpacing
+                                Layout.alignment: Qt.AlignVCenter
+                                radius: width / 2
+                                color: delegate.labelDotColor(delegate.labelColors[index] ?? "")
+                            }
+
+                            QQC2.Label {
+                                Layout.maximumWidth: Kirigami.Units.gridUnit * 6
+                                elide: Text.ElideRight
+                                font: Kirigami.Theme.smallFont
+                                text: modelData
+                            }
+                        }
+                    }
+                }
+
+                QQC2.Label {
+                    visible: delegate.labelNames.length > 3
+                    font: Kirigami.Theme.smallFont
+                    color: Kirigami.Theme.disabledTextColor
+                    text: i18nc("@info", "+%1 more", delegate.labelNames.length - 3)
+                }
+
+                Item {
+                    Layout.fillWidth: true
                 }
             }
         }
