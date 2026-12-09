@@ -1,0 +1,12 @@
+module io.github.whatsapp_plasma.WhatsAppPlasma
+MessageModel 1.0 MessageModel.qml
+ScheduledModel 1.0 ScheduledModel.qml
+ChatListModel 1.0 ChatListModel.qml
+ContactModel 1.0 ContactModel.qml
+BotsModel 1.0 BotsModel.qml
+BusinessModel 1.0 BusinessModel.qml
+NewsletterModel 1.0 NewsletterModel.qml
+PrivacyModel 1.0 PrivacyModel.qml
+StatusModel 1.0 StatusModel.qml
+singleton AppController 1.0 AppController.qml
+singleton NotifierBridge 1.0 NotifierBridge.qml
