@@ -110,6 +110,25 @@ impl WaLink {
     }
 }
 
+/// The `app.db` handle session start drives every durability hook
+/// through (M-I2, F5a): the actor's own connection when one is provided
+/// (hooks and actor share ONE backend connection), otherwise a fresh
+/// schema-v1 open for direct `start` callers.
+fn resolve_shared_db(
+    paths: &AccountPaths,
+    key: &DbKey,
+    provided: Option<SharedDb>,
+) -> Result<SharedDb, String> {
+    match provided {
+        Some(db) => Ok(db),
+        None => {
+            let app_db = open_p1(&paths.app_db, &key.to_hex())
+                .map_err(|e| format!("opening app.db: {e}"))?;
+            Ok(Arc::new(std::sync::Mutex::new(app_db)))
+        }
+    }
+}
+
 #[async_trait]
 impl LinkDriver for WaLink {
     async fn start(
@@ -119,14 +138,24 @@ impl LinkDriver for WaLink {
         mode: Option<PairMode>,
         events: mpsc::UnboundedSender<DomainEvent>,
     ) -> Result<(), String> {
+        self.start_with_db(paths, key, mode, events, None).await
+    }
+
+    async fn start_with_db(
+        &self,
+        paths: &AccountPaths,
+        key: &DbKey,
+        mode: Option<PairMode>,
+        events: mpsc::UnboundedSender<DomainEvent>,
+        provided_db: Option<SharedDb>,
+    ) -> Result<(), String> {
         self.stop().await;
         let db = SqliteDatabase::open(&whatsapp_db_url(paths, key), db_config(key))
             .await
             .map_err(|e| format!("opening whatsapp.db: {e}"))?;
         // L1b: `app.db` at schema v1, shared by every durability hook below.
-        let app_db =
-            open_p1(&paths.app_db, &key.to_hex()).map_err(|e| format!("opening app.db: {e}"))?;
-        let shared: SharedDb = Arc::new(std::sync::Mutex::new(app_db));
+        // M-I2 (F5a): reuse the actor's connection when handed one.
+        let shared: SharedDb = resolve_shared_db(paths, key, provided_db)?;
         // Task 22: clone for the crate-event consumer below (the wave-4
         // `on_<event>` stubs read the same store the hooks write).
         let shared_events = shared.clone();
@@ -1246,6 +1275,36 @@ mod tests {
     use super::*;
     use crate::backend::accounts::account_paths;
     use std::path::Path;
+
+    /// M-I2 (F5a): session start reuses the actor's `app.db` handle when
+    /// one is provided — the identical `Arc`, so hooks and actor share
+    /// one backend connection instead of opening a second one.
+    #[test]
+    fn resolve_shared_db_returns_provided_arc_identical() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::backend::accounts::create_account_dir(d.path(), "abc").unwrap();
+        let key = DbKey([7; 32]);
+        let provided: SharedDb = Arc::new(std::sync::Mutex::new(
+            crate::store::open_p1(&paths.app_db, &key.to_hex()).unwrap(),
+        ));
+        let resolved = resolve_shared_db(&paths, &key, Some(provided.clone())).unwrap();
+        assert!(Arc::ptr_eq(&resolved, &provided));
+    }
+
+    /// M-I2 (F5a): without a provided handle (direct `start` callers) the
+    /// session still opens its own `app.db` at schema v1.
+    #[test]
+    fn resolve_shared_db_opens_when_none_provided() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::backend::accounts::create_account_dir(d.path(), "abc").unwrap();
+        let key = DbKey([7; 32]);
+        let resolved = resolve_shared_db(&paths, &key, None).unwrap();
+        let conn = resolved.lock().unwrap();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
 
     #[test]
     fn device_os_name_includes_hostname() {

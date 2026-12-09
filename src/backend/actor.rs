@@ -56,6 +56,22 @@ pub trait LinkDriver: Send + Sync {
         mode: Option<PairMode>,
         events: mpsc::UnboundedSender<DomainEvent>,
     ) -> Result<(), String>;
+    /// Start on the caller's already-open `app.db` handle (M-I2, F5a):
+    /// the actor passes its own `SharedDb` so the session hooks and the
+    /// actor share ONE backend connection instead of opening a second
+    /// one. The default ignores the handle and delegates to [`start`];
+    /// `WaLink` overrides it to reuse the provided connection.
+    async fn start_with_db(
+        &self,
+        paths: &AccountPaths,
+        key: &DbKey,
+        mode: Option<PairMode>,
+        events: mpsc::UnboundedSender<DomainEvent>,
+        db: Option<SharedDb>,
+    ) -> Result<(), String> {
+        let _ = db;
+        self.start(paths, key, mode, events).await
+    }
     /// Ask the phone for older history of `chat` (PDO history-sync
     /// on-demand). Fire-and-forget: the answer arrives later as ordinary
     /// `HistorySync` events through the existing import path.
@@ -1307,7 +1323,14 @@ impl Actor {
     async fn start_link(&mut self, paths: &AccountPaths, key: &DbKey, mode: Option<PairMode>) {
         let (tx, rx) = mpsc::unbounded_channel();
         self.link_rx = Some(rx);
-        if let Err(e) = self.deps.link.start(paths, key, mode, tx).await {
+        // M-I2 (F5a): hand the session our own `app.db` handle so hooks
+        // and actor share one connection (`prepare` already set `db`).
+        if let Err(e) = self
+            .deps
+            .link
+            .start_with_db(paths, key, mode, tx, self.db.clone())
+            .await
+        {
             self.link_rx = None;
             self.error(ErrorCode::Link, e);
         }
