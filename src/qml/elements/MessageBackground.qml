@@ -4,19 +4,21 @@
 // SPDX-FileCopyrightText: WhatsApp-Plasma contributors
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Bubble background with a real tail (Kaidan MessageBackground structure):
-// `tailBase` + `tailMask` + `MultiEffect` cut the tail out of the main
-// rounded rect on the sender side (`showTail` = first bubble of a sender
-// run, Kaidan ChatMessage.isGroupBegin idiom). Adaptations to Kaidan: the
-// message object (isOwn/encryption/trust/delivery metaInfo, `dummy` padding
-// label) does not exist here — our delegate renders time/ticks itself, so
-// this is background-only with plain `isOwn`/`color` properties. Colours
-// come from Theme roles only: Kaidan's `rightMessageBubbleColor`/
-// `primaryBackgroundColor` roles do not exist here, so own bubbles tint the
-// theme background and others use `alternateBackgroundColor` (the closest
-// Theme role to the palette the delegate used before this port).
+// Bubble background with a tail on the sender side (`showTail` = first
+// bubble of a sender run, Kaidan ChatMessage.isGroupBegin idiom). The tail
+// is one QtQuick.Shapes Shape in the `tailSize`-wide strip beside `mainBG`:
+// straight outer edge, concave quad sweeping into `mainBG` — no layer
+// renders (the old Kaidan tailBase/tailMask/MultiEffect mask stack forced
+// an offscreen pass per bubble). The message object (isOwn/encryption/
+// trust/delivery metaInfo, `dummy` padding label) does not exist here —
+// our delegate renders time/ticks itself, so this is background-only with
+// plain `isOwn`/`color` properties. Colours come from Theme roles only:
+// Kaidan's `rightMessageBubbleColor`/`primaryBackgroundColor` roles do not
+// exist here, so own bubbles tint the theme background and others use
+// `alternateBackgroundColor` (the closest Theme role to the palette the
+// delegate used before this port).
 import QtQuick
-import QtQuick.Effects
+import QtQuick.Shapes
 import org.kde.kirigami as Kirigami
 
 Item {
@@ -28,65 +30,45 @@ Item {
     property real cornerRadius: Kirigami.Units.largeSpacing
     property color color: root.isOwn ? Qt.tint(Kirigami.Theme.backgroundColor, Qt.rgba(Kirigami.Theme.positiveTextColor.r, Kirigami.Theme.positiveTextColor.g, Kirigami.Theme.positiveTextColor.b, 0.2)) : Kirigami.Theme.alternateBackgroundColor
 
-    clip: true
+    Shape {
+        id: tailShape
+        objectName: "tailShape"
+        preferredRendererType: Shape.CurveRenderer
+        antialiasing: true
+        visible: root.showTail
+        width: root.tailSize
+        height: root.tailSize * 2
+        anchors.top: parent.top
+        x: root.isOwn ? root.width - width : 0
 
-    Item {
-        id: tailBase
-        clip: true
-        visible: false
-        anchors {
-            top: parent.top
-            bottom: parent.bottom
-            left: root.isOwn ? mainBG.right : parent.left
-            right: root.isOwn ? parent.right : mainBG.left
-            leftMargin: root.isOwn ? -root.tailSize : -root.tailSize * 2
-            rightMargin: root.isOwn ? -root.tailSize * 2 : -root.tailSize
-        }
+        ShapePath {
+            strokeWidth: -1
+            fillColor: root.color
 
-        Rectangle {
-            color: mainBG.color
-            anchors.fill: parent
-            anchors.bottomMargin: mainBG.radius
-            anchors.leftMargin: root.isOwn ? -root.tailSize : 0
-            anchors.rightMargin: root.isOwn ? 0 : -root.tailSize
-        }
-    }
-
-    Item {
-        id: tailMask
-        visible: false
-        width: tailBase.width
-        height: tailBase.height
-        layer.enabled: true
-        layer.smooth: true
-
-        Kirigami.ShadowedRectangle {
-            anchors.fill: parent
-            anchors.leftMargin: root.isOwn ? root.tailSize : 0
-            anchors.rightMargin: root.isOwn ? 0 : root.tailSize
-            width: root.tailSize * 3
-            color: "black"
-            corners {
-                topLeftRadius: root.isOwn ? root.tailSize * 10 : 0
-                topRightRadius: root.isOwn ? 0 : root.tailSize * 10
-                bottomRightRadius: 0
-                bottomLeftRadius: 0
+            PathMove {
+                x: root.isOwn ? 0 : tailShape.width
+                y: 0
+            }
+            PathLine {
+                x: root.isOwn ? tailShape.width : 0
+                y: 0
+            }
+            PathLine {
+                x: root.isOwn ? tailShape.width : 0
+                y: tailShape.height * 0.5
+            }
+            PathQuad {
+                controlX: root.isOwn ? tailShape.width : 0
+                controlY: tailShape.height
+                x: root.isOwn ? 0 : tailShape.width
+                y: tailShape.height
             }
         }
     }
 
-    MultiEffect {
-        source: root.showTail ? tailBase : null
-        maskEnabled: true
-        maskSource: tailMask
-        maskInverted: true
-        maskThresholdMin: 0.5
-        maskSpreadAtMin: 1.0
-        anchors.fill: tailBase
-    }
-
     Rectangle {
         id: mainBG
+        objectName: "mainBG"
         radius: root.cornerRadius
         color: root.color
         anchors.fill: parent
