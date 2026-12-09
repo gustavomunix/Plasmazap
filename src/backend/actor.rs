@@ -326,14 +326,16 @@ struct Actor {
     last_dropped: u64,
     /// Groups already covered by the one-time group-info fetch (missing
     /// subject): each unknown-subject group costs the phone one query, ever.
-    fetched_groups: HashSet<String>,
-    /// LIDs already resolved against the crate's LID∼PN cache (hit or miss):
-    /// each unknown-mapping LID costs one cache lookup, ever.
-    looked_up_lids: HashSet<String>,
+    /// Shared (M-I1): the post-connect refresh runs on a spawned task.
+    fetched_groups: Arc<Mutex<HashSet<String>>>,
+    /// LIDs resolved against the crate's LID∼PN cache (hits only stay
+    /// guarded; misses are removed so later triggers retry — M-I10).
+    /// Shared (M-I1) with the spawned refresh task.
+    looked_up_lids: Arc<Mutex<HashSet<String>>>,
     /// A contact-collection snapshot was requested this process (or the
     /// mirror needed none): at most one replay per process, never a
-    /// per-reconnect storm.
-    contact_resync_done: bool,
+    /// per-reconnect storm. Shared (M-I1) with the spawned resync task.
+    contact_resync_done: Arc<Mutex<bool>>,
     /// Avatars with a fetch in flight (Task 5): bulk and event refreshes
     /// share this so a JID is never fetched twice concurrently.
     avatar_inflight: Arc<Mutex<HashSet<String>>>,
@@ -367,9 +369,9 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
         db: None,
         file_key: None,
         last_dropped: 0,
-        fetched_groups: HashSet::new(),
-        looked_up_lids: HashSet::new(),
-        contact_resync_done: false,
+        fetched_groups: Arc::new(Mutex::new(HashSet::new())),
+        looked_up_lids: Arc::new(Mutex::new(HashSet::new())),
+        contact_resync_done: Arc::new(Mutex::new(false)),
         avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
         media_inflight: Arc::new(Mutex::new(HashSet::new())),
         media_sem: Arc::new(tokio::sync::Semaphore::new(MEDIA_DOWNLOAD_CONCURRENCY)),
@@ -1412,20 +1414,16 @@ impl Actor {
                 self.intake_group(jid, subject, parts).await;
             }
             DomainEvent::Connected => {
-                // The connection is up, so the crate serves a contact
-                // snapshot now: when the mirror shows phone numbers instead
-                // of names, one replay per process replays every contact
-                // through the ordinary intake path. Runs before the forward
-                // so the replayed names land with the connect itself.
-                self.maybe_resync_contacts().await;
+                // M-I4 (F5a): purge disappearing-message rows past their
+                // deadline (fast local DELETE, safe inline).
+                self.sweep_expired_now();
+                // M-I1 (F5a): forward `Connected` FIRST — a slow contact
+                // resync or name refresh must not stall the connect (the
+                // serial loop awaits inline otherwise). The crate serves
+                // a contact snapshot now, so resync + refresh + the avatar
+                // sweep run as spawned work right behind the forward.
                 self.emit(DomainEvent::Connected);
-                // The crate's LID∼PN cache is warm now: resolve stored LIDs,
-                // fetch missing group subjects and refill fallback names, so
-                // history-era rows gain names without re-pairing.
-                self.refresh_names().await;
-                // Same trigger for avatars (Task 5): one sweep for self plus
-                // the most recent chats; the link can serve picture IQs now.
-                self.sync_avatars_bulk();
+                self.spawn_connect_work();
             }
             DomainEvent::HistorySynced {
                 sync_type,
@@ -1583,19 +1581,13 @@ impl Actor {
         }
     }
 
-    /// Ask the crate's LID∼PN cache for `lid` once ever (hit or miss) and
-    /// record a hit in `jid_alias`, so later traffic canonicalises to the
-    /// phone JID and names resolve to a formatted number.
-    async fn maybe_learn_lid(&mut self, lid: &str) {
-        if !self.looked_up_lids.insert(lid.to_string()) {
-            return;
-        }
-        let Some(pn) = self.deps.link.lid_to_pn(lid.to_string()).await else {
-            return;
-        };
-        let Some(db) = self.db.as_ref() else { return };
-        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        crate::store::chats::link_alias(&conn, lid, &pn);
+    /// Ask the crate's LID∼PN cache for `lid` (guarded on hits only —
+    /// misses retry on later triggers, M-I10) and record a hit in
+    /// `jid_alias`, so later traffic canonicalises to the phone JID and
+    /// names resolve to a formatted number.
+    async fn maybe_learn_lid(&self, lid: &str) {
+        let Some(db) = self.db.clone() else { return };
+        learn_lid(&self.deps.link, &db, &self.looked_up_lids, lid).await;
     }
 
     /// App-state contact intake: names flow through the ranked chain (contact
@@ -1667,25 +1659,40 @@ impl Actor {
     /// clear so the next connect retries; success (or a healthy mirror) sets
     /// it. Error detail stays out of the log: collection outcomes name
     /// collections only, failures name nothing.
-    async fn maybe_resync_contacts(&mut self) {
-        if self.contact_resync_done {
-            return;
+    /// M-I1 (F5a): post-connect repair work as spawned tasks — contact
+    /// resync (when the mirror shows phone numbers instead of names, one
+    /// replay per process replays every contact through the ordinary
+    /// intake path), the name refresh (the crate's LID∼PN cache is warm
+    /// now: resolve stored LIDs, fetch missing group subjects, refill
+    /// fallback names), and the avatar sweep (Task 5: self plus the most
+    /// recent chats; the link can serve picture IQs now). Nothing here
+    /// blocks the serial event loop.
+    fn spawn_connect_work(&self) {
+        if let Some(db) = self.db.clone() {
+            let link = self.deps.link.clone();
+            let sink = self.deps.sink.clone();
+            let done = self.contact_resync_done.clone();
+            let looked = self.looked_up_lids.clone();
+            let fetched = self.fetched_groups.clone();
+            tokio::spawn(async move {
+                resync_if_stale(&db, &link, &done).await;
+                refresh_names_inner(db, link, sink, &looked, &fetched).await;
+            });
         }
-        let stale = self.db.as_ref().is_some_and(|db| {
-            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-            mirror_needs_contact_resync(&conn)
-        });
-        if !stale {
-            self.contact_resync_done = true;
-            return;
-        }
-        match self.deps.link.resync_contact_names().await {
-            Ok(_summary) => {
-                log::info!("contact resync requested");
-                self.contact_resync_done = true;
-            }
-            Err(_) => log::warn!("contact resync failed; will retry on next connect"),
-        }
+        self.sync_avatars_bulk();
+    }
+
+    /// M-I4 (F5a): purge disappearing-message rows past their deadline.
+    /// Called from the 1 s tick and on `Connected` (stamping `expires_at`
+    /// happens in the store upsert).
+    fn sweep_expired_now(&self) {
+        let Some(db) = self.db.as_ref() else { return };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::store::messages::sweep_expired(&conn, now);
     }
 
     /// Resolve `jid` itself when it is an unmapped LID (contact events name
@@ -1712,80 +1719,18 @@ impl Actor {
     /// refill empty/fallback stored names, and refresh every changed chat
     /// row. Converges: learned mappings migrate rows, the guards make
     /// repeats cheap, and the backfill only rewrites improving names.
-    async fn refresh_names(&mut self) {
+    /// The work itself lives in [`refresh_names_inner`] so the connect
+    /// path can spawn it off the event loop (M-I1).
+    async fn refresh_names(&self) {
         let Some(db) = self.db.clone() else { return };
-        // Candidate collection is synchronous; the lock never crosses an await.
-        let (lids, groups): (Vec<String>, Vec<String>) = {
-            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-            let mut seen_lids = HashSet::new();
-            let mut lids = Vec::new();
-            let candidates: Vec<String> = conn
-                .prepare(
-                    "SELECT jid FROM chats WHERE jid LIKE '%@lid'
-                     UNION SELECT sender FROM messages WHERE sender LIKE '%@lid'
-                     UNION SELECT jid FROM contacts WHERE jid LIKE '%@lid'",
-                )
-                .and_then(|mut q| {
-                    q.query_map([], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .unwrap_or_default();
-            for jid in candidates {
-                let canon = crate::store::chats::resolve_canonical(&conn, &jid);
-                if crate::store::names::domain_part(&canon) == "lid"
-                    && crate::store::chats::pn_for_lid(&conn, &canon).is_none()
-                    && seen_lids.insert(canon.clone())
-                {
-                    lids.push(canon);
-                }
-            }
-            let chats: Vec<String> = conn
-                .prepare("SELECT jid FROM chats WHERE kind IN ('group', 'community')")
-                .and_then(|mut q| {
-                    q.query_map([], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .unwrap_or_default();
-            let groups: Vec<String> = chats
-                .into_iter()
-                .filter(|j| {
-                    crate::store::names::group_subject(&conn, j)
-                        .trim()
-                        .is_empty()
-                })
-                .collect();
-            (lids, groups)
-        };
-        for lid in lids {
-            self.maybe_learn_lid(&lid).await;
-        }
-        let mut changed: Vec<String> = Vec::new();
-        for group in &groups {
-            let (canon, fresh) = {
-                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-                let canon = crate::store::chats::resolve_canonical(&conn, group);
-                let fresh = self.fetched_groups.insert(canon.clone());
-                (canon, fresh)
-            };
-            if fresh
-                && let Some(subject) = self.deps.link.group_subject(canon.clone()).await
-                && !subject.trim().is_empty()
-            {
-                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-                crate::store::names::note_group_subject(&conn, &canon, &subject);
-                changed.push(canon);
-            }
-        }
-        {
-            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-            changed.extend(crate::store::names::backfill_chat_names(&conn));
-        }
-        let mut seen = HashSet::new();
-        for jid in changed {
-            if seen.insert(jid.clone()) {
-                self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
-            }
-        }
+        refresh_names_inner(
+            db,
+            self.deps.link.clone(),
+            self.deps.sink.clone(),
+            &self.looked_up_lids,
+            &self.fetched_groups,
+        )
+        .await;
     }
 
     /// Group intake: a subject-change notification applies immediately;
@@ -1820,7 +1765,11 @@ impl Actor {
                     crate::store::names::group_subject(&conn, &canon)
                         .trim()
                         .is_empty()
-                        && self.fetched_groups.insert(canon.clone())
+                        && self
+                            .fetched_groups
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(canon.clone())
                 };
                 if need
                     && let Some(s) = self.deps.link.group_subject(canon).await
@@ -2326,6 +2275,9 @@ impl Actor {
         let Some(db) = self.db.clone() else {
             return;
         };
+        // M-I4 (F5a): the 1 s tick also purges expired rows (cheap DELETE;
+        // runs even on ticks with nothing scheduled).
+        self.sweep_expired_now();
         // Idle ticks stay cheap: no due rows, no link resolution.
         let any_due = {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
@@ -2561,6 +2513,147 @@ impl Actor {
     }
 }
 
+/// Resolve one `@lid` JID through the crate's LID∼PN cache (M-I10, F5a):
+/// the guard set keeps hits only — a miss removes the lid again so the
+/// next intake/history trigger retries (the cache learns mappings over
+/// time; retrying only on triggers keeps the loop cold). A hit links the
+/// alias so later traffic canonicalises to the phone JID.
+async fn learn_lid(
+    link: &Arc<dyn LinkDriver>,
+    db: &SharedDb,
+    looked: &Arc<Mutex<HashSet<String>>>,
+    lid: &str,
+) {
+    {
+        let mut set = looked.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(lid.to_string()) {
+            return;
+        }
+    }
+    match link.lid_to_pn(lid.to_string()).await {
+        Some(pn) => {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::store::chats::link_alias(&conn, lid, &pn);
+        }
+        None => {
+            looked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(lid);
+        }
+    }
+}
+
+/// One contact-collection snapshot per process, and only when the mirror
+/// looks stale (M-I1 spawnable form of `maybe_resync_contacts`): a
+/// failure keeps the flag clear so the next connect retries; success (or
+/// a healthy mirror) sets it. Error detail stays out of the log.
+async fn resync_if_stale(
+    db: &SharedDb,
+    link: &Arc<dyn LinkDriver>,
+    done: &Arc<Mutex<bool>>,
+) {
+    if *done.lock().unwrap_or_else(|e| e.into_inner()) {
+        return;
+    }
+    let stale = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        mirror_needs_contact_resync(&conn)
+    };
+    if !stale {
+        *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        return;
+    }
+    match link.resync_contact_names().await {
+        Ok(_summary) => {
+            log::info!("contact resync requested");
+            *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        }
+        Err(_) => log::warn!("contact resync failed; will retry on next connect"),
+    }
+}
+
+/// The name-repair pass itself (M-I1 spawnable form of `refresh_names`):
+/// resolve stored `@lid` JIDs, fetch missing group subjects (each once
+/// ever), refill empty/fallback stored names, refresh changed chat rows.
+async fn refresh_names_inner(
+    db: SharedDb,
+    link: Arc<dyn LinkDriver>,
+    sink: Arc<dyn EventSink>,
+    looked: &Arc<Mutex<HashSet<String>>>,
+    fetched: &Arc<Mutex<HashSet<String>>>,
+) {
+    // Candidate collection is synchronous; the lock never crosses an await.
+    let (lids, groups): (Vec<String>, Vec<String>) = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen_lids = HashSet::new();
+        let mut lids = Vec::new();
+        let candidates: Vec<String> = conn
+            .prepare(
+                "SELECT jid FROM chats WHERE jid LIKE '%@lid'
+                 UNION SELECT sender FROM messages WHERE sender LIKE '%@lid'
+                 UNION SELECT jid FROM contacts WHERE jid LIKE '%@lid'",
+            )
+            .and_then(|mut q| {
+                q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default();
+        for jid in candidates {
+            let canon = crate::store::chats::resolve_canonical(&conn, &jid);
+            if crate::store::names::domain_part(&canon) == "lid"
+                && crate::store::chats::pn_for_lid(&conn, &canon).is_none()
+                && seen_lids.insert(canon.clone())
+            {
+                lids.push(canon);
+            }
+        }
+        let chats: Vec<String> = conn
+            .prepare("SELECT jid FROM chats WHERE kind IN ('group', 'community')")
+            .and_then(|mut q| {
+                q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default();
+        let groups: Vec<String> = chats
+            .into_iter()
+            .filter(|j| crate::store::names::group_subject(&conn, j).trim().is_empty())
+            .collect();
+        (lids, groups)
+    };
+    for lid in lids {
+        learn_lid(&link, &db, looked, &lid).await;
+    }
+    let mut changed: Vec<String> = Vec::new();
+    for group in &groups {
+        let (canon, fresh) = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let canon = crate::store::chats::resolve_canonical(&conn, group);
+            let fresh = fetched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(canon.clone());
+            (canon, fresh)
+        };
+        if fresh
+            && let Some(subject) = link.group_subject(canon.clone()).await
+            && !subject.trim().is_empty()
+        {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::store::names::note_group_subject(&conn, &canon, &subject);
+            changed.push(canon);
+        }
+    }
+    {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        changed.extend(crate::store::names::backfill_chat_names(&conn));
+    }
+    let mut seen = HashSet::new();
+    for jid in changed {
+        if seen.insert(jid.clone()) {
+            sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
+        }
+    }
+}
+
 /// Fetch one avatar through the link and cache it (Task 5). Runs on a
 /// spawned backend task, never on the UI thread: it writes the `avatar_path`
 /// cache plus the `avatar_id` key halves, then emits `AvatarChanged` so the
@@ -2703,6 +2796,11 @@ mod tests {
         media_upload_calls: Mutex<usize>,
         download_block: Mutex<bool>,
         download_gate: std::sync::Arc<tokio::sync::Notify>,
+        /// M-I1/I10 (F5a) gates/counters for connect-stall + LID-retry tests.
+        resync_block: Mutex<bool>,
+        resync_gate: std::sync::Arc<tokio::sync::Notify>,
+        resync_started: Mutex<usize>,
+        lid_calls: Mutex<Vec<String>>,
         status_link: Mutex<Option<Arc<dyn crate::backend::status::StatusLink>>>,
     }
 
@@ -2752,6 +2850,7 @@ mod tests {
             *self.drops.lock().unwrap()
         }
         async fn lid_to_pn(&self, lid: String) -> Option<String> {
+            self.lid_calls.lock().unwrap().push(lid.clone());
             self.lid_map.lock().unwrap().get(&lid).cloned()
         }
         async fn group_subject(&self, jid: String) -> Option<String> {
@@ -2813,6 +2912,10 @@ mod tests {
         }
 
         async fn resync_contact_names(&self) -> Result<String, String> {
+            *self.resync_started.lock().unwrap() += 1;
+            if *self.resync_block.lock().unwrap() {
+                self.resync_gate.notified().await;
+            }
             let summary = "synced=[critical_unblock_low]".to_string();
             self.resyncs.lock().unwrap().push(summary.clone());
             Ok(summary)
@@ -3327,6 +3430,141 @@ mod tests {
         assert_eq!(business, "Acme Inc");
     }
 
+    /// M-I1 (F5a): `Connected` reaches the sink before a blocked contact
+    /// resync completes — the connect stall is gone (resync + name
+    /// refresh run as spawned work after the forward).
+    #[tokio::test]
+    async fn connected_emits_before_blocked_resync_completes() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, last_ts)
+                 VALUES ('5511917765309@s.whatsapp.net','dm','+55 11 91776-5309',10)",
+                [],
+            )
+            .unwrap();
+        }
+        let h = spawn_with(root, keys);
+        h.wait_events(2).await;
+        *h.link.resync_block.lock().unwrap() = true;
+        h.link.inject(DomainEvent::Connected);
+        until(|| *h.link.resync_started.lock().unwrap() == 1).await;
+        assert!(
+            h.sink.events().contains(&DomainEvent::Connected),
+            "Connected must forward while resync is still blocked"
+        );
+        assert!(
+            h.link.resyncs.lock().unwrap().is_empty(),
+            "resync has not completed yet"
+        );
+        h.link.resync_gate.notify_waiters();
+        until(|| h.link.resyncs.lock().unwrap().len() == 1).await;
+        h.shutdown().await;
+    }
+
+    /// M-I10 (F5a): a LID lookup miss does not burn the guard — the next
+    /// intake trigger retries and links the alias when the cache learned
+    /// the mapping meanwhile.
+    #[tokio::test]
+    async fn lid_lookup_miss_retries_on_later_intake() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let mut m1 = received("12345@lid", "L1");
+        m1.sender = "12345@lid".into();
+        h.link.inject(DomainEvent::MessageReceived {
+            messages: vec![m1],
+        });
+        until(|| h.link.lid_calls.lock().unwrap().len() == 1).await;
+        h.link
+            .lid_map
+            .lock()
+            .unwrap()
+            .insert("12345@lid".into(), "5511917765309@s.whatsapp.net".into());
+        let mut m2 = received("12345@lid", "L2");
+        m2.sender = "12345@lid".into();
+        h.link.inject(DomainEvent::MessageReceived {
+            messages: vec![m2],
+        });
+        until(|| h.link.lid_calls.lock().unwrap().len() == 2).await;
+        let paths = account_paths(h.root.path(), "a");
+        let key = h.keys.get("a").await.unwrap().expect("startup key").to_hex();
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        assert_eq!(
+            crate::store::chats::pn_for_lid(&conn, "12345@lid").as_deref(),
+            Some("5511917765309@s.whatsapp.net")
+        );
+        h.shutdown().await;
+    }
+
+    /// M-I4 (F5a): expired rows are swept on Connected and by the 1 s tick.
+    #[tokio::test]
+    async fn expired_rows_swept_on_connect_and_tick() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        let root_path = root.path().to_path_buf();
+        let insert_expired = |id: &str| {
+            let conn = open_p1(&account_paths(&root_path, "a").app_db, &key_hex).unwrap();
+            assert!(crate::store::messages::upsert_message(
+                &conn,
+                &crate::store::messages::MessageRow {
+                    chat: "c@s.whatsapp.net".into(),
+                    id: id.into(),
+                    sender: "c@s.whatsapp.net".into(),
+                    from_me: false,
+                    ts: 10,
+                    server_ts: 10,
+                    kind: "text".into(),
+                    body: "old".into(),
+                    expires_at: Some(1),
+                    status: "delivered".into(),
+                    ..Default::default()
+                }
+            ));
+        };
+        insert_expired("exp1");
+        let h = spawn_with(root, keys);
+        h.wait_events(2).await;
+        h.link.inject(DomainEvent::Connected);
+        until(|| {
+            h.sink.events().contains(&DomainEvent::Connected)
+                && crate::store::messages::message_by_id(
+                    &open_p1(&account_paths(h.root.path(), "a").app_db, &key_hex).unwrap(),
+                    "c@s.whatsapp.net",
+                    "exp1",
+                )
+                .is_none()
+        })
+        .await;
+        // Tick path: a row expiring after connect goes on the 1 s sweep.
+        insert_expired("exp2");
+        until(|| {
+            crate::store::messages::message_by_id(
+                &open_p1(&account_paths(h.root.path(), "a").app_db, &key_hex).unwrap(),
+                "c@s.whatsapp.net",
+                "exp2",
+            )
+            .is_none()
+        })
+        .await;
+        h.shutdown().await;
+    }
+
     #[tokio::test]
     async fn connected_resyncs_contact_collection_when_names_missing() {
         use crate::backend::keystore::get_or_create_key;
@@ -3348,9 +3586,10 @@ mod tests {
         let h = spawn_with(root, keys);
         h.wait_events(2).await;
         h.link.inject(DomainEvent::Connected);
-        // The resync decision precedes the `Connected` forward, so the
-        // forwarded event itself proves the decision ran.
+        // M-I1: `Connected` forwards first; the resync runs behind it as
+        // spawned work, so wait for the resync itself, not the forward.
         assert_eq!(h.wait_events(3).await[2], DomainEvent::Connected);
+        until(|| h.link.resyncs.lock().unwrap().len() == 1).await;
         assert_eq!(
             *h.link.resyncs.lock().unwrap(),
             vec!["synced=[critical_unblock_low]".to_string()]
