@@ -35,29 +35,54 @@ pub struct MessageRow {
 /// (non-`from_me`) message at or past the chat watermark — older replays
 /// against a zeroed counter never re-inflate it, and duplicates never
 /// double-count (see `touch_chat_for_message`).
+///
+/// Thin bool wrapper over [`try_upsert_message`] for non-critical
+/// callers; storage failures degrade to `false` (and a warning).
 pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
+    match try_upsert_message(conn, msg) {
+        Ok(inserted) => inserted,
+        Err(e) => {
+            log::warn!("upsert_message failed: {e}");
+            false
+        }
+    }
+}
+
+/// Checked form of [`upsert_message`] (M-C2/F5b): `Ok(true)` = inserted,
+/// `Ok(false)` = duplicate key or intake skipped by a clear/delete
+/// tombstone (M-I3, see [`super::chats::chat_intake_blocked`]), and
+/// `Err` = storage failure, so critical callers (history ingest) can
+/// tell a real failure from a duplicate and roll back instead of ACK-ing
+/// a chunk that never landed. The blocked check reads the chat row on
+/// this same connection before the stub insert, so a skipped row never
+/// resurrects a cleared/deleted chat.
+///
+/// Expiry stamping (M-I4/F5b): when the chat row carries
+/// `ephemeral_secs` and the caller left `expires_at` unset, the row is
+/// stored with `expires_at = ts + ephemeral_secs` so
+/// [`sweep_expired`] can purge it. Intake `ts` is the documented
+/// approximation of the read time (the true read receipt lands later,
+/// if at all); an explicit caller-provided `expires_at` always wins.
+pub fn try_upsert_message(conn: &Connection, msg: &MessageRow) -> Result<bool, rusqlite::Error> {
     let chat = super::chats::resolve_canonical(conn, &msg.chat);
     let sender = super::chats::resolve_canonical(conn, &msg.sender);
-    if let Err(e) = conn.execute(
+    if super::chats::chat_intake_blocked(conn, &chat, msg.ts) {
+        return Ok(false);
+    }
+    conn.execute(
         "INSERT INTO chats(jid) VALUES (?1) ON CONFLICT(jid) DO NOTHING",
         [&chat],
-    ) {
-        log::warn!("upsert_message stub chat failed for {chat}: {e}");
-        return false;
-    }
+    )?;
     // The `media_id` FK requires the index row first: stub a `pending`
     // entry when the transfer lot has not indexed this id yet, so intake
     // never drops a media row (dangling ids used to fail the insert and —
     // on the hook path — roll back the whole batch). Existing index rows
     // are never touched (`DO NOTHING` keeps their CDN columns intact).
-    if let Some(media_id) = msg.media_id.as_deref()
-        && let Err(e) = conn.execute(
+    if let Some(media_id) = msg.media_id.as_deref() {
+        conn.execute(
             "INSERT INTO media(id, state) VALUES (?1, 'pending') ON CONFLICT(id) DO NOTHING",
             [media_id],
-        )
-    {
-        log::warn!("upsert_message media stub failed for {chat}: {e}");
-        return false;
+        )?;
     }
     // Signal traffic (`poll_vote`/`event_response` rows from translate):
     // fold the ballot/response into its table and keep no timeline row, so
@@ -66,13 +91,28 @@ pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
     if msg.kind == "poll_vote" {
         let changed = record_poll_vote(conn, &chat, &msg.body, &sender, "", msg.ts);
         touch_chat_for_message(conn, &chat, msg.ts, changed && !msg.from_me);
-        return changed;
+        return Ok(changed);
     }
     if msg.kind == "event_response" {
         let changed = record_event_response(conn, &chat, &msg.body, &sender, "", msg.ts);
         touch_chat_for_message(conn, &chat, msg.ts, changed && !msg.from_me);
-        return changed;
+        return Ok(changed);
     }
+    // M-I4 (F5b): stamp the disappearing-timer deadline from the chat
+    // row when the caller did not provide one (see the fn doc).
+    let expires_at = msg.expires_at.or_else(|| {
+        let ephemeral_secs: Option<i64> = conn
+            .query_row(
+                "SELECT ephemeral_secs FROM chats WHERE jid = ?1",
+                [&chat],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        ephemeral_secs
+            .filter(|secs| *secs > 0)
+            .map(|secs| msg.ts + secs)
+    });
     let inserted = match conn.execute(
         "INSERT INTO messages(chat, id, sender, from_me, ts, server_ts, kind, body,
             content_blob, quoted_chat, quoted_id, edited_ts, revoked, status,
@@ -96,18 +136,15 @@ pub fn upsert_message(conn: &Connection, msg: &MessageRow) -> bool {
             msg.status,
             msg.starred,
             msg.view_once,
-            msg.expires_at,
+            expires_at,
             msg.media_id,
         ],
     ) {
         Ok(n) => n == 1,
-        Err(e) => {
-            log::warn!("upsert_message failed for {}:{}: {e}", chat, msg.id);
-            return false;
-        }
+        Err(e) => return Err(e),
     };
     touch_chat_for_message(conn, &chat, msg.ts, inserted && !msg.from_me);
-    inserted
+    Ok(inserted)
 }
 
 /// Advance the chat row for one message intake: `last_ts` is the newest seen
@@ -1281,5 +1318,116 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v, None);
+    }
+
+    /// M-C2 (F5b): the checked upsert distinguishes inserted / duplicate /
+    /// storage failure; the bool wrapper keeps the old contract.
+    #[test]
+    fn try_upsert_distinguishes_insert_duplicate_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut m = msg("checked1");
+        m.ts = 100;
+        assert_eq!(try_upsert_message(&conn, &m).unwrap(), true);
+        assert_eq!(try_upsert_message(&conn, &m).unwrap(), false);
+        assert!(!upsert_message(&conn, &m));
+        // Storage failure surfaces as Err (never a fake duplicate) and
+        // the wrapper degrades to false.
+        conn.execute_batch("DROP TABLE messages").unwrap();
+        let mut broken = msg("checked2");
+        broken.ts = 200;
+        assert!(try_upsert_message(&conn, &broken).is_err());
+        assert!(!upsert_message(&conn, &broken));
+    }
+
+    /// M-I3 (F5b): intake at or before a clear (or delete tombstone) is
+    /// skipped without resurrecting the chat or its counters; fresh rows
+    /// land, and a re-added chat accepts rows again.
+    #[test]
+    fn upsert_skips_cleared_and_deleted_intake() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let chat = "chat1@s.whatsapp.net";
+        let mut first = msg("m1");
+        first.ts = 1000;
+        assert!(upsert_message(&conn, &first));
+        assert!(crate::store::chats::clear_chat_row(&conn, chat, 5000));
+        for (id, ts) in [("stale", 4000), ("boundary", 5000)] {
+            let mut m = msg(id);
+            m.ts = ts;
+            assert_eq!(
+                try_upsert_message(&conn, &m).unwrap(),
+                false,
+                "{id} at {ts} must be skipped"
+            );
+            assert!(message_by_id(&conn, chat, id).is_none());
+        }
+        // Skipped rows never advanced the counters the clear zeroed.
+        assert_eq!(chat_meta(&conn, chat).1, 0);
+        let mut fresh = msg("fresh");
+        fresh.ts = 5001;
+        assert_eq!(try_upsert_message(&conn, &fresh).unwrap(), true);
+        assert!(message_by_id(&conn, chat, "fresh").is_some());
+        // Delete: stale rows stay out and the chat row is not resurrected
+        // by the stub insert.
+        assert!(crate::store::chats::delete_chat_row(&conn, chat));
+        let mut stale2 = msg("stale2");
+        stale2.ts = 1000;
+        assert_eq!(try_upsert_message(&conn, &stale2).unwrap(), false);
+        let chats: i64 = conn
+            .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chats, 0);
+        // Re-add clears the tombstone; new rows land again.
+        crate::store::chats::upsert_chat(
+            &conn,
+            &crate::store::chats::ChatRow {
+                jid: chat.to_string(),
+                ..Default::default()
+            },
+        );
+        let mut after = msg("after-readd");
+        after.ts = 6000;
+        assert_eq!(try_upsert_message(&conn, &after).unwrap(), true);
+    }
+
+    /// M-I4 (F5b): intake stamps `expires_at = ts + ephemeral_secs` from
+    /// the chat row; chats without a timer store NULL, and an explicit
+    /// caller-provided deadline is respected.
+    #[test]
+    fn expires_at_stamped_from_chat_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        set_ephemeral_secs(&conn, "chat1@s.whatsapp.net", Some(60));
+        let mut timed = msg("timed");
+        timed.ts = 1000;
+        assert!(upsert_message(&conn, &timed));
+        assert_eq!(
+            message_by_id(&conn, "chat1@s.whatsapp.net", "timed")
+                .unwrap()
+                .expires_at,
+            Some(1060)
+        );
+        let mut explicit = msg("explicit");
+        explicit.ts = 1000;
+        explicit.expires_at = Some(9999);
+        assert!(upsert_message(&conn, &explicit));
+        assert_eq!(
+            message_by_id(&conn, "chat1@s.whatsapp.net", "explicit")
+                .unwrap()
+                .expires_at,
+            Some(9999)
+        );
+        // No timer on this chat: expires_at stays NULL.
+        let mut plain = msg("plain");
+        plain.chat = "plain@s.whatsapp.net".to_string();
+        plain.ts = 1000;
+        assert!(upsert_message(&conn, &plain));
+        assert_eq!(
+            message_by_id(&conn, "plain@s.whatsapp.net", "plain")
+                .unwrap()
+                .expires_at,
+            None
+        );
     }
 }
