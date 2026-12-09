@@ -1033,6 +1033,124 @@ impl LinkDriver for WaLink {
         let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
         Some(Arc::new(super::status::ClientStatusLink::new(client)))
     }
+
+    /// Block a user on the phone (Task 29) over
+    /// `Client::blocking().block()` (v0.8.0 `features/blocking.rs:67`).
+    async fn block_user(&self, jid: String) -> Result<(), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let jid: whatsapp_rust::Jid = jid.parse().map_err(|e| format!("invalid block JID: {e}"))?;
+        client
+            .blocking()
+            .block(&jid)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Unblock a user on the phone (Task 29) over
+    /// `Client::blocking().unblock()` (`features/blocking.rs:79`).
+    async fn unblock_user(&self, jid: String) -> Result<(), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let jid: whatsapp_rust::Jid = jid.parse().map_err(|e| format!("invalid block JID: {e}"))?;
+        client
+            .blocking()
+            .unblock(&jid)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Server blocklist (Task 29) over `blocking().get_blocklist()`
+    /// (`features/blocking.rs:97`); wire `t` is epoch seconds, the
+    /// bridge/store carry milliseconds.
+    async fn get_blocklist(&self) -> Result<Vec<(String, Option<i64>)>, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        client
+            .blocking()
+            .get_blocklist()
+            .await
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|e| {
+                        (
+                            e.jid.to_string(),
+                            e.timestamp
+                                .map(|t| i64::try_from(t).unwrap_or(i64::MAX).saturating_mul(1000)),
+                        )
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Privacy settings (Task 29) over `fetch_privacy_settings()`
+    /// (`client/iq_ops.rs:110`); wire names via the WireEnum `Display`.
+    async fn fetch_privacy_settings(&self) -> Result<Vec<(String, String)>, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        client
+            .fetch_privacy_settings()
+            .await
+            .map(|resp| {
+                resp.settings
+                    .into_iter()
+                    .map(|s| (format!("{}", s.category), format!("{}", s.value)))
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Set one privacy setting (Task 29) over `set_privacy_setting()`
+    /// (`client/iq_ops.rs:130`). The backend validates the combination
+    /// first; an `Other` parse here means the caller skipped that.
+    async fn set_privacy_setting(&self, category: String, value: String) -> Result<(), String> {
+        use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let category = PrivacyCategory::from(category.as_str());
+        let value = PrivacyValue::from(value.as_str());
+        if matches!(category, PrivacyCategory::Other(_)) {
+            return Err("unknown privacy category".to_string());
+        }
+        // Defence in depth: the backend validates first, but a direct
+        // trait caller must not be able to send an invalid combo (or an
+        // `Other` value) to the phone either.
+        if !category.is_valid_value(&value) {
+            return Err("invalid privacy value for category".to_string());
+        }
+        client
+            .set_privacy_setting(category, value)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
