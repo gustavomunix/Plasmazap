@@ -11,6 +11,7 @@
 //! cancel/pending lists are local-only. Bodies are never logged.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::actor::LinkDriver;
@@ -26,10 +27,21 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Row id for a `ScheduleMessage` command (`scheduled-<req_id>`; req ids
-/// are process-unique via `next_req_id`, so ids never collide in-flight).
+/// Process-local sequence folded into scheduled row ids.
+static SCHEDULE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Row id for a `ScheduleMessage` command. `next_req_id` restarts at 1
+/// every process, so the id must not derive from it alone (review r0):
+/// a pending row from a previous session would collide and the store
+/// upsert would silently clobber it. Wall-clock nanos + a process
+/// sequence + the req id keep ids unique across restarts.
 pub fn schedule_id(req_id: u64) -> String {
-    format!("scheduled-{req_id}")
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SCHEDULE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("scheduled-{nanos:x}-{req_id}-{seq}")
 }
 
 /// Persist one locally scheduled message. Validates the chat parses as
@@ -56,12 +68,15 @@ pub async fn schedule_message(
         due_ts_ms,
         done: false,
     };
-    let canonical = {
+    let (canonical, inserted) = {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
         let canonical = crate::store::chats::resolve_canonical(&conn, &row.chat);
-        crate::store::scheduled::insert_scheduled(&conn, &row);
-        canonical
+        let inserted = crate::store::scheduled::insert_scheduled(&conn, &row);
+        (canonical, inserted)
     };
+    if !inserted {
+        return Err(ErrorCode::Storage);
+    }
     Ok(Some(ModelDelta::ScheduledChanged { chat: canonical }))
 }
 
@@ -290,13 +305,14 @@ mod tests {
                 chat: CHAT.to_string()
             }))
         );
-        {
+        let scheduled_id = {
             let conn = db.lock().unwrap();
             let pending = list_pending(&conn, None);
             assert_eq!(pending.len(), 1);
-            assert_eq!(pending[0].id, "scheduled-7");
+            assert!(pending[0].id.starts_with("scheduled-"));
             assert_eq!(pending[0].due_ts_ms, due);
-        }
+            pending[0].id.clone()
+        };
         // Mirror the actor loop tick: a 1 s interval whose `now` tracks
         // tokio time (paused here, so wall time alone would never pass).
         let driver_db = db.clone();
@@ -335,7 +351,7 @@ mod tests {
         let conn = db.lock().unwrap();
         assert!(list_pending(&conn, None).is_empty());
         assert!(
-            crate::store::scheduled::get_scheduled(&conn, "scheduled-7")
+            crate::store::scheduled::get_scheduled(&conn, &scheduled_id)
                 .unwrap()
                 .done
         );
@@ -356,9 +372,10 @@ mod tests {
         let deps = deps(&db, &link, &sink);
         let wall = now_ms();
         handle(schedule_cmd(9, wall + 1000), &db).await.unwrap();
+        let scheduled_id = list_pending(&db.lock().unwrap(), None)[0].id.clone();
         let out = handle(
             Command::CancelScheduled {
-                id: "scheduled-9".to_string(),
+                id: scheduled_id.clone(),
             },
             &db,
         )
@@ -372,7 +389,7 @@ mod tests {
         // Cancelling again (or an unknown id) is an idempotent no-op.
         let out = handle(
             Command::CancelScheduled {
-                id: "scheduled-9".to_string(),
+                id: scheduled_id.clone(),
             },
             &db,
         )
@@ -384,7 +401,7 @@ mod tests {
         assert!(link.calls.lock().unwrap().is_empty());
         let conn = db.lock().unwrap();
         assert!(list_pending(&conn, None).is_empty());
-        assert!(crate::store::scheduled::get_scheduled(&conn, "scheduled-9").is_none());
+        assert!(crate::store::scheduled::get_scheduled(&conn, &scheduled_id).is_none());
     }
 
     #[tokio::test]
@@ -420,5 +437,65 @@ mod tests {
         assert_eq!(link.calls.lock().unwrap().len(), 1);
         let conn = db.lock().unwrap();
         assert!(list_pending(&conn, None).is_empty());
+    }
+
+    /// Review r0 (Important): `next_req_id` restarts at 1 every process,
+    /// so an id derived from it alone collides across restarts and the
+    /// store upsert silently clobbers a still-pending row from the
+    /// previous session. Reusing req_id 1 must produce two distinct
+    /// pending rows (and cancelling one leaves the other intact).
+    #[tokio::test]
+    async fn scheduled_ids_do_not_collide_across_restarts() {
+        let (_dir, db) = open_db();
+        let wall = now_ms();
+        for body in ["first", "second"] {
+            handle(
+                Command::ScheduleMessage {
+                    req_id: 1,
+                    chat: CHAT.to_string(),
+                    body: body.to_string(),
+                    quoted_id: None,
+                    due_ts_ms: wall + 60_000,
+                },
+                &db,
+            )
+            .await
+            .unwrap();
+        }
+        let (first_id, bodies) = {
+            let conn = db.lock().unwrap();
+            let pending = list_pending(&conn, None);
+            assert_eq!(pending.len(), 2, "reused req_id must not clobber");
+            assert_ne!(pending[0].id, pending[1].id);
+            let mut bodies: Vec<String> = pending.iter().map(|r| r.body.clone()).collect();
+            bodies.sort_unstable();
+            (pending[0].id.clone(), bodies)
+        };
+        assert_eq!(bodies, ["first".to_string(), "second".to_string()]);
+        handle(
+            Command::CancelScheduled {
+                id: first_id.clone(),
+            },
+            &db,
+        )
+        .await
+        .unwrap();
+        let conn = db.lock().unwrap();
+        let pending = list_pending(&conn, None);
+        assert_eq!(pending.len(), 1);
+        assert_ne!(pending[0].id, first_id);
+    }
+
+    /// Review r0 (Minor): a failed persist must surface as an explicit
+    /// `Storage` error instead of a false `ScheduledChanged` ack.
+    #[tokio::test]
+    async fn scheduled_persist_failure_surfaces_storage_error() {
+        let (_dir, db) = open_db();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("DROP TABLE scheduled_local", []).unwrap();
+        }
+        let out = handle(schedule_cmd(3, now_ms() + 1000), &db).await;
+        assert_eq!(out, Err(ErrorCode::Storage));
     }
 }

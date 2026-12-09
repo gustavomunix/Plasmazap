@@ -3510,6 +3510,54 @@ mod tests {
         h.shutdown().await;
     }
 
+    /// Task 33 review r0 (Minor): the production actor tick sends an
+    /// overdue scheduled row with no command involved — the
+    /// closed-at-due-time, send-on-next-launch path through `run_actor`.
+    #[tokio::test]
+    async fn scheduled_overdue_sends_via_actor_tick() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let link = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        // Overdue row exactly as a previous session left it.
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("key created at startup")
+            .to_hex();
+        {
+            let conn = open_p1(&paths.app_db, &key).unwrap();
+            assert!(crate::store::scheduled::insert_scheduled(
+                &conn,
+                &crate::store::scheduled::ScheduledRow {
+                    id: "scheduled-old".into(),
+                    chat: "c@s.whatsapp.net".into(),
+                    body: "while away".into(),
+                    quoted_id: None,
+                    due_ts_ms: crate::backend::scheduled::now_ms() - 5000,
+                    done: false,
+                },
+            ));
+        }
+        until(|| !link.texts.lock().unwrap().is_empty()).await;
+        assert_eq!(
+            *link.texts.lock().unwrap(),
+            [(
+                "c@s.whatsapp.net".to_string(),
+                "while away".to_string(),
+                None
+            )]
+        );
+        h.shutdown().await;
+    }
+
     /// F1a: with no live link the send still lands as a `failed` row with an
     /// explicit `Link` result — never silent.
     #[tokio::test]
