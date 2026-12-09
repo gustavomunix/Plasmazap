@@ -21,6 +21,10 @@ Kirigami.ScrollablePage {
 
     title: i18nc("@title", "Updates")
 
+    // Shell navigation: the header channels entry switches the shell
+    // to the Channels section (ReadyPage owns section routing).
+    signal channelsRequested
+
     // Model override for probes/tests; null uses the page's own
     // StatusModel (the real app path).
     property var statusModel: null
@@ -191,6 +195,15 @@ Kirigami.ScrollablePage {
             }
 
             QQC2.ToolButton {
+                icon.name: "rss"
+                display: QQC2.AbstractButton.IconOnly
+                Accessible.name: i18nc("@info:accessibility", "Open channels")
+                QQC2.ToolTip.text: i18nc("@action:button", "Channels")
+                QQC2.ToolTip.visible: hovered
+                onClicked: page.channelsRequested()
+            }
+
+            QQC2.ToolButton {
                 icon.name: "list-add"
                 display: QQC2.AbstractButton.IconOnly
                 Accessible.name: i18nc("@info:accessibility", "Add status update")
@@ -322,7 +335,9 @@ Kirigami.ScrollablePage {
         id: sectionLabelComp
 
         QQC2.Label {
-            required property string labelText
+            // Not `required`: the loaders assign in onLoaded, which
+            // tripped the required-property check at creation.
+            property string labelText: ""
 
             Layout.fillWidth: true
             Layout.leftMargin: Kirigami.Units.largeSpacing
