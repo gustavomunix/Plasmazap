@@ -17,7 +17,7 @@ fn block_after(qml: &str, marker: &str, len: usize) -> String {
 fn ready_page_open_chat_reuses_chat_page_before_jid() {
     let qml = include_str!("../src/qml/ReadyPage.qml");
     let body = block_after(
-        &qml,
+        qml,
         "function openChat(jid, name, avatarUrl, isGroup, unread)",
         1600,
     );
@@ -59,7 +59,7 @@ fn chat_page_resets_transient_state_on_switch() {
         qml.contains("function resetChatState()"),
         "PERF-2: ChatPage must own a resetChatState() for chat switches"
     );
-    let reset = block_after(&qml, "function resetChatState()", 1200);
+    let reset = block_after(qml, "function resetChatState()", 1200);
     for needle in [
         "_forwardMsgId = \"\"",
         "forwardDialog.close()",
@@ -78,7 +78,7 @@ fn chat_page_resets_transient_state_on_switch() {
     }
     // Reset runs before openNewest on a switch, so openNewest can
     // stamp _newBelow/_readBaseline from the new chat's unreadCount.
-    let changed = block_after(&qml, "onChatJidChanged:", 400);
+    let changed = block_after(qml, "onChatJidChanged:", 400);
     let reset_at = changed
         .find("resetChatState()")
         .expect("PERF-2: onChatJidChanged must reset before openNewest");
@@ -102,7 +102,7 @@ fn composer_resets_per_chat_state() {
         qml.contains("function resetChatState()"),
         "PERF-2: Composer must own a resetChatState() for chat switches"
     );
-    let reset = block_after(&qml, "function resetChatState()", 1200);
+    let reset = block_after(qml, "function resetChatState()", 1200);
     for needle in [
         "field.text = \"\"",
         "replyToSender = \"\"",
