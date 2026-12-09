@@ -337,7 +337,17 @@ struct Actor {
     /// Avatars with a fetch in flight (Task 5): bulk and event refreshes
     /// share this so a JID is never fetched twice concurrently.
     avatar_inflight: Arc<Mutex<HashSet<String>>>,
+    /// Media downloads in flight (M-I7, F5a): the same dedup shape as
+    /// avatars — a media id is never downloaded twice concurrently, and
+    /// `media_sem` bounds how many distinct downloads run at once.
+    media_inflight: Arc<Mutex<HashSet<String>>>,
+    /// Download concurrency bound (M-I7, F5a): excess distinct downloads
+    /// queue on the semaphore instead of spawning unbounded transfers.
+    media_sem: Arc<tokio::sync::Semaphore>,
 }
+
+/// Maximum concurrent media downloads (M-I7, F5a).
+const MEDIA_DOWNLOAD_CONCURRENCY: usize = 4;
 
 pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Command>) {
     let reg = match load_registry(&deps.root) {
@@ -361,6 +371,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
         looked_up_lids: HashSet::new(),
         contact_resync_done: false,
         avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
+        media_inflight: Arc::new(Mutex::new(HashSet::new())),
+        media_sem: Arc::new(tokio::sync::Semaphore::new(MEDIA_DOWNLOAD_CONCURRENCY)),
     };
     actor.startup().await;
     // Local scheduled messages (Task 33): 1 s sweep tick; the first tick
@@ -1913,12 +1925,30 @@ impl Actor {
         ) else {
             return;
         };
+        // M-I7 (F5a): dedup like avatars — a second request for an
+        // in-flight id is a no-op (the running transfer emits the ready).
+        {
+            let mut inflight = self
+                .media_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(media_id.clone()) {
+                return;
+            }
+        }
         let media_dir = account_paths(&self.deps.root, &account_id).media;
         let link = super::media::transport_of(self.deps.link.clone());
         let sink = self.deps.sink.clone();
+        let inflight = self.media_inflight.clone();
+        let sem = self.media_sem.clone();
         tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
             let _ =
                 super::media::ensure_cached(&link, &db, &media_dir, &key, &media_id, &sink).await;
+            inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&media_id);
         });
     }
 
@@ -1938,16 +1968,21 @@ impl Actor {
         let link = super::media::transport_of(self.deps.link.clone());
         let sink = self.deps.sink.clone();
         tokio::spawn(async move {
-            let data = match tokio::fs::read(&path).await {
+            // M-I7 (F5a): stat + cap before reading — an over-cap file
+            // errors here, before any bytes move to the CDN.
+            let data = match super::media::read_upload_capped(std::path::Path::new(&path), &kind)
+                .await
+            {
                 Ok(d) => d,
                 Err(e) => {
+                    let code = e.error_code();
                     sink.emit(DomainEvent::Error {
-                        code: ErrorCode::Storage,
-                        message: format!("media upload {req_id} cannot read sender file: {e}"),
+                        code: code.clone(),
+                        message: format!("media upload {req_id} cannot read sender file"),
                     });
                     sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
                         req_id,
-                        error: Some(ErrorCode::Storage),
+                        error: Some(code),
                     }));
                     return;
                 }
@@ -2434,6 +2469,11 @@ mod tests {
         media_expired: Mutex<bool>,
         media_reupload_to: Mutex<Option<String>>,
         media_upload: Mutex<Option<UploadedMedia>>,
+        /// M-I7 (F5a) counters/gate for the download-dedup tests.
+        media_downloads: Mutex<usize>,
+        media_upload_calls: Mutex<usize>,
+        download_block: Mutex<bool>,
+        download_gate: std::sync::Arc<tokio::sync::Notify>,
         status_link: Mutex<Option<Arc<dyn crate::backend::status::StatusLink>>>,
     }
 
@@ -2509,6 +2549,10 @@ mod tests {
             _params: &whatsapp_rust::download::DownloadParams,
             _limits: whatsapp_rust::download::DownloadLimits,
         ) -> Result<Vec<u8>, String> {
+            *self.media_downloads.lock().unwrap() += 1;
+            if *self.download_block.lock().unwrap() {
+                self.download_gate.notified().await;
+            }
             if *self.media_expired.lock().unwrap() {
                 return Err("CDN copy expired".to_string());
             }
@@ -2519,6 +2563,7 @@ mod tests {
             _data: Vec<u8>,
             _media_type: whatsapp_rust::download::MediaType,
         ) -> Result<UploadedMedia, String> {
+            *self.media_upload_calls.lock().unwrap() += 1;
             self.media_upload
                 .lock()
                 .unwrap()
@@ -3379,6 +3424,119 @@ mod tests {
         let media_dir = account_paths(root.path(), "a").media;
         let back = crate::store::media::load_media_file(&media_dir, &file_key, "mid-doc").unwrap();
         assert_eq!(back, b"pdf-plaintext-bytes!");
+    }
+
+    /// M-I7 (F5a): two concurrent downloads of the same media id hit the
+    /// transport once (avatar-style in-flight dedup); a distinct id still
+    /// proceeds.
+    #[tokio::test]
+    async fn duplicate_download_media_dedupes_in_flight() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name) VALUES ('c@s.whatsapp.net','dm','C')",
+                [],
+            )
+            .unwrap();
+            for (mid, msg) in [("mid-1", "M1"), ("mid-2", "M2")] {
+                crate::store::media::insert_media(
+                    &conn,
+                    &crate::store::media::MediaRow {
+                        id: mid.into(),
+                        mime: "image/jpeg".into(),
+                        size: 5,
+                        sha256: Some(vec![1u8; 32]),
+                        enc_sha256: Some(vec![2u8; 32]),
+                        direct_path: Some("/enc/x".into()),
+                        media_key: Some(vec![0x5au8; 32]),
+                        state: "pending".into(),
+                        ..Default::default()
+                    },
+                );
+                conn.execute(
+                    "INSERT INTO messages(chat, id, sender, from_me, kind, media_id) VALUES
+                     ('c@s.whatsapp.net',?1,'c@s.whatsapp.net',0,'image',?2)",
+                    rusqlite::params![msg, mid],
+                )
+                .unwrap();
+            }
+        }
+        let h = spawn_with(root, keys);
+        *h.link.media_bytes.lock().unwrap() = b"thumb".to_vec();
+        *h.link.download_block.lock().unwrap() = true;
+        h.wait_events(2).await;
+        h.tx.send(Command::DownloadMedia {
+            media_id: "mid-1".into(),
+        })
+        .unwrap();
+        h.tx.send(Command::DownloadMedia {
+            media_id: "mid-1".into(),
+        })
+        .unwrap();
+        h.tx.send(Command::DownloadMedia {
+            media_id: "mid-2".into(),
+        })
+        .unwrap();
+        until(|| *h.link.media_downloads.lock().unwrap() == 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *h.link.media_downloads.lock().unwrap(),
+            2,
+            "duplicate mid-1 must not reach the transport again"
+        );
+        h.link.download_gate.notify_waiters();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::MediaReady { media_id }) if media_id == "mid-1")
+            })
+        })
+        .await;
+        h.shutdown().await;
+    }
+
+    /// M-I7 (F5a): an over-cap upload file is rejected from its stat size
+    /// before any read — the transport upload is never called.
+    #[tokio::test]
+    async fn oversize_upload_errors_without_upload_call() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let big = h.root.path().join("big.webp");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(super::super::media::upload_cap_for_kind("sticker") + 1)
+            .unwrap();
+        drop(f);
+        h.tx.send(Command::UploadMedia {
+            req_id: 5,
+            path: big.to_string_lossy().into_owned(),
+            kind: "sticker".into(),
+            mime: "image/webp".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult { req_id: 5, error: Some(_) })
+                )
+            })
+        })
+        .await;
+        assert_eq!(
+            *h.link.media_upload_calls.lock().unwrap(),
+            0,
+            "over-cap file must be rejected before the upload call"
+        );
+        h.shutdown().await;
     }
 
     #[tokio::test]

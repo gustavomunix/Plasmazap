@@ -82,6 +82,60 @@ pub fn should_auto_download(kind: &str, size: i64) -> bool {
     size >= 0 && (size as u64) <= AUTO_DOWNLOAD_MAX_BYTES && AUTO_DOWNLOAD_KINDS.contains(&kind)
 }
 
+/// Upload size cap per timeline `kind` (M-I7, F5a): WhatsApp-bound small
+/// kinds (audio notes, stickers) cap at the auto-download ceiling; the
+/// rest cap at the on-demand ceiling. Checked against the file's stat
+/// size before a single byte is read (see [`read_upload_capped`]).
+pub fn upload_cap_for_kind(kind: &str) -> u64 {
+    match kind {
+        "audio" | "sticker" => AUTO_DOWNLOAD_MAX_BYTES,
+        _ => ON_DEMAND_MAX_BYTES,
+    }
+}
+
+/// Stat + cap + read one upload file (M-I7, F5a): an over-cap file errors
+/// [`MediaError::TooLarge`] from its metadata alone — no whole-file read,
+/// no upload call. A file that grows between stat and read is re-checked
+/// against the cap after reading.
+pub async fn read_upload_capped(path: &Path, kind: &str) -> Result<Vec<u8>, MediaError> {
+    let cap = upload_cap_for_kind(kind);
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| MediaError::Cache(e.to_string()))?;
+    if meta.len() > cap {
+        return Err(MediaError::TooLarge {
+            size: meta.len(),
+            cap,
+        });
+    }
+    let data = tokio::fs::read(path)
+        .await
+        .map_err(|e| MediaError::Cache(e.to_string()))?;
+    if data.len() as u64 > cap {
+        return Err(MediaError::TooLarge {
+            size: data.len() as u64,
+            cap,
+        });
+    }
+    Ok(data)
+}
+
+/// CDN coordinates for one indexed media row (M-C1 retry path): rebuilds
+/// the [`UploadedMedia`] a fresh upload would have returned, from the
+/// stored columns. `None` when any coordinate is missing (the row cannot
+/// be re-sent without re-uploading the bytes). The `url` stays empty:
+/// sends address the CDN copy by `direct_path`.
+pub fn uploaded_from_media_row(row: &MediaRow) -> Option<UploadedMedia> {
+    Some(UploadedMedia {
+        url: String::new(),
+        direct_path: row.direct_path.clone()?,
+        media_key: row.media_key.clone()?.try_into().ok()?,
+        file_sha256: row.sha256.clone()?.try_into().ok()?,
+        file_enc_sha256: row.enc_sha256.clone()?.try_into().ok()?,
+        file_length: u64::try_from(row.size).unwrap_or(0),
+    })
+}
+
 /// Uploaded CDN coordinates. `Debug` is manual: keys and URLs stay redacted.
 #[derive(Clone)]
 pub struct UploadedMedia {
@@ -416,23 +470,39 @@ pub async fn upload_new(
 ) -> Result<MediaRow, MediaError> {
     let media_type =
         media_type_for_kind(kind).ok_or_else(|| MediaError::UnsupportedKind(kind.into()))?;
-    let up = link
-        .upload(data.clone(), media_type)
-        .await
-        .inspect_err(|_| mark_failed(db, sink, &format!("upload-{kind}")))?;
-    let media_id = hex_bytes(&up.file_sha256);
-    let path = write_media_file(dir, file_key, &media_id, &data)
+    let total = data.len() as u64;
+    let thumb = make_thumb(mime, &data);
+    // M-I7 (F5a): write the encrypted local copy under a provisional id
+    // first, then move the plaintext into the upload exactly once (no
+    // clone). The upload result names the content-addressed id, so the
+    // provisional file renames onto it; a failed upload removes it.
+    let mut prov = [0u8; 16];
+    getrandom::fill(&mut prov).map_err(|_| MediaError::Cache("random source".into()))?;
+    let prov_id = format!("pending-{}", hex_bytes(&prov));
+    let prov_path = write_media_file(dir, file_key, &prov_id, &data)
         .map_err(|e| MediaError::Cache(e.to_string()))?;
+    let up = match link.upload(data, media_type).await {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = std::fs::remove_file(&prov_path);
+            mark_failed(db, sink, &format!("upload-{kind}"));
+            return Err(e);
+        }
+    };
+    let media_id = hex_bytes(&up.file_sha256);
+    let path = crate::store::media::media_path(dir, &media_id)
+        .map_err(|e| MediaError::Cache(e.to_string()))?;
+    std::fs::rename(&prov_path, &path).map_err(|e| MediaError::Cache(e.to_string()))?;
     let row = MediaRow {
         id: media_id.clone(),
         mime: mime.to_string(),
-        size: data.len() as i64,
+        size: total as i64,
         sha256: Some(up.file_sha256.to_vec()),
         enc_sha256: Some(up.file_enc_sha256.to_vec()),
         direct_path: Some(up.direct_path),
         media_key: Some(up.media_key.to_vec()),
         local_path: Some(path.to_string_lossy().into_owned()),
-        thumb_blob: make_thumb(mime, &data),
+        thumb_blob: thumb,
         state: "cached".to_string(),
         ..MediaRow::default()
     };
@@ -441,7 +511,6 @@ pub async fn upload_new(
         // Complete fresh row: nothing to preserve, plain insert.
         insert_media(&conn, &row);
     }
-    let total = data.len() as u64;
     emit_progress(sink, &media_id, total, total.max(1));
     emit_ready(sink, &media_id);
     Ok(row)
@@ -937,5 +1006,55 @@ mod tests {
         let back = crate::store::media::load_media_file(&dir, &MEDIA_KEY, &row.id).unwrap();
         assert_eq!(back, data);
         assert_eq!(sink.readies(), vec![row.id.clone()]);
+    }
+
+    /// M-I7 (F5a): the upload read is stat+capped before any bytes are
+    /// pulled in — an over-cap (sparse) file errors `TooLarge` without a
+    /// read, a small file reads whole.
+    #[tokio::test]
+    async fn read_upload_capped_rejects_oversize_before_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.webp");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(upload_cap_for_kind("sticker") + 1).unwrap();
+        drop(f);
+        let err = read_upload_capped(&big, "sticker").await.unwrap_err();
+        assert!(
+            matches!(err, MediaError::TooLarge { size, cap } if size > cap),
+            "{err:?}"
+        );
+        let small = dir.path().join("small.bin");
+        std::fs::write(&small, b"hello").unwrap();
+        assert_eq!(read_upload_capped(&small, "image").await.unwrap(), b"hello");
+        assert!(upload_cap_for_kind("document") > upload_cap_for_kind("sticker"));
+    }
+
+    /// M-I7 (F5a): a failed upload leaves no provisional cache file behind
+    /// (the plaintext moved into the upload exactly once — no clone, no
+    /// orphan).
+    #[tokio::test]
+    async fn failed_upload_leaves_no_cache_file() {
+        let (dir, db, media_dir, sink) = harness();
+        let fake = FakeTransport::serving(vec![1, 2, 3]); // no upload programmed
+        let link: Arc<dyn MediaTransport> = Arc::new(fake);
+        let esink = esink(&sink);
+        let err = upload_new(
+            &link,
+            &db,
+            &media_dir,
+            &MEDIA_KEY,
+            b"pixels".to_vec(),
+            "image/jpeg",
+            "image",
+            &esink,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, MediaError::Transport(_)), "{err:?}");
+        let leftovers = std::fs::read_dir(&media_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "provisional cache file must be cleaned up");
+        drop(dir);
     }
 }
