@@ -113,7 +113,7 @@ pub fn try_upsert_message(conn: &Connection, msg: &MessageRow) -> Result<bool, r
             .filter(|secs| *secs > 0)
             .map(|secs| msg.ts + secs)
     });
-    let inserted = match conn.execute(
+    let inserted = conn.execute(
         "INSERT INTO messages(chat, id, sender, from_me, ts, server_ts, kind, body,
             content_blob, quoted_chat, quoted_id, edited_ts, revoked, status,
             starred, view_once, expires_at, media_id)
@@ -139,10 +139,7 @@ pub fn try_upsert_message(conn: &Connection, msg: &MessageRow) -> Result<bool, r
             expires_at,
             msg.media_id,
         ],
-    ) {
-        Ok(n) => n == 1,
-        Err(e) => return Err(e),
-    };
+    )? == 1;
     touch_chat_for_message(conn, &chat, msg.ts, inserted && !msg.from_me);
     Ok(inserted)
 }
@@ -1354,8 +1351,8 @@ mod tests {
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         let mut m = msg("checked1");
         m.ts = 100;
-        assert_eq!(try_upsert_message(&conn, &m).unwrap(), true);
-        assert_eq!(try_upsert_message(&conn, &m).unwrap(), false);
+        assert!(try_upsert_message(&conn, &m).unwrap());
+        assert!(!try_upsert_message(&conn, &m).unwrap());
         assert!(!upsert_message(&conn, &m));
         // Storage failure surfaces as Err (never a fake duplicate) and
         // the wrapper degrades to false.
@@ -1381,9 +1378,8 @@ mod tests {
         for (id, ts) in [("stale", 4000), ("boundary", 5000)] {
             let mut m = msg(id);
             m.ts = ts;
-            assert_eq!(
-                try_upsert_message(&conn, &m).unwrap(),
-                false,
+            assert!(
+                !try_upsert_message(&conn, &m).unwrap(),
                 "{id} at {ts} must be skipped"
             );
             assert!(message_by_id(&conn, chat, id).is_none());
@@ -1392,14 +1388,14 @@ mod tests {
         assert_eq!(chat_meta(&conn, chat).1, 0);
         let mut fresh = msg("fresh");
         fresh.ts = 5001;
-        assert_eq!(try_upsert_message(&conn, &fresh).unwrap(), true);
+        assert!(try_upsert_message(&conn, &fresh).unwrap());
         assert!(message_by_id(&conn, chat, "fresh").is_some());
         // Delete: stale rows stay out and the chat row is not resurrected
         // by the stub insert.
         assert!(crate::store::chats::delete_chat_row(&conn, chat));
         let mut stale2 = msg("stale2");
         stale2.ts = 1000;
-        assert_eq!(try_upsert_message(&conn, &stale2).unwrap(), false);
+        assert!(!try_upsert_message(&conn, &stale2).unwrap());
         let chats: i64 = conn
             .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
             .unwrap();
@@ -1414,7 +1410,7 @@ mod tests {
         );
         let mut after = msg("after-readd");
         after.ts = 6000;
-        assert_eq!(try_upsert_message(&conn, &after).unwrap(), true);
+        assert!(try_upsert_message(&conn, &after).unwrap());
     }
 
     /// M-I9 (F5b): the watermark query returns only unreceipted inbound
