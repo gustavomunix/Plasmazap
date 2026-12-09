@@ -22,6 +22,7 @@ QQC2.Menu {
     signal unlockRequested(string jid)
     signal favoriteRequested(string jid)
     signal unfavoriteRequested(string jid)
+    signal labelsRequested(string jid)
     signal viewContactRequested(string jid)
     signal clearChatRequested(string jid)
     signal deleteRequested(string jid)
@@ -99,6 +100,14 @@ QQC2.Menu {
         icon.name: "emblem-favorite"
         visible: !menu.locked
         onTriggered: menu.favorite ? menu.unfavoriteRequested(menu.jid) : menu.favoriteRequested(menu.jid)
+    }
+    QQC2.MenuItem {
+        // Opens the label editor in apply mode for this chat (the
+        // host wires its signals to ChatListModel label writes).
+        text: i18nc("@action:menu", "Labels")
+        icon.name: "tag"
+        visible: !menu.locked
+        onTriggered: menu.labelsRequested(menu.jid)
     }
     QQC2.MenuSeparator {
         visible: !menu.locked
