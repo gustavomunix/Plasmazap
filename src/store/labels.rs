@@ -187,6 +187,67 @@ pub fn labels_for_chat(conn: &Connection, jid: &str) -> Vec<LabelRow> {
     }
 }
 
+/// Non-deleted labels for many chats in chunked `IN` queries (M-I12/F5b;
+/// the chat-list model used to pay one query per row on the GUI thread).
+/// Keys are the canonical JIDs; every distinct input chat appears once,
+/// with an empty vec when it has no labels. Per-chat order matches
+/// [`labels_for_chat`] (by name). Storage errors are logged (generic)
+/// and yield whatever chunks already landed.
+pub fn labels_for_chats(
+    conn: &Connection,
+    jids: &[String],
+) -> std::collections::HashMap<String, Vec<LabelRow>> {
+    use std::collections::HashMap;
+    let mut out: HashMap<String, Vec<LabelRow>> = HashMap::new();
+    let mut canon_jids: Vec<String> = Vec::new();
+    for jid in jids {
+        let canon = crate::store::chats::resolve_canonical(conn, jid);
+        if !canon_jids.contains(&canon) {
+            canon_jids.push(canon);
+        }
+    }
+    for jid in &canon_jids {
+        out.insert(jid.clone(), Vec::new());
+    }
+    for chunk in canon_jids.chunks(500) {
+        #[cfg(test)]
+        crate::store::test_count_query();
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT c.chat, l.id, l.name, l.color, l.deleted FROM labels l
+             JOIN chat_labels c ON c.label = l.id
+             WHERE c.chat IN ({marks}) AND l.deleted = 0
+             ORDER BY c.chat, l.name COLLATE NOCASE, l.id"
+        );
+        let params: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|jid| jid as &dyn rusqlite::ToSql).collect();
+        match conn.prepare(&sql) {
+            Ok(mut q) => match q.query_map(params.as_slice(), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    LabelRow {
+                        id: r.get(1)?,
+                        name: r.get(2)?,
+                        color: r.get(3)?,
+                        deleted: r.get::<_, i64>(4)? != 0,
+                    },
+                ))
+            }) {
+                Ok(rows) => {
+                    for row in rows.flatten() {
+                        if let Some(labels) = out.get_mut(&row.0) {
+                            labels.push(row.1);
+                        }
+                    }
+                }
+                Err(e) => log::warn!("labels for chats failed: {e}"),
+            },
+            Err(e) => log::warn!("labels for chats failed: {e}"),
+        }
+    }
+    out
+}
+
 /// Add (`labeled`) or remove one message-label association. Reports
 /// whether a row moved.
 pub fn set_message_label(
@@ -422,6 +483,47 @@ mod tests {
             false
         ));
         assert!(message_label_ids(&conn, "a@s.whatsapp.net", "m1").is_empty());
+    }
+
+    /// M-I12 (F5b): the batch query agrees with `labels_for_chat` per
+    /// chat, includes empty entries for unlabelled/unknown chats, and
+    /// handles empty input.
+    #[test]
+    fn labels_for_chats_matches_per_chat_results() {
+        let (_dir, conn) = open();
+        upsert_label(&conn, &label("1", "Alpha", "1"));
+        upsert_label(&conn, &label("2", "Beta", "2"));
+        upsert_label(
+            &conn,
+            &LabelRow {
+                id: "3".into(),
+                name: "Gone".into(),
+                color: "3".into(),
+                deleted: true,
+            },
+        );
+        set_chat_labels(&conn, "a@s.whatsapp.net", &["1".into(), "2".into(), "3".into()]);
+        set_chat_labels(&conn, "b@s.whatsapp.net", &["2".into()]);
+        let jids = [
+            "a@s.whatsapp.net".to_string(),
+            "b@s.whatsapp.net".to_string(),
+            "c@s.whatsapp.net".to_string(),
+            "a@s.whatsapp.net".to_string(),
+        ];
+        let batch = labels_for_chats(&conn, &jids);
+        assert_eq!(batch.len(), 3, "duplicate input must collapse");
+        for jid in ["a@s.whatsapp.net", "b@s.whatsapp.net", "c@s.whatsapp.net"] {
+            assert_eq!(
+                batch.get(jid),
+                Some(&labels_for_chat(&conn, jid)),
+                "batch mismatch for {jid}"
+            );
+        }
+        assert_eq!(
+            batch["a@s.whatsapp.net"],
+            [label("1", "Alpha", "1"), label("2", "Beta", "2")]
+        );
+        assert!(labels_for_chats(&conn, []).is_empty());
     }
 
     #[test]
