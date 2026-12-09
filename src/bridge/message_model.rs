@@ -20,7 +20,7 @@ use crate::backend::messages::{
     Command, DomainEvent, EventSink, Hub, ModelDelta, hub, next_req_id,
 };
 use crate::bridge::chat_list_model::{
-    COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant, send_or_report,
+    COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant, report_send_failed, send_or_report,
 };
 use crate::store::{CachedConn, chats, messages};
 
@@ -955,6 +955,136 @@ pub fn forward_command(to_chat: &str, from_chat: &str, target_id: &str) -> Comma
     }
 }
 
+/// Build the on-demand download for one media id (M-C1), or `None` for
+/// an empty id.
+pub fn download_media_command(media_id: &str) -> Option<Command> {
+    let media_id = media_id.trim();
+    (!media_id.is_empty()).then(|| Command::DownloadMedia {
+        media_id: media_id.to_string(),
+    })
+}
+
+/// Build the view-once consume for one row (M-C1), or `None` when either
+/// half of the row key is empty.
+pub fn open_view_once_command(chat: &str, msg_id: &str) -> Option<Command> {
+    (!chat.trim().is_empty() && !msg_id.trim().is_empty()).then(|| Command::ConsumeViewOnce {
+        chat: chat.to_string(),
+        msg_id: msg_id.to_string(),
+    })
+}
+
+/// Build the retry of one failed outbound row (M-C1), or `None` when
+/// either half of the row key is empty.
+pub fn retry_message_command(chat: &str, msg_id: &str) -> Option<Command> {
+    (!chat.trim().is_empty() && !msg_id.trim().is_empty()).then(|| Command::RetryMessage {
+        chat: chat.to_string(),
+        msg_id: msg_id.to_string(),
+    })
+}
+
+/// Build the order-card fetch for one row (M-C1), or `None` when either
+/// half of the row key is empty.
+pub fn fetch_order_command(chat: &str, msg_id: &str) -> Option<Command> {
+    (!chat.trim().is_empty() && !msg_id.trim().is_empty()).then(|| Command::FetchOrder {
+        chat: chat.to_string(),
+        msg_id: msg_id.to_string(),
+    })
+}
+
+/// Decode a QML `file://` URL to a local path (M-C1): percent-decoded,
+/// absolute. Non-file URLs (http:, data:, bare paths) build nothing —
+/// the picker only ever hands us local files.
+fn file_url_to_path(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("file://")?;
+    if rest.is_empty() {
+        return None;
+    }
+    // `file:///abs/path` is already absolute; the two-slash form
+    // (`file://tmp/x`) collapses to the same absolute path.
+    let raw = if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        format!("/{rest}")
+    };
+    let path = percent_decode(&raw);
+    (!path.trim().is_empty()).then_some(path)
+}
+
+/// Percent-decode one URL path segment string (`%XX` bytes; invalid
+/// escapes ride through literally).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Content type for a picked file, from its extension (M-C1: the
+/// `sendMedia` invokable carries no mime argument, so the bridge derives
+/// it). Unknown extensions ride as octet-stream; the backend stat+cap
+/// still gates the upload.
+fn mime_for_path(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or_default().to_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "3gp" => "video/3gpp",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Build the media send for a picked file (M-C1): upload + send in one
+/// backend command. `file_url` must be a local `file://` URL; anything
+/// else (http:, empty, blank chat/kind) builds nothing.
+pub fn send_media_command(chat: &str, kind: &str, file_url: &str) -> Option<Command> {
+    if chat.trim().is_empty() || kind.trim().is_empty() {
+        return None;
+    }
+    let path = file_url_to_path(file_url)?;
+    Some(Command::SendMedia {
+        req_id: next_req_id(),
+        chat: chat.to_string(),
+        mime: mime_for_path(&path).to_string(),
+        path,
+        kind: kind.to_string(),
+        caption: String::new(),
+    })
+}
+
 /// Build the mark-read for an opened chat, or `None` when opening must not
 /// clear anything: unknown chats, chats with nothing unread, and locked
 /// chats (opening never loads their rows) stay silent. `i64::MAX` covers
@@ -1135,6 +1265,30 @@ pub mod qobject {
             from_chat_jid: &QString,
             target_id: &QString,
         ) -> bool;
+        /// M-C1 (F5c→F5d contract): media/retry/view-once/order sends.
+        /// Each returns the hub result; a refused build (blank ids, a
+        /// non-file URL) reports through the shared error surface and
+        /// returns false without enqueueing anything.
+        #[qinvokable]
+        #[cxx_name = "downloadMedia"]
+        fn download_media(self: &MessageModel, media_id: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "sendMedia"]
+        fn send_media(
+            self: &MessageModel,
+            chat_jid: &QString,
+            kind: &QString,
+            file_url: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "openViewOnce"]
+        fn open_view_once(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "retryMessage"]
+        fn retry_message(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "fetchOrder"]
+        fn fetch_order(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
     }
 
     impl cxx_qt::Threading for MessageModel {}
@@ -1644,6 +1798,45 @@ impl qobject::MessageModel {
                 &target_id.to_string(),
             ),
         )
+    }
+
+    fn download_media(&self, media_id: &QString) -> bool {
+        match download_media_command(&media_id.to_string()) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
+    }
+
+    fn send_media(&self, chat_jid: &QString, kind: &QString, file_url: &QString) -> bool {
+        match send_media_command(
+            &chat_jid.to_string(),
+            &kind.to_string(),
+            &file_url.to_string(),
+        ) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
+    }
+
+    fn open_view_once(&self, chat_jid: &QString, msg_id: &QString) -> bool {
+        match open_view_once_command(&chat_jid.to_string(), &msg_id.to_string()) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
+    }
+
+    fn retry_message(&self, chat_jid: &QString, msg_id: &QString) -> bool {
+        match retry_message_command(&chat_jid.to_string(), &msg_id.to_string()) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
+    }
+
+    fn fetch_order(&self, chat_jid: &QString, msg_id: &QString) -> bool {
+        match fetch_order_command(&chat_jid.to_string(), &msg_id.to_string()) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
     }
 
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
@@ -2407,6 +2600,123 @@ mod tests {
         hub.set_command_sender(tx);
         assert!(try_send_text(&hub, "a@s.whatsapp.net", "hi", ""));
         assert!(matches!(rx.try_recv(), Ok(Command::SendText { .. })));
+    }
+
+    #[test]
+    fn media_invokable_builders_shape_commands() {
+        // M-C1: download / view-once / retry / order builders carry the
+        // verbatim fields the backend commands expect.
+        assert_eq!(
+            download_media_command("mid-1"),
+            Some(Command::DownloadMedia {
+                media_id: "mid-1".into()
+            })
+        );
+        assert_eq!(download_media_command("  "), None);
+        assert_eq!(
+            open_view_once_command("a@s.whatsapp.net", "m1"),
+            Some(Command::ConsumeViewOnce {
+                chat: "a@s.whatsapp.net".into(),
+                msg_id: "m1".into(),
+            })
+        );
+        assert_eq!(open_view_once_command("", "m1"), None);
+        assert_eq!(
+            retry_message_command("a@s.whatsapp.net", "m1"),
+            Some(Command::RetryMessage {
+                chat: "a@s.whatsapp.net".into(),
+                msg_id: "m1".into(),
+            })
+        );
+        assert_eq!(retry_message_command("a@s.whatsapp.net", ""), None);
+        assert_eq!(
+            fetch_order_command("a@s.whatsapp.net", "m1"),
+            Some(Command::FetchOrder {
+                chat: "a@s.whatsapp.net".into(),
+                msg_id: "m1".into(),
+            })
+        );
+        assert_eq!(fetch_order_command("a@s.whatsapp.net", " "), None);
+    }
+
+    #[test]
+    fn send_media_command_decodes_file_url_and_derives_mime() {
+        // M-C1: a `file://` URL decodes to a local path (percent-decoded)
+        // and the mime derives from the extension; non-file URLs and
+        // empty paths build nothing.
+        let cmd = send_media_command("a@s.whatsapp.net", "image", "file:///tmp/my%20pic.jpg")
+            .expect("file url must build");
+        let Command::SendMedia {
+            req_id,
+            chat,
+            path,
+            kind,
+            mime,
+            caption,
+        } = cmd
+        else {
+            panic!("expected SendMedia");
+        };
+        assert!(req_id > 0);
+        assert_eq!(chat, "a@s.whatsapp.net");
+        assert_eq!(path, "/tmp/my pic.jpg");
+        assert_eq!(kind, "image");
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(caption, "");
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "video", "file:///tmp/clip.mp4")
+                .map(|c| match c {
+                    Command::SendMedia { mime, .. } => mime,
+                    _ => panic!("expected SendMedia"),
+                })
+                .as_deref(),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "document", "file:///tmp/blob.zzz")
+                .map(|c| match c {
+                    Command::SendMedia { mime, .. } => mime,
+                    _ => panic!("expected SendMedia"),
+                })
+                .as_deref(),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "image", "http://example.com/pic.jpg"),
+            None
+        );
+        assert_eq!(send_media_command("a@s.whatsapp.net", "image", ""), None);
+        assert_eq!(send_media_command("", "image", "file:///tmp/pic.jpg"), None);
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "", "file:///tmp/pic.jpg"),
+            None
+        );
+    }
+
+    #[test]
+    fn media_commands_enqueue_through_the_hub() {
+        // M-C1 hub-rx half (the invokables are one-liners over these
+        // builders + `send_or_report`): each builder's command reaches a
+        // receiver; a refused build enqueues nothing.
+        use crate::backend::messages::Hub;
+        let hub = Hub::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.set_command_sender(tx);
+        for cmd in [
+            download_media_command("mid-1").unwrap(),
+            open_view_once_command("a@s.whatsapp.net", "m1").unwrap(),
+            retry_message_command("a@s.whatsapp.net", "m1").unwrap(),
+            fetch_order_command("a@s.whatsapp.net", "m1").unwrap(),
+        ] {
+            let expected = cmd.clone();
+            assert!(send_or_report(&hub, cmd));
+            assert_eq!(rx.try_recv(), Ok(expected));
+        }
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "image", "http://x/y.jpg"),
+            None
+        );
+        assert!(rx.try_recv().is_err(), "refused build must enqueue nothing");
     }
 
     #[test]
