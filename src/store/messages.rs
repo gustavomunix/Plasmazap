@@ -89,12 +89,14 @@ pub fn try_upsert_message(conn: &Connection, msg: &MessageRow) -> Result<bool, r
     // every intake path (live + history sync) stays clean with no actor
     // changes. The parent id rides `body`, the voter is `sender`.
     if msg.kind == "poll_vote" {
-        let changed = record_poll_vote(conn, &chat, &msg.body, &sender, "", msg.ts);
+        // Checked recorder (review r0): a storage failure propagates as
+        // Err instead of masquerading as a duplicate ballot.
+        let changed = try_record_poll_vote(conn, &chat, &msg.body, &sender, "", msg.ts)?;
         touch_chat_for_message(conn, &chat, msg.ts, changed && !msg.from_me);
         return Ok(changed);
     }
     if msg.kind == "event_response" {
-        let changed = record_event_response(conn, &chat, &msg.body, &sender, "", msg.ts);
+        let changed = try_record_event_response(conn, &chat, &msg.body, &sender, "", msg.ts)?;
         touch_chat_for_message(conn, &chat, msg.ts, changed && !msg.from_me);
         return Ok(changed);
     }
@@ -249,34 +251,42 @@ pub fn record_poll_vote(
     options_hash: &str,
     ts: i64,
 ) -> bool {
+    match try_record_poll_vote(conn, chat, poll_id, voter, options_hash, ts) {
+        Ok(changed) => changed,
+        Err(e) => {
+            log::warn!("record_poll_vote failed: {e}");
+            false
+        }
+    }
+}
+
+/// Checked form of [`record_poll_vote`] (review r0): storage failures
+/// surface as `Err` instead of a duplicate-looking `false`, so
+/// [`try_upsert_message`]'s signal branch keeps the checked contract.
+pub fn try_record_poll_vote(
+    conn: &Connection,
+    chat: &str,
+    poll_id: &str,
+    voter: &str,
+    options_hash: &str,
+    ts: i64,
+) -> Result<bool, rusqlite::Error> {
     let chat = super::chats::resolve_canonical(conn, chat);
     let voter = super::chats::resolve_canonical(conn, voter);
-    let new = match conn.execute(
+    let new = conn.execute(
         "INSERT INTO poll_votes(chat, poll_id, voter, options_hash, ts)
          VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(chat, poll_id, voter) DO NOTHING",
         rusqlite::params![chat, poll_id, voter, options_hash, ts],
-    ) {
-        Ok(n) => n == 1,
-        Err(e) => {
-            log::warn!("record_poll_vote failed: {e}");
-            return false;
-        }
-    };
+    )? == 1;
     if new {
-        return true;
+        return Ok(true);
     }
-    match conn.execute(
+    Ok(conn.execute(
         "UPDATE poll_votes SET options_hash = ?4, ts = ?5
          WHERE chat = ?1 AND poll_id = ?2 AND voter = ?3
            AND options_hash != ?4",
         rusqlite::params![chat, poll_id, voter, options_hash, ts],
-    ) {
-        Ok(n) => n == 1,
-        Err(e) => {
-            log::warn!("record_poll_vote update failed: {e}");
-            false
-        }
-    }
+    )? == 1)
 }
 
 /// `(options_hash, ballots)` per hash for one poll, sealed `""` included.
@@ -309,35 +319,42 @@ pub fn record_event_response(
     response: &str,
     ts: i64,
 ) -> bool {
+    match try_record_event_response(conn, chat, event_id, participant, response, ts) {
+        Ok(changed) => changed,
+        Err(e) => {
+            log::warn!("record_event_response failed: {e}");
+            false
+        }
+    }
+}
+
+/// Checked form of [`record_event_response`] (review r0): storage
+/// failures surface as `Err` instead of a duplicate-looking `false`.
+pub fn try_record_event_response(
+    conn: &Connection,
+    chat: &str,
+    event_id: &str,
+    participant: &str,
+    response: &str,
+    ts: i64,
+) -> Result<bool, rusqlite::Error> {
     let chat = super::chats::resolve_canonical(conn, chat);
     let participant = super::chats::resolve_canonical(conn, participant);
-    let new = match conn.execute(
+    let new = conn.execute(
         "INSERT INTO event_responses(chat, event_id, participant, response, ts)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(chat, event_id, participant) DO NOTHING",
         rusqlite::params![chat, event_id, participant, response, ts],
-    ) {
-        Ok(n) => n == 1,
-        Err(e) => {
-            log::warn!("record_event_response failed: {e}");
-            return false;
-        }
-    };
+    )? == 1;
     if new {
-        return true;
+        return Ok(true);
     }
-    match conn.execute(
+    Ok(conn.execute(
         "UPDATE event_responses SET response = ?4, ts = ?5
          WHERE chat = ?1 AND event_id = ?2 AND participant = ?3
            AND response != ?4",
         rusqlite::params![chat, event_id, participant, response, ts],
-    ) {
-        Ok(n) => n == 1,
-        Err(e) => {
-            log::warn!("record_event_response update failed: {e}");
-            false
-        }
-    }
+    )? == 1)
 }
 
 /// `(response, count)` per response string for one event.
@@ -1361,6 +1378,65 @@ mod tests {
         broken.ts = 200;
         assert!(try_upsert_message(&conn, &broken).is_err());
         assert!(!upsert_message(&conn, &broken));
+    }
+
+    /// Review r0 (M-C2 remainder): signal kinds (`poll_vote` /
+    /// `event_response`) must surface storage failures as `Err` from the
+    /// checked upsert, never fake a duplicate `Ok(false)`.
+    #[test]
+    fn try_upsert_signal_kinds_propagate_storage_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Happy path + duplicate ballot still distinguishable.
+        let mut ballot = msg("ballot1");
+        ballot.kind = "poll_vote".to_string();
+        ballot.body = "poll1".to_string();
+        ballot.ts = 100;
+        assert!(try_upsert_message(&conn, &ballot).unwrap());
+        assert!(!try_upsert_message(&conn, &ballot).unwrap());
+        // Storage failure on the signal table must be Err, not Ok(false).
+        conn.execute_batch("DROP TABLE poll_votes").unwrap();
+        let mut ballot2 = msg("ballot2");
+        ballot2.kind = "poll_vote".to_string();
+        ballot2.body = "poll1".to_string();
+        ballot2.ts = 200;
+        assert!(try_upsert_message(&conn, &ballot2).is_err());
+        assert!(!upsert_message(&conn, &ballot2));
+        assert!(try_record_poll_vote(&conn, "chat1@s.whatsapp.net", "poll1", "v", "", 1).is_err());
+        assert!(!record_poll_vote(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "poll1",
+            "v",
+            "",
+            1
+        ));
+
+        // Same contract for event responses.
+        let mut rsvp = msg("rsvp1");
+        rsvp.kind = "event_response".to_string();
+        rsvp.body = "event1".to_string();
+        rsvp.ts = 100;
+        assert!(try_upsert_message(&conn, &rsvp).unwrap());
+        assert!(!try_upsert_message(&conn, &rsvp).unwrap());
+        conn.execute_batch("DROP TABLE event_responses").unwrap();
+        let mut rsvp2 = msg("rsvp2");
+        rsvp2.kind = "event_response".to_string();
+        rsvp2.body = "event1".to_string();
+        rsvp2.ts = 200;
+        assert!(try_upsert_message(&conn, &rsvp2).is_err());
+        assert!(!upsert_message(&conn, &rsvp2));
+        assert!(
+            try_record_event_response(&conn, "chat1@s.whatsapp.net", "event1", "v", "", 1).is_err()
+        );
+        assert!(!record_event_response(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "event1",
+            "v",
+            "",
+            1
+        ));
     }
 
     /// M-I3 (F5b): intake at or before a clear (or delete tombstone) is
