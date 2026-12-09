@@ -62,9 +62,13 @@ FormCard.FormCardPage {
             onClicked: page.shareRequested(page.inviteLink)
         }
         FormCard.FormButtonDelegate {
+            // No backend reset command exists yet: stay visibly
+            // disabled instead of faking a rotation (backlog).
             text: i18nc("@action:button", "Reset link")
-            description: i18nc("@info", "The old link stops working")
+            description: i18nc("@info", "Not available yet — the current link keeps working")
             icon.name: "view-refresh"
+            enabled: false
+            Accessible.name: i18nc("@info:accessibility", "Reset link (not available yet)")
             onClicked: page.resetRequested()
         }
     }
