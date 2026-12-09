@@ -25,7 +25,10 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
 use rusqlite::Connection;
 
-use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
+use crate::backend::messages::groups::GroupMutation;
+use crate::backend::messages::{
+    Command, DomainEvent, ErrorCode, EventSink, Hub, ModelDelta, hub, next_req_id,
+};
 use crate::desktop::tray;
 use crate::store::CachedConn;
 use crate::store::chats::{self, CHAT_COLS, ChatFilter, ChatRow};
@@ -33,11 +36,12 @@ use crate::store::chats::{self, CHAT_COLS, ChatFilter, ChatRow};
 /// Coalescing window: at most one `queue` per model per window (Task 7).
 pub const COALESCE_WINDOW: Duration = Duration::from_millis(16);
 
-/// Minimal Qt mutation primitives a delta flush may emit (Task 7:
-/// `begin_insert_rows`/`data_changed` only — no removes, no moves).
+/// Minimal Qt mutation primitives a delta flush may emit (Task 7
+/// inserts/updates; M-I12 adds targeted removes on filtered views).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelOp {
     BeginInsertRows { first: i32, last: i32 },
+    BeginRemoveRows { first: i32, last: i32 },
     DataChanged { first: i32, last: i32 },
 }
 
@@ -150,6 +154,10 @@ pub struct ChatRowView {
     pub label_names: Vec<String>,
     /// Palette-index texts parallel to `label_names` (Task 31).
     pub label_colors: Vec<String>,
+    /// Canonical JID resolved at enrich time (M-I12): `plan_upsert`
+    /// matches held rows by string compare on this instead of
+    /// re-resolving every held row per delta.
+    pub canon_jid: String,
 }
 
 impl From<&ChatRow> for ChatRowView {
@@ -173,6 +181,7 @@ impl From<&ChatRow> for ChatRowView {
             avatar_url: String::new(),
             label_names: Vec::new(),
             label_colors: Vec::new(),
+            canon_jid: r.jid.clone(),
         }
     }
 }
@@ -188,6 +197,7 @@ impl ChatRowView {
             .entry(row.jid.clone())
             .or_insert_with(|| chats::resolve_canonical(conn, &row.jid))
             .clone();
+        v.canon_jid = canon.clone();
         let (display, fallback) = cache
             .display
             .entry(canon.clone())
@@ -222,7 +232,12 @@ impl ChatRowView {
             })
             .clone();
         // Label chips (Task 31): names + palette texts, by label name.
-        let chat_labels = crate::store::labels::labels_for_chat(conn, &canon);
+        // Window batches prefill `cache.labels` via `labels_for_chats`
+        // (M-I12); single-row paths fall back to the per-chat read.
+        let chat_labels = match &cache.labels {
+            Some(by_chat) => by_chat.get(&canon).cloned().unwrap_or_default(),
+            None => crate::store::labels::labels_for_chat(conn, &canon),
+        };
         v.label_names = chat_labels.iter().map(|l| l.name.clone()).collect();
         v.label_colors = chat_labels.iter().map(|l| l.color.clone()).collect();
         v
@@ -257,6 +272,21 @@ pub struct EnrichCache {
     display: HashMap<String, (String, bool)>,
     sender: HashMap<String, String>,
     avatar: HashMap<String, String>,
+    /// Batched labels per canonical JID (M-I12): `Some` only on the
+    /// window paths (`enrich_many`), which prefill it from one
+    /// `labels_for_chats` call instead of one query per row.
+    labels: Option<HashMap<String, Vec<crate::store::labels::LabelRow>>>,
+}
+
+/// Enrich a whole window sharing one cache, labels included in a
+/// single batched read (M-I12).
+fn enrich_many(conn: &Connection, rows: &[ChatRow]) -> Vec<ChatRowView> {
+    let mut cache = EnrichCache::default();
+    let jids: Vec<String> = rows.iter().map(|r| r.jid.clone()).collect();
+    cache.labels = Some(crate::store::labels::labels_for_chats(conn, &jids));
+    rows.iter()
+        .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
+        .collect()
 }
 
 /// Filter chips (§7): 0 All, 1 Unread, 2 Favorites, 3 Groups, 4 Archived.
@@ -336,6 +366,173 @@ pub fn clear_command(jid: &str) -> Command {
     Command::ClearChat {
         chat: jid.to_string(),
     }
+}
+
+/// Split a comma-separated JID/id list from QML (M-I5 invokable shapes
+/// carry one string where the command carries a `Vec`): entries trim,
+/// empties drop.
+pub fn split_jid_list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// M-I5: create a group with `subject` and comma-separated
+/// `participants`, or `None` for a blank subject.
+pub fn create_group_command(subject: &str, participants: &str) -> Option<Command> {
+    (!subject.trim().is_empty()).then(|| Command::CreateGroup {
+        subject: subject.trim().to_string(),
+        participants: split_jid_list(participants),
+    })
+}
+
+/// Interpret an `announce`/`locked` mutation value: only an explicit
+/// boolean spelling builds; anything else refuses (`None`).
+fn mutation_bool(value: &str) -> Option<bool> {
+    match value.trim().to_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// M-I5: one group mutation. `action` ∈ add/remove/promote/demote
+/// (comma-separated member JIDs in `value`), subject/description
+/// (free text; an empty description deletes it), announce/locked
+/// (boolean spellings only), leave (value ignored). Unknown actions
+/// and blank chats build nothing.
+pub fn group_mutate_command(chat: &str, action: &str, value: &str) -> Option<Command> {
+    if chat.trim().is_empty() {
+        return None;
+    }
+    let members = |v: &str| {
+        let list = split_jid_list(v);
+        (!list.is_empty()).then_some(list)
+    };
+    let mutation = match action.trim().to_lowercase().as_str() {
+        "add" => GroupMutation::AddMembers(members(value)?),
+        "remove" => GroupMutation::RemoveMembers(members(value)?),
+        "promote" => GroupMutation::Promote(members(value)?),
+        "demote" => GroupMutation::Demote(members(value)?),
+        "subject" => {
+            if value.trim().is_empty() {
+                return None;
+            }
+            GroupMutation::Subject(value.to_string())
+        }
+        "description" => {
+            GroupMutation::Description((!value.trim().is_empty()).then(|| value.to_string()))
+        }
+        "announce" => GroupMutation::Announce(mutation_bool(value)?),
+        "locked" => GroupMutation::Locked(mutation_bool(value)?),
+        "leave" => GroupMutation::Leave,
+        _ => return None,
+    };
+    Some(Command::GroupMutate {
+        chat: chat.to_string(),
+        mutation,
+    })
+}
+
+/// M-I5: fetch a group's invite link (the answer arrives as an
+/// `InviteLink` delta), or `None` for a blank chat.
+pub fn fetch_invite_link_command(chat: &str) -> Option<Command> {
+    (!chat.trim().is_empty()).then(|| Command::FetchInviteLink {
+        chat: chat.to_string(),
+    })
+}
+
+/// M-I5: join a group by invite code or full link (the backend
+/// extracts the code), or `None` for a blank code.
+pub fn join_group_command(code: &str) -> Option<Command> {
+    (!code.trim().is_empty()).then(|| Command::JoinGroup {
+        code: code.trim().to_string(),
+    })
+}
+
+/// M-I5: the stored roster of `jid` as JSON
+/// (`[{"member":…,"role":…}]`, the store row's own keys, member order).
+/// The chat canonicalises first, like `contact_info_json`.
+pub fn group_participants_json(conn: &Connection, jid: &str) -> String {
+    let canon = chats::resolve_canonical(conn, jid);
+    let items: Vec<serde_json::Value> = crate::store::groups::list_participants(conn, &canon)
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "member": p.member,
+                "role": p.role,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
+}
+
+/// M-I5: create a label (the bridge mints the id from the command's
+/// `req_id`, so parallel creates never collide), or `None` for a
+/// blank name.
+pub fn create_label_command(name: &str, color: &str) -> Option<Command> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    let req_id = next_req_id();
+    Some(Command::CreateLabel {
+        req_id,
+        id: format!("label-{req_id}"),
+        name: name.to_string(),
+        color: color.to_string(),
+    })
+}
+
+/// M-I5: rename/recolor one label. There is no dedicated rename
+/// command: the existing `CreateLabel` is an upsert by id on the wire
+/// ("creates a new label and renames/recolors an existing one",
+/// backend/labels.rs), so this sends that one command with the
+/// existing id — never a create+delete pair.
+pub fn rename_label_command(id: &str, name: &str, color: &str) -> Option<Command> {
+    if id.trim().is_empty() || name.trim().is_empty() {
+        return None;
+    }
+    Some(Command::CreateLabel {
+        req_id: next_req_id(),
+        id: id.to_string(),
+        name: name.to_string(),
+        color: color.to_string(),
+    })
+}
+
+/// M-I5: delete one label, or `None` for a blank id.
+pub fn delete_label_command(id: &str) -> Option<Command> {
+    (!id.trim().is_empty()).then(|| Command::DeleteLabel {
+        label_id: id.to_string(),
+    })
+}
+
+/// M-I5: replace the label set of one chat (comma-separated ids; an
+/// empty list clears), or `None` for a blank chat.
+pub fn apply_chat_labels_command(jid: &str, label_ids: &str) -> Option<Command> {
+    (!jid.trim().is_empty()).then(|| Command::ApplyChatLabels {
+        jid: jid.to_string(),
+        label_ids: split_jid_list(label_ids),
+    })
+}
+
+/// M-I5: upsert one quick reply, or `None` for a blank id/shortcut.
+pub fn set_quick_reply_command(id: &str, shortcut: &str, body: &str) -> Option<Command> {
+    if id.trim().is_empty() || shortcut.trim().is_empty() {
+        return None;
+    }
+    Some(Command::SetQuickReply {
+        id: id.to_string(),
+        shortcut: shortcut.to_string(),
+        body: body.to_string(),
+    })
+}
+
+/// M-I5: delete one quick reply, or `None` for a blank id.
+pub fn delete_quick_reply_command(id: &str) -> Option<Command> {
+    (!id.trim().is_empty()).then(|| Command::DeleteQuickReply { id: id.to_string() })
 }
 
 fn read_contact_row(conn: &Connection, key: &str) -> Option<crate::store::contacts::ContactRow> {
@@ -511,8 +708,19 @@ pub fn quick_replies_json(conn: &Connection) -> String {
 /// `begin_insert_rows` first, then commit, then `end_insert_rows`.
 #[derive(Debug, Clone)]
 pub enum UpsertPlan {
-    Insert { row: ChatRowView, pos: usize },
-    Update { row: ChatRowView, idx: usize },
+    Insert {
+        row: ChatRowView,
+        pos: usize,
+    },
+    Update {
+        row: ChatRowView,
+        idx: usize,
+    },
+    /// Held row left the view (deleted, or no longer matching the
+    /// active filter): drop it in place (M-I12 targeted ops).
+    Remove {
+        idx: usize,
+    },
     Missing,
 }
 
@@ -679,12 +887,7 @@ impl ChatListState {
     }
 
     pub fn replace(&mut self, conn: &Connection) {
-        let mut cache = EnrichCache::default();
-        self.rows = self
-            .window(conn, 0)
-            .iter()
-            .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
-            .collect();
+        self.rows = enrich_many(conn, &self.window(conn, 0));
         self.has_more = self.rows.len() as i64 == CHAT_WINDOW;
     }
 
@@ -693,11 +896,7 @@ impl ChatListState {
         if !self.has_more {
             return Vec::new();
         }
-        let mut cache = EnrichCache::default();
-        self.window(conn, self.rows.len() as i64)
-            .iter()
-            .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
-            .collect()
+        enrich_many(conn, &self.window(conn, self.rows.len() as i64))
     }
 
     /// Commit a fetched window; exactly one Qt primitive (or none). A short
@@ -747,28 +946,71 @@ impl ChatListState {
             .map(|r| ChatRowView::enrich_cached(conn, &r, &mut EnrichCache::default()))
     }
 
-    /// Plan a single-row upsert without mutating, so the Qt wrapper can emit
-    /// `begin_insert_rows` before committing. Rows match by canonical JID,
-    /// so a chat that converged onto its canonical side (learned LID∼PN
-    /// mapping) updates in place instead of duplicating.
-    pub fn plan_upsert(&self, conn: &Connection, jid: &str) -> UpsertPlan {
-        let canon = chats::resolve_canonical(conn, jid);
-        let Some(row) = Self::read_one(conn, &canon) else {
-            return UpsertPlan::Missing;
-        };
+    /// Whether `row` belongs in the current view (M-I12): the label
+    /// filter wins over the chip filter, mirroring `window()`; the
+    /// chip predicates mirror `store::chats::list_chats` exactly.
+    fn matches_filters(&self, conn: &Connection, row: &ChatRowView) -> bool {
+        if !self.label_filter.is_empty() {
+            return crate::store::labels::chat_label_ids(conn, &row.canon_jid)
+                .contains(&self.label_filter);
+        }
+        match self.filter {
+            ChatFilter::All => true,
+            ChatFilter::Unread => row.unread > 0,
+            ChatFilter::Favorites => row.favorite,
+            ChatFilter::Groups => matches!(row.kind.as_str(), "group" | "community"),
+            ChatFilter::Archived => row.archived,
+        }
+    }
+
+    /// Index of the held row for `canon`, if any (M-I12): string
+    /// compare on the cached canonical JID first; only when that
+    /// misses (a mapping learned after enrich cached the stale side)
+    /// probe the input's counterpart side — two O(1) alias lookups,
+    /// never a resolve per held row.
+    fn held_index(&self, conn: &Connection, canon: &str) -> Option<usize> {
         if let Some(idx) = self
             .rows
             .iter()
-            .position(|r| chats::resolve_canonical(conn, &r.jid) == row.jid)
+            .position(|r| r.canon_jid == canon || r.jid == canon)
         {
-            return UpsertPlan::Update { row, idx };
+            return Some(idx);
         }
-        let pos = self
-            .rows
+        let counterpart =
+            chats::lid_for_pn(conn, canon).or_else(|| chats::pn_for_lid(conn, canon))?;
+        self.rows
             .iter()
-            .position(|e| sort_key(&row) > sort_key(e))
-            .unwrap_or(self.rows.len());
-        UpsertPlan::Insert { row, pos }
+            .position(|r| r.jid == counterpart || r.canon_jid == counterpart)
+    }
+
+    /// Plan a single-row upsert without mutating, so the Qt wrapper can emit
+    /// `begin_insert_rows`/`begin_remove_rows` before committing. Rows match
+    /// by canonical JID, so a chat that converged onto its canonical side
+    /// (learned LID∼PN mapping) updates in place instead of duplicating.
+    /// Filter-aware (M-I12): rows that left the active filter — and
+    /// deleted rows — plan a targeted `Remove`; only matching new rows
+    /// insert. The wrapper applies the same plan on filtered views, so
+    /// a flush no longer resets the window whenever a filter is set.
+    pub fn plan_upsert(&self, conn: &Connection, jid: &str) -> UpsertPlan {
+        let canon = chats::resolve_canonical(conn, jid);
+        let held = self.held_index(conn, &canon);
+        let Some(row) = Self::read_one(conn, &canon) else {
+            return held.map_or(UpsertPlan::Missing, |idx| UpsertPlan::Remove { idx });
+        };
+        if !self.matches_filters(conn, &row) {
+            return held.map_or(UpsertPlan::Missing, |idx| UpsertPlan::Remove { idx });
+        }
+        match held {
+            Some(idx) => UpsertPlan::Update { row, idx },
+            None => {
+                let pos = self
+                    .rows
+                    .iter()
+                    .position(|e| sort_key(&row) > sort_key(e))
+                    .unwrap_or(self.rows.len());
+                UpsertPlan::Insert { row, pos }
+            }
+        }
     }
 
     /// Commit a plan, recording the single Qt primitive the wrapper must emit.
@@ -789,7 +1031,40 @@ impl ChatListState {
                     last: pos as i32,
                 });
             }
+            UpsertPlan::Remove { idx } => {
+                self.rows.remove(idx);
+                self.ops.push(ModelOp::BeginRemoveRows {
+                    first: idx as i32,
+                    last: idx as i32,
+                });
+            }
         }
+    }
+
+    /// Re-read every held row's label chips in one batched query
+    /// (M-I12: the `LabelsChanged` delta carries no JID, so without a
+    /// label filter the targeted answer is refreshing the chips of
+    /// the rows already held). One `DataChanged` op per changed row.
+    pub fn refresh_label_chips(&mut self, conn: &Connection) -> Vec<ModelOp> {
+        let jids: Vec<String> = self.rows.iter().map(|r| r.canon_jid.clone()).collect();
+        let by_chat = crate::store::labels::labels_for_chats(conn, &jids);
+        let mut changed = Vec::new();
+        for (idx, row) in self.rows.iter_mut().enumerate() {
+            let labels = by_chat.get(&row.canon_jid).cloned().unwrap_or_default();
+            let names: Vec<String> = labels.iter().map(|l| l.name.clone()).collect();
+            let colors: Vec<String> = labels.iter().map(|l| l.color.clone()).collect();
+            if names != row.label_names || colors != row.label_colors {
+                row.label_names = names;
+                row.label_colors = colors;
+                let op = ModelOp::DataChanged {
+                    first: idx as i32,
+                    last: idx as i32,
+                };
+                self.ops.push(op);
+                changed.push(op);
+            }
+        }
+        changed
     }
 
     /// Drain the recorded Qt primitives (one entry per applied delta at most).
@@ -800,8 +1075,7 @@ impl ChatListState {
     /// Collect the chat JIDs an event may have changed; the Qt wrapper plans
     /// one upsert per JID. Empty for events this model ignores. Task 13
     /// app-state events refresh like any `ChatUpserted`; `ChatDeleted`
-    /// triggers a full reload instead (the row is gone, so an upsert would
-    /// plan `Missing` and leave the stale row behind).
+    /// plans a targeted remove of the held row (M-I12).
     pub fn jids_for_event(ev: &DomainEvent) -> Vec<String> {
         match ev {
             DomainEvent::Delta(ModelDelta::ChatUpserted { jid }) => vec![jid.clone()],
@@ -879,6 +1153,17 @@ pub mod qobject {
         #[inherit]
         #[cxx_name = "endInsertRows"]
         unsafe fn end_insert_rows(self: Pin<&mut ChatListModel>);
+        #[inherit]
+        #[cxx_name = "beginRemoveRows"]
+        unsafe fn begin_remove_rows(
+            self: Pin<&mut ChatListModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        #[inherit]
+        #[cxx_name = "endRemoveRows"]
+        unsafe fn end_remove_rows(self: Pin<&mut ChatListModel>);
         #[inherit]
         #[cxx_name = "beginResetModel"]
         unsafe fn begin_reset_model(self: Pin<&mut ChatListModel>);
@@ -972,9 +1257,11 @@ pub mod qobject {
         #[cxx_name = "clearChat"]
         fn clear_chat(self: Pin<&mut ChatListModel>, jid: &QString);
         /// F2a item 3 (contract with F2b): local-only favorite toggle.
+        /// Returns false when the write did not land (M-I2: no
+        /// database, locked DB, unknown chat).
         #[qinvokable]
         #[cxx_name = "favoriteChat"]
-        fn favorite_chat(self: Pin<&mut ChatListModel>, jid: &QString, favorite: bool);
+        fn favorite_chat(self: Pin<&mut ChatListModel>, jid: &QString, favorite: bool) -> bool;
         /// F2a item 3 (contract with F2b): contact/group details as JSON
         /// (see [`super::contact_info_json`]).
         #[qinvokable]
@@ -987,6 +1274,67 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "startChat"]
         fn start_chat(self: Pin<&mut ChatListModel>, input: &QString, name: &QString) -> QString;
+        /// M-I5 (F5c→F5d contract): group actions. Lists ride one
+        /// comma-separated string; each returns the hub result.
+        #[qinvokable]
+        #[cxx_name = "createGroup"]
+        fn create_group(
+            self: Pin<&mut ChatListModel>,
+            subject: &QString,
+            participants: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "groupMutate"]
+        fn group_mutate(
+            self: Pin<&mut ChatListModel>,
+            chat_jid: &QString,
+            action: &QString,
+            value: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "fetchInviteLink"]
+        fn fetch_invite_link(self: Pin<&mut ChatListModel>, chat_jid: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "joinGroup"]
+        fn join_group(self: Pin<&mut ChatListModel>, code: &QString) -> bool;
+        /// M-I5: stored roster as JSON (`[{member,role}]`, see
+        /// [`super::group_participants_json`]).
+        #[qinvokable]
+        #[cxx_name = "groupParticipants"]
+        fn group_participants(self: Pin<&mut ChatListModel>, chat_jid: &QString) -> QString;
+        /// M-I5: label/quick-reply writes, each returning the hub result.
+        #[qinvokable]
+        #[cxx_name = "createLabel"]
+        fn create_label(self: Pin<&mut ChatListModel>, name: &QString, color: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "renameLabel"]
+        fn rename_label(
+            self: Pin<&mut ChatListModel>,
+            id: &QString,
+            name: &QString,
+            color: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "deleteLabel"]
+        fn delete_label(self: Pin<&mut ChatListModel>, id: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "applyChatLabels"]
+        fn apply_chat_labels(
+            self: Pin<&mut ChatListModel>,
+            jid: &QString,
+            label_ids: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "setQuickReply"]
+        fn set_quick_reply(
+            self: Pin<&mut ChatListModel>,
+            id: &QString,
+            shortcut: &QString,
+            body: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "deleteQuickReply"]
+        fn delete_quick_reply(self: Pin<&mut ChatListModel>, id: &QString) -> bool;
         #[qinvokable]
         #[cxx_name = "refreshNow"]
         fn refresh_now(self: Pin<&mut ChatListModel>);
@@ -1029,6 +1377,34 @@ pub(crate) fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Report a dropped bridge→backend send where the user can see it (M-I14):
+/// an `Error` domain event reaches the AppController's `errorText` banner
+/// through the ordinary hub subscription — the same route pairing errors
+/// take (`app_controller.rs` `set_error`). The message is a fixed, i18n'd
+/// string: no chat, phone or message content ever rides it. Always
+/// returns `false` so callers can hand it straight back to QML.
+pub(crate) fn report_send_failed(h: &Hub) -> bool {
+    let message =
+        crate::kde_shim::ffi::kde_i18nc("@info", "The backend is not available; nothing was sent.");
+    h.emit(DomainEvent::Error {
+        code: ErrorCode::Internal,
+        message: message.to_string(),
+    });
+    false
+}
+
+/// Send one command through `h`, reporting a dropped send via
+/// [`report_send_failed`] (M-I14). Returns the hub result so invokables
+/// named in the F5c→F5d contract (`sendText`, `forwardMessage`, …) can
+/// hand the outcome to QML.
+pub(crate) fn send_or_report(h: &Hub, cmd: Command) -> bool {
+    if h.send(cmd) {
+        true
+    } else {
+        report_send_failed(h)
+    }
+}
+
 pub(crate) fn cell_to_variant(cell: Cell) -> QVariant {
     match cell {
         Cell::Text(s) => QVariant::from(&QString::from(&s)),
@@ -1052,6 +1428,12 @@ pub(crate) fn cell_to_variant(cell: Cell) -> QVariant {
 /// Number of chats with unread messages, ignoring list filters and
 /// excluding archived/locked rows: the roster badge (F1b). `total_unread`
 /// stays the unread-message sum over the filtered window (tray input).
+/// The local-only favorite write behind `favoriteChat` (M-I2):
+/// `true` only when the store row actually moved.
+pub fn apply_favorite(conn: &Connection, jid: &str, favorite: bool) -> bool {
+    chats::set_favorite(conn, jid, favorite)
+}
+
 pub fn unread_chats(conn: &Connection) -> i32 {
     match conn.query_row(
         "SELECT COUNT(*) FROM chats WHERE unread > 0 AND archived = 0 AND locked = 0",
@@ -1131,6 +1513,21 @@ impl qobject::ChatListModel {
                 let _ = self.as_mut().rust_mut().state.take_ops();
                 unsafe {
                     self.as_mut().end_insert_rows();
+                }
+            }
+            UpsertPlan::Remove { idx } => {
+                let at = idx as i32;
+                let invalid = QModelIndex::default();
+                unsafe {
+                    self.as_mut().begin_remove_rows(&invalid, at, at);
+                }
+                self.as_mut()
+                    .rust_mut()
+                    .state
+                    .commit_upsert(UpsertPlan::Remove { idx });
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                unsafe {
+                    self.as_mut().end_remove_rows();
                 }
             }
         }
@@ -1223,27 +1620,38 @@ impl qobject::ChatListModel {
         // never calls `db.set`/`db.clear` (only `forget_db` does, and it
         // already returned above).
         let conn: &Connection = unsafe { &*ptr };
-        // A delete removes the row: a per-row upsert would plan `Missing`
-        // and leave the stale row behind, so reload the whole window. A
-        // non-All filter already reloads for the same reason.
-        let deleted = events
-            .iter()
-            .any(|ev| matches!(ev, DomainEvent::ChatDeleted { .. }));
-        // A label change (Task 31) can add/drop chips on any row (and
-        // membership in the label filter), so it reloads like a delete.
+        // M-I12 targeted flush: every event applies through the
+        // filter-aware planner (deletes and rows leaving the active
+        // filter plan a remove; only matching rows insert), so a
+        // filtered view updates in place instead of resetting. The one
+        // reset left: a label change while the label filter is active
+        // — membership can turn on chats the view does not hold, and
+        // the delta carries no JID to target.
         let labels_changed = events
             .iter()
             .any(|ev| matches!(ev, DomainEvent::Delta(ModelDelta::LabelsChanged)));
-        let needs_reset = self.as_mut().rust_mut().state.filter() != ChatFilter::All
-            || !self.as_mut().rust_mut().state.label_filter().is_empty()
-            || deleted
-            || labels_changed;
-        if needs_reset {
+        if labels_changed && !self.as_mut().rust_mut().state.label_filter().is_empty() {
             self.as_mut().reload_reset(conn);
             return;
         }
         for ev in &events {
             self.as_mut().apply_one(conn, ev);
+        }
+        if labels_changed {
+            // No label filter: refresh the held rows' chips in one
+            // batched read (one dataChanged per changed row).
+            let ops = self.as_mut().rust_mut().state.refresh_label_chips(conn);
+            let _ = self.as_mut().rust_mut().state.take_ops();
+            let invalid = QModelIndex::default();
+            for op in ops {
+                if let ModelOp::DataChanged { first, last } = op {
+                    unsafe {
+                        let top = self.as_mut().index(first, 0, &invalid);
+                        let bottom = self.as_mut().index(last, 0, &invalid);
+                        self.as_mut().data_changed(&top, &bottom);
+                    }
+                }
+            }
         }
         self.as_mut().sync_totals(conn);
         tray::set_unread(chats::total_unread(conn));
@@ -1340,42 +1748,45 @@ impl qobject::ChatListModel {
     /// Task 13 row-menu actions: fire-and-forget `Command`s on the hub (the
     /// actor executes them against the link, then the store, then the list).
     fn archive_chat(mut self: Pin<&mut Self>, jid: &QString, archived: bool) {
-        hub().send(archive_command(&jid.to_string(), archived));
+        send_or_report(hub(), archive_command(&jid.to_string(), archived));
         self.as_mut().flush_backlog();
     }
 
     fn pin_chat(mut self: Pin<&mut Self>, jid: &QString, pinned: bool) {
-        hub().send(pin_command(&jid.to_string(), pinned));
+        send_or_report(hub(), pin_command(&jid.to_string(), pinned));
         self.as_mut().flush_backlog();
     }
 
     fn mute_chat(mut self: Pin<&mut Self>, jid: &QString, duration_secs: i64) {
-        hub().send(mute_command(&jid.to_string(), duration_secs, now_secs()));
+        send_or_report(
+            hub(),
+            mute_command(&jid.to_string(), duration_secs, now_secs()),
+        );
         self.as_mut().flush_backlog();
     }
 
     fn unmute_chat(mut self: Pin<&mut Self>, jid: &QString) {
-        hub().send(unmute_command(&jid.to_string()));
+        send_or_report(hub(), unmute_command(&jid.to_string()));
         self.as_mut().flush_backlog();
     }
 
     fn lock_chat(mut self: Pin<&mut Self>, jid: &QString, locked: bool) {
-        hub().send(lock_command(&jid.to_string(), locked));
+        send_or_report(hub(), lock_command(&jid.to_string(), locked));
         self.as_mut().flush_backlog();
     }
 
     fn mark_chat_read(mut self: Pin<&mut Self>, jid: &QString, read: bool) {
-        hub().send(mark_chat_read_command(&jid.to_string(), read));
+        send_or_report(hub(), mark_chat_read_command(&jid.to_string(), read));
         self.as_mut().flush_backlog();
     }
 
     fn delete_chat(mut self: Pin<&mut Self>, jid: &QString) {
-        hub().send(delete_command(&jid.to_string()));
+        send_or_report(hub(), delete_command(&jid.to_string()));
         self.as_mut().flush_backlog();
     }
 
     fn clear_chat(mut self: Pin<&mut Self>, jid: &QString) {
-        hub().send(clear_command(&jid.to_string()));
+        send_or_report(hub(), clear_command(&jid.to_string()));
         self.as_mut().flush_backlog();
     }
 
@@ -1383,23 +1794,27 @@ impl qobject::ChatListModel {
     /// in this client, so unlike `pinChat` there is no `Command` to send):
     /// write the flag, then refresh the row like the backlog path does. A
     /// non-All filter reloads the window instead (the row may drop out).
-    fn favorite_chat(mut self: Pin<&mut Self>, jid: &QString, favorite: bool) {
+    fn favorite_chat(mut self: Pin<&mut Self>, jid: &QString, favorite: bool) -> bool {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
-            return;
+            return false;
         };
         // SAFETY: `ptr` is this model's cached handle; neither
         // `reload_reset` nor `refresh_jid` calls `db.set`/`db.clear`.
         let conn: &Connection = unsafe { &*ptr };
         let jid = jid.to_string();
-        chats::set_favorite(conn, &jid, favorite);
-        if self.as_mut().rust_mut().state.filter() != ChatFilter::All {
-            self.as_mut().reload_reset(conn);
-        } else {
-            self.as_mut().refresh_jid(conn, &jid);
+        if !apply_favorite(conn, &jid, favorite) {
+            // M-I2: the toggle did not land — say so, and leave the
+            // row exactly as it was instead of refreshing over it.
+            log::warn!("favoriteChat failed");
+            return false;
         }
+        // The filter-aware planner (M-I12) handles every view now:
+        // unfavoriting under the Favorites filter removes the row.
+        self.as_mut().refresh_jid(conn, &jid);
         self.as_mut().sync_totals(conn);
         tray::set_unread(chats::total_unread(conn));
+        true
     }
 
     /// F3.4: local-only new-chat start (see [`super::chats::ensure_dm_chat`]):
@@ -1437,6 +1852,100 @@ impl qobject::ChatListModel {
         // `db.set`/`db.clear`.
         let conn: &Connection = unsafe { &*ptr };
         QString::from(&contact_info_json(conn, &jid.to_string()))
+    }
+
+    /// M-I5: send one built command (or report the refused build) and
+    /// flush the backlog like the row actions above.
+    fn send_built(mut self: Pin<&mut Self>, cmd: Option<Command>) -> bool {
+        let sent = match cmd {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        };
+        self.as_mut().flush_backlog();
+        sent
+    }
+
+    fn create_group(mut self: Pin<&mut Self>, subject: &QString, participants: &QString) -> bool {
+        let cmd = create_group_command(&subject.to_string(), &participants.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn group_mutate(
+        mut self: Pin<&mut Self>,
+        chat_jid: &QString,
+        action: &QString,
+        value: &QString,
+    ) -> bool {
+        let cmd = group_mutate_command(
+            &chat_jid.to_string(),
+            &action.to_string(),
+            &value.to_string(),
+        );
+        self.as_mut().send_built(cmd)
+    }
+
+    fn fetch_invite_link(mut self: Pin<&mut Self>, chat_jid: &QString) -> bool {
+        let cmd = fetch_invite_link_command(&chat_jid.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn join_group(mut self: Pin<&mut Self>, code: &QString) -> bool {
+        let cmd = join_group_command(&code.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    /// M-I5: stored roster as JSON (see [`super::group_participants_json`]).
+    /// Without a database the drawer gets an empty array.
+    fn group_participants(mut self: Pin<&mut Self>, chat_jid: &QString) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        // SAFETY: `ptr` is this model's cached handle; nothing below calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&group_participants_json(conn, &chat_jid.to_string()))
+    }
+
+    fn create_label(mut self: Pin<&mut Self>, name: &QString, color: &QString) -> bool {
+        let cmd = create_label_command(&name.to_string(), &color.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn rename_label(
+        mut self: Pin<&mut Self>,
+        id: &QString,
+        name: &QString,
+        color: &QString,
+    ) -> bool {
+        let cmd = rename_label_command(&id.to_string(), &name.to_string(), &color.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn delete_label(mut self: Pin<&mut Self>, id: &QString) -> bool {
+        let cmd = delete_label_command(&id.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn apply_chat_labels(mut self: Pin<&mut Self>, jid: &QString, label_ids: &QString) -> bool {
+        let cmd = apply_chat_labels_command(&jid.to_string(), &label_ids.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn set_quick_reply(
+        mut self: Pin<&mut Self>,
+        id: &QString,
+        shortcut: &QString,
+        body: &QString,
+    ) -> bool {
+        let cmd =
+            set_quick_reply_command(&id.to_string(), &shortcut.to_string(), &body.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn delete_quick_reply(mut self: Pin<&mut Self>, id: &QString) -> bool {
+        let cmd = delete_quick_reply_command(&id.to_string());
+        self.as_mut().send_built(cmd)
     }
 
     fn refresh_now(mut self: Pin<&mut Self>) {
@@ -2442,10 +2951,239 @@ mod tests {
     }
 
     #[test]
+    fn send_or_report_surfaces_failure_on_the_error_event() {
+        // M-I14: a dropped hub send must reach subscribers as an `Error`
+        // event (the AppController banner path), never vanish silently.
+        use crate::backend::messages::{ErrorCode, Hub};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingSink {
+            errors: AtomicUsize,
+        }
+        impl crate::backend::messages::EventSink for CountingSink {
+            fn emit(&self, ev: DomainEvent) -> bool {
+                if matches!(ev, DomainEvent::Error { .. }) {
+                    self.errors.fetch_add(1, Ordering::SeqCst);
+                }
+                true
+            }
+        }
+        let hub = Hub::new();
+        let sink = Arc::new(CountingSink {
+            errors: AtomicUsize::new(0),
+        });
+        hub.subscribe(sink.clone());
+        // No command receiver: false + one Error event, no identifiers in it.
+        assert!(!send_or_report(&hub, Command::Logout));
+        assert_eq!(sink.errors.load(Ordering::SeqCst), 1);
+        // With a receiver: true, the command lands, no error event.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.set_command_sender(tx);
+        assert!(send_or_report(&hub, Command::Logout));
+        assert_eq!(rx.try_recv(), Ok(Command::Logout));
+        assert_eq!(sink.errors.load(Ordering::SeqCst), 1);
+        let _ = ErrorCode::Internal;
+    }
+
+    #[test]
+    fn group_and_label_builders_shape_commands() {
+        // M-I5: every new ChatListModel invokable rides a pure builder
+        // (house pattern, like `mute_command`); blank shapes build None.
+        use crate::backend::messages::groups::GroupMutation;
+        assert_eq!(
+            create_group_command("Hiking", "a@s.whatsapp.net, b@s.whatsapp.net"),
+            Some(Command::CreateGroup {
+                subject: "Hiking".into(),
+                participants: vec!["a@s.whatsapp.net".into(), "b@s.whatsapp.net".into()],
+            })
+        );
+        assert_eq!(create_group_command("  ", "a@s.whatsapp.net"), None);
+        let g = "123@g.us";
+        assert_eq!(
+            group_mutate_command(g, "add", "a@s.whatsapp.net,b@s.whatsapp.net"),
+            Some(Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::AddMembers(vec![
+                    "a@s.whatsapp.net".into(),
+                    "b@s.whatsapp.net".into()
+                ]),
+            })
+        );
+        assert_eq!(
+            group_mutate_command(g, "remove", "a@s.whatsapp.net").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::RemoveMembers(vec!["a@s.whatsapp.net".into()]),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "promote", "a@s.whatsapp.net").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Promote(vec!["a@s.whatsapp.net".into()]),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "demote", "a@s.whatsapp.net").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Demote(vec!["a@s.whatsapp.net".into()]),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "subject", "New name").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Subject("New name".into()),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "description", "About us").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Description(Some("About us".into())),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "description", "").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Description(None),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "announce", "true").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Announce(true),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "locked", "0").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Locked(false),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "leave", "").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Leave,
+            }
+        );
+        assert_eq!(group_mutate_command(g, "explode", "x"), None);
+        assert_eq!(group_mutate_command(g, "announce", "maybe"), None);
+        assert_eq!(group_mutate_command(g, "add", ""), None);
+        assert_eq!(group_mutate_command("", "leave", ""), None);
+        assert_eq!(
+            fetch_invite_link_command(g),
+            Some(Command::FetchInviteLink { chat: g.into() })
+        );
+        assert_eq!(fetch_invite_link_command(" "), None);
+        assert_eq!(
+            join_group_command("AbC123xYz"),
+            Some(Command::JoinGroup {
+                code: "AbC123xYz".into()
+            })
+        );
+        assert_eq!(join_group_command(""), None);
+    }
+
+    #[test]
+    fn label_and_quick_reply_builders_shape_commands() {
+        // M-I5: rename rides the existing `CreateLabel` command — the
+        // wire create is an upsert by id (backend/labels.rs), so no
+        // create+delete pair is ever sent.
+        let created = create_label_command("Work", "3").expect("non-blank name builds");
+        let Command::CreateLabel {
+            req_id,
+            id,
+            name,
+            color,
+        } = created
+        else {
+            panic!("expected CreateLabel");
+        };
+        assert!(req_id > 0 && !id.is_empty());
+        assert_eq!(name, "Work");
+        assert_eq!(color, "3");
+        assert_eq!(create_label_command(" ", "3"), None);
+        let renamed = rename_label_command(&id, "Job", "5").expect("rename builds");
+        let Command::CreateLabel {
+            id: rid,
+            name: rname,
+            color: rcolor,
+            ..
+        } = renamed
+        else {
+            panic!("expected CreateLabel for rename");
+        };
+        assert_eq!(rid, id);
+        assert_eq!(rname, "Job");
+        assert_eq!(rcolor, "5");
+        assert_eq!(rename_label_command("", "Job", "5"), None);
+        assert_eq!(
+            delete_label_command("7"),
+            Some(Command::DeleteLabel {
+                label_id: "7".into()
+            })
+        );
+        assert_eq!(delete_label_command(""), None);
+        assert_eq!(
+            apply_chat_labels_command("a@s.whatsapp.net", "7, 9"),
+            Some(Command::ApplyChatLabels {
+                jid: "a@s.whatsapp.net".into(),
+                label_ids: vec!["7".into(), "9".into()],
+            })
+        );
+        assert_eq!(
+            apply_chat_labels_command("a@s.whatsapp.net", ""),
+            Some(Command::ApplyChatLabels {
+                jid: "a@s.whatsapp.net".into(),
+                label_ids: Vec::new(),
+            })
+        );
+        assert_eq!(apply_chat_labels_command("", "7"), None);
+        assert_eq!(
+            set_quick_reply_command("qr1", "/ty", "Thank you!"),
+            Some(Command::SetQuickReply {
+                id: "qr1".into(),
+                shortcut: "/ty".into(),
+                body: "Thank you!".into(),
+            })
+        );
+        assert_eq!(set_quick_reply_command("", "/ty", "x"), None);
+        assert_eq!(set_quick_reply_command("qr1", "", "x"), None);
+        assert_eq!(
+            delete_quick_reply_command("qr1"),
+            Some(Command::DeleteQuickReply { id: "qr1".into() })
+        );
+        assert_eq!(delete_quick_reply_command(" "), None);
+    }
+
+    #[test]
+    fn group_participants_json_carries_member_and_role() {
+        // M-I5: `groupParticipants` returns the stored roster as JSON
+        // with the store row's own keys.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::groups::upsert_participant(&conn, "123@g.us", "a@s.whatsapp.net", "admin");
+        crate::store::groups::upsert_participant(&conn, "123@g.us", "b@s.whatsapp.net", "member");
+        let json = group_participants_json(&conn, "123@g.us");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["member"], "a@s.whatsapp.net");
+        assert_eq!(arr[0]["role"], "admin");
+        assert_eq!(arr[1]["member"], "b@s.whatsapp.net");
+        assert_eq!(arr[1]["role"], "member");
+        assert_eq!(group_participants_json(&conn, "nope@g.us"), "[]");
+    }
+
+    #[test]
     fn upsert_plan_misses_a_deleted_chat() {
-        // Regression doc for the delete path: the row is gone, so the
-        // per-row planner reports `Missing` — which is why `flush_backlog`
-        // reloads the window on `ChatDeleted` instead of applying upserts.
+        // M-I12: the row is gone from the store, so a held row plans a
+        // targeted remove (no window reset on the delete path).
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         chats::upsert_chat(&conn, &chat("a@x", 1, 10));
@@ -2453,6 +3191,119 @@ mod tests {
         s.replace(&conn);
         assert_eq!(s.rows().len(), 1);
         chats::delete_chat_row(&conn, "a@x");
-        assert!(matches!(s.plan_upsert(&conn, "a@x"), UpsertPlan::Missing));
+        let plan = s.plan_upsert(&conn, "a@x");
+        assert!(matches!(plan, UpsertPlan::Remove { idx: 0 }), "{plan:?}");
+        s.commit_upsert(plan);
+        assert!(s.rows().is_empty());
+        assert_eq!(
+            s.take_ops(),
+            [ModelOp::BeginRemoveRows { first: 0, last: 0 }]
+        );
+        // Not held and not stored: still nothing to do.
+        assert!(matches!(
+            s.plan_upsert(&conn, "ghost@x"),
+            UpsertPlan::Missing
+        ));
+    }
+
+    #[test]
+    fn plan_upsert_canonical_queries_stay_o1_in_held_rows() {
+        // M-I12: matching a held row compares cached canonical strings,
+        // never re-resolves per held row. Comparative form: the counted
+        // statements for one upsert must not grow with the window.
+        let counted = |n_rows: usize| -> u64 {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+            for i in 0..n_rows {
+                chats::upsert_chat(
+                    &conn,
+                    &chat(&format!("user{i}@s.whatsapp.net"), 1, 100 - i as i64),
+                );
+            }
+            let mut s = ChatListState::new();
+            s.replace(&conn);
+            assert_eq!(s.rows().len(), n_rows);
+            crate::store::test_reset_query_count();
+            let plan = s.plan_upsert(&conn, "user0@s.whatsapp.net");
+            assert!(matches!(plan, UpsertPlan::Update { .. }));
+            crate::store::test_query_count()
+        };
+        let small = counted(3);
+        let large = counted(30);
+        assert!(
+            large <= small + 2,
+            "canonical queries grew with the window: 3 rows={small}, 30 rows={large}"
+        );
+    }
+
+    #[test]
+    fn filtered_upsert_removes_rows_leaving_the_filter() {
+        // M-I12: on the Unread filter a row whose unread cleared leaves
+        // the view through one targeted remove, not a full reset.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        chats::upsert_chat(&conn, &chat("a@x", 2, 30));
+        chats::upsert_chat(&conn, &chat("b@x", 1, 20));
+        let mut s = ChatListState::new();
+        s.set_filter(ChatFilter::Unread);
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 2);
+        // a@x becomes read: it no longer matches the Unread filter.
+        // (Direct UPDATE: `upsert_chat` deliberately never lowers unread
+        // on replay.)
+        conn.execute("UPDATE chats SET unread = 0 WHERE jid = 'a@x'", [])
+            .unwrap();
+        let plan = s.plan_upsert(&conn, "a@x");
+        assert!(matches!(plan, UpsertPlan::Remove { idx: 0 }), "{plan:?}");
+        s.commit_upsert(plan);
+        assert_eq!(
+            s.rows().iter().map(|r| r.jid.clone()).collect::<Vec<_>>(),
+            ["b@x"]
+        );
+        assert_eq!(
+            s.take_ops(),
+            [ModelOp::BeginRemoveRows { first: 0, last: 0 }]
+        );
+    }
+
+    #[test]
+    fn favorite_failure_returns_false_under_a_locked_db() {
+        // M-I2: `favoriteChat` checks the store result — a write that
+        // cannot land (locked DB, unknown chat) reports false instead
+        // of pretending the toggle stuck.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = crate::store::open_p1(&path, KEY).unwrap();
+        conn.pragma_update(None, "busy_timeout", "0").unwrap();
+        chats::upsert_chat(&conn, &chat("a@x", 0, 10));
+        let holder = crate::store::open_p1(&path, KEY).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(!apply_favorite(&conn, "a@x", true), "locked DB must fail");
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert!(apply_favorite(&conn, "a@x", true));
+        assert!(
+            !apply_favorite(&conn, "ghost@x", true),
+            "unknown chat moves no row"
+        );
+    }
+
+    #[test]
+    fn filtered_upsert_inserts_only_matching_new_rows() {
+        // M-I12: on the Unread filter a newly matching chat inserts;
+        // a non-matching one is ignored until a reset would show it.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        chats::upsert_chat(&conn, &chat("a@x", 1, 10));
+        let mut s = ChatListState::new();
+        s.set_filter(ChatFilter::Unread);
+        s.replace(&conn);
+        chats::upsert_chat(&conn, &chat("n@x", 3, 99));
+        let plan = s.plan_upsert(&conn, "n@x");
+        assert!(
+            matches!(plan, UpsertPlan::Insert { pos: 0, .. }),
+            "{plan:?}"
+        );
+        chats::upsert_chat(&conn, &chat("r@x", 0, 98));
+        assert!(matches!(s.plan_upsert(&conn, "r@x"), UpsertPlan::Missing));
     }
 }

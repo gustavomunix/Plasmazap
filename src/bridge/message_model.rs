@@ -9,18 +9,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString};
 use rusqlite::Connection;
 
-use crate::backend::messages::{Command, DomainEvent, EventSink, ModelDelta, hub};
-use crate::bridge::chat_list_model::{COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant};
+use crate::backend::messages::{
+    Command, DomainEvent, EventSink, Hub, ModelDelta, hub, next_req_id,
+};
+use crate::bridge::chat_list_model::{
+    COALESCE_WINDOW, Cell, ModelOp, SinkGate, cell_to_variant, report_send_failed, send_or_report,
+};
 use crate::store::{CachedConn, chats, messages};
 
 /// Rows per window (matches the plan's 20 + 10 paging shape).
@@ -90,6 +91,15 @@ pub const ROLE_RICH_DATA: i32 = 290;
 pub const ROLE_ORDER_ID: i32 = 291;
 /// Task 34 order status (`INQUIRY`/`ACCEPTED`/`DECLINED`), empty otherwise.
 pub const ROLE_ORDER_STATUS: i32 = 292;
+/// M-I21: this row starts a new local day versus the row above it
+/// (newest-first list: index-1 is the newer neighbour; row 0 always
+/// begins its day). Drives the date pill, replacing the QML-side
+/// side-effectful day maps.
+pub const ROLE_DAY_BREAK: i32 = 293;
+/// M-I21: this row starts a new sender group (sender, side or day
+/// changed versus the row above; row 0 always begins its group).
+/// Drives bubble tails and run spacing.
+pub const ROLE_GROUP_BEGIN: i32 = 294;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -139,6 +149,12 @@ pub struct MessageView {
     /// Task 34 order id/status for `kind == "order"` rows (empty otherwise).
     pub order_id: String,
     pub order_status: String,
+    /// M-I21 grouping flags, recomputed over the whole held window on
+    /// every structural change (`recompute_breaks`): `day_break` when
+    /// the row above starts a different local day, `group_begin` when
+    /// sender/side/day changed versus the row above.
+    pub day_break: bool,
+    pub group_begin: bool,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -169,6 +185,8 @@ impl From<&messages::MessageRow> for MessageView {
             rich_data: String::new(),
             order_id: String::new(),
             order_status: String::new(),
+            day_break: false,
+            group_begin: false,
         }
     }
 }
@@ -453,6 +471,21 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Identity of the LOCAL calendar day containing `ts` (unix seconds,
+/// M-I21): `(year, yearday)` from `localtime_r` folded into one
+/// integer (372 > max yearday, so distinct days never collide). Falls
+/// back to the UTC day number when the local conversion fails.
+fn local_day(ts: i64) -> i64 {
+    let time = ts as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` writes through `tm` (sized for it) and
+    // returns null on failure without touching the result.
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+        return ts.div_euclid(86_400);
+    }
+    i64::from(tm.tm_year) * 372 + i64::from(tm.tm_yday)
+}
+
 /// Delivery rank for ticks: pending/failed 0, sent 1, server_ack 2,
 /// delivered 3, read/played 4. `failed` never upgrades (needs retry, L1f).
 fn status_rank(s: &str) -> i64 {
@@ -611,6 +644,7 @@ impl MessageState {
         let rows = messages::page_messages(conn, &canon, i64::MAX, PAGE_SIZE);
         self.has_more = rows.len() as i64 == PAGE_SIZE;
         self.rows = enrich_window(conn, &rows, &mut RowEnrichCache::default());
+        self.recompute_breaks();
     }
 
     /// Open the starred list (Task 19 Starred page): all starred messages,
@@ -626,6 +660,32 @@ impl MessageState {
         self.has_more = false;
         let rows = messages::starred_messages(conn, STARRED_LIMIT);
         self.rows = enrich_window(conn, &rows, &mut RowEnrichCache::default());
+        self.recompute_breaks();
+    }
+
+    /// Recompute the M-I21 grouping flags over the held window:
+    /// newest-first, so each row compares against index-1 (its newer
+    /// neighbour, the row above in the BottomToTop timeline). Row 0
+    /// always begins its day and group — the exact semantics the old
+    /// QML `isDayBreak`/`isGroupBegin` computed side-effectfully.
+    fn recompute_breaks(&mut self) {
+        let mut prev: Option<(String, bool, i64)> = None;
+        for row in self.rows.iter_mut() {
+            let day = local_day(row.ts);
+            let (day_break, group_begin) = match &prev {
+                None => (true, true),
+                Some((sender, from_me, prev_day)) => {
+                    let day_break = day != *prev_day;
+                    (
+                        day_break,
+                        day_break || *from_me != row.from_me || *sender != row.sender,
+                    )
+                }
+            };
+            row.day_break = day_break;
+            row.group_begin = group_begin;
+            prev = Some((row.sender.clone(), row.from_me, day));
+        }
     }
 
     /// Re-read one held row from the store (Task 19 edits, revokes,
@@ -643,6 +703,7 @@ impl MessageState {
             return None;
         }
         self.rows[idx as usize] = view;
+        self.recompute_breaks();
         let op = ModelOp::DataChanged {
             first: idx,
             last: idx,
@@ -656,6 +717,7 @@ impl MessageState {
     pub fn remove_row(&mut self, msg_id: &str) -> Option<(i32, i32)> {
         let idx = self.rows.iter().position(|r| r.id == msg_id)? as i32;
         self.rows.remove(idx as usize);
+        self.recompute_breaks();
         Some((idx, idx))
     }
 
@@ -693,6 +755,7 @@ impl MessageState {
         // `page_messages` returns newest-first; appending keeps the order.
         let first = self.rows.len() as i32;
         self.rows.extend(rows);
+        self.recompute_breaks();
         let last = self.rows.len() as i32 - 1;
         let op = ModelOp::BeginInsertRows { first, last };
         self.ops.push(op);
@@ -721,6 +784,7 @@ impl MessageState {
         let mut head = rows;
         head.append(&mut self.rows);
         self.rows = head;
+        self.recompute_breaks();
         let op = ModelOp::BeginInsertRows {
             first: 0,
             last: k - 1,
@@ -765,15 +829,36 @@ impl MessageState {
     /// Own rows only (F1b item 7.3): ticks render fromMe-only, so inbound
     /// rows keep the `delivered` status intake stored.
     pub fn refresh_ticks(&mut self, conn: &Connection) -> Option<ModelOp> {
+        // M-I17: scope the receipts read to the held own-row ids
+        // (`msg_id IN (…)`, chunked) instead of the whole chat's
+        // receipt table on every receipt event.
+        let held: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|r| r.from_me)
+            .map(|r| r.id.clone())
+            .collect();
         let mut ranks: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-        if let Ok(mut q) = conn.prepare("SELECT msg_id, kind FROM receipts WHERE chat = ?1")
-            && let Ok(list) = q.query_map([self.chat.as_str()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-        {
-            for row in list.flatten() {
-                let e = ranks.entry(row.0).or_insert(0);
-                *e = (*e).max(receipt_rank(&row.1));
+        for chunk in held.chunks(500) {
+            #[cfg(test)]
+            crate::store::test_count_query();
+            let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT msg_id, kind FROM receipts WHERE chat = ?1 AND msg_id IN ({marks})"
+            );
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&self.chat];
+            for id in chunk {
+                params.push(id);
+            }
+            if let Ok(mut q) = conn.prepare(&sql)
+                && let Ok(list) = q.query_map(params.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+            {
+                for row in list.flatten() {
+                    let e = ranks.entry(row.0).or_insert(0);
+                    *e = (*e).max(receipt_rank(&row.1));
+                }
             }
         }
         let mut changed: Option<(i32, i32)> = None;
@@ -901,18 +986,11 @@ impl MessageState {
             ROLE_RICH_DATA => Cell::Text(r.rich_data.clone()),
             ROLE_ORDER_ID => Cell::Text(r.order_id.clone()),
             ROLE_ORDER_STATUS => Cell::Text(r.order_status.clone()),
+            ROLE_DAY_BREAK => Cell::Bool(r.day_break),
+            ROLE_GROUP_BEGIN => Cell::Bool(r.group_begin),
             _ => Cell::Text(String::new()),
         }
     }
-}
-
-/// Process-wide send id source (F1b; replaces the per-model and notifier
-/// counters once `crate::backend::messages::next_req_id` lands in F1a).
-static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Monotonic id for every outgoing send (`SendText`/`EditMessage`/`ForwardMessage`).
-pub(crate) fn next_req_id() -> u64 {
-    NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Build the send for the composer, or `None` when the body carries
@@ -928,6 +1006,168 @@ pub fn send_command(chat: &str, body: &str, quoted_id: &str) -> Option<Command> 
         chat: chat.to_string(),
         body: body.to_string(),
         quoted_id: (!quoted_id.is_empty()).then(|| quoted_id.to_string()),
+    })
+}
+
+/// Composer send against an explicit hub (M-I14): `false` when the body
+/// carries nothing or the hub drops the command, so QML only clears the
+/// composer after a send the backend actually accepted.
+pub fn try_send_text(h: &Hub, chat: &str, body: &str, quoted_id: &str) -> bool {
+    match send_command(chat, body, quoted_id) {
+        Some(cmd) => send_or_report(h, cmd),
+        None => false,
+    }
+}
+
+/// Build the edit for one own message (Task 19; `req_id` from the shared
+/// process-global counter, M-I13).
+pub fn edit_command(chat: &str, target_id: &str, body: &str) -> Command {
+    Command::EditMessage {
+        req_id: next_req_id(),
+        chat: chat.to_string(),
+        target_id: target_id.to_string(),
+        body: body.to_string(),
+    }
+}
+
+/// Build the forward of `target_id` from `from_chat` to `to_chat`
+/// (Task 19; `req_id` from the shared process-global counter, M-I13).
+pub fn forward_command(to_chat: &str, from_chat: &str, target_id: &str) -> Command {
+    Command::ForwardMessage {
+        req_id: next_req_id(),
+        to_chat: to_chat.to_string(),
+        from_chat: from_chat.to_string(),
+        target_id: target_id.to_string(),
+    }
+}
+
+/// Build the on-demand download for one media id (M-C1), or `None` for
+/// an empty id.
+pub fn download_media_command(media_id: &str) -> Option<Command> {
+    let media_id = media_id.trim();
+    (!media_id.is_empty()).then(|| Command::DownloadMedia {
+        media_id: media_id.to_string(),
+    })
+}
+
+/// Build the view-once consume for one row (M-C1), or `None` when either
+/// half of the row key is empty.
+pub fn open_view_once_command(chat: &str, msg_id: &str) -> Option<Command> {
+    (!chat.trim().is_empty() && !msg_id.trim().is_empty()).then(|| Command::ConsumeViewOnce {
+        chat: chat.to_string(),
+        msg_id: msg_id.to_string(),
+    })
+}
+
+/// Build the retry of one failed outbound row (M-C1), or `None` when
+/// either half of the row key is empty.
+pub fn retry_message_command(chat: &str, msg_id: &str) -> Option<Command> {
+    (!chat.trim().is_empty() && !msg_id.trim().is_empty()).then(|| Command::RetryMessage {
+        chat: chat.to_string(),
+        msg_id: msg_id.to_string(),
+    })
+}
+
+/// Build the order-card fetch for one row (M-C1), or `None` when either
+/// half of the row key is empty.
+pub fn fetch_order_command(chat: &str, msg_id: &str) -> Option<Command> {
+    (!chat.trim().is_empty() && !msg_id.trim().is_empty()).then(|| Command::FetchOrder {
+        chat: chat.to_string(),
+        msg_id: msg_id.to_string(),
+    })
+}
+
+/// Decode a QML `file://` URL to a local path (M-C1): percent-decoded,
+/// absolute. Non-file URLs (http:, data:, bare paths) build nothing —
+/// the picker only ever hands us local files.
+fn file_url_to_path(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("file://")?;
+    if rest.is_empty() {
+        return None;
+    }
+    // `file:///abs/path` is already absolute; the two-slash form
+    // (`file://tmp/x`) collapses to the same absolute path.
+    let raw = if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        format!("/{rest}")
+    };
+    let path = percent_decode(&raw);
+    (!path.trim().is_empty()).then_some(path)
+}
+
+/// Percent-decode one URL path segment string (`%XX` bytes; invalid
+/// escapes ride through literally).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Content type for a picked file, from its extension (M-C1: the
+/// `sendMedia` invokable carries no mime argument, so the bridge derives
+/// it). Unknown extensions ride as octet-stream; the backend stat+cap
+/// still gates the upload.
+fn mime_for_path(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or_default().to_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "3gp" => "video/3gpp",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Build the media send for a picked file (M-C1): upload + send in one
+/// backend command. `file_url` must be a local `file://` URL; anything
+/// else (http:, empty, blank chat/kind) builds nothing.
+pub fn send_media_command(chat: &str, kind: &str, file_url: &str) -> Option<Command> {
+    if chat.trim().is_empty() || kind.trim().is_empty() {
+        return None;
+    }
+    let path = file_url_to_path(file_url)?;
+    Some(Command::SendMedia {
+        req_id: next_req_id(),
+        chat: chat.to_string(),
+        mime: mime_for_path(&path).to_string(),
+        path,
+        kind: kind.to_string(),
+        caption: String::new(),
     })
 }
 
@@ -950,6 +1190,15 @@ pub fn open_mark_read_command(conn: &Connection, jid: &str) -> Option<Command> {
     Some(Command::MarkRead {
         chat: canon,
         up_to_ts: i64::MAX,
+    })
+}
+
+/// Build the presence subscription for an opened chat (M-I5), or `None`
+/// for a blank chat. The caller passes the canonical chat the state
+/// opened, so no store round-trip is needed here.
+pub fn presence_command(chat: &str) -> Option<Command> {
+    (!chat.trim().is_empty()).then(|| Command::SubscribePresence {
+        chat: chat.to_string(),
     })
 }
 
@@ -1043,6 +1292,8 @@ pub mod qobject {
         fn open_chat(self: Pin<&mut MessageModel>, jid: &QString);
         /// Composer send (F1b; F1c calls `timelineModel.sendText(...)`):
         /// blank bodies are ignored, otherwise one `Command::SendText`.
+        /// Returns false when nothing was dispatched (blank body or a
+        /// dropped hub send, M-I14) so QML keeps the composer text.
         #[qinvokable]
         #[cxx_name = "sendText"]
         fn send_text(
@@ -1050,7 +1301,7 @@ pub mod qobject {
             chat_jid: &QString,
             body: &QString,
             quoted_id: &QString,
-        );
+        ) -> bool;
         /// Mark `chat` read up to the newest row (F1b).
         #[qinvokable]
         #[cxx_name = "markChatRead"]
@@ -1108,7 +1359,31 @@ pub mod qobject {
             to_chat_jid: &QString,
             from_chat_jid: &QString,
             target_id: &QString,
-        );
+        ) -> bool;
+        /// M-C1 (F5c→F5d contract): media/retry/view-once/order sends.
+        /// Each returns the hub result; a refused build (blank ids, a
+        /// non-file URL) reports through the shared error surface and
+        /// returns false without enqueueing anything.
+        #[qinvokable]
+        #[cxx_name = "downloadMedia"]
+        fn download_media(self: &MessageModel, media_id: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "sendMedia"]
+        fn send_media(
+            self: &MessageModel,
+            chat_jid: &QString,
+            kind: &QString,
+            file_url: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "openViewOnce"]
+        fn open_view_once(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "retryMessage"]
+        fn retry_message(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "fetchOrder"]
+        fn fetch_order(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
     }
 
     impl cxx_qt::Threading for MessageModel {}
@@ -1443,7 +1718,13 @@ impl qobject::MessageModel {
         // earlier is now stale: mark read (fire-and-forget) when the chat
         // has unread rows and is not locked.
         if let Some(cmd) = open_mark_read_command(conn, &jid) {
-            hub().send(cmd);
+            send_or_report(hub(), cmd);
+        }
+        // M-I5: presence for the canonical chat just opened (typing /
+        // online state rides it), alongside the mark-read above.
+        let canon = self.as_mut().rust_mut().state.chat().to_string();
+        if let Some(cmd) = presence_command(&canon) {
+            send_or_report(hub(), cmd);
         }
     }
 
@@ -1452,22 +1733,25 @@ impl qobject::MessageModel {
         chat_jid: &QString,
         body: &QString,
         quoted_id: &QString,
-    ) {
-        if let Some(cmd) = send_command(
+    ) -> bool {
+        let sent = try_send_text(
+            hub(),
             &chat_jid.to_string(),
             &body.to_string(),
             &quoted_id.to_string(),
-        ) {
-            hub().send(cmd);
-        }
+        );
         self.as_mut().flush_backlog();
+        sent
     }
 
     fn mark_chat_read(mut self: Pin<&mut Self>, chat_jid: &QString) {
-        hub().send(Command::MarkRead {
-            chat: chat_jid.to_string(),
-            up_to_ts: i64::MAX,
-        });
+        send_or_report(
+            hub(),
+            Command::MarkRead {
+                chat: chat_jid.to_string(),
+                up_to_ts: i64::MAX,
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
@@ -1492,13 +1776,16 @@ impl qobject::MessageModel {
                 return;
             };
             let chat = self.as_mut().rust_mut().state.chat().to_string();
-            hub().send(Command::FetchOlderHistory {
-                chat,
-                oldest_msg_id: oldest_id,
-                from_me,
-                ts_ms: ts.saturating_mul(1000),
-                count: PAGE_SIZE as i32,
-            });
+            send_or_report(
+                hub(),
+                Command::FetchOlderHistory {
+                    chat,
+                    oldest_msg_id: oldest_id,
+                    from_me,
+                    ts_ms: ts.saturating_mul(1000),
+                    count: PAGE_SIZE as i32,
+                },
+            );
             return;
         }
         let first = self.as_mut().rust().state.rows().len() as i32;
@@ -1526,12 +1813,6 @@ impl qobject::MessageModel {
         self.as_mut().flush_backlog();
     }
 
-    /// Monotonic id source for `EditMessage`/`ForwardMessage` `req_id`s
-    /// (shares the module counter with `send_command`).
-    fn next_req_id() -> u64 {
-        next_req_id()
-    }
-
     fn open_starred(mut self: Pin<&mut Self>) {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
@@ -1552,51 +1833,111 @@ impl qobject::MessageModel {
     }
 
     fn edit_message(&self, chat_jid: &QString, target_id: &QString, body: &QString) {
-        hub().send(Command::EditMessage {
-            req_id: Self::next_req_id(),
-            chat: chat_jid.to_string(),
-            target_id: target_id.to_string(),
-            body: body.to_string(),
-        });
+        send_or_report(
+            hub(),
+            edit_command(
+                &chat_jid.to_string(),
+                &target_id.to_string(),
+                &body.to_string(),
+            ),
+        );
     }
 
     fn revoke_message(&self, chat_jid: &QString, target_id: &QString) {
-        hub().send(Command::RevokeMessage {
-            chat: chat_jid.to_string(),
-            target_id: target_id.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::RevokeMessage {
+                chat: chat_jid.to_string(),
+                target_id: target_id.to_string(),
+            },
+        );
     }
 
     fn delete_message_for_me(&self, chat_jid: &QString, target_id: &QString) {
-        hub().send(Command::DeleteMessageForMe {
-            chat: chat_jid.to_string(),
-            target_id: target_id.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::DeleteMessageForMe {
+                chat: chat_jid.to_string(),
+                target_id: target_id.to_string(),
+            },
+        );
     }
 
     fn react_to_message(&self, chat_jid: &QString, target_id: &QString, emoji: &QString) {
-        hub().send(Command::ReactToMessage {
-            chat: chat_jid.to_string(),
-            target_id: target_id.to_string(),
-            emoji: emoji.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::ReactToMessage {
+                chat: chat_jid.to_string(),
+                target_id: target_id.to_string(),
+                emoji: emoji.to_string(),
+            },
+        );
     }
 
     fn star_message(&self, chat_jid: &QString, target_id: &QString, starred: bool) {
-        hub().send(Command::StarMessage {
-            chat: chat_jid.to_string(),
-            target_id: target_id.to_string(),
-            starred,
-        });
+        send_or_report(
+            hub(),
+            Command::StarMessage {
+                chat: chat_jid.to_string(),
+                target_id: target_id.to_string(),
+                starred,
+            },
+        );
     }
 
-    fn forward_message(&self, to_chat_jid: &QString, from_chat_jid: &QString, target_id: &QString) {
-        hub().send(Command::ForwardMessage {
-            req_id: Self::next_req_id(),
-            to_chat: to_chat_jid.to_string(),
-            from_chat: from_chat_jid.to_string(),
-            target_id: target_id.to_string(),
-        });
+    fn forward_message(
+        &self,
+        to_chat_jid: &QString,
+        from_chat_jid: &QString,
+        target_id: &QString,
+    ) -> bool {
+        send_or_report(
+            hub(),
+            forward_command(
+                &to_chat_jid.to_string(),
+                &from_chat_jid.to_string(),
+                &target_id.to_string(),
+            ),
+        )
+    }
+
+    fn download_media(&self, media_id: &QString) -> bool {
+        match download_media_command(&media_id.to_string()) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
+    }
+
+    fn send_media(&self, chat_jid: &QString, kind: &QString, file_url: &QString) -> bool {
+        match send_media_command(
+            &chat_jid.to_string(),
+            &kind.to_string(),
+            &file_url.to_string(),
+        ) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
+    }
+
+    fn open_view_once(&self, chat_jid: &QString, msg_id: &QString) -> bool {
+        match open_view_once_command(&chat_jid.to_string(), &msg_id.to_string()) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
+    }
+
+    fn retry_message(&self, chat_jid: &QString, msg_id: &QString) -> bool {
+        match retry_message_command(&chat_jid.to_string(), &msg_id.to_string()) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
+    }
+
+    fn fetch_order(&self, chat_jid: &QString, msg_id: &QString) -> bool {
+        match fetch_order_command(&chat_jid.to_string(), &msg_id.to_string()) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
     }
 
     fn row_count(&self, _parent: &qobject::QModelIndex) -> i32 {
@@ -1636,6 +1977,8 @@ impl qobject::MessageModel {
         h.insert(ROLE_RICH_DATA, QByteArray::from("richData"));
         h.insert(ROLE_ORDER_ID, QByteArray::from("orderId"));
         h.insert(ROLE_ORDER_STATUS, QByteArray::from("orderStatus"));
+        h.insert(ROLE_DAY_BREAK, QByteArray::from("dayBreak"));
+        h.insert(ROLE_GROUP_BEGIN, QByteArray::from("groupBegin"));
         h
     }
 }
@@ -2320,6 +2663,166 @@ mod tests {
     }
 
     #[test]
+    fn req_ids_are_distinct_across_send_edit_and_forward_paths() {
+        // M-I13: the composer, edit and forward paths must draw from the
+        // one process-global counter (`backend::messages::next_req_id`),
+        // interleaved with direct global draws, so `pending-{req_id}` row
+        // ids can never collide across paths.
+        fn req_of(cmd: &Command) -> u64 {
+            match cmd {
+                Command::SendText { req_id, .. }
+                | Command::EditMessage { req_id, .. }
+                | Command::ForwardMessage { req_id, .. } => *req_id,
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        let mut seen = HashSet::new();
+        for _ in 0..3 {
+            let send = send_command("a@s.whatsapp.net", "hi", "").unwrap();
+            assert!(seen.insert(req_of(&send)), "composer id reused");
+            let direct = crate::backend::messages::next_req_id();
+            assert!(seen.insert(direct), "global id reused");
+            let edit = edit_command("a@s.whatsapp.net", "m1", "edited");
+            assert!(seen.insert(req_of(&edit)), "edit id reused");
+            let fwd = forward_command("b@s.whatsapp.net", "a@s.whatsapp.net", "m1");
+            assert!(seen.insert(req_of(&fwd)), "forward id reused");
+        }
+    }
+
+    #[test]
+    fn send_text_reports_false_without_a_hub_receiver() {
+        // M-I14: with no backend command receiver the composer send must
+        // report failure (QML keeps the text) instead of dropping it.
+        use crate::backend::messages::Hub;
+        let hub = Hub::new();
+        assert!(!try_send_text(&hub, "a@s.whatsapp.net", "hi", ""));
+        // Blank bodies never dispatch, receiver or not.
+        assert!(!try_send_text(&hub, "a@s.whatsapp.net", "  ", ""));
+        // With a receiver the command lands and the result is success.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.set_command_sender(tx);
+        assert!(try_send_text(&hub, "a@s.whatsapp.net", "hi", ""));
+        assert!(matches!(rx.try_recv(), Ok(Command::SendText { .. })));
+    }
+
+    #[test]
+    fn media_invokable_builders_shape_commands() {
+        // M-C1: download / view-once / retry / order builders carry the
+        // verbatim fields the backend commands expect.
+        assert_eq!(
+            download_media_command("mid-1"),
+            Some(Command::DownloadMedia {
+                media_id: "mid-1".into()
+            })
+        );
+        assert_eq!(download_media_command("  "), None);
+        assert_eq!(
+            open_view_once_command("a@s.whatsapp.net", "m1"),
+            Some(Command::ConsumeViewOnce {
+                chat: "a@s.whatsapp.net".into(),
+                msg_id: "m1".into(),
+            })
+        );
+        assert_eq!(open_view_once_command("", "m1"), None);
+        assert_eq!(
+            retry_message_command("a@s.whatsapp.net", "m1"),
+            Some(Command::RetryMessage {
+                chat: "a@s.whatsapp.net".into(),
+                msg_id: "m1".into(),
+            })
+        );
+        assert_eq!(retry_message_command("a@s.whatsapp.net", ""), None);
+        assert_eq!(
+            fetch_order_command("a@s.whatsapp.net", "m1"),
+            Some(Command::FetchOrder {
+                chat: "a@s.whatsapp.net".into(),
+                msg_id: "m1".into(),
+            })
+        );
+        assert_eq!(fetch_order_command("a@s.whatsapp.net", " "), None);
+    }
+
+    #[test]
+    fn send_media_command_decodes_file_url_and_derives_mime() {
+        // M-C1: a `file://` URL decodes to a local path (percent-decoded)
+        // and the mime derives from the extension; non-file URLs and
+        // empty paths build nothing.
+        let cmd = send_media_command("a@s.whatsapp.net", "image", "file:///tmp/my%20pic.jpg")
+            .expect("file url must build");
+        let Command::SendMedia {
+            req_id,
+            chat,
+            path,
+            kind,
+            mime,
+            caption,
+        } = cmd
+        else {
+            panic!("expected SendMedia");
+        };
+        assert!(req_id > 0);
+        assert_eq!(chat, "a@s.whatsapp.net");
+        assert_eq!(path, "/tmp/my pic.jpg");
+        assert_eq!(kind, "image");
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(caption, "");
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "video", "file:///tmp/clip.mp4")
+                .map(|c| match c {
+                    Command::SendMedia { mime, .. } => mime,
+                    _ => panic!("expected SendMedia"),
+                })
+                .as_deref(),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "document", "file:///tmp/blob.zzz")
+                .map(|c| match c {
+                    Command::SendMedia { mime, .. } => mime,
+                    _ => panic!("expected SendMedia"),
+                })
+                .as_deref(),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "image", "http://example.com/pic.jpg"),
+            None
+        );
+        assert_eq!(send_media_command("a@s.whatsapp.net", "image", ""), None);
+        assert_eq!(send_media_command("", "image", "file:///tmp/pic.jpg"), None);
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "", "file:///tmp/pic.jpg"),
+            None
+        );
+    }
+
+    #[test]
+    fn media_commands_enqueue_through_the_hub() {
+        // M-C1 hub-rx half (the invokables are one-liners over these
+        // builders + `send_or_report`): each builder's command reaches a
+        // receiver; a refused build enqueues nothing.
+        use crate::backend::messages::Hub;
+        let hub = Hub::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.set_command_sender(tx);
+        for cmd in [
+            download_media_command("mid-1").unwrap(),
+            open_view_once_command("a@s.whatsapp.net", "m1").unwrap(),
+            retry_message_command("a@s.whatsapp.net", "m1").unwrap(),
+            fetch_order_command("a@s.whatsapp.net", "m1").unwrap(),
+        ] {
+            let expected = cmd.clone();
+            assert!(send_or_report(&hub, cmd));
+            assert_eq!(rx.try_recv(), Ok(expected));
+        }
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "image", "http://x/y.jpg"),
+            None
+        );
+        assert!(rx.try_recv().is_err(), "refused build must enqueue nothing");
+    }
+
+    #[test]
     fn open_chat_requests_mark_read_only_when_unread() {
         use crate::store::chats::ChatRow;
         let dir = tempfile::tempdir().unwrap();
@@ -2365,6 +2868,18 @@ mod tests {
     }
 
     #[test]
+    fn open_chat_also_subscribes_presence() {
+        // M-I5: opening a chat subscribes its presence alongside the
+        // mark-read above (the actor arm consumes `SubscribePresence`).
+        assert_eq!(
+            presence_command(CHAT),
+            Some(Command::SubscribePresence { chat: CHAT.into() })
+        );
+        assert_eq!(presence_command(""), None);
+        assert_eq!(presence_command("  "), None);
+    }
+
+    #[test]
     fn ticks_refresh_ignores_inbound_rows() {
         use crate::store::messages::set_receipt;
         let dir = tempfile::tempdir().unwrap();
@@ -2390,6 +2905,120 @@ mod tests {
         );
         assert_eq!(s.rows()[1].status, "read");
         assert_eq!(s.rows()[0].status, "delivered");
+    }
+
+    /// Local midnight (00:00:00) at or before `ts`, for day-boundary
+    /// fixtures that hold in any runner timezone.
+    fn local_midnight_at_or_before(ts: i64) -> i64 {
+        let mut t = ts;
+        loop {
+            let time = t as libc::time_t;
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            assert!(!unsafe { libc::localtime_r(&time, &mut tm) }.is_null());
+            if tm.tm_hour == 0 && tm.tm_min == 0 && tm.tm_sec == 0 {
+                return t;
+            }
+            t -= 1;
+        }
+    }
+
+    #[test]
+    fn day_break_and_group_begin_flags_span_midnight_and_sender_runs() {
+        // M-I21: newest-first rows; both flags compare against the row
+        // above (index-1, the newer neighbour) exactly like the QML
+        // helpers they replace — row 0 always begins its day/group.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let midnight = local_midnight_at_or_before(1_700_100_000);
+        // Day 2: B newest, then A. Day 1: A, A (one sender run).
+        let mut b_new = msg("d2b", midnight + 3700);
+        b_new.sender = "b@s.whatsapp.net".into();
+        let mut a_new = msg("d2a", midnight + 3600);
+        a_new.sender = "a@s.whatsapp.net".into();
+        let mut a_old = msg("d1a", midnight - 60);
+        a_old.sender = "a@s.whatsapp.net".into();
+        let mut a_older = msg("d1b", midnight - 3660);
+        a_older.sender = "a@s.whatsapp.net".into();
+        for m in [&b_new, &a_new, &a_old, &a_older] {
+            assert!(messages::upsert_message(&conn, m));
+        }
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        let flags: Vec<(bool, bool)> = s
+            .rows()
+            .iter()
+            .map(|r| (r.day_break, r.group_begin))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                (true, true),   // d2b: first row seen
+                (false, true),  // d2a: same day, sender changed B->A above
+                (true, true),   // d1a: new day above (day break forces group)
+                (false, false), // d1b: same run continues
+            ]
+        );
+        // The roles reach QML through `cell()` under the same numbers.
+        assert_eq!(s.cell(2, ROLE_DAY_BREAK), Cell::Bool(true));
+        assert_eq!(s.cell(3, ROLE_GROUP_BEGIN), Cell::Bool(false));
+        // A newer same-sender insert recomputes the flags it shifts:
+        // d2b is no longer a day/group first row.
+        let mut b_newer = msg("d2c", midnight + 7200);
+        b_newer.sender = "b@s.whatsapp.net".into();
+        assert!(messages::upsert_message(&conn, &b_newer));
+        let plan = s.plan_head(&conn, 1);
+        assert_eq!(plan.len(), 1);
+        s.commit_head(plan);
+        assert_eq!(
+            s.rows()
+                .iter()
+                .map(|r| (r.day_break, r.group_begin))
+                .collect::<Vec<_>>(),
+            [
+                (true, true),
+                (false, false),
+                (false, true),
+                (true, true),
+                (false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn refresh_ticks_scopes_to_held_ids() {
+        // M-I17: receipts are read with `msg_id IN (held ids)` in <=500
+        // chunks, never the whole chat's receipt table; receipts for
+        // ids outside the window change nothing.
+        use crate::store::messages::set_receipt;
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut own = msg("m1", 1);
+        own.from_me = true;
+        assert!(messages::upsert_message(&conn, &own));
+        set_receipt(&conn, CHAT, "m1", "peer@s.whatsapp.net", "read", 3);
+        // A swarm of receipts for ids the window does not hold.
+        for i in 0..50 {
+            set_receipt(
+                &conn,
+                CHAT,
+                &format!("ghost{i}"),
+                "peer@s.whatsapp.net",
+                "read",
+                4,
+            );
+        }
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        crate::store::test_reset_query_count();
+        assert_eq!(
+            s.refresh_ticks(&conn),
+            Some(ModelOp::DataChanged { first: 0, last: 0 })
+        );
+        assert_eq!(s.rows()[0].status, "read");
+        // One held id = one IN chunk = one counted statement.
+        assert_eq!(crate::store::test_query_count(), 1);
+        // And a second pass with no upgrades left reports nothing.
+        assert_eq!(s.refresh_ticks(&conn), None);
     }
 
     #[test]

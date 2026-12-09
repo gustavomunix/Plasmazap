@@ -2,14 +2,17 @@
 //! `AppController` QML singleton: pairing state machine fed by backend `DomainEvent`s.
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use rusqlite::Connection;
 
 use crate::backend::messages::{
     Command, DomainEvent, EventSink, ModelDelta, PairMode, hub, next_req_id,
 };
+use crate::bridge::chat_list_model::{COALESCE_WINDOW, SinkGate, send_or_report};
 use crate::bridge::qr_image::qr_matrix;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,6 +306,11 @@ pub struct AppControllerRust {
     self_about: QString,
     self_status_text: QString,
     ctl: ControllerState,
+    /// Coalescing gate + parked-event backlog (M-I16, shared shape
+    /// with the list models): a burst of hub events queues once and
+    /// flushes as one `sync()`.
+    gate: Arc<Mutex<SinkGate>>,
+    backlog: Arc<Mutex<Vec<DomainEvent>>>,
 }
 
 impl Default for AppControllerRust {
@@ -324,57 +332,154 @@ impl Default for AppControllerRust {
             self_about: QString::default(),
             self_status_text: QString::default(),
             ctl,
+            gate: Arc::new(Mutex::new(SinkGate::new())),
+            backlog: Arc::new(Mutex::new(Vec::new())),
         }
     }
+}
+
+/// Whether a QML property's current value differs from the candidate
+/// (M-I16): `sync()` and the custom writers skip the setter/emission
+/// entirely when it does not.
+fn prop_differs(cur: &QString, new: &str) -> bool {
+    cur.to_string() != new
+}
+
+// Reused handle for the published database (M-I11): `open_p1` pays the
+// key KDF plus migrations, so consecutive self-field reads configure
+// this `CachedConn` from `store::active_db` and ride the shared slot
+// instead of reopening per event.
+thread_local! {
+    static SELF_DB: std::cell::RefCell<crate::store::CachedConn> =
+        std::cell::RefCell::new(crate::store::CachedConn::new());
+}
+
+/// Run `f` against the published database through the reused handle,
+/// or `None` when no database is published or it fails to open.
+fn with_active_db<T>(f: impl FnOnce(&Connection) -> T) -> Option<T> {
+    let (path, key) = crate::store::active_db::active_db()?;
+    SELF_DB.with(|cell| {
+        let mut db = cell.borrow_mut();
+        db.set(&path.to_string_lossy(), &key);
+        let ptr = db.ptr()?;
+        // SAFETY: `ptr` is the shared slot's handle for this (path, key);
+        // `f` runs before any further `set`/`clear` on this thread, and
+        // the slot is only replaced by a different database's `set`.
+        Some(f(unsafe { &*ptr }))
+    })
 }
 
 /// The paired account's own picture from the published database (`""` when
 /// no database is published yet or no picture is cached). Read on database
 /// and avatar events only — never per frame, never through QML.
 pub fn read_self_avatar_url() -> String {
-    let Some((path, key)) = crate::store::active_db::active_db() else {
-        return String::new();
-    };
-    let Ok(conn) = crate::store::open_p1(&path, &key) else {
-        return String::new();
-    };
-    crate::store::avatars::self_avatar_url(&conn)
+    with_active_db(crate::store::avatars::self_avatar_url).unwrap_or_default()
 }
 
 /// The paired account's own `(avatar_url, push_name, about)` from
-/// the published database, read through ONE connection (the previous
-/// shape opened the DB separately per field). `None` when no database
-/// is published or it fails to open — callers keep their current
-/// in-memory values instead of being overwritten with empties.
+/// the published database, read through ONE reused connection (M-I11;
+/// the shape before it opened the DB separately per field, then per
+/// read). `None` when no database is published or it fails to open —
+/// callers keep their current in-memory values instead of being
+/// overwritten with empties.
 pub fn read_self_fields() -> Option<(String, String, String)> {
-    let (path, key) = crate::store::active_db::active_db()?;
-    let conn = crate::store::open_p1(&path, &key).ok()?;
-    let avatar = crate::store::avatars::self_avatar_url(&conn);
-    let (name, about) = crate::store::contacts::get_self_profile(&conn);
-    Some((avatar, name, about))
+    with_active_db(|conn| {
+        let avatar = crate::store::avatars::self_avatar_url(conn);
+        let (name, about) = crate::store::contacts::get_self_profile(conn);
+        (avatar, name, about)
+    })
 }
 
 impl qobject::AppController {
+    /// Push the controller state to the QML properties, skipping every
+    /// setter whose value did not change (M-I16): a burst of identical
+    /// events re-emits nothing.
     fn sync(mut self: Pin<&mut Self>) {
-        let c = self.ctl.clone();
+        let c = self.as_mut().rust_mut().ctl.clone();
         let (side, modules) = c.qr.clone().unwrap_or_default();
-        self.as_mut().set_state(QString::from(c.state));
-        self.as_mut().set_qr_side(i32::try_from(side).unwrap_or(0));
-        self.as_mut().set_qr_modules(QString::from(&modules));
-        self.as_mut()
-            .set_qr_timeout_secs(i32::try_from(c.qr_timeout_secs).unwrap_or(i32::MAX));
-        self.as_mut().set_qr_exhausted(c.qr_exhausted);
-        self.as_mut().set_pair_code(QString::from(&c.pair_code));
-        self.as_mut().set_phone_number(QString::from(&c.phone));
-        self.as_mut().set_error_text(QString::from(&c.error));
-        self.as_mut().set_banned(c.banned);
-        self.as_mut().set_sync_progress(c.sync_progress);
-        self.as_mut()
-            .set_self_avatar_url(QString::from(&c.self_avatar_url));
-        self.as_mut().write_self_name(QString::from(&c.self_name));
-        self.as_mut().write_self_about(QString::from(&c.self_about));
-        self.as_mut()
-            .set_self_status_text(QString::from(&c.self_status_text));
+        let side = i32::try_from(side).unwrap_or(0);
+        let timeout = i32::try_from(c.qr_timeout_secs).unwrap_or(i32::MAX);
+        // Snapshot the live properties first; setters below take
+        // `Pin<&mut Self>`, so compares cannot borrow across them.
+        let (
+            cur_state,
+            cur_side,
+            cur_modules,
+            cur_timeout,
+            cur_exhausted,
+            cur_pair_code,
+            cur_phone,
+            cur_error,
+            cur_banned,
+            cur_progress,
+            cur_avatar,
+            cur_name,
+            cur_about,
+            cur_status,
+        ) = {
+            let pinned = self.as_mut();
+            let r = pinned.rust();
+            (
+                r.state.to_string(),
+                r.qr_side,
+                r.qr_modules.to_string(),
+                r.qr_timeout_secs,
+                r.qr_exhausted,
+                r.pair_code.to_string(),
+                r.phone_number.to_string(),
+                r.error_text.to_string(),
+                r.banned,
+                r.sync_progress,
+                r.self_avatar_url.to_string(),
+                r.self_name.to_string(),
+                r.self_about.to_string(),
+                r.self_status_text.to_string(),
+            )
+        };
+        if cur_state != c.state {
+            self.as_mut().set_state(QString::from(c.state));
+        }
+        if cur_side != side {
+            self.as_mut().set_qr_side(side);
+        }
+        if cur_modules != modules {
+            self.as_mut().set_qr_modules(QString::from(&modules));
+        }
+        if cur_timeout != timeout {
+            self.as_mut().set_qr_timeout_secs(timeout);
+        }
+        if cur_exhausted != c.qr_exhausted {
+            self.as_mut().set_qr_exhausted(c.qr_exhausted);
+        }
+        if cur_pair_code != c.pair_code {
+            self.as_mut().set_pair_code(QString::from(&c.pair_code));
+        }
+        if cur_phone != c.phone {
+            self.as_mut().set_phone_number(QString::from(&c.phone));
+        }
+        if cur_error != c.error {
+            self.as_mut().set_error_text(QString::from(&c.error));
+        }
+        if cur_banned != c.banned {
+            self.as_mut().set_banned(c.banned);
+        }
+        if cur_progress != c.sync_progress {
+            self.as_mut().set_sync_progress(c.sync_progress);
+        }
+        if cur_avatar != c.self_avatar_url {
+            self.as_mut()
+                .set_self_avatar_url(QString::from(&c.self_avatar_url));
+        }
+        if cur_name != c.self_name {
+            self.as_mut().write_self_name(QString::from(&c.self_name));
+        }
+        if cur_about != c.self_about {
+            self.as_mut().write_self_about(QString::from(&c.self_about));
+        }
+        if cur_status != c.self_status_text {
+            self.as_mut()
+                .set_self_status_text(QString::from(&c.self_status_text));
+        }
     }
 
     fn apply(mut self: Pin<&mut Self>, ev: &DomainEvent) {
@@ -400,6 +505,26 @@ impl qobject::AppController {
             self.as_mut().rust_mut().ctl.self_status_text = about.clone();
             self.as_mut().rust_mut().ctl.self_about = about;
         }
+    }
+
+    /// Drain the parked backlog through `apply`, then sync once
+    /// (M-I16): a burst of events costs one queue, one flush, one
+    /// property sync instead of one closure + sync per event.
+    fn flush_backlog(mut self: Pin<&mut Self>) {
+        let events = self
+            .as_mut()
+            .rust_mut()
+            .backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect::<Vec<_>>();
+        if events.is_empty() {
+            return;
+        }
+        for ev in &events {
+            self.as_mut().apply(ev);
+        }
         self.sync();
     }
 
@@ -411,7 +536,7 @@ impl qobject::AppController {
     fn start_qr_pairing(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().ctl.qr_exhausted = false;
         self.as_mut().set_error(String::new());
-        hub().send(Command::StartPairing(PairMode::Qr));
+        send_or_report(hub(), Command::StartPairing(PairMode::Qr));
     }
 
     fn start_code_pairing(mut self: Pin<&mut Self>, phone: &QString) -> bool {
@@ -425,18 +550,17 @@ impl qobject::AppController {
         };
         self.as_mut().rust_mut().ctl.pair_code.clear();
         self.as_mut().set_error(String::new());
-        hub().send(Command::StartPairing(PairMode::Code { phone }));
-        true
+        send_or_report(hub(), Command::StartPairing(PairMode::Code { phone }))
     }
 
     fn logout(self: Pin<&mut Self>) {
-        hub().send(Command::Logout);
+        send_or_report(hub(), Command::Logout);
     }
 
     fn retry(mut self: Pin<&mut Self>) {
         retry_reset(&mut self.as_mut().rust_mut().ctl);
         self.sync();
-        hub().send(Command::Retry);
+        send_or_report(hub(), Command::Retry);
     }
 
     fn clear_error(self: Pin<&mut Self>) {
@@ -451,10 +575,13 @@ impl qobject::AppController {
         let name = name.to_string();
         self.as_mut().rust_mut().ctl.self_name = name.clone();
         self.sync();
-        hub().send(Command::SetSelfName {
-            req_id: next_req_id(),
-            name,
-        });
+        send_or_report(
+            hub(),
+            Command::SetSelfName {
+                req_id: next_req_id(),
+                name,
+            },
+        );
     }
 
     fn set_self_about(mut self: Pin<&mut Self>, about: &QString) {
@@ -462,81 +589,114 @@ impl qobject::AppController {
         self.as_mut().rust_mut().ctl.self_about = about.clone();
         self.as_mut().rust_mut().ctl.self_status_text = about.clone();
         self.sync();
-        hub().send(Command::SetSelfAbout {
-            req_id: next_req_id(),
-            about,
-        });
+        send_or_report(
+            hub(),
+            Command::SetSelfAbout {
+                req_id: next_req_id(),
+                about,
+            },
+        );
     }
 
     fn set_self_photo(self: Pin<&mut Self>, url: &QString) {
         let raw = url.to_string();
         let path = raw.strip_prefix("file://").unwrap_or(&raw).to_string();
-        hub().send(Command::SetSelfPhoto {
-            req_id: next_req_id(),
-            path,
-        });
+        send_or_report(
+            hub(),
+            Command::SetSelfPhoto {
+                req_id: next_req_id(),
+                path,
+            },
+        );
     }
 
     fn remove_self_photo(self: Pin<&mut Self>) {
-        hub().send(Command::RemoveSelfPhoto {
-            req_id: next_req_id(),
-        });
+        send_or_report(
+            hub(),
+            Command::RemoveSelfPhoto {
+                req_id: next_req_id(),
+            },
+        );
     }
 
     fn security_code(self: Pin<&mut Self>, jid: &QString) {
-        hub().send(Command::SecurityCode {
-            jid: jid.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::SecurityCode {
+                jid: jid.to_string(),
+            },
+        );
     }
 
     fn refresh_blocklist(self: Pin<&mut Self>) {
-        hub().send(Command::RefreshBlocklist {
-            req_id: next_req_id(),
-        });
+        send_or_report(
+            hub(),
+            Command::RefreshBlocklist {
+                req_id: next_req_id(),
+            },
+        );
     }
 
     fn refresh_privacy(self: Pin<&mut Self>) {
-        hub().send(Command::RefreshPrivacy {
-            req_id: next_req_id(),
-        });
+        send_or_report(
+            hub(),
+            Command::RefreshPrivacy {
+                req_id: next_req_id(),
+            },
+        );
     }
 
     fn set_privacy(self: Pin<&mut Self>, category: &QString, value: &QString) {
-        hub().send(Command::SetPrivacy {
-            req_id: next_req_id(),
-            category: category.to_string(),
-            value: value.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::SetPrivacy {
+                req_id: next_req_id(),
+                category: category.to_string(),
+                value: value.to_string(),
+            },
+        );
     }
 
     fn report_spam(self: Pin<&mut Self>, jid: &QString) {
-        hub().send(Command::ReportSpam {
-            req_id: next_req_id(),
-            jid: jid.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::ReportSpam {
+                req_id: next_req_id(),
+                jid: jid.to_string(),
+            },
+        );
     }
 
     fn block_user(self: Pin<&mut Self>, jid: &QString) {
-        hub().send(Command::BlockUser {
-            req_id: next_req_id(),
-            jid: jid.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::BlockUser {
+                req_id: next_req_id(),
+                jid: jid.to_string(),
+            },
+        );
     }
 
     fn unblock_user(self: Pin<&mut Self>, jid: &QString) {
-        hub().send(Command::UnblockUser {
-            jid: jid.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::UnblockUser {
+                jid: jid.to_string(),
+            },
+        );
     }
 
     fn refresh_bots(self: Pin<&mut Self>) {
-        hub().send(Command::RefreshBots {
-            req_id: next_req_id(),
-        });
+        send_or_report(
+            hub(),
+            Command::RefreshBots {
+                req_id: next_req_id(),
+            },
+        );
     }
 
     fn set_link_previews_disabled(self: Pin<&mut Self>, disabled: bool) {
-        hub().send(Command::SetLinkPreviewsDisabled { disabled });
+        send_or_report(hub(), Command::SetLinkPreviewsDisabled { disabled });
     }
 
     // Custom property writers (see the `WRITE =` flags above): set the
@@ -544,27 +704,76 @@ impl qobject::AppController {
     // property assignment lands here without sending a command (the
     // `setSelfName`/`setSelfAbout` invokables own the command path).
     fn write_self_name(mut self: Pin<&mut Self>, value: QString) {
+        // M-I16: an unchanged write emits nothing.
+        if !prop_differs(&self.as_mut().rust().self_name, &value.to_string()) {
+            return;
+        }
         self.as_mut().rust_mut().self_name = value;
         self.as_mut().self_name_changed();
     }
 
     fn write_self_about(mut self: Pin<&mut Self>, value: QString) {
+        if !prop_differs(&self.as_mut().rust().self_about, &value.to_string()) {
+            return;
+        }
         self.as_mut().rust_mut().self_about = value;
         self.as_mut().self_about_changed();
     }
 }
 
-struct QtSink(CxxQtThread<qobject::AppController>);
+struct QtSink {
+    thread: CxxQtThread<qobject::AppController>,
+    gate: Arc<Mutex<SinkGate>>,
+    backlog: Arc<Mutex<Vec<DomainEvent>>>,
+}
 
 impl EventSink for QtSink {
     fn emit(&self, ev: DomainEvent) -> bool {
-        self.0.queue(move |o| o.apply(&ev)).is_ok()
+        // M-I16: route through the shared SinkGate like the list
+        // models — at most one queue per coalescing window; parked
+        // events flush via the trailing timer (one per burst).
+        let admitted = self
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(Instant::now());
+        self.backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ev);
+        if !admitted {
+            if self
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claim_trailing()
+            {
+                let thread = self.thread.clone();
+                let gate = self.gate.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(COALESCE_WINDOW);
+                    gate.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_trailing();
+                    let _ = thread.queue(|mut o| o.as_mut().flush_backlog());
+                });
+            }
+            return true;
+        }
+        self.thread
+            .queue(|mut o| o.as_mut().flush_backlog())
+            .is_ok()
     }
 }
 
 impl cxx_qt::Initialize for qobject::AppController {
-    fn initialize(self: Pin<&mut Self>) {
-        hub().subscribe(Arc::new(QtSink(self.qt_thread())));
+    fn initialize(mut self: Pin<&mut Self>) {
+        let sink = Arc::new(QtSink {
+            thread: self.as_mut().qt_thread(),
+            gate: self.as_mut().rust_mut().gate.clone(),
+            backlog: self.as_mut().rust_mut().backlog.clone(),
+        });
+        hub().subscribe(sink);
     }
 }
 
@@ -932,6 +1141,68 @@ mod tests {
         assert_eq!(about, "busy");
         clear_active_db();
         assert_eq!(read_self_fields(), None);
+    }
+
+    #[test]
+    fn read_self_fields_reuses_one_connection() {
+        // M-I11: consecutive reads ride ONE cached connection. Probe: once
+        // the fields are read, unlink the database files — a fresh
+        // `open_p1` per call would mint an empty database and lose the
+        // fields, while the reused handle keeps serving the open inode.
+        use crate::store::active_db::{
+            clear_active_db, lock_registry_for_test_blocking, set_active_db,
+        };
+        let _guard = lock_registry_for_test_blocking();
+        clear_active_db();
+        let dir = tempfile::tempdir().unwrap();
+        let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let db_path = dir.path().join("app.db");
+        {
+            let conn = crate::store::open_p1(&db_path, key).unwrap();
+            set_active_db(&db_path, key);
+            crate::store::contacts::set_self_name(&conn, "acc1", "Me Myself");
+            crate::store::contacts::set_self_about(&conn, "acc1", "busy");
+        }
+        let first = read_self_fields().expect("fields on first read");
+        assert_eq!(first.1, "Me Myself");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+        let second = read_self_fields().expect("fields on second read");
+        assert_eq!(
+            first, second,
+            "second read must reuse the cached connection"
+        );
+        clear_active_db();
+    }
+
+    #[test]
+    fn unchanged_properties_skip_the_setter() {
+        // M-I16: `sync()` compares before writing, and the custom
+        // writers (`write_self_name`/`write_self_about`) skip the emit
+        // when the value did not change — a burst of identical events
+        // must not re-emit `selfNameChanged`.
+        assert!(!prop_differs(&QString::from("Me"), "Me"));
+        assert!(prop_differs(&QString::from("Me"), "You"));
+        assert!(!prop_differs(&QString::default(), ""));
+        assert!(prop_differs(&QString::default(), "x"));
+    }
+
+    #[test]
+    fn sink_gate_coalesces_a_burst_to_one_queue() {
+        // M-I16: the AppController sink routes through the shared
+        // `SinkGate` — first event of a burst admits (one queue), the
+        // rest park, and exactly one trailing flush is claimed.
+        use crate::bridge::chat_list_model::SinkGate;
+        use std::time::Instant;
+        let mut g = SinkGate::new();
+        let now = Instant::now();
+        assert!(g.admit(now), "first event of a burst queues once");
+        for _ in 0..16 {
+            assert!(!g.admit(now), "burst events park in the backlog");
+        }
+        assert!(g.claim_trailing());
+        assert!(!g.claim_trailing(), "one trailing flush per burst");
     }
 
     #[test]

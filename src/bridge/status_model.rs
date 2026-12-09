@@ -17,7 +17,9 @@ use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QString};
 use rusqlite::Connection;
 
 use crate::backend::messages::{Command, DomainEvent, EventSink, hub, next_req_id};
-use crate::bridge::chat_list_model::{COALESCE_WINDOW, Cell, SinkGate, cell_to_variant};
+use crate::bridge::chat_list_model::{
+    COALESCE_WINDOW, Cell, SinkGate, cell_to_variant, send_or_report,
+};
 use crate::store::CachedConn;
 use crate::store::status::{self, StatusRow};
 
@@ -66,6 +68,13 @@ fn media_url(conn: &Connection, row: &StatusRow) -> String {
         Some(path) if Path::new(path).exists() => format!("file://{path}"),
         _ => String::new(),
     }
+}
+
+/// The local-only seen write behind `markSeen` (M-I2): `true` only
+/// when the store accepted it (an unknown sender with no rows is a
+/// successful no-op in the store, and stays `true`).
+pub fn apply_mark_seen(conn: &Connection, sender_jid: &str) -> bool {
+    status::mark_sender_seen(conn, sender_jid)
 }
 
 /// Plain-data status rows: active statuses at `now_ms`, self section
@@ -355,9 +364,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setMute"]
         fn set_mute(self: Pin<&mut StatusModel>, jid: &QString, muted: bool);
+        /// Returns false when the write did not land (M-I2: no
+        /// database or a locked DB).
         #[qinvokable]
         #[cxx_name = "markSeen"]
-        fn mark_seen(self: Pin<&mut StatusModel>, sender_jid: &QString);
+        fn mark_seen(self: Pin<&mut StatusModel>, sender_jid: &QString) -> bool;
         /// Task 24: per-sender rollup JSON (see
         /// [`super::StatusListState::senders_json`]).
         #[qinvokable]
@@ -578,13 +589,16 @@ impl qobject::StatusModel {
         font: i32,
         privacy: &QString,
     ) {
-        hub().send(Command::PostStatusText {
-            req_id: next_req_id(),
-            body: body.to_string(),
-            background_argb: background_argb as u32,
-            font,
-            privacy: privacy.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::PostStatusText {
+                req_id: next_req_id(),
+                body: body.to_string(),
+                background_argb: background_argb as u32,
+                font,
+                privacy: privacy.to_string(),
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
@@ -594,12 +608,15 @@ impl qobject::StatusModel {
         caption: &QString,
         privacy: &QString,
     ) {
-        hub().send(Command::PostStatusImage {
-            req_id: next_req_id(),
-            media_id: media_id.to_string(),
-            caption: caption.to_string(),
-            privacy: privacy.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::PostStatusImage {
+                req_id: next_req_id(),
+                media_id: media_id.to_string(),
+                caption: caption.to_string(),
+                privacy: privacy.to_string(),
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
@@ -609,43 +626,56 @@ impl qobject::StatusModel {
         caption: &QString,
         privacy: &QString,
     ) {
-        hub().send(Command::PostStatusVideo {
-            req_id: next_req_id(),
-            media_id: media_id.to_string(),
-            caption: caption.to_string(),
-            privacy: privacy.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::PostStatusVideo {
+                req_id: next_req_id(),
+                media_id: media_id.to_string(),
+                caption: caption.to_string(),
+                privacy: privacy.to_string(),
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
     fn revoke(mut self: Pin<&mut Self>, status_id: &QString) {
-        hub().send(Command::RevokeStatus {
-            req_id: next_req_id(),
-            status_id: status_id.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::RevokeStatus {
+                req_id: next_req_id(),
+                status_id: status_id.to_string(),
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
     fn set_mute(mut self: Pin<&mut Self>, jid: &QString, muted: bool) {
-        hub().send(Command::SetStatusMute {
-            jid: jid.to_string(),
-            muted,
-        });
+        send_or_report(
+            hub(),
+            Command::SetStatusMute {
+                jid: jid.to_string(),
+                muted,
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
     /// Local-only seen marking (no `Command` exists for it): write the
-    /// flag, then reload like the backlog path.
-    fn mark_seen(mut self: Pin<&mut Self>, sender_jid: &QString) {
+    /// flag, then reload like the backlog path. A failed write
+    /// reports false and reloads nothing (M-I2).
+    fn mark_seen(mut self: Pin<&mut Self>, sender_jid: &QString) -> bool {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
-            return;
+            return false;
         };
         // SAFETY: `ptr` is this model's cached handle; neither
         // `mark_sender_seen` nor `reload_reset` calls `db.set`/`db.clear`.
         let conn: &Connection = unsafe { &*ptr };
-        status::mark_sender_seen(conn, &sender_jid.to_string());
+        if !apply_mark_seen(conn, &sender_jid.to_string()) {
+            return false;
+        }
         self.as_mut().reload_reset(conn);
+        true
     }
 
     fn senders_json(&self) -> QString {
@@ -669,12 +699,15 @@ impl qobject::StatusModel {
         self.as_mut().rust_mut().pending_since = Some(Instant::now());
         self.as_mut().set_uploaded_media_id(QString::default());
         self.as_mut().set_upload_pending(true);
-        hub().send(Command::UploadMedia {
-            req_id,
-            path: path.to_string(),
-            kind: kind.to_string(),
-            mime: mime.to_string(),
-        });
+        send_or_report(
+            hub(),
+            Command::UploadMedia {
+                req_id,
+                path: path.to_string(),
+                kind: kind.to_string(),
+                mime: mime.to_string(),
+            },
+        );
         self.as_mut().flush_backlog();
     }
 
@@ -978,5 +1011,25 @@ mod tests {
         assert!(!upload_expired(std::time::Duration::from_secs(179)));
         assert!(upload_expired(std::time::Duration::from_secs(180)));
         assert!(upload_expired(std::time::Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn mark_seen_failure_returns_false_under_a_locked_db() {
+        // M-I2: `markSeen` checks the store result — a write that
+        // cannot land (locked DB) reports false instead of reloading
+        // as if the seen flags moved.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = crate::store::open_p1(&path, KEY).unwrap();
+        conn.pragma_update(None, "busy_timeout", "0").unwrap();
+        seed_status(&conn, "s1", "peer@s.whatsapp.net", 1, "hi");
+        let holder = crate::store::open_p1(&path, KEY).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(
+            !apply_mark_seen(&conn, "peer@s.whatsapp.net"),
+            "locked DB must fail"
+        );
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert!(apply_mark_seen(&conn, "peer@s.whatsapp.net"));
     }
 }
