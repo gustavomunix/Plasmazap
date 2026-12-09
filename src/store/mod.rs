@@ -418,14 +418,19 @@ mod tests {
         let path = d.path().join("app.db");
         drop(open_app_db(&path, KEY).unwrap());
         let holder_path = path.clone();
+        // Signal once the write lock is actually held (review r0 minor):
+        // a fixed sleep could let the writer win the lock under load and
+        // flake the elapsed assertion below.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
             let c = open_app_db(&holder_path, KEY).unwrap();
             c.execute_batch("BEGIN IMMEDIATE; INSERT INTO settings VALUES ('held', '1')")
                 .unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(600));
             c.execute_batch("COMMIT").unwrap();
         });
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        locked_rx.recv().expect("holder takes the write lock");
         let start = std::time::Instant::now();
         let c = open_app_db(&path, KEY).unwrap();
         c.execute("INSERT INTO settings VALUES ('waited', '1')", [])
