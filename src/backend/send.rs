@@ -24,6 +24,7 @@ use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
+use super::media::UploadedMedia;
 use super::messages::history::SharedDb;
 use super::messages::{DomainEvent, ErrorCode, EventSink, ModelDelta, ReceiptMark};
 use crate::store::chats::resolve_canonical;
@@ -90,6 +91,19 @@ pub trait SendLink: Send + Sync {
         body: String,
         quoted_id: Option<String>,
     ) -> Result<String, SendError>;
+    /// Send one already-uploaded media object (M-C1, F5a): builds the
+    /// `wa::Message` media proto from `uploaded`'s CDN coordinates and
+    /// resolves to the server id. `caption` rides image/video/document
+    /// protos; audio/sticker carry none.
+    async fn send_media_message(
+        &self,
+        chat: &str,
+        kind: &str,
+        mime: &str,
+        caption: String,
+        quoted_id: Option<String>,
+        uploaded: &UploadedMedia,
+    ) -> Result<String, SendError>;
     /// Send read receipts for `(sender, id)` pairs, grouped per sender.
     async fn send_read_receipt(
         &self,
@@ -115,6 +129,18 @@ impl SendLink for NoLink {
         _chat: &str,
         _body: String,
         _quoted_id: Option<String>,
+    ) -> Result<String, SendError> {
+        Err(SendError::Link("not connected".to_string()))
+    }
+
+    async fn send_media_message(
+        &self,
+        _chat: &str,
+        _kind: &str,
+        _mime: &str,
+        _caption: String,
+        _quoted_id: Option<String>,
+        _uploaded: &UploadedMedia,
     ) -> Result<String, SendError> {
         Err(SendError::Link("not connected".to_string()))
     }
@@ -180,6 +206,24 @@ impl SendLink for ClientLink {
             .map_err(|e| SendError::Link(e.to_string()))
     }
 
+    async fn send_media_message(
+        &self,
+        chat: &str,
+        kind: &str,
+        mime: &str,
+        caption: String,
+        quoted_id: Option<String>,
+        uploaded: &UploadedMedia,
+    ) -> Result<String, SendError> {
+        let to = Self::parse_jid(chat)?;
+        let msg = build_media_message(kind, mime, caption, quoted_id, uploaded)?;
+        self.client
+            .send_message(to, msg)
+            .await
+            .map(|r| r.message_id.to_string())
+            .map_err(|e| SendError::Link(e.to_string()))
+    }
+
     async fn send_read_receipt(
         &self,
         chat: &str,
@@ -232,6 +276,102 @@ impl SendLink for ClientLink {
         }
         .map_err(|e| SendError::Link(e.to_string()))
     }
+}
+
+/// Build the `wa::Message` media proto for one uploaded object (M-C1,
+/// F5a): CDN coordinates from `uploaded` (direct path, media key, both
+/// SHA-256s, length), `mime`/`caption` from the command. Field names
+/// verified against the pinned `waproto` definitions (`ImageMessage`,
+/// `VideoMessage`, `DocumentMessage`, `AudioMessage`, `StickerMessage`)
+/// and the intake classifier in `translate`. An unknown `kind` is an
+/// explicit link error — never a silent text send.
+pub fn build_media_message(
+    kind: &str,
+    mime: &str,
+    caption: String,
+    quoted_id: Option<String>,
+    up: &UploadedMedia,
+) -> Result<wa::Message, SendError> {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+    let ctx = quoted_id.map(|q| {
+        let mut c = wa::ContextInfo::default();
+        c.stanza_id = Some(q);
+        c
+    });
+    let url = (!up.url.is_empty()).then(|| up.url.clone());
+    let caption = (!caption.is_empty()).then_some(caption);
+    let mut msg = wa::Message::default();
+    match kind {
+        "image" => {
+            let mut m = wa::message::ImageMessage::default();
+            m.url = url;
+            m.mimetype = Some(mime.to_string());
+            m.caption = caption;
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_length = Some(up.file_length);
+            m.media_key = Some(up.media_key.to_vec());
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.direct_path = Some(up.direct_path.clone());
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.image_message = MessageField::some(m);
+        }
+        "video" => {
+            let mut m = wa::message::VideoMessage::default();
+            m.url = url;
+            m.mimetype = Some(mime.to_string());
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_length = Some(up.file_length);
+            m.media_key = Some(up.media_key.to_vec());
+            m.caption = caption;
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.direct_path = Some(up.direct_path.clone());
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.video_message = MessageField::some(m);
+        }
+        "document" => {
+            let mut m = wa::message::DocumentMessage::default();
+            m.url = url;
+            m.mimetype = Some(mime.to_string());
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_length = Some(up.file_length);
+            m.media_key = Some(up.media_key.to_vec());
+            m.caption = caption;
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.direct_path = Some(up.direct_path.clone());
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.document_message = MessageField::some(m);
+        }
+        "audio" => {
+            let mut m = wa::message::AudioMessage::default();
+            m.url = url;
+            m.mimetype = Some(mime.to_string());
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_length = Some(up.file_length);
+            m.media_key = Some(up.media_key.to_vec());
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.direct_path = Some(up.direct_path.clone());
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.audio_message = MessageField::some(m);
+        }
+        "sticker" => {
+            let mut m = wa::message::StickerMessage::default();
+            m.url = url;
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.media_key = Some(up.media_key.to_vec());
+            m.mimetype = Some(mime.to_string());
+            m.direct_path = Some(up.direct_path.clone());
+            m.file_length = Some(up.file_length);
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.sticker_message = MessageField::some(m);
+        }
+        other => {
+            return Err(SendError::Link(format!(
+                "unsupported media kind: {other}"
+            )));
+        }
+    }
+    Ok(msg)
 }
 
 /// Owned inputs for the send path (mirrors `ActorDeps`).
@@ -429,6 +569,111 @@ fn mark_pending_failed(deps: &SendDeps, canonical: &str, local_id: &str) {
     }
 }
 
+/// Queue a media send (M-C1, F5a): insert the `pending` row first
+/// (`kind`/`media_id` set, caption as body — the text-row shape at the
+/// [`send_text`] insert site), then drive the link with the uploaded CDN
+/// coordinates and adopt the server id exactly like text (M-I8 echo
+/// rules included). Emits the same delta trio; failures mark the row
+/// `failed` and return the mapped [`SendError`].
+#[allow(clippy::too_many_arguments)]
+pub async fn send_media(
+    deps: &SendDeps,
+    req_id: u64,
+    chat: &str,
+    kind: &str,
+    mime: &str,
+    caption: Option<&str>,
+    quoted_id: Option<&str>,
+    media_id: &str,
+    uploaded: &UploadedMedia,
+) -> Result<(), SendError> {
+    if chat.is_empty() || chat.parse::<Jid>().is_err() {
+        let err = SendError::InvalidChat(chat.to_string());
+        deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+            req_id,
+            error: Some(err.code()),
+        }));
+        return Err(err);
+    }
+    let local_id = format!("pending-{req_id}");
+    let now = now_secs();
+    let canonical = {
+        let conn = lock_db(deps);
+        let canonical = resolve_canonical(&conn, chat);
+        upsert_message(
+            &conn,
+            &MessageRow {
+                chat: canonical.clone(),
+                id: local_id.clone(),
+                sender: deps.own_id.clone(),
+                from_me: true,
+                ts: now,
+                server_ts: now,
+                kind: kind.to_string(),
+                body: caption.unwrap_or_default().to_string(),
+                media_id: Some(media_id.to_string()),
+                quoted_id: quoted_id.map(str::to_string),
+                status: STATUS_PENDING.to_string(),
+                ..MessageRow::default()
+            },
+        );
+        canonical
+    };
+    match deps
+        .link
+        .send_media_message(
+            chat,
+            kind,
+            mime,
+            caption.unwrap_or_default().to_string(),
+            quoted_id.map(str::to_string),
+            uploaded,
+        )
+        .await
+    {
+        Ok(server_id) => {
+            let adopted = {
+                let conn = lock_db(deps);
+                adopt_server_id(&conn, &canonical, &local_id, &server_id)
+            };
+            match adopted {
+                Ok(_) => {
+                    deps.sink
+                        .emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                            chat: canonical.clone(),
+                            rows: 1,
+                        }));
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted {
+                        jid: canonical,
+                    }));
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: None,
+                    }));
+                    Ok(())
+                }
+                Err(e) => {
+                    mark_pending_failed(deps, &canonical, &local_id);
+                    let err = SendError::Storage(e.to_string());
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: Some(err.code()),
+                    }));
+                    Err(err)
+                }
+            }
+        }
+        Err(e) => {
+            mark_pending_failed(deps, &canonical, &local_id);
+            deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                req_id,
+                error: Some(e.code()),
+            }));
+            Err(e)
+        }
+    }
+}
+
 /// Receipts per link call when marking a chat read (M-I9, F5a): a long
 /// unread backlog goes out in bounded batches, not one giant stanza.
 pub const READ_RECEIPT_BATCH: usize = 100;
@@ -563,6 +808,13 @@ mod tests {
             body: String,
             quoted: Option<String>,
         },
+        SendMedia {
+            chat: String,
+            kind: String,
+            mime: String,
+            caption: String,
+            media_id: String,
+        },
         ReadReceipt {
             chat: String,
             ids: Vec<(String, String)>,
@@ -610,6 +862,34 @@ mod tests {
                     chat: chat.to_string(),
                     body,
                     quoted: quoted_id,
+                });
+            if self.block.load(Ordering::SeqCst) {
+                self.gate.notified().await;
+            }
+            if let Some(e) = self.fail.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                return Err(SendError::Link(e));
+            }
+            Ok("SERVERID1".to_string())
+        }
+
+        async fn send_media_message(
+            &self,
+            chat: &str,
+            kind: &str,
+            mime: &str,
+            caption: String,
+            _quoted_id: Option<String>,
+            uploaded: &UploadedMedia,
+        ) -> Result<String, SendError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Call::SendMedia {
+                    chat: chat.to_string(),
+                    kind: kind.to_string(),
+                    mime: mime.to_string(),
+                    caption,
+                    media_id: hex_of(&uploaded.file_sha256),
                 });
             if self.block.load(Ordering::SeqCst) {
                 self.gate.notified().await;
@@ -694,6 +974,21 @@ mod tests {
             deps,
             link,
             sink,
+        }
+    }
+
+    fn hex_of(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn uploaded() -> UploadedMedia {
+        UploadedMedia {
+            url: String::new(),
+            direct_path: "/enc/up".to_string(),
+            media_key: [3u8; 32],
+            file_sha256: [7u8; 32],
+            file_enc_sha256: [8u8; 32],
+            file_length: 42,
         }
     }
 
@@ -882,6 +1177,110 @@ mod tests {
             row_status(&h.deps, "peer@s.whatsapp.net", "pending-11").as_deref(),
             Some(STATUS_FAILED)
         );
+    }
+
+    /// M-C1 (F5a): a media send inserts its pending row (kind/media_id/
+    /// caption set) before the link resolves, then adopts the server id.
+    #[tokio::test]
+    async fn send_media_pending_then_adopts() {
+        let h = harness();
+        h.link.block.store(true, Ordering::SeqCst);
+        let deps = h.deps.clone();
+        let up = uploaded();
+        let task = tokio::spawn(async move {
+            send_media(
+                &deps,
+                21,
+                "peer@s.whatsapp.net",
+                "image",
+                "image/jpeg",
+                Some("beach"),
+                None,
+                &hex_of(&up.file_sha256),
+                &up,
+            )
+            .await
+        });
+        let mut pending: Option<(String, Option<String>, String)> = None;
+        for _ in 0..400 {
+            pending = {
+                let conn = lock_db(&h.deps);
+                conn.query_row(
+                    "SELECT kind, media_id, body FROM messages WHERE id = 'pending-21'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok()
+            };
+            if pending.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            pending,
+            Some((
+                "image".to_string(),
+                Some(hex_of(&[7u8; 32])),
+                "beach".to_string()
+            ))
+        );
+        h.link.gate.notify_one();
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "SERVERID1").as_deref(),
+            Some(STATUS_SENT)
+        );
+        assert_eq!(
+            h.link.calls(),
+            [Call::SendMedia {
+                chat: "peer@s.whatsapp.net".to_string(),
+                kind: "image".to_string(),
+                mime: "image/jpeg".to_string(),
+                caption: "beach".to_string(),
+                media_id: hex_of(&[7u8; 32]),
+            }]
+        );
+        assert!(h.sink.events().contains(&DomainEvent::Delta(
+            ModelDelta::SendResult {
+                req_id: 21,
+                error: None,
+            }
+        )));
+    }
+
+    /// M-C1 (F5a): the live proto builder carries the CDN coordinates and
+    /// caption onto the right media field; an unknown kind is an explicit
+    /// error, never a text fallback.
+    #[test]
+    fn build_media_message_carries_coordinates() {
+        let up = uploaded();
+        let msg = build_media_message(
+            "image",
+            "image/jpeg",
+            "beach".to_string(),
+            Some("Q1".to_string()),
+            &up,
+        )
+        .unwrap();
+        let img = msg.image_message.as_option().expect("image proto");
+        assert_eq!(img.direct_path.as_deref(), Some("/enc/up"));
+        assert_eq!(img.media_key.as_deref(), Some(&[3u8; 32][..]));
+        assert_eq!(img.file_sha256.as_deref(), Some(&[7u8; 32][..]));
+        assert_eq!(img.file_enc_sha256.as_deref(), Some(&[8u8; 32][..]));
+        assert_eq!(img.file_length, Some(42));
+        assert_eq!(img.mimetype.as_deref(), Some("image/jpeg"));
+        assert_eq!(img.caption.as_deref(), Some("beach"));
+        assert_eq!(
+            img.context_info
+                .as_option()
+                .and_then(|c| c.stanza_id.clone()),
+            Some("Q1".to_string())
+        );
+        assert!(matches!(
+            build_media_message("poll", "text/plain", String::new(), None, &up),
+            Err(SendError::Link(_))
+        ));
     }
 
     fn outbound_row(chat: &str, id: &str, status: &str) -> MessageRow {

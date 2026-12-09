@@ -212,6 +212,18 @@ mod tests {
             Ok(format!("srv-{}", calls.len()))
         }
 
+        async fn send_media_message(
+            &self,
+            _chat: &str,
+            _kind: &str,
+            _mime: &str,
+            _caption: String,
+            _quoted_id: Option<String>,
+            _uploaded: &crate::backend::media::UploadedMedia,
+        ) -> Result<String, SendError> {
+            Err(SendError::Link("media sends not faked here".to_string()))
+        }
+
         async fn send_read_receipt(
             &self,
             _chat: &str,

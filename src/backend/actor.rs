@@ -414,6 +414,22 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 Some(Command::UploadMedia { req_id, path, kind, mime }) => {
                     actor.upload_media(req_id, path, kind, mime);
                 }
+                Some(Command::SendMedia {
+                    req_id,
+                    chat,
+                    path,
+                    kind,
+                    mime,
+                    caption,
+                }) => {
+                    actor.send_media(req_id, chat, path, kind, mime, caption);
+                }
+                Some(Command::ConsumeViewOnce { chat, msg_id }) => {
+                    actor.consume_view_once(chat, msg_id);
+                }
+                Some(Command::RetryMessage { chat, msg_id }) => {
+                    actor.run_retry_message(chat, msg_id).await;
+                }
                 Some(Command::ArchiveChat { chat, archived }) => {
                     actor.run_chat_action(chat, ChatAction::Archive(archived)).await;
                 }
@@ -1476,6 +1492,10 @@ impl Actor {
         }
         let Some(db) = self.db.as_ref() else { return };
         let mut lids: Vec<String> = Vec::new();
+        // M-C1 (F5a): auto-download candidates collected under the lock
+        // (kind + indexed size), fired through the deduped download spawn
+        // after the batch lands.
+        let mut auto_download: Vec<String> = Vec::new();
         {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
             let mut received: HashMap<&str, usize> = HashMap::new();
@@ -1509,6 +1529,14 @@ impl Actor {
                         ensure_chat_name(&conn, &m.chat, &m.push_name);
                     }
                     crate::store::names::note_push_name(&conn, &m.sender, &m.push_name);
+                }
+                if m.op == super::messages::ReceivedOp::Insert
+                    && let Some(mid) = &m.media_id
+                    && let Some(mrow) = crate::store::media::get_media(&conn, mid)
+                    && super::media::should_auto_download(&m.kind, mrow.size)
+                    && !auto_download.contains(mid)
+                {
+                    auto_download.push(mid.clone());
                 }
                 for jid in [&m.chat, &m.sender] {
                     let canon = crate::store::chats::resolve_canonical(&conn, jid);
@@ -1546,6 +1574,9 @@ impl Actor {
                     self.emit(DomainEvent::Delta(ModelDelta::StatusChanged { sender }));
                 }
             }
+        }
+        for mid in auto_download {
+            self.download_media(mid);
         }
         for lid in lids {
             self.maybe_learn_lid(&lid).await;
@@ -1994,6 +2025,204 @@ impl Actor {
                     .map(|e| e.error_code());
             sink.emit(DomainEvent::Delta(ModelDelta::SendResult { req_id, error }));
         });
+    }
+
+    /// M-C1 (F5a): upload + send one media file on a spawned task (like
+    /// `upload_media`): stat+cap the file before reading, index the CDN
+    /// coordinates via `media::upload_new`, then drive the send path
+    /// (`send_media` inserts the pending row with kind/media_id set and
+    /// adopts the server id). Every failure correlates by `req_id` as
+    /// `SendResult`; the pending row appears only once bytes are hosted.
+    #[allow(clippy::too_many_arguments)]
+    fn send_media(
+        &self,
+        req_id: u64,
+        chat: String,
+        path: String,
+        kind: String,
+        mime: String,
+        caption: String,
+    ) {
+        let (Some(db), Some(key), Some(account_id)) = (
+            self.db.clone(),
+            self.file_key,
+            self.active_entry().map(|e| e.id.clone()),
+        ) else {
+            self.error(ErrorCode::Storage, "no active database");
+            self.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                req_id,
+                error: Some(ErrorCode::Storage),
+            }));
+            return;
+        };
+        let own_id = self
+            .active_entry()
+            .and_then(|a| a.pn.clone())
+            .map(|pn| format!("{pn}@s.whatsapp.net"))
+            .unwrap_or_default();
+        let media_dir = account_paths(&self.deps.root, &account_id).media;
+        let transport = super::media::transport_of(self.deps.link.clone());
+        let driver = self.deps.link.clone();
+        let sink = self.deps.sink.clone();
+        tokio::spawn(async move {
+            let data = match super::media::read_upload_capped(
+                std::path::Path::new(&path),
+                &kind,
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: Some(e.error_code()),
+                    }));
+                    return;
+                }
+            };
+            let row = match super::media::upload_new(
+                &transport, &db, &media_dir, &key, data, &mime, &kind, &sink,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: Some(e.error_code()),
+                    }));
+                    return;
+                }
+            };
+            let Some(uploaded) = super::media::uploaded_from_media_row(&row) else {
+                sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id,
+                    error: Some(ErrorCode::Internal),
+                }));
+                return;
+            };
+            let link: Arc<dyn super::send::SendLink> = match driver.send_link().await {
+                Some(l) => l,
+                None => Arc::new(super::send::NoLink),
+            };
+            let deps = super::send::SendDeps {
+                db,
+                link,
+                sink,
+                own_id,
+            };
+            drop(
+                super::send::send_media(
+                    &deps,
+                    req_id,
+                    &chat,
+                    &kind,
+                    &mime,
+                    Some(&caption),
+                    None,
+                    &row.id,
+                    &uploaded,
+                )
+                .await,
+            );
+        });
+    }
+
+    /// M-C1 (F5a): open one view-once row exactly once (store side clears
+    /// body/media); the timeline re-renders off `MessageChanged` either
+    /// way, so an already-opened row refreshes harmlessly.
+    fn consume_view_once(&self, chat: String, msg_id: String) {
+        let Some(db) = self.db.as_ref() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let canon = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let canon = crate::store::chats::resolve_canonical(&conn, &chat);
+            crate::store::messages::consume_view_once(&conn, &canon, &msg_id);
+            canon
+        };
+        self.emit(DomainEvent::Delta(ModelDelta::MessageChanged {
+            chat: canon,
+            msg_id,
+        }));
+    }
+
+    /// M-C1 (F5a): re-send one `failed` outbound row under a fresh
+    /// `pending-{req_id}` row: text rows resend their stored body/quoted,
+    /// media rows resend their stored CDN coordinates through the media
+    /// path. A missing row, a non-failed row, or missing media
+    /// coordinates surface an explicit error — never a silent no-op.
+    async fn run_retry_message(&self, chat: String, msg_id: String) {
+        let Some(db) = self.db.clone() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let row = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::store::messages::message_by_id(&conn, &chat, &msg_id)
+        };
+        let Some(row) = row else {
+            self.error(
+                ErrorCode::Internal,
+                "cannot retry: message not found",
+            );
+            return;
+        };
+        if row.status != super::send::STATUS_FAILED {
+            self.error(
+                ErrorCode::Internal,
+                "cannot retry: message is not failed",
+            );
+            return;
+        }
+        let Some(deps) = self.send_deps().await else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let req_id = super::messages::next_req_id();
+        if let Some(media_id) = &row.media_id {
+            let media_row = {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::media::get_media(&conn, media_id)
+            };
+            let uploaded = media_row
+                .as_ref()
+                .and_then(super::media::uploaded_from_media_row);
+            let Some(uploaded) = uploaded else {
+                self.error(
+                    ErrorCode::Internal,
+                    "cannot retry: media data missing",
+                );
+                return;
+            };
+            let media_row = media_row.expect("checked above");
+            drop(
+                super::send::send_media(
+                    &deps,
+                    req_id,
+                    &row.chat,
+                    &row.kind,
+                    &media_row.mime,
+                    (!row.body.is_empty()).then_some(row.body.as_str()),
+                    row.quoted_id.as_deref(),
+                    media_id,
+                    &uploaded,
+                )
+                .await,
+            );
+        } else {
+            drop(
+                super::send::send_text(
+                    &deps,
+                    req_id,
+                    &row.chat,
+                    &row.body,
+                    row.quoted_id.as_deref(),
+                )
+                .await,
+            );
+        }
     }
 
     /// Fire a PDO history-sync on-demand request at the phone. The answer
@@ -2632,6 +2861,7 @@ mod tests {
     struct RecordingSendLink {
         texts: Mutex<Vec<(String, String, Option<String>)>>,
         receipts: Mutex<Vec<ReceiptCall>>,
+        media: Mutex<Vec<(String, String, String, String)>>,
         fail: Mutex<bool>,
     }
 
@@ -2647,6 +2877,27 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((chat.to_string(), body, quoted_id));
+            if *self.fail.lock().unwrap() {
+                return Err(crate::backend::send::SendError::Link("down".to_string()));
+            }
+            Ok("SERVER1".to_string())
+        }
+
+        async fn send_media_message(
+            &self,
+            chat: &str,
+            kind: &str,
+            mime: &str,
+            caption: String,
+            _quoted_id: Option<String>,
+            _uploaded: &UploadedMedia,
+        ) -> Result<String, crate::backend::send::SendError> {
+            self.media.lock().unwrap().push((
+                chat.to_string(),
+                kind.to_string(),
+                mime.to_string(),
+                caption,
+            ));
             if *self.fail.lock().unwrap() {
                 return Err(crate::backend::send::SendError::Link("down".to_string()));
             }
@@ -3536,6 +3787,327 @@ mod tests {
             0,
             "over-cap file must be rejected before the upload call"
         );
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): `SendMedia` uploads the file, then sends it through the
+    /// media path: the adopted row carries kind/media_id/caption.
+    #[tokio::test]
+    async fn send_media_command_uploads_sends_and_adopts() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        *h.link.media_upload.lock().unwrap() = Some(UploadedMedia {
+            url: String::new(),
+            direct_path: "/enc/up".into(),
+            media_key: [3u8; 32],
+            file_sha256: [7u8; 32],
+            file_enc_sha256: [8u8; 32],
+            file_length: 5,
+        });
+        let link = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        let path = h.root.path().join("pic.jpg");
+        std::fs::write(&path, b"thumb").unwrap();
+        h.tx.send(Command::SendMedia {
+            req_id: 21,
+            chat: "c@s.whatsapp.net".into(),
+            path: path.to_string_lossy().into_owned(),
+            kind: "image".into(),
+            mime: "image/jpeg".into(),
+            caption: "beach".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult { req_id: 21, error: None })
+                )
+            })
+        })
+        .await;
+        assert_eq!(
+            *link.media.lock().unwrap(),
+            [(
+                "c@s.whatsapp.net".to_string(),
+                "image".to_string(),
+                "image/jpeg".to_string(),
+                "beach".to_string()
+            )]
+        );
+        let paths = account_paths(h.root.path(), "a");
+        let key = h.keys.get("a").await.unwrap().expect("startup key").to_hex();
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let row = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "SERVER1")
+            .expect("adopted media row");
+        assert_eq!(row.kind, "image");
+        assert_eq!(row.body, "beach");
+        assert_eq!(row.status, "sent");
+        assert_eq!(row.media_id.as_deref(), Some("07".repeat(32).as_str()));
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): an over-cap SendMedia file is rejected from stat before
+    /// upload or send — no transport upload call, explicit SendResult.
+    #[tokio::test]
+    async fn send_media_oversize_rejected_before_upload() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let link = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        let big = h.root.path().join("big.webp");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(super::super::media::upload_cap_for_kind("sticker") + 1)
+            .unwrap();
+        drop(f);
+        h.tx.send(Command::SendMedia {
+            req_id: 23,
+            chat: "c@s.whatsapp.net".into(),
+            path: big.to_string_lossy().into_owned(),
+            kind: "sticker".into(),
+            mime: "image/webp".into(),
+            caption: String::new(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult { req_id: 23, error: Some(_) })
+                )
+            })
+        })
+        .await;
+        assert_eq!(*h.link.media_upload_calls.lock().unwrap(), 0);
+        assert!(link.media.lock().unwrap().is_empty());
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): an image intake whose indexed size passes the auto rule
+    /// triggers exactly one download through the deduped spawn.
+    #[tokio::test]
+    async fn image_intake_triggers_one_auto_download() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            crate::store::media::insert_media(
+                &conn,
+                &crate::store::media::MediaRow {
+                    id: "mid-auto".into(),
+                    mime: "image/jpeg".into(),
+                    size: 5,
+                    sha256: Some(vec![1u8; 32]),
+                    enc_sha256: Some(vec![2u8; 32]),
+                    direct_path: Some("/enc/x".into()),
+                    media_key: Some(vec![0x5au8; 32]),
+                    state: "pending".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let h = spawn_with(root, keys);
+        *h.link.media_bytes.lock().unwrap() = b"thumb".to_vec();
+        h.wait_events(2).await;
+        let mut m = received("c@s.whatsapp.net", "IMG1");
+        m.kind = "image".into();
+        m.media_id = Some("mid-auto".into());
+        h.link.inject(DomainEvent::MessageReceived {
+            messages: vec![m],
+        });
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::MediaReady { media_id }) if media_id == "mid-auto")
+            })
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *h.link.media_downloads.lock().unwrap(),
+            1,
+            "auto-download fires exactly once"
+        );
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): retrying a failed text row resends the stored
+    /// body/quoted under a fresh pending row; the failed row stays.
+    #[tokio::test]
+    async fn retry_failed_text_resends_stored_body() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let link = Arc::new(RecordingSendLink::default());
+        *link.fail.lock().unwrap() = true;
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        h.tx.send(Command::SendText {
+            req_id: 31,
+            chat: "c@s.whatsapp.net".into(),
+            body: "hello again".into(),
+            quoted_id: Some("Q1".into()),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult { req_id: 31, error: Some(ErrorCode::Link) })
+                )
+            })
+        })
+        .await;
+        *link.fail.lock().unwrap() = false;
+        h.tx.send(Command::RetryMessage {
+            chat: "c@s.whatsapp.net".into(),
+            msg_id: "pending-31".into(),
+        })
+        .unwrap();
+        until(|| link.texts.lock().unwrap().len() == 2).await;
+        assert_eq!(
+            *link.texts.lock().unwrap(),
+            [
+                (
+                    "c@s.whatsapp.net".to_string(),
+                    "hello again".to_string(),
+                    Some("Q1".to_string())
+                ),
+                (
+                    "c@s.whatsapp.net".to_string(),
+                    "hello again".to_string(),
+                    Some("Q1".to_string())
+                ),
+            ]
+        );
+        let paths = account_paths(h.root.path(), "a");
+        let key = h.keys.get("a").await.unwrap().expect("startup key").to_hex();
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let sent = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "SERVER1")
+            .expect("retried row adopted");
+        assert_eq!(sent.status, "sent");
+        assert_eq!(sent.body, "hello again");
+        let failed =
+            crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "pending-31")
+                .expect("failed row stays as history");
+        assert_eq!(failed.status, "failed");
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): retry errors explicitly when the row is gone or not
+    /// failed — never a silent no-op.
+    #[tokio::test]
+    async fn retry_missing_or_not_failed_errors() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let link = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        h.tx.send(Command::RetryMessage {
+            chat: "c@s.whatsapp.net".into(),
+            msg_id: "nope".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Error { code: ErrorCode::Internal, message } if message.contains("not found"))
+            })
+        })
+        .await;
+        h.tx.send(Command::SendText {
+            req_id: 41,
+            chat: "c@s.whatsapp.net".into(),
+            body: "hi".into(),
+            quoted_id: None,
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult { req_id: 41, error: None })
+                )
+            })
+        })
+        .await;
+        h.tx.send(Command::RetryMessage {
+            chat: "c@s.whatsapp.net".into(),
+            msg_id: "SERVER1".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Error { code: ErrorCode::Internal, message } if message.contains("not failed"))
+            })
+        })
+        .await;
+        assert_eq!(link.texts.lock().unwrap().len(), 1, "no extra send fired");
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): ConsumeViewOnce clears the row's body/media exactly
+    /// once and refreshes the timeline off MessageChanged.
+    #[tokio::test]
+    async fn consume_view_once_command_clears_row() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            assert!(crate::store::messages::upsert_message(
+                &conn,
+                &crate::store::messages::MessageRow {
+                    chat: "c@s.whatsapp.net".into(),
+                    id: "V1".into(),
+                    sender: "c@s.whatsapp.net".into(),
+                    from_me: false,
+                    ts: 100,
+                    server_ts: 100,
+                    kind: "image".into(),
+                    body: "secret".into(),
+                    view_once: true,
+                    status: "delivered".into(),
+                    ..Default::default()
+                }
+            ));
+        }
+        let h = spawn_with(root, keys);
+        h.wait_events(2).await;
+        h.tx.send(Command::ConsumeViewOnce {
+            chat: "c@s.whatsapp.net".into(),
+            msg_id: "V1".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::MessageChanged { msg_id, .. }) if msg_id == "V1")
+            })
+        })
+        .await;
+        let paths = account_paths(h.root.path(), "a");
+        let conn = open_p1(&paths.app_db, &key_hex).unwrap();
+        let row = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "V1")
+            .expect("row remains as opened placeholder");
+        assert!(row.body.is_empty(), "view-once body cleared after open");
         h.shutdown().await;
     }
 
