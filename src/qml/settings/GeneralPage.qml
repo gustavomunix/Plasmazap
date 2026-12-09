@@ -8,6 +8,11 @@ import io.github.whatsapp_plasma.WhatsAppPlasma
 FormCard.FormCardPage {
     id: page
 
+    // Local mirror of the account link-previews preference (Task 36):
+    // the switch is checked while previews are shown; flips go through
+    // `AppController.setLinkPreviewsDisabled` (Task 22 invokable).
+    property bool linkPreviewsDisabled: false
+
     title: i18nc("@title", "General")
 
     FormCard.FormHeader {
@@ -39,6 +44,25 @@ FormCard.FormCardPage {
             model: [i18nc("@item:inlistbox", "Plasmazap (default)"), i18nc("@item:inlistbox", "WhatsApp")]
             currentIndex: Desktop.launcherName === "WhatsApp" ? 1 : 0
             onActivated: index => Desktop.requestLauncherName(index === 1 ? "WhatsApp" : "Plasmazap")
+        }
+    }
+
+    FormCard.FormHeader {
+        title: i18nc("@title:group", "Messages")
+    }
+
+    FormCard.FormCard {
+        FormCard.FormSwitchDelegate {
+            id: linkPreviewsSwitch
+            text: i18nc("@option:check", "Show link previews")
+            description: i18nc("@info", "Applies to links you send, on all your devices")
+            checked: !page.linkPreviewsDisabled
+            onCheckedChanged: {
+                if (checked !== !page.linkPreviewsDisabled) {
+                    page.linkPreviewsDisabled = !checked;
+                    AppController.setLinkPreviewsDisabled(!checked);
+                }
+            }
         }
     }
 

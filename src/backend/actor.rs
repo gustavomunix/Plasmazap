@@ -203,6 +203,13 @@ pub trait LinkDriver: Send + Sync {
     async fn report_spam(&self, _jid: String) -> Result<(), String> {
         Err("spam report needs a live link".to_string())
     }
+    /// Set the account-wide link-previews preference on the phone
+    /// (Task 36): `WaLink` drives
+    /// `client.app_state_settings().set_link_previews_disabled()`.
+    /// The default keeps fakes offline.
+    async fn set_link_previews_disabled(&self, _disabled: bool) -> Result<(), String> {
+        Err("link previews setting needs a live link".to_string())
+    }
 }
 
 pub struct ActorDeps {
@@ -894,15 +901,19 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                     );
                 }
                 Some(Command::SetLinkPreviewsDisabled { disabled }) => {
+                    // Task 36: async over the link (the crate setter is
+                    // the only app-state settings setter in the pinned
+                    // crate); a failure surfaces explicitly, never silently.
                     let cmd = Command::SetLinkPreviewsDisabled { disabled };
-                    actor.dispatch_w4(
-                        crate::backend::settings_sync::handle_command(
-                            cmd,
-                            &actor.deps.link,
-                            &actor.db,
-                        ),
-                        |_| None,
-                    );
+                    if let Err(e) = crate::backend::settings_sync::handle_command(
+                        cmd,
+                        &actor.deps.link,
+                        &actor.db,
+                    )
+                    .await
+                    {
+                        actor.error(e, "could not update the link previews setting");
+                    }
                 }
                 Some(Command::Logout) => actor.logout().await,
             },

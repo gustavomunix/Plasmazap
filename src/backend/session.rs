@@ -850,6 +850,25 @@ impl LinkDriver for WaLink {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+
+    /// Link-previews preference (Task 36) over
+    /// `Client::app_state_settings().set_link_previews_disabled()`
+    /// (pinned v0.8.0 `features/app_state_settings.rs:127`), the only
+    /// app-state settings setter in the pinned crate.
+    async fn set_link_previews_disabled(&self, disabled: bool) -> Result<(), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        client
+            .app_state_settings()
+            .set_link_previews_disabled(disabled)
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
