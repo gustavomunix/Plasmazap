@@ -91,6 +91,15 @@ pub const ROLE_RICH_DATA: i32 = 290;
 pub const ROLE_ORDER_ID: i32 = 291;
 /// Task 34 order status (`INQUIRY`/`ACCEPTED`/`DECLINED`), empty otherwise.
 pub const ROLE_ORDER_STATUS: i32 = 292;
+/// M-I21: this row starts a new local day versus the row above it
+/// (newest-first list: index-1 is the newer neighbour; row 0 always
+/// begins its day). Drives the date pill, replacing the QML-side
+/// side-effectful day maps.
+pub const ROLE_DAY_BREAK: i32 = 293;
+/// M-I21: this row starts a new sender group (sender, side or day
+/// changed versus the row above; row 0 always begins its group).
+/// Drives bubble tails and run spacing.
+pub const ROLE_GROUP_BEGIN: i32 = 294;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +149,12 @@ pub struct MessageView {
     /// Task 34 order id/status for `kind == "order"` rows (empty otherwise).
     pub order_id: String,
     pub order_status: String,
+    /// M-I21 grouping flags, recomputed over the whole held window on
+    /// every structural change (`recompute_breaks`): `day_break` when
+    /// the row above starts a different local day, `group_begin` when
+    /// sender/side/day changed versus the row above.
+    pub day_break: bool,
+    pub group_begin: bool,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -170,6 +185,8 @@ impl From<&messages::MessageRow> for MessageView {
             rich_data: String::new(),
             order_id: String::new(),
             order_status: String::new(),
+            day_break: false,
+            group_begin: false,
         }
     }
 }
@@ -454,6 +471,21 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Identity of the LOCAL calendar day containing `ts` (unix seconds,
+/// M-I21): `(year, yearday)` from `localtime_r` folded into one
+/// integer (372 > max yearday, so distinct days never collide). Falls
+/// back to the UTC day number when the local conversion fails.
+fn local_day(ts: i64) -> i64 {
+    let time = ts as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` writes through `tm` (sized for it) and
+    // returns null on failure without touching the result.
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+        return ts.div_euclid(86_400);
+    }
+    i64::from(tm.tm_year) * 372 + i64::from(tm.tm_yday)
+}
+
 /// Delivery rank for ticks: pending/failed 0, sent 1, server_ack 2,
 /// delivered 3, read/played 4. `failed` never upgrades (needs retry, L1f).
 fn status_rank(s: &str) -> i64 {
@@ -612,6 +644,7 @@ impl MessageState {
         let rows = messages::page_messages(conn, &canon, i64::MAX, PAGE_SIZE);
         self.has_more = rows.len() as i64 == PAGE_SIZE;
         self.rows = enrich_window(conn, &rows, &mut RowEnrichCache::default());
+        self.recompute_breaks();
     }
 
     /// Open the starred list (Task 19 Starred page): all starred messages,
@@ -627,6 +660,32 @@ impl MessageState {
         self.has_more = false;
         let rows = messages::starred_messages(conn, STARRED_LIMIT);
         self.rows = enrich_window(conn, &rows, &mut RowEnrichCache::default());
+        self.recompute_breaks();
+    }
+
+    /// Recompute the M-I21 grouping flags over the held window:
+    /// newest-first, so each row compares against index-1 (its newer
+    /// neighbour, the row above in the BottomToTop timeline). Row 0
+    /// always begins its day and group — the exact semantics the old
+    /// QML `isDayBreak`/`isGroupBegin` computed side-effectfully.
+    fn recompute_breaks(&mut self) {
+        let mut prev: Option<(String, bool, i64)> = None;
+        for row in self.rows.iter_mut() {
+            let day = local_day(row.ts);
+            let (day_break, group_begin) = match &prev {
+                None => (true, true),
+                Some((sender, from_me, prev_day)) => {
+                    let day_break = day != *prev_day;
+                    (
+                        day_break,
+                        day_break || *from_me != row.from_me || *sender != row.sender,
+                    )
+                }
+            };
+            row.day_break = day_break;
+            row.group_begin = group_begin;
+            prev = Some((row.sender.clone(), row.from_me, day));
+        }
     }
 
     /// Re-read one held row from the store (Task 19 edits, revokes,
@@ -644,6 +703,7 @@ impl MessageState {
             return None;
         }
         self.rows[idx as usize] = view;
+        self.recompute_breaks();
         let op = ModelOp::DataChanged {
             first: idx,
             last: idx,
@@ -657,6 +717,7 @@ impl MessageState {
     pub fn remove_row(&mut self, msg_id: &str) -> Option<(i32, i32)> {
         let idx = self.rows.iter().position(|r| r.id == msg_id)? as i32;
         self.rows.remove(idx as usize);
+        self.recompute_breaks();
         Some((idx, idx))
     }
 
@@ -694,6 +755,7 @@ impl MessageState {
         // `page_messages` returns newest-first; appending keeps the order.
         let first = self.rows.len() as i32;
         self.rows.extend(rows);
+        self.recompute_breaks();
         let last = self.rows.len() as i32 - 1;
         let op = ModelOp::BeginInsertRows { first, last };
         self.ops.push(op);
@@ -722,6 +784,7 @@ impl MessageState {
         let mut head = rows;
         head.append(&mut self.rows);
         self.rows = head;
+        self.recompute_breaks();
         let op = ModelOp::BeginInsertRows {
             first: 0,
             last: k - 1,
@@ -923,6 +986,8 @@ impl MessageState {
             ROLE_RICH_DATA => Cell::Text(r.rich_data.clone()),
             ROLE_ORDER_ID => Cell::Text(r.order_id.clone()),
             ROLE_ORDER_STATUS => Cell::Text(r.order_status.clone()),
+            ROLE_DAY_BREAK => Cell::Bool(r.day_break),
+            ROLE_GROUP_BEGIN => Cell::Bool(r.group_begin),
             _ => Cell::Text(String::new()),
         }
     }
@@ -1912,6 +1977,8 @@ impl qobject::MessageModel {
         h.insert(ROLE_RICH_DATA, QByteArray::from("richData"));
         h.insert(ROLE_ORDER_ID, QByteArray::from("orderId"));
         h.insert(ROLE_ORDER_STATUS, QByteArray::from("orderStatus"));
+        h.insert(ROLE_DAY_BREAK, QByteArray::from("dayBreak"));
+        h.insert(ROLE_GROUP_BEGIN, QByteArray::from("groupBegin"));
         h
     }
 }
@@ -2838,6 +2905,83 @@ mod tests {
         );
         assert_eq!(s.rows()[1].status, "read");
         assert_eq!(s.rows()[0].status, "delivered");
+    }
+
+    /// Local midnight (00:00:00) at or before `ts`, for day-boundary
+    /// fixtures that hold in any runner timezone.
+    fn local_midnight_at_or_before(ts: i64) -> i64 {
+        let mut t = ts;
+        loop {
+            let time = t as libc::time_t;
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            assert!(!unsafe { libc::localtime_r(&time, &mut tm) }.is_null());
+            if tm.tm_hour == 0 && tm.tm_min == 0 && tm.tm_sec == 0 {
+                return t;
+            }
+            t -= 1;
+        }
+    }
+
+    #[test]
+    fn day_break_and_group_begin_flags_span_midnight_and_sender_runs() {
+        // M-I21: newest-first rows; both flags compare against the row
+        // above (index-1, the newer neighbour) exactly like the QML
+        // helpers they replace — row 0 always begins its day/group.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let midnight = local_midnight_at_or_before(1_700_100_000);
+        // Day 2: B newest, then A. Day 1: A, A (one sender run).
+        let mut b_new = msg("d2b", midnight + 3700);
+        b_new.sender = "b@s.whatsapp.net".into();
+        let mut a_new = msg("d2a", midnight + 3600);
+        a_new.sender = "a@s.whatsapp.net".into();
+        let mut a_old = msg("d1a", midnight - 60);
+        a_old.sender = "a@s.whatsapp.net".into();
+        let mut a_older = msg("d1b", midnight - 3660);
+        a_older.sender = "a@s.whatsapp.net".into();
+        for m in [&b_new, &a_new, &a_old, &a_older] {
+            assert!(messages::upsert_message(&conn, m));
+        }
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        let flags: Vec<(bool, bool)> = s
+            .rows()
+            .iter()
+            .map(|r| (r.day_break, r.group_begin))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                (true, true),   // d2b: first row seen
+                (false, true),  // d2a: same day, sender changed B->A above
+                (true, true),   // d1a: new day above (day break forces group)
+                (false, false), // d1b: same run continues
+            ]
+        );
+        // The roles reach QML through `cell()` under the same numbers.
+        assert_eq!(s.cell(2, ROLE_DAY_BREAK), Cell::Bool(true));
+        assert_eq!(s.cell(3, ROLE_GROUP_BEGIN), Cell::Bool(false));
+        // A newer same-sender insert recomputes the flags it shifts:
+        // d2b is no longer a day/group first row.
+        let mut b_newer = msg("d2c", midnight + 7200);
+        b_newer.sender = "b@s.whatsapp.net".into();
+        assert!(messages::upsert_message(&conn, &b_newer));
+        let plan = s.plan_head(&conn, 1);
+        assert_eq!(plan.len(), 1);
+        s.commit_head(plan);
+        assert_eq!(
+            s.rows()
+                .iter()
+                .map(|r| (r.day_break, r.group_begin))
+                .collect::<Vec<_>>(),
+            [
+                (true, true),
+                (false, false),
+                (false, true),
+                (true, true),
+                (false, false),
+            ]
+        );
     }
 
     #[test]

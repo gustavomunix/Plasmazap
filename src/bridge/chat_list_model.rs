@@ -1257,9 +1257,11 @@ pub mod qobject {
         #[cxx_name = "clearChat"]
         fn clear_chat(self: Pin<&mut ChatListModel>, jid: &QString);
         /// F2a item 3 (contract with F2b): local-only favorite toggle.
+        /// Returns false when the write did not land (M-I2: no
+        /// database, locked DB, unknown chat).
         #[qinvokable]
         #[cxx_name = "favoriteChat"]
-        fn favorite_chat(self: Pin<&mut ChatListModel>, jid: &QString, favorite: bool);
+        fn favorite_chat(self: Pin<&mut ChatListModel>, jid: &QString, favorite: bool) -> bool;
         /// F2a item 3 (contract with F2b): contact/group details as JSON
         /// (see [`super::contact_info_json`]).
         #[qinvokable]
@@ -1426,6 +1428,12 @@ pub(crate) fn cell_to_variant(cell: Cell) -> QVariant {
 /// Number of chats with unread messages, ignoring list filters and
 /// excluding archived/locked rows: the roster badge (F1b). `total_unread`
 /// stays the unread-message sum over the filtered window (tray input).
+/// The local-only favorite write behind `favoriteChat` (M-I2):
+/// `true` only when the store row actually moved.
+pub fn apply_favorite(conn: &Connection, jid: &str, favorite: bool) -> bool {
+    chats::set_favorite(conn, jid, favorite)
+}
+
 pub fn unread_chats(conn: &Connection) -> i32 {
     match conn.query_row(
         "SELECT COUNT(*) FROM chats WHERE unread > 0 AND archived = 0 AND locked = 0",
@@ -1786,23 +1794,27 @@ impl qobject::ChatListModel {
     /// in this client, so unlike `pinChat` there is no `Command` to send):
     /// write the flag, then refresh the row like the backlog path does. A
     /// non-All filter reloads the window instead (the row may drop out).
-    fn favorite_chat(mut self: Pin<&mut Self>, jid: &QString, favorite: bool) {
+    fn favorite_chat(mut self: Pin<&mut Self>, jid: &QString, favorite: bool) -> bool {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
-            return;
+            return false;
         };
         // SAFETY: `ptr` is this model's cached handle; neither
         // `reload_reset` nor `refresh_jid` calls `db.set`/`db.clear`.
         let conn: &Connection = unsafe { &*ptr };
         let jid = jid.to_string();
-        chats::set_favorite(conn, &jid, favorite);
-        if self.as_mut().rust_mut().state.filter() != ChatFilter::All {
-            self.as_mut().reload_reset(conn);
-        } else {
-            self.as_mut().refresh_jid(conn, &jid);
+        if !apply_favorite(conn, &jid, favorite) {
+            // M-I2: the toggle did not land — say so, and leave the
+            // row exactly as it was instead of refreshing over it.
+            log::warn!("favoriteChat failed");
+            return false;
         }
+        // The filter-aware planner (M-I12) handles every view now:
+        // unfavoriting under the Favorites filter removes the row.
+        self.as_mut().refresh_jid(conn, &jid);
         self.as_mut().sync_totals(conn);
         tray::set_unread(chats::total_unread(conn));
+        true
     }
 
     /// F3.4: local-only new-chat start (see [`super::chats::ensure_dm_chat`]):
@@ -3251,6 +3263,27 @@ mod tests {
         assert_eq!(
             s.take_ops(),
             [ModelOp::BeginRemoveRows { first: 0, last: 0 }]
+        );
+    }
+
+    #[test]
+    fn favorite_failure_returns_false_under_a_locked_db() {
+        // M-I2: `favoriteChat` checks the store result — a write that
+        // cannot land (locked DB, unknown chat) reports false instead
+        // of pretending the toggle stuck.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = crate::store::open_p1(&path, KEY).unwrap();
+        conn.pragma_update(None, "busy_timeout", "0").unwrap();
+        chats::upsert_chat(&conn, &chat("a@x", 0, 10));
+        let holder = crate::store::open_p1(&path, KEY).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(!apply_favorite(&conn, "a@x", true), "locked DB must fail");
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert!(apply_favorite(&conn, "a@x", true));
+        assert!(
+            !apply_favorite(&conn, "ghost@x", true),
+            "unknown chat moves no row"
         );
     }
 

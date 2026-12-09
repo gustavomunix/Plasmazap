@@ -70,6 +70,13 @@ fn media_url(conn: &Connection, row: &StatusRow) -> String {
     }
 }
 
+/// The local-only seen write behind `markSeen` (M-I2): `true` only
+/// when the store accepted it (an unknown sender with no rows is a
+/// successful no-op in the store, and stays `true`).
+pub fn apply_mark_seen(conn: &Connection, sender_jid: &str) -> bool {
+    status::mark_sender_seen(conn, sender_jid)
+}
+
 /// Plain-data status rows: active statuses at `now_ms`, self section
 /// first (own JIDs from the `account` row), then newest first.
 #[derive(Debug, Default)]
@@ -357,9 +364,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setMute"]
         fn set_mute(self: Pin<&mut StatusModel>, jid: &QString, muted: bool);
+        /// Returns false when the write did not land (M-I2: no
+        /// database or a locked DB).
         #[qinvokable]
         #[cxx_name = "markSeen"]
-        fn mark_seen(self: Pin<&mut StatusModel>, sender_jid: &QString);
+        fn mark_seen(self: Pin<&mut StatusModel>, sender_jid: &QString) -> bool;
         /// Task 24: per-sender rollup JSON (see
         /// [`super::StatusListState::senders_json`]).
         #[qinvokable]
@@ -652,17 +661,21 @@ impl qobject::StatusModel {
     }
 
     /// Local-only seen marking (no `Command` exists for it): write the
-    /// flag, then reload like the backlog path.
-    fn mark_seen(mut self: Pin<&mut Self>, sender_jid: &QString) {
+    /// flag, then reload like the backlog path. A failed write
+    /// reports false and reloads nothing (M-I2).
+    fn mark_seen(mut self: Pin<&mut Self>, sender_jid: &QString) -> bool {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
-            return;
+            return false;
         };
         // SAFETY: `ptr` is this model's cached handle; neither
         // `mark_sender_seen` nor `reload_reset` calls `db.set`/`db.clear`.
         let conn: &Connection = unsafe { &*ptr };
-        status::mark_sender_seen(conn, &sender_jid.to_string());
+        if !apply_mark_seen(conn, &sender_jid.to_string()) {
+            return false;
+        }
         self.as_mut().reload_reset(conn);
+        true
     }
 
     fn senders_json(&self) -> QString {
@@ -998,5 +1011,25 @@ mod tests {
         assert!(!upload_expired(std::time::Duration::from_secs(179)));
         assert!(upload_expired(std::time::Duration::from_secs(180)));
         assert!(upload_expired(std::time::Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn mark_seen_failure_returns_false_under_a_locked_db() {
+        // M-I2: `markSeen` checks the store result — a write that
+        // cannot land (locked DB) reports false instead of reloading
+        // as if the seen flags moved.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = crate::store::open_p1(&path, KEY).unwrap();
+        conn.pragma_update(None, "busy_timeout", "0").unwrap();
+        seed_status(&conn, "s1", "peer@s.whatsapp.net", 1, "hi");
+        let holder = crate::store::open_p1(&path, KEY).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(
+            !apply_mark_seen(&conn, "peer@s.whatsapp.net"),
+            "locked DB must fail"
+        );
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert!(apply_mark_seen(&conn, "peer@s.whatsapp.net"));
     }
 }
