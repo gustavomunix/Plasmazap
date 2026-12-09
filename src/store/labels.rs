@@ -523,7 +523,7 @@ mod tests {
             batch["a@s.whatsapp.net"],
             [label("1", "Alpha", "1"), label("2", "Beta", "2")]
         );
-        assert!(labels_for_chats(&conn, []).is_empty());
+        assert!(labels_for_chats(&conn, &Vec::new()).is_empty());
     }
 
     #[test]
