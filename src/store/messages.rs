@@ -167,7 +167,7 @@ fn touch_chat_for_message(conn: &Connection, chat: &str, ts: i64, count_unread: 
          WHERE jid = ?1",
         rusqlite::params![chat, ts, if count_unread { 1 } else { 0 }],
     ) {
-        log::warn!("touch_chat_for_message failed for {chat}: {e}");
+        log::warn!("touch_chat_for_message failed: {e}");
     }
 }
 
@@ -232,7 +232,7 @@ pub fn page_messages(conn: &Connection, chat: &str, before_ts: i64, limit: i64) 
     }) {
         Ok(rows) => rows,
         Err(e) => {
-            log::warn!("page_messages failed for {chat}: {e}");
+            log::warn!("page_messages failed: {e}");
             Vec::new()
         }
     }
@@ -261,7 +261,7 @@ pub fn record_poll_vote(
     ) {
         Ok(n) => n == 1,
         Err(e) => {
-            log::warn!("record_poll_vote failed for {chat}:{poll_id}: {e}");
+            log::warn!("record_poll_vote failed: {e}");
             return false;
         }
     };
@@ -276,7 +276,7 @@ pub fn record_poll_vote(
     ) {
         Ok(n) => n == 1,
         Err(e) => {
-            log::warn!("record_poll_vote update failed for {chat}:{poll_id}: {e}");
+            log::warn!("record_poll_vote update failed: {e}");
             false
         }
     }
@@ -295,7 +295,7 @@ pub fn poll_vote_counts(conn: &Connection, chat: &str, poll_id: &str) -> Vec<(St
             .map(|rows| rows.collect::<Result<Vec<_>, _>>().unwrap_or_default())
             .unwrap_or_default(),
         Err(e) => {
-            log::warn!("poll_vote_counts failed for {chat}:{poll_id}: {e}");
+            log::warn!("poll_vote_counts failed: {e}");
             Vec::new()
         }
     }
@@ -322,7 +322,7 @@ pub fn record_event_response(
     ) {
         Ok(n) => n == 1,
         Err(e) => {
-            log::warn!("record_event_response failed for {chat}:{event_id}: {e}");
+            log::warn!("record_event_response failed: {e}");
             return false;
         }
     };
@@ -337,7 +337,7 @@ pub fn record_event_response(
     ) {
         Ok(n) => n == 1,
         Err(e) => {
-            log::warn!("record_event_response update failed for {chat}:{event_id}: {e}");
+            log::warn!("record_event_response update failed: {e}");
             false
         }
     }
@@ -356,7 +356,7 @@ pub fn event_response_counts(conn: &Connection, chat: &str, event_id: &str) -> V
             .map(|rows| rows.collect::<Result<Vec<_>, _>>().unwrap_or_default())
             .unwrap_or_default(),
         Err(e) => {
-            log::warn!("event_response_counts failed for {chat}:{event_id}: {e}");
+            log::warn!("event_response_counts failed: {e}");
             Vec::new()
         }
     }
@@ -385,7 +385,7 @@ pub fn consume_view_once(
         "UPDATE messages SET body = '', media_id = NULL WHERE chat = ?1 AND id = ?2",
         rusqlite::params![chat, id],
     ) {
-        log::warn!("consume_view_once failed for {chat}:{id}: {e}");
+        log::warn!("consume_view_once failed: {e}");
         return None;
     }
     Some((body, media_id))
@@ -418,14 +418,14 @@ pub fn set_ephemeral_secs(conn: &Connection, chat: &str, secs: Option<i64>) {
         "INSERT INTO chats(jid) VALUES (?1) ON CONFLICT(jid) DO NOTHING",
         [&chat],
     ) {
-        log::warn!("set_ephemeral_secs stub failed for {chat}: {e}");
+        log::warn!("set_ephemeral_secs stub failed: {e}");
         return;
     }
     if let Err(e) = conn.execute(
         "UPDATE chats SET ephemeral_secs = ?2 WHERE jid = ?1",
         rusqlite::params![chat, secs],
     ) {
-        log::warn!("set_ephemeral_secs failed for {chat}: {e}");
+        log::warn!("set_ephemeral_secs failed: {e}");
     }
 }
 
@@ -446,7 +446,7 @@ pub fn set_receipt(
            kind = excluded.kind, ts = excluded.ts",
         (chat, msg_id, participant, kind, ts),
     ) {
-        log::warn!("set_receipt failed for {chat}:{msg_id}: {e}");
+        log::warn!("set_receipt failed: {e}");
     }
 }
 
@@ -547,7 +547,7 @@ pub fn apply_edit(
          WHERE chat = ?1 AND id = ?2 AND (edited_ts IS NULL OR edited_ts <= ?5)",
         rusqlite::params![canon, target_id, body, kind, ts],
     ) {
-        log::warn!("apply_edit failed for {canon}:{target_id}: {e}");
+        log::warn!("apply_edit failed: {e}");
         return false;
     }
     let _ = conn.execute(
@@ -566,7 +566,7 @@ pub fn apply_revoke(conn: &Connection, chat: &str, target_id: &str) -> bool {
         "UPDATE messages SET revoked = 1, kind = 'revoked' WHERE chat = ?1 AND id = ?2",
         rusqlite::params![canon, target_id],
     ) {
-        log::warn!("apply_revoke failed for {canon}:{target_id}: {e}");
+        log::warn!("apply_revoke failed: {e}");
         return false;
     }
     message_by_id(conn, &canon, target_id).is_some()
@@ -602,7 +602,7 @@ pub fn set_reaction(
         .map(|_| ())
     };
     if let Err(e) = out {
-        log::warn!("set_reaction failed for {canon}:{msg_id}: {e}");
+        log::warn!("set_reaction failed: {e}");
     }
 }
 
@@ -682,7 +682,7 @@ pub fn set_starred(conn: &Connection, chat: &str, msg_id: &str, starred: bool) -
         "UPDATE messages SET starred = ?3 WHERE chat = ?1 AND id = ?2",
         rusqlite::params![canon, msg_id, starred],
     ) {
-        log::warn!("set_starred failed for {canon}:{msg_id}: {e}");
+        log::warn!("set_starred failed: {e}");
         return false;
     }
     message_by_id(conn, &canon, msg_id).is_some()
@@ -712,7 +712,7 @@ pub fn delete_message_local(conn: &Connection, chat: &str, msg_id: &str) -> bool
     ) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("delete_message_local failed for {canon}:{msg_id}: {e}");
+            log::warn!("delete_message_local failed: {e}");
             false
         }
     }

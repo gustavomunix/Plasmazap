@@ -59,7 +59,7 @@ pub fn upsert_newsletter(conn: &Connection, row: &NewsletterRow) {
         ],
     );
     if let Err(e) = out {
-        log::warn!("upsert_newsletter failed for {}: {e}", row.jid);
+        log::warn!("upsert_newsletter failed: {e}");
     }
 }
 
@@ -112,7 +112,7 @@ pub fn delete_newsletter(conn: &Connection, jid: &str) -> bool {
         "DELETE FROM chats WHERE jid = ?1",
     ] {
         if let Err(e) = conn.execute(sql, [&canon]) {
-            log::warn!("delete_newsletter {sql} failed for {canon}: {e}");
+            log::warn!("delete_newsletter {sql} failed: {e}");
         }
     }
     existed
@@ -133,7 +133,7 @@ pub fn ensure_newsletter_chat(conn: &Connection, jid: &str, name: &str) {
         rusqlite::params![canon, name],
     );
     if let Err(e) = out {
-        log::warn!("ensure_newsletter_chat failed for {canon}: {e}");
+        log::warn!("ensure_newsletter_chat failed: {e}");
     }
 }
 

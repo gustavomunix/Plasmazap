@@ -112,7 +112,7 @@ pub fn ensure_dm_chat(conn: &Connection, input: &str, saved_name: &str) -> Optio
         "INSERT INTO chats(jid, kind) VALUES (?1, 'dm') ON CONFLICT(jid) DO NOTHING",
         [&jid],
     ) {
-        log::warn!("ensure_dm_chat stub failed for {jid}: {e}");
+        log::warn!("ensure_dm_chat stub failed: {e}");
         return None;
     }
     let wanted = saved_name.trim();
@@ -215,7 +215,7 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
         ],
     );
     if let Err(e) = r {
-        log::warn!("upsert_chat failed for {jid}: {e}");
+        log::warn!("upsert_chat failed: {e}");
         return;
     }
     // M-I3 (F5b): a genuine re-add clears any `deleted_chats` tombstone
@@ -237,7 +237,7 @@ pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
         Ok(Some(canonical)) => return canonical,
         Ok(None) => {}
         Err(e) => {
-            log::warn!("resolve_canonical lookup failed for {jid}: {e}");
+            log::warn!("resolve_canonical lookup failed: {e}");
             return jid.to_string();
         }
     }
@@ -275,17 +275,17 @@ pub fn resolve_canonical(conn: &Connection, jid: &str) -> String {
                     continue;
                 }
                 if let Err(e) = record_alias(conn, jid, canonical) {
-                    log::warn!("resolve_canonical record failed for {jid}: {e}");
+                    log::warn!("resolve_canonical record failed: {e}");
                 }
                 return canonical.clone();
             }
             if let Err(e) = record_alias(conn, jid, jid) {
-                log::warn!("resolve_canonical record failed for {jid}: {e}");
+                log::warn!("resolve_canonical record failed: {e}");
             }
             jid.to_string()
         }
         Err(e) => {
-            log::warn!("resolve_canonical scan failed for {jid}: {e}");
+            log::warn!("resolve_canonical scan failed: {e}");
             jid.to_string()
         }
     }
@@ -308,7 +308,7 @@ pub fn link_alias(conn: &Connection, alias: &str, canonical: &str) {
          ON CONFLICT(alias) DO UPDATE SET canonical = excluded.canonical",
         [alias, canonical],
     ) {
-        log::warn!("link_alias failed for {alias}: {e}");
+        log::warn!("link_alias failed: {e}");
         return;
     }
     migrate_alias_data(conn, alias, canonical);
@@ -321,11 +321,11 @@ fn move_column(conn: &Connection, table: &str, column: &str, alias: &str, canoni
     let update = format!("UPDATE OR IGNORE {table} SET {column} = ?2 WHERE {column} = ?1");
     let delete = format!("DELETE FROM {table} WHERE {column} = ?1");
     if let Err(e) = conn.execute(&update, [alias, canonical]) {
-        log::warn!("migrate {table}.{column} failed for {alias}: {e}");
+        log::warn!("migrate {table}.{column} failed: {e}");
         return;
     }
     if let Err(e) = conn.execute(&delete, [alias]) {
-        log::warn!("migrate {table}.{column} cleanup failed for {alias}: {e}");
+        log::warn!("migrate {table}.{column} cleanup failed: {e}");
     }
 }
 
@@ -378,7 +378,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
             [canonical],
         )
     {
-        log::warn!("migrate canonical stub failed for {canonical}: {e}");
+        log::warn!("migrate canonical stub failed: {e}");
         return;
     }
     // Side tables move first: the chats merge below deletes the alias row,
@@ -457,7 +457,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
             },
         );
         if let Err(e) = conn.execute("DELETE FROM contacts WHERE jid = ?1", [alias]) {
-            log::warn!("migrate contacts cleanup failed for {alias}: {e}");
+            log::warn!("migrate contacts cleanup failed: {e}");
         }
     }
     // Chats: merge into one canonical row. Without a canonical row the
@@ -558,7 +558,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
         if upsert_merged_chat(conn, &merged).is_ok()
             && let Err(e) = conn.execute("DELETE FROM chats WHERE jid = ?1", [alias])
         {
-            log::warn!("migrate chats cleanup failed for {alias}: {e}");
+            log::warn!("migrate chats cleanup failed: {e}");
         }
     }
 }
@@ -603,7 +603,7 @@ fn upsert_merged_chat(conn: &Connection, chat: &ChatRow) -> Result<(), rusqlite:
         ],
     );
     if let Err(e) = &r {
-        log::warn!("upsert_merged_chat failed for {}: {e}", chat.jid);
+        log::warn!("upsert_merged_chat failed: {e}");
     }
     r.map(|_| ())
 }
@@ -618,7 +618,7 @@ pub fn pn_for_lid(conn: &Connection, jid: &str) -> Option<String> {
     match lookup_alias(conn, jid) {
         Ok(Some(canon)) if domain_part(&canon) == "s.whatsapp.net" => return Some(canon),
         Err(e) => {
-            log::warn!("pn_for_lid lookup failed for {jid}: {e}");
+            log::warn!("pn_for_lid lookup failed: {e}");
             return None;
         }
         _ => {}
@@ -812,7 +812,7 @@ fn update_one(conn: &Connection, sql: &str, jid: &str, value: i64) -> bool {
     match conn.execute(sql, rusqlite::params![value, jid]) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("chat action write failed for {jid}: {e}");
+            log::warn!("chat action write failed: {e}");
             false
         }
     }
@@ -888,7 +888,7 @@ pub fn set_chat_read(conn: &Connection, jid: &str, read: bool) -> bool {
     match conn.execute(sql, rusqlite::params![0, jid]) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("set_chat_read failed for {jid}: {e}");
+            log::warn!("set_chat_read failed: {e}");
             false
         }
     }
@@ -905,7 +905,7 @@ pub fn delete_chat_row(conn: &Connection, jid: &str) -> bool {
     let existed = match conn.execute("DELETE FROM chats WHERE jid = ?1", [jid.as_str()]) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("delete_chat_row failed for {jid}: {e}");
+            log::warn!("delete_chat_row failed: {e}");
             return false;
         }
     };
@@ -972,7 +972,7 @@ pub fn clear_chat_row(conn: &Connection, jid: &str, now_ts: i64) -> bool {
         return false;
     }
     if let Err(e) = conn.execute("DELETE FROM messages WHERE chat = ?1", [jid.as_str()]) {
-        log::warn!("clear_chat_row messages failed for {jid}: {e}");
+        log::warn!("clear_chat_row messages failed: {e}");
         return false;
     }
     match conn.execute(
@@ -981,7 +981,7 @@ pub fn clear_chat_row(conn: &Connection, jid: &str, now_ts: i64) -> bool {
     ) {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("clear_chat_row counters failed for {jid}: {e}");
+            log::warn!("clear_chat_row counters failed: {e}");
             false
         }
     }

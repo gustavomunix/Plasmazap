@@ -169,7 +169,7 @@ pub fn upsert_status(conn: &Connection, row: &StatusRow) -> bool {
     match out {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("upsert_status failed for {}: {e}", row.status_id);
+            log::warn!("upsert_status failed: {e}");
             false
         }
     }
@@ -185,7 +185,7 @@ pub fn get_status(conn: &Connection, status_id: &str) -> Option<StatusRow> {
     )
     .optional()
     .unwrap_or_else(|e| {
-        log::warn!("get_status failed for {status_id}: {e}");
+        log::warn!("get_status failed: {e}");
         None
     })
 }
@@ -200,7 +200,7 @@ pub fn revoke_status(conn: &Connection, status_id: &str) -> bool {
         Ok(1) => true,
         Ok(_) => false,
         Err(e) => {
-            log::warn!("revoke_status failed for {status_id}: {e}");
+            log::warn!("revoke_status failed: {e}");
             false
         }
     }
@@ -220,7 +220,7 @@ pub fn set_muted(conn: &Connection, jid: &str, muted: bool) -> bool {
     match out {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("set_muted failed for {jid}: {e}");
+            log::warn!("set_muted failed: {e}");
             false
         }
     }
@@ -237,7 +237,7 @@ pub fn is_muted(conn: &Connection, jid: &str) -> bool {
         Ok(Some(())) => true,
         Ok(None) => false,
         Err(e) => {
-            log::warn!("is_muted failed for {jid}: {e}");
+            log::warn!("is_muted failed: {e}");
             false
         }
     }
@@ -309,7 +309,7 @@ pub fn mark_sender_seen(conn: &Connection, sender_jid: &str) -> bool {
     ) {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("mark_sender_seen failed for {sender_jid}: {e}");
+            log::warn!("mark_sender_seen failed: {e}");
             false
         }
     }

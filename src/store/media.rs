@@ -126,7 +126,7 @@ pub fn mark_media_cached(
          WHERE id = ?4",
         rusqlite::params![local_path, size, thumb, id],
     ) {
-        log::warn!("mark_media_cached failed for {id}: {e}");
+        log::warn!("mark_media_cached failed: {e}");
     }
 }
 
@@ -256,7 +256,7 @@ pub fn update_media_state(conn: &rusqlite::Connection, id: &str, state: &str) {
         "UPDATE media SET state = ?1 WHERE id = ?2",
         rusqlite::params![state, id],
     ) {
-        log::warn!("update_media_state failed for {id}: {e}");
+        log::warn!("update_media_state failed: {e}");
     }
 }
 
@@ -278,7 +278,7 @@ pub fn update_media_cdn(
             enc_sha256 = ?4, size = ?5 WHERE id = ?6",
         rusqlite::params![direct_path, media_key, sha256, enc_sha256, size, id,],
     ) {
-        log::warn!("update_media_cdn failed for {id}: {e}");
+        log::warn!("update_media_cdn failed: {e}");
     }
 }
 
@@ -313,7 +313,7 @@ pub fn insert_media(conn: &rusqlite::Connection, media: &MediaRow) {
             media.state,
         ],
     ) {
-        log::warn!("insert_media failed for {}: {e}", media.id);
+        log::warn!("insert_media failed: {e}");
     }
 }
 

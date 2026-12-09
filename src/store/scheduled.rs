@@ -53,7 +53,7 @@ pub fn insert_scheduled(conn: &Connection, row: &ScheduledRow) -> bool {
     ) {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("scheduled insert failed for {}: {e}", row.id);
+            log::warn!("scheduled insert failed: {e}");
             false
         }
     }
@@ -136,7 +136,7 @@ pub fn delete_pending(conn: &Connection, id: &str) -> bool {
     ) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("scheduled delete failed for {id}: {e}");
+            log::warn!("scheduled delete failed: {e}");
             false
         }
     }
@@ -150,7 +150,7 @@ pub fn mark_done(conn: &Connection, id: &str) -> bool {
     ) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("scheduled mark-done failed for {id}: {e}");
+            log::warn!("scheduled mark-done failed: {e}");
             false
         }
     }

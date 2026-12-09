@@ -62,7 +62,7 @@ pub fn upsert_label(conn: &Connection, row: &LabelRow) -> bool {
     ) {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("label upsert failed for {}: {e}", row.id);
+            log::warn!("label upsert failed: {e}");
             false
         }
     }
@@ -153,12 +153,12 @@ pub fn chat_label_ids(conn: &Connection, jid: &str) -> Vec<String> {
         Ok(mut q) => match q.query_map([&jid], |r| r.get::<_, String>(0)) {
             Ok(rows) => rows.filter_map(Result::ok).collect(),
             Err(e) => {
-                log::warn!("chat label list failed for {jid}: {e}");
+                log::warn!("chat label list failed: {e}");
                 Vec::new()
             }
         },
         Err(e) => {
-            log::warn!("chat label list failed for {jid}: {e}");
+            log::warn!("chat label list failed: {e}");
             Vec::new()
         }
     }
@@ -176,12 +176,12 @@ pub fn labels_for_chat(conn: &Connection, jid: &str) -> Vec<LabelRow> {
         Ok(mut q) => match q.query_map([&jid], row_to_label) {
             Ok(rows) => rows.filter_map(Result::ok).collect(),
             Err(e) => {
-                log::warn!("labels for chat failed for {jid}: {e}");
+                log::warn!("labels for chat failed: {e}");
                 Vec::new()
             }
         },
         Err(e) => {
-            log::warn!("labels for chat failed for {jid}: {e}");
+            log::warn!("labels for chat failed: {e}");
             Vec::new()
         }
     }
@@ -266,7 +266,7 @@ pub fn set_message_label(
     match conn.execute(sql, rusqlite::params![chat, msg_id, label]) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("message label write failed for {chat}: {e}");
+            log::warn!("message label write failed: {e}");
             false
         }
     }
@@ -282,13 +282,13 @@ pub fn message_label_ids(conn: &Connection, chat: &str, msg_id: &str) -> Vec<Str
             match q.query_map(rusqlite::params![chat, msg_id], |r| r.get::<_, String>(0)) {
                 Ok(rows) => rows.filter_map(Result::ok).collect(),
                 Err(e) => {
-                    log::warn!("message label list failed for {chat}: {e}");
+                    log::warn!("message label list failed: {e}");
                     Vec::new()
                 }
             }
         }
         Err(e) => {
-            log::warn!("message label list failed for {chat}: {e}");
+            log::warn!("message label list failed: {e}");
             Vec::new()
         }
     }
@@ -326,7 +326,7 @@ pub fn quick_reply_upsert(conn: &Connection, row: &QuickReplyRow) -> bool {
     ) {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("quick reply upsert failed for {}: {e}", row.id);
+            log::warn!("quick reply upsert failed: {e}");
             false
         }
     }
@@ -355,7 +355,7 @@ pub fn quick_reply_delete(conn: &Connection, id: &str) -> bool {
     match conn.execute("DELETE FROM quick_replies WHERE id = ?1", [id]) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("quick reply delete failed for {id}: {e}");
+            log::warn!("quick reply delete failed: {e}");
             false
         }
     }
