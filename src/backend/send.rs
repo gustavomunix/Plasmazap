@@ -258,24 +258,88 @@ fn lock_db(deps: &SendDeps) -> std::sync::MutexGuard<'_, Connection> {
     deps.db.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Outcome of adopting the server id onto the optimistic pending row
+/// (M-I8, F5a).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdoptOutcome {
+    /// The pending row took the server id (`status = sent`).
+    Adopted,
+    /// The durability hook already inserted the own-echo row under the
+    /// server id: the pending row was deleted and the echo row (with its
+    /// status) stands. The send still counts as success — the phone has
+    /// the message exactly once.
+    EchoWins,
+}
+
+/// Adopt `server_id` onto the `pending-{req_id}` row (raw SQL; the store
+/// layer is untouched). A PK collision means the hook-inserted echo won
+/// the race: delete the pending row and keep the echo. Any other failure
+/// (no row matched and no echo exists, or a non-collision UPDATE error)
+/// is a real storage error the caller must surface, never swallow.
+pub fn adopt_server_id(
+    conn: &Connection,
+    canonical: &str,
+    local_id: &str,
+    server_id: &str,
+) -> Result<AdoptOutcome, rusqlite::Error> {
+    let updated = conn.execute(
+        "UPDATE messages SET id = ?1, status = ?2, server_ts = ?3
+         WHERE chat = ?4 AND id = ?5 AND from_me = 1",
+        rusqlite::params![server_id, STATUS_SENT, now_secs(), canonical, local_id],
+    );
+    match updated {
+        Ok(1) => return Ok(AdoptOutcome::Adopted),
+        Ok(_) => {}
+        Err(e) => {
+            if !echo_row_exists(conn, canonical, server_id) {
+                return Err(e);
+            }
+        }
+    }
+    if echo_row_exists(conn, canonical, server_id) {
+        conn.execute(
+            "DELETE FROM messages WHERE chat = ?1 AND id = ?2 AND from_me = 1",
+            rusqlite::params![canonical, local_id],
+        )?;
+        Ok(AdoptOutcome::EchoWins)
+    } else {
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    }
+}
+
+fn echo_row_exists(conn: &Connection, canonical: &str, server_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 LIMIT 1",
+        rusqlite::params![canonical, server_id],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
 /// Queue a text send: insert the `pending` row first, then drive the link.
 ///
 /// Emits `MessagesInserted{rows: 1}` + `SendResult{error: None}` on success
-/// (row adopts the server id, status `sent`); on failure the row is marked
-/// `failed` and `SendResult` carries the mapped [`ErrorCode`].
+/// (row adopts the server id, status `sent`; an echo collision keeps the
+/// hook row instead, M-I8); on failure the row is marked `failed` and
+/// `SendResult` carries the mapped [`ErrorCode`].
+///
+/// M-I6 (F5a): the outcome also returns as `Result` so callers that drive
+/// sends in bulk (the scheduled sweep) can tell success from failure
+/// instead of consuming the row either way.
 pub async fn send_text(
     deps: &SendDeps,
     req_id: u64,
     chat: &str,
     body: &str,
     quoted_id: Option<&str>,
-) {
+) -> Result<(), SendError> {
     if chat.is_empty() || chat.parse::<Jid>().is_err() {
+        let err = SendError::InvalidChat(chat.to_string());
         deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
             req_id,
-            error: Some(SendError::InvalidChat(chat.to_string()).code()),
+            error: Some(err.code()),
         }));
-        return;
+        return Err(err);
     }
     let local_id = format!("pending-{req_id}");
     let now = now_secs();
@@ -306,46 +370,62 @@ pub async fn send_text(
         .await
     {
         Ok(server_id) => {
-            {
+            let adopted = {
                 let conn = lock_db(deps);
-                if let Err(e) = conn.execute(
-                    "UPDATE messages SET id = ?, status = ?, server_ts = ?
-                     WHERE chat = ? AND id = ? AND from_me = 1",
-                    rusqlite::params![server_id, STATUS_SENT, now_secs(), canonical, local_id],
-                ) {
-                    log::warn!("send_text adopt id failed: {e}");
+                adopt_server_id(&conn, &canonical, &local_id, &server_id)
+            };
+            match adopted {
+                Ok(_) => {
+                    deps.sink
+                        .emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                            chat: canonical.clone(),
+                            rows: 1,
+                        }));
+                    // The new row moves the chat preview/order: refresh the
+                    // list off the same send, next to the timeline insert.
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted {
+                        jid: canonical,
+                    }));
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: None,
+                    }));
+                    Ok(())
+                }
+                Err(e) => {
+                    // M-I8: adoption really failed (no echo to adopt). The
+                    // server accepted the message, but reporting success
+                    // over a lost row would hide it: mark the pending row
+                    // failed (retryable) and surface the storage error.
+                    mark_pending_failed(deps, &canonical, &local_id);
+                    let err = SendError::Storage(e.to_string());
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: Some(err.code()),
+                    }));
+                    Err(err)
                 }
             }
-            deps.sink
-                .emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
-                    chat: canonical.clone(),
-                    rows: 1,
-                }));
-            // The new row moves the chat preview/order: refresh the list off
-            // the same send, next to the timeline insert.
-            deps.sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted {
-                jid: canonical,
-            }));
-            deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
-                req_id,
-                error: None,
-            }));
         }
         Err(e) => {
-            {
-                let conn = lock_db(deps);
-                if let Err(db_e) = conn.execute(
-                    "UPDATE messages SET status = ? WHERE chat = ? AND id = ? AND from_me = 1",
-                    rusqlite::params![STATUS_FAILED, canonical, local_id],
-                ) {
-                    log::warn!("send_text mark failed: {db_e}");
-                }
-            }
+            mark_pending_failed(deps, &canonical, &local_id);
             deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
                 req_id,
                 error: Some(e.code()),
             }));
+            Err(e)
         }
+    }
+}
+
+/// Best-effort `pending → failed` transition for one optimistic row.
+fn mark_pending_failed(deps: &SendDeps, canonical: &str, local_id: &str) {
+    let conn = lock_db(deps);
+    if let Err(db_e) = conn.execute(
+        "UPDATE messages SET status = ? WHERE chat = ? AND id = ? AND from_me = 1",
+        rusqlite::params![STATUS_FAILED, canonical, local_id],
+    ) {
+        log::warn!("send mark failed: {db_e}");
     }
 }
 
@@ -673,7 +753,7 @@ mod tests {
     #[tokio::test]
     async fn send_with_quote_passes_stanza_id() {
         let h = harness();
-        send_text(&h.deps, 1, "peer@s.whatsapp.net", "reply", Some("Q1")).await;
+        send_text(&h.deps, 1, "peer@s.whatsapp.net", "reply", Some("Q1")).await.unwrap();
         assert_eq!(
             h.link.calls(),
             [Call::SendText {
@@ -697,7 +777,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_chat_emits_error_without_row() {
         let h = harness();
-        send_text(&h.deps, 3, "", "hi", None).await;
+        send_text(&h.deps, 3, "", "hi", None).await.unwrap_err();
         assert!(
             h.sink
                 .events()
@@ -712,6 +792,85 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(n, 0);
+    }
+
+    /// M-I8 (F5a): the durability hook can insert the own-echo row under
+    /// the server id before the send resolves; adoption then collides on
+    /// the PK. The echo wins: the pending row is deleted, the single
+    /// remaining row keeps the echo's status, and the send still reports
+    /// success (the phone has the message).
+    #[tokio::test]
+    async fn send_echo_collision_deletes_pending_and_keeps_echo() {
+        let h = harness();
+        {
+            let conn = lock_db(&h.deps);
+            assert!(upsert_message(
+                &conn,
+                &outbound_row(
+                    "peer@s.whatsapp.net",
+                    "SERVERID1",
+                    STATUS_SERVER_ACK,
+                )
+            ));
+        }
+        let outcome = send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None).await;
+        assert_eq!(outcome, Ok(()));
+        let (count, status): (i64, Option<String>) = {
+            let conn = lock_db(&h.deps);
+            let count: i64 = conn
+                .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+                .unwrap();
+            let status = conn
+                .query_row(
+                    "SELECT status FROM messages WHERE id = 'SERVERID1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            (count, status)
+        };
+        assert_eq!(count, 1, "pending row must be gone, echo row remains");
+        assert_eq!(
+            status.as_deref(),
+            Some(STATUS_SERVER_ACK),
+            "status comes from the echo row"
+        );
+        assert!(h.sink.events().contains(&DomainEvent::Delta(
+            ModelDelta::SendResult {
+                req_id: 9,
+                error: None,
+            }
+        )));
+    }
+
+    /// M-I8 (F5a): a real adoption failure (UPDATE error, no echo row)
+    /// surfaces as a `SendResult` storage error and an `Err` outcome —
+    /// never a false success. The pending row lands on `failed` so the
+    /// user can retry explicitly.
+    #[tokio::test]
+    async fn send_adoption_failure_surfaces_error() {
+        let h = harness();
+        {
+            let conn = lock_db(&h.deps);
+            conn.execute_batch(
+                "CREATE TRIGGER fail_adopt BEFORE UPDATE ON messages
+                 WHEN NEW.id = 'SERVERID1'
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        }
+        let outcome = send_text(&h.deps, 11, "peer@s.whatsapp.net", "hi", None).await;
+        assert!(matches!(outcome, Err(SendError::Storage(_))), "{outcome:?}");
+        assert!(h.sink.events().contains(&DomainEvent::Delta(
+            ModelDelta::SendResult {
+                req_id: 11,
+                error: Some(ErrorCode::Storage),
+            }
+        )));
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "pending-11").as_deref(),
+            Some(STATUS_FAILED)
+        );
     }
 
     fn outbound_row(chat: &str, id: &str, status: &str) -> MessageRow {
@@ -799,7 +958,7 @@ mod tests {
     async fn failure_marks_failed_with_retry() {
         let h = harness();
         *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = Some("boom".to_string());
-        send_text(&h.deps, 8, "peer@s.whatsapp.net", "hi", None).await;
+        send_text(&h.deps, 8, "peer@s.whatsapp.net", "hi", None).await.unwrap_err();
         assert_eq!(
             row_status(&h.deps, "peer@s.whatsapp.net", "pending-8").as_deref(),
             Some(STATUS_FAILED)
@@ -815,7 +974,7 @@ mod tests {
         // Retry is a fresh send: the failed row stays as history, the retry
         // adopts the server id.
         *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None).await;
+        send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None).await.unwrap();
         assert_eq!(
             row_status(&h.deps, "peer@s.whatsapp.net", "SERVERID1").as_deref(),
             Some(STATUS_SENT)

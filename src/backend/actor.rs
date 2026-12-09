@@ -2038,7 +2038,9 @@ impl Actor {
             self.error(ErrorCode::Storage, "no active database");
             return;
         };
-        super::send::send_text(&deps, req_id, &chat, &body, quoted_id.as_deref()).await;
+        // The outcome already surfaces on the delta path as `SendResult`
+        // (M-I6: `send_text` also returns it for bulk callers).
+        drop(super::send::send_text(&deps, req_id, &chat, &body, quoted_id.as_deref()).await);
     }
 
     /// `Command::MarkRead` (F1a): receipt the inbound rows, then zero the

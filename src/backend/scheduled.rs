@@ -122,9 +122,11 @@ pub async fn handle_command(
 /// One sweep pass (the actor loop tick calls this, first tick immediate
 /// so overdue rows send on launch): every pending row due at `now_ms`
 /// goes through the ordinary send path (`send_text` with a fresh req
-/// id), is marked done (even when the link refuses — the failed
-/// timeline row stays retryable there), and each affected chat reports
-/// `ScheduledChanged`. Returns the affected chats, due-ordered, deduped.
+/// id). M-I6 (F5a): a row is marked done only when the send succeeds;
+/// an offline/refused send leaves the scheduled row pending so the next
+/// tick retries it (the failed timeline row stays retryable there too).
+/// Each sent chat reports `ScheduledChanged`. Returns the affected
+/// chats, due-ordered, deduped.
 pub async fn run_due_sweep(
     db: &SharedDb,
     deps: &super::send::SendDeps,
@@ -136,7 +138,7 @@ pub async fn run_due_sweep(
     };
     let mut changed: Vec<String> = Vec::new();
     for row in due {
-        super::send::send_text(
+        let sent = super::send::send_text(
             deps,
             next_req_id(),
             &row.chat,
@@ -144,6 +146,9 @@ pub async fn run_due_sweep(
             row.quoted_id.as_deref(),
         )
         .await;
+        if sent.is_err() {
+            continue;
+        }
         {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
             crate::store::scheduled::mark_done(&conn, &row.id);
@@ -188,6 +193,7 @@ mod tests {
     #[derive(Default)]
     struct FakeSendLink {
         calls: Mutex<Vec<(String, String, Option<String>)>>,
+        fail: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -198,6 +204,9 @@ mod tests {
             body: String,
             quoted_id: Option<String>,
         ) -> Result<String, SendError> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(SendError::Link("offline".to_string()));
+            }
             let mut calls = self.calls.lock().unwrap();
             calls.push((chat.to_string(), body, quoted_id));
             Ok(format!("srv-{}", calls.len()))
@@ -437,6 +446,55 @@ mod tests {
         assert_eq!(link.calls.lock().unwrap().len(), 1);
         let conn = db.lock().unwrap();
         assert!(list_pending(&conn, None).is_empty());
+    }
+
+    /// M-I6 (F5a): an offline sweep must not consume the scheduled row —
+    /// it stays pending and the next tick (link back) sends it exactly
+    /// once.
+    #[tokio::test]
+    async fn scheduled_offline_sweep_leaves_row_pending_until_link_back() {
+        let (_dir, db) = open_db();
+        let link = Arc::new(FakeSendLink::default());
+        let sink = Arc::new(FakeSink::default());
+        let deps = deps(&db, &link, &sink);
+        {
+            let conn = db.lock().unwrap();
+            insert_scheduled(
+                &conn,
+                &ScheduledRow {
+                    id: "scheduled-offline".to_string(),
+                    chat: CHAT.to_string(),
+                    body: "retry me".to_string(),
+                    quoted_id: None,
+                    due_ts_ms: now_ms() - 1000,
+                    done: false,
+                },
+            );
+        }
+        link.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let changed = run_due_sweep(&db, &deps, now_ms()).await;
+        assert!(changed.is_empty(), "offline sweep reports no sent chat");
+        assert!(
+            link.calls.lock().unwrap().is_empty(),
+            "offline link accepts nothing"
+        );
+        {
+            let conn = db.lock().unwrap();
+            assert_eq!(
+                list_pending(&conn, None).len(),
+                1,
+                "row stays pending while offline"
+            );
+        }
+        link.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let changed = run_due_sweep(&db, &deps, now_ms()).await;
+        assert_eq!(changed, [CHAT.to_string()]);
+        assert_eq!(
+            *link.calls.lock().unwrap(),
+            [(CHAT.to_string(), "retry me".to_string(), None)]
+        );
+        let conn = db.lock().unwrap();
+        assert!(list_pending(&conn, None).is_empty(), "sent exactly once");
     }
 
     /// Review r0 (Important): `next_req_id` restarts at 1 every process,
