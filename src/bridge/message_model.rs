@@ -766,15 +766,36 @@ impl MessageState {
     /// Own rows only (F1b item 7.3): ticks render fromMe-only, so inbound
     /// rows keep the `delivered` status intake stored.
     pub fn refresh_ticks(&mut self, conn: &Connection) -> Option<ModelOp> {
+        // M-I17: scope the receipts read to the held own-row ids
+        // (`msg_id IN (…)`, chunked) instead of the whole chat's
+        // receipt table on every receipt event.
+        let held: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|r| r.from_me)
+            .map(|r| r.id.clone())
+            .collect();
         let mut ranks: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-        if let Ok(mut q) = conn.prepare("SELECT msg_id, kind FROM receipts WHERE chat = ?1")
-            && let Ok(list) = q.query_map([self.chat.as_str()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-        {
-            for row in list.flatten() {
-                let e = ranks.entry(row.0).or_insert(0);
-                *e = (*e).max(receipt_rank(&row.1));
+        for chunk in held.chunks(500) {
+            #[cfg(test)]
+            crate::store::test_count_query();
+            let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT msg_id, kind FROM receipts WHERE chat = ?1 AND msg_id IN ({marks})"
+            );
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&self.chat];
+            for id in chunk {
+                params.push(id);
+            }
+            if let Ok(mut q) = conn.prepare(&sql)
+                && let Ok(list) = q.query_map(params.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+            {
+                for row in list.flatten() {
+                    let e = ranks.entry(row.0).or_insert(0);
+                    *e = (*e).max(receipt_rank(&row.1));
+                }
             }
         }
         let mut changed: Option<(i32, i32)> = None;
@@ -2817,6 +2838,43 @@ mod tests {
         );
         assert_eq!(s.rows()[1].status, "read");
         assert_eq!(s.rows()[0].status, "delivered");
+    }
+
+    #[test]
+    fn refresh_ticks_scopes_to_held_ids() {
+        // M-I17: receipts are read with `msg_id IN (held ids)` in <=500
+        // chunks, never the whole chat's receipt table; receipts for
+        // ids outside the window change nothing.
+        use crate::store::messages::set_receipt;
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut own = msg("m1", 1);
+        own.from_me = true;
+        assert!(messages::upsert_message(&conn, &own));
+        set_receipt(&conn, CHAT, "m1", "peer@s.whatsapp.net", "read", 3);
+        // A swarm of receipts for ids the window does not hold.
+        for i in 0..50 {
+            set_receipt(
+                &conn,
+                CHAT,
+                &format!("ghost{i}"),
+                "peer@s.whatsapp.net",
+                "read",
+                4,
+            );
+        }
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        crate::store::test_reset_query_count();
+        assert_eq!(
+            s.refresh_ticks(&conn),
+            Some(ModelOp::DataChanged { first: 0, last: 0 })
+        );
+        assert_eq!(s.rows()[0].status, "read");
+        // One held id = one IN chunk = one counted statement.
+        assert_eq!(crate::store::test_query_count(), 1);
+        // And a second pass with no upgrades left reports nothing.
+        assert_eq!(s.refresh_ticks(&conn), None);
     }
 
     #[test]

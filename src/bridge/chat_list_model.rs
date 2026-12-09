@@ -36,11 +36,12 @@ use crate::store::chats::{self, CHAT_COLS, ChatFilter, ChatRow};
 /// Coalescing window: at most one `queue` per model per window (Task 7).
 pub const COALESCE_WINDOW: Duration = Duration::from_millis(16);
 
-/// Minimal Qt mutation primitives a delta flush may emit (Task 7:
-/// `begin_insert_rows`/`data_changed` only — no removes, no moves).
+/// Minimal Qt mutation primitives a delta flush may emit (Task 7
+/// inserts/updates; M-I12 adds targeted removes on filtered views).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelOp {
     BeginInsertRows { first: i32, last: i32 },
+    BeginRemoveRows { first: i32, last: i32 },
     DataChanged { first: i32, last: i32 },
 }
 
@@ -153,6 +154,10 @@ pub struct ChatRowView {
     pub label_names: Vec<String>,
     /// Palette-index texts parallel to `label_names` (Task 31).
     pub label_colors: Vec<String>,
+    /// Canonical JID resolved at enrich time (M-I12): `plan_upsert`
+    /// matches held rows by string compare on this instead of
+    /// re-resolving every held row per delta.
+    pub canon_jid: String,
 }
 
 impl From<&ChatRow> for ChatRowView {
@@ -176,6 +181,7 @@ impl From<&ChatRow> for ChatRowView {
             avatar_url: String::new(),
             label_names: Vec::new(),
             label_colors: Vec::new(),
+            canon_jid: r.jid.clone(),
         }
     }
 }
@@ -191,6 +197,7 @@ impl ChatRowView {
             .entry(row.jid.clone())
             .or_insert_with(|| chats::resolve_canonical(conn, &row.jid))
             .clone();
+        v.canon_jid = canon.clone();
         let (display, fallback) = cache
             .display
             .entry(canon.clone())
@@ -225,7 +232,12 @@ impl ChatRowView {
             })
             .clone();
         // Label chips (Task 31): names + palette texts, by label name.
-        let chat_labels = crate::store::labels::labels_for_chat(conn, &canon);
+        // Window batches prefill `cache.labels` via `labels_for_chats`
+        // (M-I12); single-row paths fall back to the per-chat read.
+        let chat_labels = match &cache.labels {
+            Some(by_chat) => by_chat.get(&canon).cloned().unwrap_or_default(),
+            None => crate::store::labels::labels_for_chat(conn, &canon),
+        };
         v.label_names = chat_labels.iter().map(|l| l.name.clone()).collect();
         v.label_colors = chat_labels.iter().map(|l| l.color.clone()).collect();
         v
@@ -260,6 +272,21 @@ pub struct EnrichCache {
     display: HashMap<String, (String, bool)>,
     sender: HashMap<String, String>,
     avatar: HashMap<String, String>,
+    /// Batched labels per canonical JID (M-I12): `Some` only on the
+    /// window paths (`enrich_many`), which prefill it from one
+    /// `labels_for_chats` call instead of one query per row.
+    labels: Option<HashMap<String, Vec<crate::store::labels::LabelRow>>>,
+}
+
+/// Enrich a whole window sharing one cache, labels included in a
+/// single batched read (M-I12).
+fn enrich_many(conn: &Connection, rows: &[ChatRow]) -> Vec<ChatRowView> {
+    let mut cache = EnrichCache::default();
+    let jids: Vec<String> = rows.iter().map(|r| r.jid.clone()).collect();
+    cache.labels = Some(crate::store::labels::labels_for_chats(conn, &jids));
+    rows.iter()
+        .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
+        .collect()
 }
 
 /// Filter chips (§7): 0 All, 1 Unread, 2 Favorites, 3 Groups, 4 Archived.
@@ -681,8 +708,19 @@ pub fn quick_replies_json(conn: &Connection) -> String {
 /// `begin_insert_rows` first, then commit, then `end_insert_rows`.
 #[derive(Debug, Clone)]
 pub enum UpsertPlan {
-    Insert { row: ChatRowView, pos: usize },
-    Update { row: ChatRowView, idx: usize },
+    Insert {
+        row: ChatRowView,
+        pos: usize,
+    },
+    Update {
+        row: ChatRowView,
+        idx: usize,
+    },
+    /// Held row left the view (deleted, or no longer matching the
+    /// active filter): drop it in place (M-I12 targeted ops).
+    Remove {
+        idx: usize,
+    },
     Missing,
 }
 
@@ -849,12 +887,7 @@ impl ChatListState {
     }
 
     pub fn replace(&mut self, conn: &Connection) {
-        let mut cache = EnrichCache::default();
-        self.rows = self
-            .window(conn, 0)
-            .iter()
-            .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
-            .collect();
+        self.rows = enrich_many(conn, &self.window(conn, 0));
         self.has_more = self.rows.len() as i64 == CHAT_WINDOW;
     }
 
@@ -863,11 +896,7 @@ impl ChatListState {
         if !self.has_more {
             return Vec::new();
         }
-        let mut cache = EnrichCache::default();
-        self.window(conn, self.rows.len() as i64)
-            .iter()
-            .map(|r| ChatRowView::enrich_cached(conn, r, &mut cache))
-            .collect()
+        enrich_many(conn, &self.window(conn, self.rows.len() as i64))
     }
 
     /// Commit a fetched window; exactly one Qt primitive (or none). A short
@@ -917,28 +946,71 @@ impl ChatListState {
             .map(|r| ChatRowView::enrich_cached(conn, &r, &mut EnrichCache::default()))
     }
 
-    /// Plan a single-row upsert without mutating, so the Qt wrapper can emit
-    /// `begin_insert_rows` before committing. Rows match by canonical JID,
-    /// so a chat that converged onto its canonical side (learned LID∼PN
-    /// mapping) updates in place instead of duplicating.
-    pub fn plan_upsert(&self, conn: &Connection, jid: &str) -> UpsertPlan {
-        let canon = chats::resolve_canonical(conn, jid);
-        let Some(row) = Self::read_one(conn, &canon) else {
-            return UpsertPlan::Missing;
-        };
+    /// Whether `row` belongs in the current view (M-I12): the label
+    /// filter wins over the chip filter, mirroring `window()`; the
+    /// chip predicates mirror `store::chats::list_chats` exactly.
+    fn matches_filters(&self, conn: &Connection, row: &ChatRowView) -> bool {
+        if !self.label_filter.is_empty() {
+            return crate::store::labels::chat_label_ids(conn, &row.canon_jid)
+                .contains(&self.label_filter);
+        }
+        match self.filter {
+            ChatFilter::All => true,
+            ChatFilter::Unread => row.unread > 0,
+            ChatFilter::Favorites => row.favorite,
+            ChatFilter::Groups => matches!(row.kind.as_str(), "group" | "community"),
+            ChatFilter::Archived => row.archived,
+        }
+    }
+
+    /// Index of the held row for `canon`, if any (M-I12): string
+    /// compare on the cached canonical JID first; only when that
+    /// misses (a mapping learned after enrich cached the stale side)
+    /// probe the input's counterpart side — two O(1) alias lookups,
+    /// never a resolve per held row.
+    fn held_index(&self, conn: &Connection, canon: &str) -> Option<usize> {
         if let Some(idx) = self
             .rows
             .iter()
-            .position(|r| chats::resolve_canonical(conn, &r.jid) == row.jid)
+            .position(|r| r.canon_jid == canon || r.jid == canon)
         {
-            return UpsertPlan::Update { row, idx };
+            return Some(idx);
         }
-        let pos = self
-            .rows
+        let counterpart =
+            chats::lid_for_pn(conn, canon).or_else(|| chats::pn_for_lid(conn, canon))?;
+        self.rows
             .iter()
-            .position(|e| sort_key(&row) > sort_key(e))
-            .unwrap_or(self.rows.len());
-        UpsertPlan::Insert { row, pos }
+            .position(|r| r.jid == counterpart || r.canon_jid == counterpart)
+    }
+
+    /// Plan a single-row upsert without mutating, so the Qt wrapper can emit
+    /// `begin_insert_rows`/`begin_remove_rows` before committing. Rows match
+    /// by canonical JID, so a chat that converged onto its canonical side
+    /// (learned LID∼PN mapping) updates in place instead of duplicating.
+    /// Filter-aware (M-I12): rows that left the active filter — and
+    /// deleted rows — plan a targeted `Remove`; only matching new rows
+    /// insert. The wrapper applies the same plan on filtered views, so
+    /// a flush no longer resets the window whenever a filter is set.
+    pub fn plan_upsert(&self, conn: &Connection, jid: &str) -> UpsertPlan {
+        let canon = chats::resolve_canonical(conn, jid);
+        let held = self.held_index(conn, &canon);
+        let Some(row) = Self::read_one(conn, &canon) else {
+            return held.map_or(UpsertPlan::Missing, |idx| UpsertPlan::Remove { idx });
+        };
+        if !self.matches_filters(conn, &row) {
+            return held.map_or(UpsertPlan::Missing, |idx| UpsertPlan::Remove { idx });
+        }
+        match held {
+            Some(idx) => UpsertPlan::Update { row, idx },
+            None => {
+                let pos = self
+                    .rows
+                    .iter()
+                    .position(|e| sort_key(&row) > sort_key(e))
+                    .unwrap_or(self.rows.len());
+                UpsertPlan::Insert { row, pos }
+            }
+        }
     }
 
     /// Commit a plan, recording the single Qt primitive the wrapper must emit.
@@ -959,7 +1031,40 @@ impl ChatListState {
                     last: pos as i32,
                 });
             }
+            UpsertPlan::Remove { idx } => {
+                self.rows.remove(idx);
+                self.ops.push(ModelOp::BeginRemoveRows {
+                    first: idx as i32,
+                    last: idx as i32,
+                });
+            }
         }
+    }
+
+    /// Re-read every held row's label chips in one batched query
+    /// (M-I12: the `LabelsChanged` delta carries no JID, so without a
+    /// label filter the targeted answer is refreshing the chips of
+    /// the rows already held). One `DataChanged` op per changed row.
+    pub fn refresh_label_chips(&mut self, conn: &Connection) -> Vec<ModelOp> {
+        let jids: Vec<String> = self.rows.iter().map(|r| r.canon_jid.clone()).collect();
+        let by_chat = crate::store::labels::labels_for_chats(conn, &jids);
+        let mut changed = Vec::new();
+        for (idx, row) in self.rows.iter_mut().enumerate() {
+            let labels = by_chat.get(&row.canon_jid).cloned().unwrap_or_default();
+            let names: Vec<String> = labels.iter().map(|l| l.name.clone()).collect();
+            let colors: Vec<String> = labels.iter().map(|l| l.color.clone()).collect();
+            if names != row.label_names || colors != row.label_colors {
+                row.label_names = names;
+                row.label_colors = colors;
+                let op = ModelOp::DataChanged {
+                    first: idx as i32,
+                    last: idx as i32,
+                };
+                self.ops.push(op);
+                changed.push(op);
+            }
+        }
+        changed
     }
 
     /// Drain the recorded Qt primitives (one entry per applied delta at most).
@@ -970,8 +1075,7 @@ impl ChatListState {
     /// Collect the chat JIDs an event may have changed; the Qt wrapper plans
     /// one upsert per JID. Empty for events this model ignores. Task 13
     /// app-state events refresh like any `ChatUpserted`; `ChatDeleted`
-    /// triggers a full reload instead (the row is gone, so an upsert would
-    /// plan `Missing` and leave the stale row behind).
+    /// plans a targeted remove of the held row (M-I12).
     pub fn jids_for_event(ev: &DomainEvent) -> Vec<String> {
         match ev {
             DomainEvent::Delta(ModelDelta::ChatUpserted { jid }) => vec![jid.clone()],
@@ -1049,6 +1153,17 @@ pub mod qobject {
         #[inherit]
         #[cxx_name = "endInsertRows"]
         unsafe fn end_insert_rows(self: Pin<&mut ChatListModel>);
+        #[inherit]
+        #[cxx_name = "beginRemoveRows"]
+        unsafe fn begin_remove_rows(
+            self: Pin<&mut ChatListModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        #[inherit]
+        #[cxx_name = "endRemoveRows"]
+        unsafe fn end_remove_rows(self: Pin<&mut ChatListModel>);
         #[inherit]
         #[cxx_name = "beginResetModel"]
         unsafe fn begin_reset_model(self: Pin<&mut ChatListModel>);
@@ -1392,6 +1507,21 @@ impl qobject::ChatListModel {
                     self.as_mut().end_insert_rows();
                 }
             }
+            UpsertPlan::Remove { idx } => {
+                let at = idx as i32;
+                let invalid = QModelIndex::default();
+                unsafe {
+                    self.as_mut().begin_remove_rows(&invalid, at, at);
+                }
+                self.as_mut()
+                    .rust_mut()
+                    .state
+                    .commit_upsert(UpsertPlan::Remove { idx });
+                let _ = self.as_mut().rust_mut().state.take_ops();
+                unsafe {
+                    self.as_mut().end_remove_rows();
+                }
+            }
         }
     }
 
@@ -1482,27 +1612,38 @@ impl qobject::ChatListModel {
         // never calls `db.set`/`db.clear` (only `forget_db` does, and it
         // already returned above).
         let conn: &Connection = unsafe { &*ptr };
-        // A delete removes the row: a per-row upsert would plan `Missing`
-        // and leave the stale row behind, so reload the whole window. A
-        // non-All filter already reloads for the same reason.
-        let deleted = events
-            .iter()
-            .any(|ev| matches!(ev, DomainEvent::ChatDeleted { .. }));
-        // A label change (Task 31) can add/drop chips on any row (and
-        // membership in the label filter), so it reloads like a delete.
+        // M-I12 targeted flush: every event applies through the
+        // filter-aware planner (deletes and rows leaving the active
+        // filter plan a remove; only matching rows insert), so a
+        // filtered view updates in place instead of resetting. The one
+        // reset left: a label change while the label filter is active
+        // — membership can turn on chats the view does not hold, and
+        // the delta carries no JID to target.
         let labels_changed = events
             .iter()
             .any(|ev| matches!(ev, DomainEvent::Delta(ModelDelta::LabelsChanged)));
-        let needs_reset = self.as_mut().rust_mut().state.filter() != ChatFilter::All
-            || !self.as_mut().rust_mut().state.label_filter().is_empty()
-            || deleted
-            || labels_changed;
-        if needs_reset {
+        if labels_changed && !self.as_mut().rust_mut().state.label_filter().is_empty() {
             self.as_mut().reload_reset(conn);
             return;
         }
         for ev in &events {
             self.as_mut().apply_one(conn, ev);
+        }
+        if labels_changed {
+            // No label filter: refresh the held rows' chips in one
+            // batched read (one dataChanged per changed row).
+            let ops = self.as_mut().rust_mut().state.refresh_label_chips(conn);
+            let _ = self.as_mut().rust_mut().state.take_ops();
+            let invalid = QModelIndex::default();
+            for op in ops {
+                if let ModelOp::DataChanged { first, last } = op {
+                    unsafe {
+                        let top = self.as_mut().index(first, 0, &invalid);
+                        let bottom = self.as_mut().index(last, 0, &invalid);
+                        self.as_mut().data_changed(&top, &bottom);
+                    }
+                }
+            }
         }
         self.as_mut().sync_totals(conn);
         tray::set_unread(chats::total_unread(conn));
@@ -3029,9 +3170,8 @@ mod tests {
 
     #[test]
     fn upsert_plan_misses_a_deleted_chat() {
-        // Regression doc for the delete path: the row is gone, so the
-        // per-row planner reports `Missing` — which is why `flush_backlog`
-        // reloads the window on `ChatDeleted` instead of applying upserts.
+        // M-I12: the row is gone from the store, so a held row plans a
+        // targeted remove (no window reset on the delete path).
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         chats::upsert_chat(&conn, &chat("a@x", 1, 10));
@@ -3039,6 +3179,98 @@ mod tests {
         s.replace(&conn);
         assert_eq!(s.rows().len(), 1);
         chats::delete_chat_row(&conn, "a@x");
-        assert!(matches!(s.plan_upsert(&conn, "a@x"), UpsertPlan::Missing));
+        let plan = s.plan_upsert(&conn, "a@x");
+        assert!(matches!(plan, UpsertPlan::Remove { idx: 0 }), "{plan:?}");
+        s.commit_upsert(plan);
+        assert!(s.rows().is_empty());
+        assert_eq!(
+            s.take_ops(),
+            [ModelOp::BeginRemoveRows { first: 0, last: 0 }]
+        );
+        // Not held and not stored: still nothing to do.
+        assert!(matches!(
+            s.plan_upsert(&conn, "ghost@x"),
+            UpsertPlan::Missing
+        ));
+    }
+
+    #[test]
+    fn plan_upsert_canonical_queries_stay_o1_in_held_rows() {
+        // M-I12: matching a held row compares cached canonical strings,
+        // never re-resolves per held row. Comparative form: the counted
+        // statements for one upsert must not grow with the window.
+        let counted = |n_rows: usize| -> u64 {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+            for i in 0..n_rows {
+                chats::upsert_chat(
+                    &conn,
+                    &chat(&format!("user{i}@s.whatsapp.net"), 1, 100 - i as i64),
+                );
+            }
+            let mut s = ChatListState::new();
+            s.replace(&conn);
+            assert_eq!(s.rows().len(), n_rows);
+            crate::store::test_reset_query_count();
+            let plan = s.plan_upsert(&conn, "user0@s.whatsapp.net");
+            assert!(matches!(plan, UpsertPlan::Update { .. }));
+            crate::store::test_query_count()
+        };
+        let small = counted(3);
+        let large = counted(30);
+        assert!(
+            large <= small + 2,
+            "canonical queries grew with the window: 3 rows={small}, 30 rows={large}"
+        );
+    }
+
+    #[test]
+    fn filtered_upsert_removes_rows_leaving_the_filter() {
+        // M-I12: on the Unread filter a row whose unread cleared leaves
+        // the view through one targeted remove, not a full reset.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        chats::upsert_chat(&conn, &chat("a@x", 2, 30));
+        chats::upsert_chat(&conn, &chat("b@x", 1, 20));
+        let mut s = ChatListState::new();
+        s.set_filter(ChatFilter::Unread);
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 2);
+        // a@x becomes read: it no longer matches the Unread filter.
+        // (Direct UPDATE: `upsert_chat` deliberately never lowers unread
+        // on replay.)
+        conn.execute("UPDATE chats SET unread = 0 WHERE jid = 'a@x'", [])
+            .unwrap();
+        let plan = s.plan_upsert(&conn, "a@x");
+        assert!(matches!(plan, UpsertPlan::Remove { idx: 0 }), "{plan:?}");
+        s.commit_upsert(plan);
+        assert_eq!(
+            s.rows().iter().map(|r| r.jid.clone()).collect::<Vec<_>>(),
+            ["b@x"]
+        );
+        assert_eq!(
+            s.take_ops(),
+            [ModelOp::BeginRemoveRows { first: 0, last: 0 }]
+        );
+    }
+
+    #[test]
+    fn filtered_upsert_inserts_only_matching_new_rows() {
+        // M-I12: on the Unread filter a newly matching chat inserts;
+        // a non-matching one is ignored until a reset would show it.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        chats::upsert_chat(&conn, &chat("a@x", 1, 10));
+        let mut s = ChatListState::new();
+        s.set_filter(ChatFilter::Unread);
+        s.replace(&conn);
+        chats::upsert_chat(&conn, &chat("n@x", 3, 99));
+        let plan = s.plan_upsert(&conn, "n@x");
+        assert!(
+            matches!(plan, UpsertPlan::Insert { pos: 0, .. }),
+            "{plan:?}"
+        );
+        chats::upsert_chat(&conn, &chat("r@x", 0, 98));
+        assert!(matches!(s.plan_upsert(&conn, "r@x"), UpsertPlan::Missing));
     }
 }
