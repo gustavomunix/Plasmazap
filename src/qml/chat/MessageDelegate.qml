@@ -39,8 +39,6 @@ Item {
     // `caption` is the message body (empty for stickers/voice notes).
     signal mediaOpenRequested(string msgId, string kind, string mediaId, string mediaUrl, string caption)
     signal mediaDownloadRequested(string mediaId)
-    // Task 34 order detail refresh (FetchOrder runs behind this).
-    signal orderFetchRequested(string msgId)
 
     required property string msgId
     required property string sender
@@ -359,7 +357,6 @@ Item {
                         message: message.richData.message ?? ""
                         itemCount: message.richData.itemCount ?? 0
                         totalText: message.richData.totalText ?? ""
-                        onFetchRequested: message.orderFetchRequested(message.msgId)
                     }
 
                     Rich.ViewOnceContent {

@@ -152,6 +152,7 @@ pub mod qobject {
         #[qproperty(QString, profile_description)]
         #[qproperty(QString, profile_cover_url)]
         #[qproperty(QString, profile_avatar_url)]
+        #[qproperty(QString, catalog_error)]
         type BusinessModel = super::BusinessModelRust;
 
         #[inherit]
@@ -209,6 +210,7 @@ pub struct BusinessModelRust {
     profile_description: QString,
     profile_cover_url: QString,
     profile_avatar_url: QString,
+    catalog_error: QString,
 }
 
 impl Default for BusinessModelRust {
@@ -223,6 +225,7 @@ impl Default for BusinessModelRust {
             profile_description: QString::default(),
             profile_cover_url: QString::default(),
             profile_avatar_url: QString::default(),
+            catalog_error: QString::default(),
         }
     }
 }
@@ -316,10 +319,16 @@ impl qobject::BusinessModel {
             return;
         }
         let current = self.as_mut().rust_mut().current_jid.clone();
+        let failed = events.iter().find_map(|ev| match ev {
+            DomainEvent::Delta(ModelDelta::BusinessFailed { jid, message }) if *jid == current => {
+                Some(message.clone())
+            }
+            _ => None,
+        });
         let hit = events.iter().any(|ev| {
             matches!(ev, DomainEvent::Delta(ModelDelta::BusinessChanged { jid }) if *jid == current)
         });
-        if !hit {
+        if !hit && failed.is_none() {
             return;
         }
         let Some(ptr) = self.as_mut().db_ptr() else {
@@ -328,6 +337,14 @@ impl qobject::BusinessModel {
         // SAFETY: cached handle; reload never sets/clears it.
         let conn: &Connection = unsafe { &*ptr };
         self.as_mut().reload_current(conn);
+        match failed {
+            Some(message) => {
+                self.as_mut().set_catalog_error(QString::from(&message));
+            }
+            None => {
+                self.as_mut().set_catalog_error(QString::default());
+            }
+        }
     }
 
     fn open_database(mut self: Pin<&mut Self>, path: &QString, key_hex: &QString) -> bool {

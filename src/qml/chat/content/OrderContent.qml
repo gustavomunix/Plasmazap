@@ -2,8 +2,10 @@
 // Order bubble card (Task 34): WhatsApp order-message idiom on the
 // Kaidan bubble structure — cart icon, title/message, a status pill,
 // item count and total from the `richData`/`orderId`/`orderStatus`
-// model roles. Refresh rides `fetchRequested` (the delegate forwards
-// it; the detail fetch lands as `OrderReady` and refreshes the row).
+// model roles. Display-only in this wave: the live detail refresh
+// (`FetchOrder` -> `OrderReady`) exists in the backend but has no
+// ChatPage wiring yet, so there is deliberately no refresh button
+// until that lot lands (r0 fix round).
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -18,8 +20,6 @@ ColumnLayout {
     property string message: ""
     property int itemCount: 0
     property string totalText: ""
-
-    signal fetchRequested()
 
     function statusText() {
         switch (root.orderStatus) {
@@ -107,14 +107,6 @@ ColumnLayout {
             font.weight: Font.Medium
             text: root.totalText
             visible: root.totalText !== ""
-        }
-
-        QQC2.Button {
-            flat: true
-            icon.name: "view-refresh"
-            text: i18nc("@action:button", "Refresh order")
-            visible: root.orderId !== ""
-            onClicked: root.fetchRequested()
         }
     }
 }

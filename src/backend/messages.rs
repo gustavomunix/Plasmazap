@@ -533,6 +533,13 @@ pub enum ModelDelta {
     BusinessChanged {
         jid: String,
     },
+    /// Task 34 fix round: a live business fetch failed for `jid`
+    /// (e.g. peer catalog needs a visitor token); `message` is
+    /// user-facing and carries no secrets.
+    BusinessFailed {
+        jid: String,
+        message: String,
+    },
     OrderReady {
         chat: String,
         msg_id: String,

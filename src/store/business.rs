@@ -28,8 +28,10 @@ pub struct CatalogProductRow {
     pub image_url: Option<String>,
 }
 
-/// Insert or refresh one cached profile (keyed by JID).
+/// Insert or refresh one cached profile (keyed by canonical JID, like
+/// every lookup). Never logs the JID (it can carry a phone number).
 pub fn upsert_business_profile(conn: &Connection, row: &BusinessProfileRow) {
+    let canon = super::chats::resolve_canonical(conn, &row.jid);
     if let Err(e) = conn.execute(
         "INSERT INTO business_profiles(jid, name, description, cover_id)
          VALUES (?1, ?2, ?3, ?4)
@@ -37,9 +39,9 @@ pub fn upsert_business_profile(conn: &Connection, row: &BusinessProfileRow) {
            name = excluded.name,
            description = excluded.description,
            cover_id = excluded.cover_id",
-        rusqlite::params![row.jid, row.name, row.description, row.cover_id],
+        rusqlite::params![canon, row.name, row.description, row.cover_id],
     ) {
-        log::warn!("upsert_business_profile failed for {}: {e}", row.jid);
+        log::warn!("upsert_business_profile failed: {e}");
     }
 }
 
@@ -78,7 +80,7 @@ pub fn upsert_products(conn: &Connection, jid: &str, products: &[CatalogProductR
                image_url = excluded.image_url",
             rusqlite::params![p.id, canon, p.title, p.price_text, p.image_url],
         ) {
-            log::warn!("upsert_products failed for {}: {e}", p.id);
+            log::warn!("upsert_products failed: {e}");
         }
     }
 }

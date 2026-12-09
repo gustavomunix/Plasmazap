@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use whatsapp_rust::BusinessError;
 use whatsapp_rust::CatalogOptions;
 use whatsapp_rust::CollectionOptions;
 use whatsapp_rust::Jid;
@@ -52,12 +53,14 @@ pub struct OrderDetail {
     pub item_count: i64,
 }
 
-/// Format a thousandths-scaled amount (`Price.amount_1000`) for display:
-/// `12990` + `USD` -> `"USD 12.99"`, no currency -> `"12.99"`.
+/// Format a thousandths-scaled amount (`Price.amount_1000`) for display,
+/// rounded to hundredths (half up, with carry): `12990` + `USD` ->
+/// `"USD 12.99"`, `12999` -> `"13.00"`, no currency -> `"12.99"`.
 pub fn format_price_text(amount_1000: i64, currency: Option<&str>) -> String {
     let sign = if amount_1000 < 0 { "-" } else { "" };
     let abs = amount_1000.unsigned_abs();
-    let amount = format!("{}.{:02}", abs / 1000, (abs % 1000) / 10);
+    let cents = (abs + 5) / 10;
+    let amount = format!("{}.{:02}", cents / 100, cents % 100);
     match currency.filter(|c| !c.is_empty()) {
         Some(cur) => format!("{sign}{cur} {amount}"),
         None => format!("{sign}{amount}"),
@@ -72,7 +75,7 @@ pub fn translate_order(m: &wa::Message) -> Option<OrderCard> {
         Some(wa::message::order_message::OrderStatus::INQUIRY) => "INQUIRY",
         Some(wa::message::order_message::OrderStatus::ACCEPTED) => "ACCEPTED",
         Some(wa::message::order_message::OrderStatus::DECLINED) => "DECLINED",
-        Some(_) => "",
+        Some(_) => "UNKNOWN",
         None => "",
     };
     let total_text = o
@@ -145,6 +148,22 @@ pub trait BusinessLink: Send + Sync {
         order_id: &str,
         token: &str,
     ) -> Result<OrderDetail, String>;
+    /// Live business-profile description (`Client::get_business_profile`;
+    /// the pinned profile type carries no name/cover fields), if any.
+    async fn fetch_profile_description(&self, jid: &str) -> Result<Option<String>, String>;
+}
+
+/// Page cap for the live-fetch pagination loops (safety bound only).
+const MAX_CATALOG_PAGES: usize = 50;
+
+/// User-facing mapping for a crate business error (no secrets in either
+/// form): the visitor-token case is a scope limit, not a transport fault.
+fn map_business_error(e: BusinessError) -> String {
+    if matches!(e, BusinessError::CatalogVisitorTokenRequired) {
+        "Catalog viewing is unavailable for this business yet (visitor token required).".into()
+    } else {
+        e.to_string()
+    }
 }
 
 /// Live [`BusinessLink`] over `whatsapp_rust::client::Client`.
@@ -188,39 +207,60 @@ impl BusinessLink for ClientBusinessLink {
         let parsed: Jid = jid
             .parse()
             .map_err(|e| format!("invalid business JID: {e}"))?;
-        let mut opts = CatalogOptions::default();
-        if !after.is_empty() {
-            opts = opts.with_after(after.to_string());
+        // Follow `after_cursor` to the last page so one fetch caches the
+        // whole catalog (capped); peer reads still need a visitor token
+        // in the crate, mapped honestly by `map_business_error`.
+        let mut cursor = after.to_string();
+        let mut rows = Vec::new();
+        for _ in 0..MAX_CATALOG_PAGES {
+            let mut opts = CatalogOptions::default();
+            if !cursor.is_empty() {
+                opts = opts.with_after(cursor.clone());
+            }
+            let catalog = self
+                .client
+                .business()
+                .get_catalog(&parsed, &opts)
+                .await
+                .map_err(map_business_error)?;
+            rows.extend(catalog.products.iter().map(|p| product_row(jid, p)));
+            match catalog.after_cursor {
+                Some(c) if !c.is_empty() => cursor = c,
+                _ => break,
+            }
         }
-        let catalog = self
-            .client
-            .business()
-            .get_catalog(&parsed, &opts)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(catalog
-            .products
-            .iter()
-            .map(|p| product_row(jid, p))
-            .collect())
+        Ok(rows)
     }
 
     async fn fetch_collections(&self, jid: &str) -> Result<Vec<CatalogProductRow>, String> {
         let parsed: Jid = jid
             .parse()
             .map_err(|e| format!("invalid business JID: {e}"))?;
-        let opts = CollectionOptions::default();
-        let collections = self
-            .client
-            .business()
-            .get_collections(&parsed, &opts)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(collections
-            .collections
-            .iter()
-            .flat_map(|c| c.products.iter().map(|p| product_row(jid, p)))
-            .collect())
+        let mut cursor = String::new();
+        let mut rows = Vec::new();
+        for _ in 0..MAX_CATALOG_PAGES {
+            let mut opts = CollectionOptions::default();
+            if !cursor.is_empty() {
+                opts = opts.with_after(cursor.clone());
+            }
+            let collections = self
+                .client
+                .business()
+                .get_collections(&parsed, &opts)
+                .await
+                .map_err(map_business_error)?;
+            rows.extend(
+                collections
+                    .collections
+                    .iter()
+                    .flat_map(|c| c.products.iter().map(|p| product_row(jid, p))),
+            );
+            match collections.after_cursor {
+                Some(c) if !c.is_empty() => cursor = c,
+                _ => break,
+            }
+        }
+        Ok(rows)
     }
 
     async fn fetch_order(
@@ -249,6 +289,17 @@ impl BusinessLink for ClientBusinessLink {
             item_count: order.products.len() as i64,
         })
     }
+
+    async fn fetch_profile_description(&self, jid: &str) -> Result<Option<String>, String> {
+        let parsed: Jid = jid
+            .parse()
+            .map_err(|e| format!("invalid business JID: {e}"))?;
+        match self.client.get_business_profile(&parsed).await {
+            Ok(Some(p)) if !p.description.is_empty() => Ok(Some(p.description)),
+            Ok(_) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 /// Owned inputs for one async business execution.
@@ -258,11 +309,19 @@ pub struct BusinessDeps {
     pub sink: Arc<dyn EventSink>,
 }
 
+/// True when a profile row carries no displayable field at all (a blank
+/// cached row must never shadow the contacts/chat synthesis below).
+fn profile_is_blank(row: &BusinessProfileRow) -> bool {
+    row.name.is_empty() && row.description.is_empty() && row.cover_id.is_none()
+}
+
 /// Profile for `jid` from the local cache: the cached business row when
-/// present, else synthesized from `contacts` (`business_name`/`about`)
-/// and the chat name. Always returns a row (fields may be empty).
+/// present and non-blank, else synthesized from `contacts`
+/// (`business_name`/`about`) and the chat name.
 fn profile_from_store(conn: &rusqlite::Connection, jid: &str) -> BusinessProfileRow {
-    if let Some(cached) = crate::store::business::get_profile(conn, jid) {
+    if let Some(cached) = crate::store::business::get_profile(conn, jid)
+        && !profile_is_blank(&cached)
+    {
         return cached;
     }
     let canon = crate::store::chats::resolve_canonical(conn, jid);
@@ -301,25 +360,46 @@ pub async fn run_business_command(
 ) -> Result<Option<ModelDelta>, ErrorCode> {
     match cmd {
         Command::FetchBusinessProfile { jid } => {
-            let row = {
+            let mut row = {
                 let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
-                let row = profile_from_store(&conn, &jid);
-                crate::store::business::upsert_business_profile(&conn, &row);
-                row
+                profile_from_store(&conn, &jid)
             };
+            // Live description (`get_business_profile`) wins when present;
+            // a failed live read keeps the cached synthesis.
+            if let Ok(Some(desc)) = deps.link.fetch_profile_description(&jid).await
+                && !desc.is_empty()
+            {
+                row.description = desc;
+            }
+            if !profile_is_blank(&row) {
+                let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::business::upsert_business_profile(&conn, &row);
+            }
             let delta = ModelDelta::BusinessChanged { jid: row.jid };
             deps.sink.emit(DomainEvent::Delta(delta.clone()));
             Ok(Some(delta))
         }
         Command::FetchCatalog { jid, after } => {
-            let catalog = deps
-                .link
-                .fetch_catalog(&jid, &after)
-                .await
-                .map_err(|_| ErrorCode::Link)?;
+            let catalog = match deps.link.fetch_catalog(&jid, &after).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let delta = ModelDelta::BusinessFailed {
+                        jid: jid.clone(),
+                        message: e,
+                    };
+                    deps.sink.emit(DomainEvent::Delta(delta.clone()));
+                    return Ok(Some(delta));
+                }
+            };
             // Collections ride along best-effort (same token usually);
             // a catalog already fetched stays cached when they fail.
-            let collections = deps.link.fetch_collections(&jid).await.unwrap_or_default();
+            let collections = match deps.link.fetch_collections(&jid).await {
+                Ok(c) => c,
+                Err(e) => {
+                    log::warn!("business collections fetch failed: {e}");
+                    Vec::new()
+                }
+            };
             {
                 let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
                 crate::store::business::upsert_products(&conn, &jid, &catalog);
@@ -340,7 +420,7 @@ pub async fn run_business_command(
                 (row.chat, card)
             };
             let seller = if card.seller_jid.is_empty() {
-                chat.clone()
+                row_chat.clone()
             } else {
                 card.seller_jid.clone()
             };
@@ -357,10 +437,11 @@ pub async fn run_business_command(
             }
             {
                 let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE messages SET content_blob = ?1 WHERE chat = ?2 AND id = ?3",
-                    rusqlite::params![order_blob(&card), row_chat, msg_id],
-                );
+                    rusqlite::params![order_blob(&card), &row_chat, &msg_id],
+                )
+                .map_err(|_| ErrorCode::Storage)?;
             }
             let delta = ModelDelta::OrderReady {
                 chat: row_chat,
@@ -384,11 +465,13 @@ pub fn handle_command(
     match cmd {
         Command::FetchBusinessProfile { jid } => {
             let Some(db) = store else {
-                return Ok(None);
+                return Err(ErrorCode::Unsupported);
             };
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
             let row = profile_from_store(&conn, &jid);
-            crate::store::business::upsert_business_profile(&conn, &row);
+            if !profile_is_blank(&row) {
+                crate::store::business::upsert_business_profile(&conn, &row);
+            }
             Ok(Some(ModelDelta::BusinessChanged { jid: row.jid }))
         }
         _ => Err(ErrorCode::Unsupported),
@@ -409,8 +492,14 @@ pub fn on_business_status_update(
         jid: jid.clone(),
         ..Default::default()
     });
-    if let Some(name) = ev.verified_name.clone().filter(|n| !n.is_empty()) {
-        row.name = name;
+    let name = ev.verified_name.clone().filter(|n| !n.is_empty());
+    if let Some(name) = &name {
+        row.name = name.clone();
+    }
+    // Nothing changed and nothing cached: never upsert a blank row (it
+    // would shadow the contacts/chat synthesis forever).
+    if existing.is_none() && name.is_none() {
+        return None;
     }
     if existing.as_ref() == Some(&row) {
         return None;
@@ -471,10 +560,43 @@ mod tests {
             _order_id: &str,
             _token: &str,
         ) -> Result<OrderDetail, String> {
+            // Distinct from the blob fixture so the rewrite is observable.
             Ok(OrderDetail {
-                total_text: "USD 12.99".into(),
-                item_count: 2,
+                total_text: "USD 20.00".into(),
+                item_count: 3,
             })
+        }
+        async fn fetch_profile_description(&self, _jid: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+    }
+
+    struct FailingLink;
+    #[async_trait::async_trait]
+    impl BusinessLink for FailingLink {
+        async fn fetch_catalog(
+            &self,
+            _jid: &str,
+            _after: &str,
+        ) -> Result<Vec<CatalogProductRow>, String> {
+            Err(
+                "Catalog viewing is unavailable for this business yet (visitor token required)."
+                    .into(),
+            )
+        }
+        async fn fetch_collections(&self, _jid: &str) -> Result<Vec<CatalogProductRow>, String> {
+            Err("visitor token required".into())
+        }
+        async fn fetch_order(
+            &self,
+            _jid: &str,
+            _order_id: &str,
+            _token: &str,
+        ) -> Result<OrderDetail, String> {
+            Err("visitor token required".into())
+        }
+        async fn fetch_profile_description(&self, _jid: &str) -> Result<Option<String>, String> {
+            Ok(None)
         }
     }
 
@@ -572,6 +694,102 @@ mod tests {
         assert!(translate_order(&wa::Message::default()).is_none());
         assert_eq!(format_price_text(12_990, Some("USD")), "USD 12.99");
         assert_eq!(format_price_text(3_500, None), "3.50");
+        // Rounding (half up with carry), not truncation (r0 Important 6).
+        assert_eq!(format_price_text(12_999, Some("USD")), "USD 13.00");
+        assert_eq!(format_price_text(1_005, None), "1.01");
+        assert_eq!(format_price_text(999, None), "1.00");
+    }
+
+    #[tokio::test]
+    async fn business_order_mock() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let card = translate_order(&order_msg()).unwrap();
+        assert!(crate::store::messages::upsert_message(
+            &conn,
+            &crate::store::messages::MessageRow {
+                chat: JID.into(),
+                id: "o1".into(),
+                sender: JID.into(),
+                ts: 7,
+                kind: "order".into(),
+                body: card.title.clone(),
+                content_blob: Some(order_blob(&card)),
+                ..Default::default()
+            }
+        ));
+        let (deps, events) = deps(conn);
+        let delta = run_business_command(
+            &deps,
+            Command::FetchOrder {
+                chat: JID.into(),
+                msg_id: "o1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            delta,
+            Some(ModelDelta::OrderReady {
+                chat: JID.into(),
+                msg_id: "o1".into()
+            })
+        );
+        let c = deps.db.lock().unwrap();
+        let row = crate::store::messages::message_by_id(&c, JID, "o1").expect("order row");
+        let updated = parse_order_blob(row.content_blob.as_deref()).expect("blob rewritten");
+        assert_eq!(
+            updated.total_text, "USD 20.00",
+            "detail total replaces blob total"
+        );
+        assert_eq!(updated.item_count, 3);
+        assert_eq!(updated.order_id, "ORDER-9", "identity fields preserved");
+        assert_eq!(updated.token, "tok-9", "token preserved for later fetches");
+        drop(c);
+        assert!(
+            events.lock().unwrap().iter().any(|e| matches!(
+                e,
+                DomainEvent::Delta(ModelDelta::OrderReady { msg_id, .. }) if msg_id == "o1"
+            )),
+            "OrderReady delta must reach the sink"
+        );
+    }
+
+    #[tokio::test]
+    async fn business_catalog_error_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let deps = BusinessDeps {
+            db: Arc::new(Mutex::new(conn)),
+            link: Arc::new(FailingLink),
+            sink: Arc::new(VecSink(events.clone())),
+        };
+        let delta = run_business_command(
+            &deps,
+            Command::FetchCatalog {
+                jid: JID.into(),
+                after: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            delta,
+            Some(ModelDelta::BusinessFailed {
+                jid: JID.into(),
+                message:
+                    "Catalog viewing is unavailable for this business yet (visitor token required)."
+                        .into(),
+            })
+        );
+        assert!(
+            events.lock().unwrap().iter().any(|e| matches!(
+                e,
+                DomainEvent::Delta(ModelDelta::BusinessFailed { jid, .. }) if jid == JID
+            )),
+            "BusinessFailed delta must reach the sink"
+        );
     }
 
     #[test]
@@ -581,6 +799,24 @@ mod tests {
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         let db: SharedDb = Arc::new(Mutex::new(conn));
         let jid: whatsapp_rust::Jid = JID.parse().unwrap();
+        // Nameless first event (e.g. ProductsUpdated): no blank-row
+        // poisoning — nothing cached, no delta (r0 Important 4).
+        let nameless = BusinessStatusUpdate::builder()
+            .jid(jid.clone())
+            .update_type(BusinessUpdateType::ProductsUpdated)
+            .timestamp(whatsapp_rust::wacore::time::from_secs(1_700_000_000).unwrap())
+            .product_ids(vec!["p1".into()])
+            .collection_ids(vec![])
+            .subscriptions(vec![])
+            .build();
+        assert_eq!(on_business_status_update(&nameless, &db), None);
+        {
+            let c = db.lock().unwrap();
+            assert!(
+                get_profile(&c, JID).is_none(),
+                "nameless event must not cache a blank profile"
+            );
+        }
         let ev = BusinessStatusUpdate::builder()
             .jid(jid)
             .update_type(BusinessUpdateType::VerifiedNameChanged)

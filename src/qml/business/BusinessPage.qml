@@ -4,7 +4,11 @@
 // description) over the `BusinessModel` profile properties, then the
 // cached catalog products as list rows. Set `businessJid` to load a
 // business; empty shows the placeholder. Own-business edit is a later
-// wave (no business-account onboarding here).
+// wave (no business-account onboarding here). No cover banner: the
+// pinned crate's business-profile read carries no cover field, so the
+// `coverUrl` role stays empty until a read API exists (r0 fix round).
+// Peer catalog failures (visitor token) surface in the inline error
+// instead of an silently empty list.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -37,17 +41,6 @@ Kirigami.ScrollablePage {
 
     ColumnLayout {
         spacing: Kirigami.Units.largeSpacing
-
-        // Cover banner (Kaidan details-header idiom: full-width image
-        // above the centered identity block).
-        Image {
-            Layout.fillWidth: true
-            Layout.preferredHeight: Kirigami.Units.gridUnit * 6
-            Layout.bottomMargin: -Kirigami.Units.largeSpacing
-            fillMode: Image.PreserveAspectCrop
-            source: businessModel.profile_cover_url
-            visible: businessModel.profile_cover_url !== ""
-        }
 
         Elements.Avatar {
             Layout.alignment: Qt.AlignHCenter
@@ -94,11 +87,18 @@ Kirigami.ScrollablePage {
             visible: page.businessJid !== ""
         }
 
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            type: Kirigami.MessageType.Error
+            text: businessModel.catalog_error
+            visible: businessModel.catalog_error !== ""
+        }
+
         ListView {
             Layout.fillWidth: true
-            Layout.preferredHeight: contentHeight
+            Layout.preferredHeight: Math.min(contentHeight, Kirigami.Units.gridUnit * 24)
             model: businessModel
-            interactive: false
+            interactive: true
 
             delegate: QQC2.ItemDelegate {
                 required property var model
