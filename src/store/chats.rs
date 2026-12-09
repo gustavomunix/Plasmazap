@@ -127,10 +127,10 @@ pub fn ensure_dm_chat(conn: &Connection, input: &str, saved_name: &str) -> Optio
             .unwrap_or(None);
         if stored.as_deref().unwrap_or("").is_empty() {
             let mut contact = super::contacts::ContactRow {
-            jid: jid.clone(),
-            ..Default::default()
-        };
-        if let Some(row) = conn
+                jid: jid.clone(),
+                ..Default::default()
+            };
+            if let Some(row) = conn
                 .query_row(
                     "SELECT push_name, business_name, about, avatar_id, blocked, is_on_wa
                      FROM contacts WHERE jid = ?1",
