@@ -307,7 +307,7 @@ fn schedule_renewal(deps: &NewsletterDeps, jid: &str, window_secs: u64) {
                 };
                 schedule_renewal(&deps, &jid, next);
             }
-            Err(e) => log::warn!("newsletter live renewal failed for {jid}: {e}"),
+            Err(e) => log::warn!("newsletter live renewal failed: {e}"),
         }
     });
 }
@@ -317,7 +317,7 @@ fn schedule_renewal(deps: &NewsletterDeps, jid: &str, window_secs: u64) {
 async fn subscribe_best_effort(deps: &NewsletterDeps, parsed: &Jid) {
     match deps.link.subscribe_live_updates(parsed).await {
         Ok(window) => schedule_renewal(deps, &parsed.to_string(), window),
-        Err(e) => log::warn!("newsletter live subscription failed for {parsed}: {e}"),
+        Err(e) => log::warn!("newsletter live subscription failed: {e}"),
     }
 }
 
@@ -570,7 +570,7 @@ fn upsert_newsletter_message(
         )
         .map(|n| n == 1);
     if let Err(e) = &inserted {
-        log::warn!("newsletter message upsert failed for {chat}:{id}: {e}");
+        log::warn!("newsletter message upsert failed: {e}");
         return false;
     }
     // One statement: when the CASE reads the pre-update `last_ts` it
@@ -739,7 +739,7 @@ pub fn on_newsletter_live_update(
             rusqlite::params![canon, id],
         );
         if let Err(e) = out {
-            log::warn!("newsletter live placeholder failed for {canon}:{id}: {e}");
+            log::warn!("newsletter live placeholder failed: {e}");
         }
     }
     Some(ModelDelta::NewsletterChanged { jid })

@@ -35,8 +35,9 @@ pub enum MsgOp {
     DeleteForMe,
     /// React with `emoji`; empty removes our reaction.
     React { emoji: String },
-    /// Forward the target's body to `to_chat` as a new text message (media
-    /// blobs are not re-uploaded; the caption/body carries over).
+    /// Forward the target's body to `to_chat` as a new text message.
+    /// M-C1 (F5a): media rows are refused with an explicit error until
+    /// media re-upload lands — never silently sent as caption text.
     Forward { to_chat: String },
     /// Star (`true`) or unstar the target.
     Star { starred: bool },
@@ -97,6 +98,13 @@ fn target_row(db: &SharedDb, chat: &str, target_id: &str) -> Result<MessageRow, 
 pub async fn execute(deps: &OpDeps, chat: &str, target_id: &str, op: MsgOp) -> Result<(), String> {
     let canonical = canonical_chat(&deps.db, chat)?;
     let row = target_row(&deps.db, &canonical, target_id)?;
+    // M-C1 (F5a): forwarding a media row must not degrade to its caption
+    // text (the session arm would send `body` as a text message). Refuse
+    // before the link call so nothing is sent and nothing is inserted;
+    // the actor surfaces this as an explicit `Link` error.
+    if matches!(op, MsgOp::Forward { .. }) && (row.media_id.is_some() || row.kind != "text") {
+        return Err("cannot forward media yet".to_string());
+    }
     let call = MsgOpCall {
         chat: canonical.clone(),
         msg_id: target_id.to_string(),
@@ -621,6 +629,75 @@ mod tests {
             ev,
             DomainEvent::Delta(ModelDelta::MessagesInserted { chat, rows: 1 }) if chat == "b@s.whatsapp.net"
         )));
+    }
+
+    /// M-C1 (F5a): forwarding a media row errors explicitly before the
+    /// link call — nothing sent, nothing inserted in the destination.
+    #[tokio::test]
+    async fn forward_media_row_errors_and_inserts_nothing() {
+        let (_dir, db) = open_db();
+        {
+            let conn = db.lock().unwrap();
+            crate::store::chats::upsert_chat(
+                &conn,
+                &ChatRow {
+                    jid: "a@s.whatsapp.net".into(),
+                    kind: "dm".into(),
+                    ..ChatRow::default()
+                },
+            );
+            crate::store::media::insert_media(
+                &conn,
+                &crate::store::media::MediaRow {
+                    id: "mid-fwd".into(),
+                    mime: "image/jpeg".into(),
+                    size: 3,
+                    state: "remote".into(),
+                    ..Default::default()
+                },
+            );
+            upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: "a@s.whatsapp.net".to_string(),
+                    id: "img1".to_string(),
+                    sender: "a@s.whatsapp.net".to_string(),
+                    from_me: false,
+                    ts: 100,
+                    server_ts: 100,
+                    kind: "image".to_string(),
+                    body: "caption only".to_string(),
+                    media_id: Some("mid-fwd".to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        let link = Arc::new(FakeOps::default());
+        let (deps, _sink) = deps(&db, link.clone());
+        let err = execute(
+            &deps,
+            "a@s.whatsapp.net",
+            "img1",
+            MsgOp::Forward {
+                to_chat: "b@s.whatsapp.net".to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("media"), "{err}");
+        assert!(
+            link.calls.lock().unwrap().is_empty(),
+            "media forward must not reach the link"
+        );
+        let conn = db.lock().unwrap();
+        let dest: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages WHERE chat = 'b@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dest, 0, "nothing inserted in the destination chat");
     }
 
     #[tokio::test]

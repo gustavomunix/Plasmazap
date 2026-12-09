@@ -24,6 +24,7 @@ use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
+use super::media::UploadedMedia;
 use super::messages::history::SharedDb;
 use super::messages::{DomainEvent, ErrorCode, EventSink, ModelDelta, ReceiptMark};
 use crate::store::chats::resolve_canonical;
@@ -90,6 +91,19 @@ pub trait SendLink: Send + Sync {
         body: String,
         quoted_id: Option<String>,
     ) -> Result<String, SendError>;
+    /// Send one already-uploaded media object (M-C1, F5a): builds the
+    /// `wa::Message` media proto from `uploaded`'s CDN coordinates and
+    /// resolves to the server id. `caption` rides image/video/document
+    /// protos; audio/sticker carry none.
+    async fn send_media_message(
+        &self,
+        chat: &str,
+        kind: &str,
+        mime: &str,
+        caption: String,
+        quoted_id: Option<String>,
+        uploaded: &UploadedMedia,
+    ) -> Result<String, SendError>;
     /// Send read receipts for `(sender, id)` pairs, grouped per sender.
     async fn send_read_receipt(
         &self,
@@ -115,6 +129,18 @@ impl SendLink for NoLink {
         _chat: &str,
         _body: String,
         _quoted_id: Option<String>,
+    ) -> Result<String, SendError> {
+        Err(SendError::Link("not connected".to_string()))
+    }
+
+    async fn send_media_message(
+        &self,
+        _chat: &str,
+        _kind: &str,
+        _mime: &str,
+        _caption: String,
+        _quoted_id: Option<String>,
+        _uploaded: &UploadedMedia,
     ) -> Result<String, SendError> {
         Err(SendError::Link("not connected".to_string()))
     }
@@ -180,6 +206,24 @@ impl SendLink for ClientLink {
             .map_err(|e| SendError::Link(e.to_string()))
     }
 
+    async fn send_media_message(
+        &self,
+        chat: &str,
+        kind: &str,
+        mime: &str,
+        caption: String,
+        quoted_id: Option<String>,
+        uploaded: &UploadedMedia,
+    ) -> Result<String, SendError> {
+        let to = Self::parse_jid(chat)?;
+        let msg = build_media_message(kind, mime, caption, quoted_id, uploaded)?;
+        self.client
+            .send_message(to, msg)
+            .await
+            .map(|r| r.message_id.to_string())
+            .map_err(|e| SendError::Link(e.to_string()))
+    }
+
     async fn send_read_receipt(
         &self,
         chat: &str,
@@ -234,6 +278,100 @@ impl SendLink for ClientLink {
     }
 }
 
+/// Build the `wa::Message` media proto for one uploaded object (M-C1,
+/// F5a): CDN coordinates from `uploaded` (direct path, media key, both
+/// SHA-256s, length), `mime`/`caption` from the command. Field names
+/// verified against the pinned `waproto` definitions (`ImageMessage`,
+/// `VideoMessage`, `DocumentMessage`, `AudioMessage`, `StickerMessage`)
+/// and the intake classifier in `translate`. An unknown `kind` is an
+/// explicit link error — never a silent text send.
+pub fn build_media_message(
+    kind: &str,
+    mime: &str,
+    caption: String,
+    quoted_id: Option<String>,
+    up: &UploadedMedia,
+) -> Result<wa::Message, SendError> {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+    let ctx = quoted_id.map(|q| {
+        let mut c = wa::ContextInfo::default();
+        c.stanza_id = Some(q);
+        c
+    });
+    let url = (!up.url.is_empty()).then(|| up.url.clone());
+    let caption = (!caption.is_empty()).then_some(caption);
+    let mut msg = wa::Message::default();
+    match kind {
+        "image" => {
+            let mut m = wa::message::ImageMessage::default();
+            m.url = url;
+            m.mimetype = Some(mime.to_string());
+            m.caption = caption;
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_length = Some(up.file_length);
+            m.media_key = Some(up.media_key.to_vec());
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.direct_path = Some(up.direct_path.clone());
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.image_message = MessageField::some(m);
+        }
+        "video" => {
+            let mut m = wa::message::VideoMessage::default();
+            m.url = url;
+            m.mimetype = Some(mime.to_string());
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_length = Some(up.file_length);
+            m.media_key = Some(up.media_key.to_vec());
+            m.caption = caption;
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.direct_path = Some(up.direct_path.clone());
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.video_message = MessageField::some(m);
+        }
+        "document" => {
+            let mut m = wa::message::DocumentMessage::default();
+            m.url = url;
+            m.mimetype = Some(mime.to_string());
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_length = Some(up.file_length);
+            m.media_key = Some(up.media_key.to_vec());
+            m.caption = caption;
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.direct_path = Some(up.direct_path.clone());
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.document_message = MessageField::some(m);
+        }
+        "audio" => {
+            let mut m = wa::message::AudioMessage::default();
+            m.url = url;
+            m.mimetype = Some(mime.to_string());
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_length = Some(up.file_length);
+            m.media_key = Some(up.media_key.to_vec());
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.direct_path = Some(up.direct_path.clone());
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.audio_message = MessageField::some(m);
+        }
+        "sticker" => {
+            let mut m = wa::message::StickerMessage::default();
+            m.url = url;
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.media_key = Some(up.media_key.to_vec());
+            m.mimetype = Some(mime.to_string());
+            m.direct_path = Some(up.direct_path.clone());
+            m.file_length = Some(up.file_length);
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.sticker_message = MessageField::some(m);
+        }
+        other => {
+            return Err(SendError::Link(format!("unsupported media kind: {other}")));
+        }
+    }
+    Ok(msg)
+}
+
 /// Owned inputs for the send path (mirrors `ActorDeps`).
 #[derive(Clone)]
 pub struct SendDeps {
@@ -258,24 +396,88 @@ fn lock_db(deps: &SendDeps) -> std::sync::MutexGuard<'_, Connection> {
     deps.db.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Outcome of adopting the server id onto the optimistic pending row
+/// (M-I8, F5a).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdoptOutcome {
+    /// The pending row took the server id (`status = sent`).
+    Adopted,
+    /// The durability hook already inserted the own-echo row under the
+    /// server id: the pending row was deleted and the echo row (with its
+    /// status) stands. The send still counts as success — the phone has
+    /// the message exactly once.
+    EchoWins,
+}
+
+/// Adopt `server_id` onto the `pending-{req_id}` row (raw SQL; the store
+/// layer is untouched). A PK collision means the hook-inserted echo won
+/// the race: delete the pending row and keep the echo. Any other failure
+/// (no row matched and no echo exists, or a non-collision UPDATE error)
+/// is a real storage error the caller must surface, never swallow.
+pub fn adopt_server_id(
+    conn: &Connection,
+    canonical: &str,
+    local_id: &str,
+    server_id: &str,
+) -> Result<AdoptOutcome, rusqlite::Error> {
+    let updated = conn.execute(
+        "UPDATE messages SET id = ?1, status = ?2, server_ts = ?3
+         WHERE chat = ?4 AND id = ?5 AND from_me = 1",
+        rusqlite::params![server_id, STATUS_SENT, now_secs(), canonical, local_id],
+    );
+    match updated {
+        Ok(1) => return Ok(AdoptOutcome::Adopted),
+        Ok(_) => {}
+        Err(e) => {
+            if !echo_row_exists(conn, canonical, server_id) {
+                return Err(e);
+            }
+        }
+    }
+    if echo_row_exists(conn, canonical, server_id) {
+        conn.execute(
+            "DELETE FROM messages WHERE chat = ?1 AND id = ?2 AND from_me = 1",
+            rusqlite::params![canonical, local_id],
+        )?;
+        Ok(AdoptOutcome::EchoWins)
+    } else {
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    }
+}
+
+fn echo_row_exists(conn: &Connection, canonical: &str, server_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 LIMIT 1",
+        rusqlite::params![canonical, server_id],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
 /// Queue a text send: insert the `pending` row first, then drive the link.
 ///
 /// Emits `MessagesInserted{rows: 1}` + `SendResult{error: None}` on success
-/// (row adopts the server id, status `sent`); on failure the row is marked
-/// `failed` and `SendResult` carries the mapped [`ErrorCode`].
+/// (row adopts the server id, status `sent`; an echo collision keeps the
+/// hook row instead, M-I8); on failure the row is marked `failed` and
+/// `SendResult` carries the mapped [`ErrorCode`].
+///
+/// M-I6 (F5a): the outcome also returns as `Result` so callers that drive
+/// sends in bulk (the scheduled sweep) can tell success from failure
+/// instead of consuming the row either way.
 pub async fn send_text(
     deps: &SendDeps,
     req_id: u64,
     chat: &str,
     body: &str,
     quoted_id: Option<&str>,
-) {
+) -> Result<(), SendError> {
     if chat.is_empty() || chat.parse::<Jid>().is_err() {
+        let err = SendError::InvalidChat(chat.to_string());
         deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
             req_id,
-            error: Some(SendError::InvalidChat(chat.to_string()).code()),
+            error: Some(err.code()),
         }));
-        return;
+        return Err(err);
     }
     let local_id = format!("pending-{req_id}");
     let now = now_secs();
@@ -306,79 +508,211 @@ pub async fn send_text(
         .await
     {
         Ok(server_id) => {
-            {
+            let adopted = {
                 let conn = lock_db(deps);
-                if let Err(e) = conn.execute(
-                    "UPDATE messages SET id = ?, status = ?, server_ts = ?
-                     WHERE chat = ? AND id = ? AND from_me = 1",
-                    rusqlite::params![server_id, STATUS_SENT, now_secs(), canonical, local_id],
-                ) {
-                    log::warn!("send_text adopt id failed for {canonical}:{local_id}: {e}");
+                adopt_server_id(&conn, &canonical, &local_id, &server_id)
+            };
+            match adopted {
+                Ok(_) => {
+                    deps.sink
+                        .emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                            chat: canonical.clone(),
+                            rows: 1,
+                        }));
+                    // The new row moves the chat preview/order: refresh the
+                    // list off the same send, next to the timeline insert.
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted {
+                        jid: canonical,
+                    }));
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: None,
+                    }));
+                    Ok(())
+                }
+                Err(e) => {
+                    // M-I8: adoption really failed (no echo to adopt). The
+                    // server accepted the message, but reporting success
+                    // over a lost row would hide it: mark the pending row
+                    // failed (retryable) and surface the storage error.
+                    mark_pending_failed(deps, &canonical, &local_id);
+                    let err = SendError::Storage(e.to_string());
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: Some(err.code()),
+                    }));
+                    Err(err)
                 }
             }
-            deps.sink
-                .emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
-                    chat: canonical.clone(),
-                    rows: 1,
-                }));
-            // The new row moves the chat preview/order: refresh the list off
-            // the same send, next to the timeline insert.
-            deps.sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted {
-                jid: canonical,
-            }));
-            deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
-                req_id,
-                error: None,
-            }));
         }
         Err(e) => {
-            {
-                let conn = lock_db(deps);
-                if let Err(db_e) = conn.execute(
-                    "UPDATE messages SET status = ? WHERE chat = ? AND id = ? AND from_me = 1",
-                    rusqlite::params![STATUS_FAILED, canonical, local_id],
-                ) {
-                    log::warn!("send_text mark failed for {canonical}:{local_id}: {db_e}");
-                }
-            }
+            mark_pending_failed(deps, &canonical, &local_id);
             deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
                 req_id,
                 error: Some(e.code()),
             }));
+            Err(e)
         }
     }
 }
 
+/// Best-effort `pending → failed` transition for one optimistic row.
+fn mark_pending_failed(deps: &SendDeps, canonical: &str, local_id: &str) {
+    let conn = lock_db(deps);
+    if let Err(db_e) = conn.execute(
+        "UPDATE messages SET status = ? WHERE chat = ? AND id = ? AND from_me = 1",
+        rusqlite::params![STATUS_FAILED, canonical, local_id],
+    ) {
+        log::warn!("send mark failed: {db_e}");
+    }
+}
+
+/// Queue a media send (M-C1, F5a): insert the `pending` row first
+/// (`kind`/`media_id` set, caption as body — the text-row shape at the
+/// [`send_text`] insert site), then drive the link with the uploaded CDN
+/// coordinates and adopt the server id exactly like text (M-I8 echo
+/// rules included). Emits the same delta trio; failures mark the row
+/// `failed` and return the mapped [`SendError`].
+#[allow(clippy::too_many_arguments)]
+pub async fn send_media(
+    deps: &SendDeps,
+    req_id: u64,
+    chat: &str,
+    kind: &str,
+    mime: &str,
+    caption: Option<&str>,
+    quoted_id: Option<&str>,
+    media_id: &str,
+    uploaded: &UploadedMedia,
+) -> Result<(), SendError> {
+    if chat.is_empty() || chat.parse::<Jid>().is_err() {
+        let err = SendError::InvalidChat(chat.to_string());
+        deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+            req_id,
+            error: Some(err.code()),
+        }));
+        return Err(err);
+    }
+    let local_id = format!("pending-{req_id}");
+    let now = now_secs();
+    let canonical = {
+        let conn = lock_db(deps);
+        let canonical = resolve_canonical(&conn, chat);
+        upsert_message(
+            &conn,
+            &MessageRow {
+                chat: canonical.clone(),
+                id: local_id.clone(),
+                sender: deps.own_id.clone(),
+                from_me: true,
+                ts: now,
+                server_ts: now,
+                kind: kind.to_string(),
+                body: caption.unwrap_or_default().to_string(),
+                media_id: Some(media_id.to_string()),
+                quoted_id: quoted_id.map(str::to_string),
+                status: STATUS_PENDING.to_string(),
+                ..MessageRow::default()
+            },
+        );
+        canonical
+    };
+    match deps
+        .link
+        .send_media_message(
+            chat,
+            kind,
+            mime,
+            caption.unwrap_or_default().to_string(),
+            quoted_id.map(str::to_string),
+            uploaded,
+        )
+        .await
+    {
+        Ok(server_id) => {
+            let adopted = {
+                let conn = lock_db(deps);
+                adopt_server_id(&conn, &canonical, &local_id, &server_id)
+            };
+            match adopted {
+                Ok(_) => {
+                    deps.sink
+                        .emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                            chat: canonical.clone(),
+                            rows: 1,
+                        }));
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted {
+                        jid: canonical,
+                    }));
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: None,
+                    }));
+                    Ok(())
+                }
+                Err(e) => {
+                    mark_pending_failed(deps, &canonical, &local_id);
+                    let err = SendError::Storage(e.to_string());
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: Some(err.code()),
+                    }));
+                    Err(err)
+                }
+            }
+        }
+        Err(e) => {
+            mark_pending_failed(deps, &canonical, &local_id);
+            deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                req_id,
+                error: Some(e.code()),
+            }));
+            Err(e)
+        }
+    }
+}
+
+/// Receipts per link call when marking a chat read (M-I9, F5a): a long
+/// unread backlog goes out in bounded batches, not one giant stanza.
+pub const READ_RECEIPT_BATCH: usize = 100;
+
 /// Mark `chat` read up to `up_to_ts`: receipt the inbound rows, then clear
 /// the counters. Counters clear only after the link accepts the receipts, so
 /// an offline tap never pretends the phone knows.
+///
+/// M-I9 (F5a): only unreceipted inbound rows at or before `up_to_ts` are
+/// sent (the store watermark query anti-joins `receipts`), in batches of
+/// [`READ_RECEIPT_BATCH`]; receipts the link accepted are then recorded
+/// locally so the watermark advances and a re-mark sends nothing twice.
 pub async fn mark_read(deps: &SendDeps, chat: &str, up_to_ts: i64) -> Result<(), SendError> {
     let (canonical, pending): (String, Vec<(String, String)>) = {
         let conn = lock_db(deps);
         let canonical = resolve_canonical(&conn, chat);
-        let mut stmt = conn
-            .prepare(
-                "SELECT sender, id FROM messages
-                 WHERE chat = ? AND ts <= ? AND from_me = 0 ORDER BY ts",
-            )
-            .map_err(|e| SendError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(rusqlite::params![canonical, up_to_ts], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| SendError::Storage(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
+        let rows = crate::store::messages::unreceipted_inbound(&conn, &canonical, up_to_ts)
             .map_err(|e| SendError::Storage(e.to_string()))?;
         (canonical, rows)
     };
-    deps.link.send_read_receipt(&canonical, pending).await?;
+    let mut sent_any = false;
+    for batch in pending.chunks(READ_RECEIPT_BATCH) {
+        deps.link
+            .send_read_receipt(&canonical, batch.to_vec())
+            .await?;
+        sent_any = true;
+    }
+    if sent_any {
+        let conn = lock_db(deps);
+        let now = now_secs();
+        for (sender, id) in &pending {
+            crate::store::messages::set_receipt(&conn, &canonical, id, sender, "read", now);
+        }
+    }
     {
         let conn = lock_db(deps);
         if let Err(e) = conn.execute(
             "UPDATE chats SET unread = 0, unread_mention = 0 WHERE jid = ?",
             rusqlite::params![canonical],
         ) {
-            log::warn!("mark_read clear unread failed for {canonical}: {e}");
+            log::warn!("mark_read clear unread failed: {e}");
         }
     }
     deps.sink
@@ -413,7 +747,7 @@ fn set_status_if(conn: &Connection, chat: &str, msg_id: &str, next: &str, from: 
     let mut params: Vec<&str> = vec![next, chat, msg_id];
     params.extend_from_slice(from);
     if let Err(e) = conn.execute(&sql, rusqlite::params_from_iter(params)) {
-        log::warn!("set_status_if failed for {chat}:{msg_id} -> {next}: {e}");
+        log::warn!("set_status_if failed -> {next}: {e}");
     }
 }
 
@@ -472,6 +806,13 @@ mod tests {
             body: String,
             quoted: Option<String>,
         },
+        SendMedia {
+            chat: String,
+            kind: String,
+            mime: String,
+            caption: String,
+            media_id: String,
+        },
         ReadReceipt {
             chat: String,
             ids: Vec<(String, String)>,
@@ -519,6 +860,34 @@ mod tests {
                     chat: chat.to_string(),
                     body,
                     quoted: quoted_id,
+                });
+            if self.block.load(Ordering::SeqCst) {
+                self.gate.notified().await;
+            }
+            if let Some(e) = self.fail.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                return Err(SendError::Link(e));
+            }
+            Ok("SERVERID1".to_string())
+        }
+
+        async fn send_media_message(
+            &self,
+            chat: &str,
+            kind: &str,
+            mime: &str,
+            caption: String,
+            _quoted_id: Option<String>,
+            uploaded: &UploadedMedia,
+        ) -> Result<String, SendError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Call::SendMedia {
+                    chat: chat.to_string(),
+                    kind: kind.to_string(),
+                    mime: mime.to_string(),
+                    caption,
+                    media_id: hex_of(&uploaded.file_sha256),
                 });
             if self.block.load(Ordering::SeqCst) {
                 self.gate.notified().await;
@@ -606,6 +975,21 @@ mod tests {
         }
     }
 
+    fn hex_of(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn uploaded() -> UploadedMedia {
+        UploadedMedia {
+            url: String::new(),
+            direct_path: "/enc/up".to_string(),
+            media_key: [3u8; 32],
+            file_sha256: [7u8; 32],
+            file_enc_sha256: [8u8; 32],
+            file_length: 42,
+        }
+    }
+
     fn row_status(deps: &SendDeps, chat: &str, id: &str) -> Option<String> {
         let conn = lock_db(deps);
         conn.query_row(
@@ -644,7 +1028,7 @@ mod tests {
             "SendResult must not emit before the link resolves"
         );
         h.link.gate.notify_one();
-        task.await.unwrap();
+        assert_eq!(task.await.unwrap(), Ok(()));
         assert_eq!(
             row_status(&h.deps, "peer@s.whatsapp.net", "SERVERID1").as_deref(),
             Some(STATUS_SENT)
@@ -673,7 +1057,9 @@ mod tests {
     #[tokio::test]
     async fn send_with_quote_passes_stanza_id() {
         let h = harness();
-        send_text(&h.deps, 1, "peer@s.whatsapp.net", "reply", Some("Q1")).await;
+        send_text(&h.deps, 1, "peer@s.whatsapp.net", "reply", Some("Q1"))
+            .await
+            .unwrap();
         assert_eq!(
             h.link.calls(),
             [Call::SendText {
@@ -697,7 +1083,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_chat_emits_error_without_row() {
         let h = harness();
-        send_text(&h.deps, 3, "", "hi", None).await;
+        send_text(&h.deps, 3, "", "hi", None).await.unwrap_err();
         assert!(
             h.sink
                 .events()
@@ -712,6 +1098,191 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(n, 0);
+    }
+
+    /// M-I8 (F5a): the durability hook can insert the own-echo row under
+    /// the server id before the send resolves; adoption then collides on
+    /// the PK. The echo wins: the pending row is deleted, the single
+    /// remaining row keeps the echo's status, and the send still reports
+    /// success (the phone has the message).
+    #[tokio::test]
+    async fn send_echo_collision_deletes_pending_and_keeps_echo() {
+        let h = harness();
+        {
+            let conn = lock_db(&h.deps);
+            assert!(upsert_message(
+                &conn,
+                &outbound_row("peer@s.whatsapp.net", "SERVERID1", STATUS_SERVER_ACK,)
+            ));
+        }
+        let outcome = send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None).await;
+        assert_eq!(outcome, Ok(()));
+        let (count, status): (i64, Option<String>) = {
+            let conn = lock_db(&h.deps);
+            let count: i64 = conn
+                .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+                .unwrap();
+            let status = conn
+                .query_row(
+                    "SELECT status FROM messages WHERE id = 'SERVERID1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            (count, status)
+        };
+        assert_eq!(count, 1, "pending row must be gone, echo row remains");
+        assert_eq!(
+            status.as_deref(),
+            Some(STATUS_SERVER_ACK),
+            "status comes from the echo row"
+        );
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id: 9,
+                    error: None,
+                }))
+        );
+    }
+
+    /// M-I8 (F5a): a real adoption failure (UPDATE error, no echo row)
+    /// surfaces as a `SendResult` storage error and an `Err` outcome —
+    /// never a false success. The pending row lands on `failed` so the
+    /// user can retry explicitly.
+    #[tokio::test]
+    async fn send_adoption_failure_surfaces_error() {
+        let h = harness();
+        {
+            let conn = lock_db(&h.deps);
+            conn.execute_batch(
+                "CREATE TRIGGER fail_adopt BEFORE UPDATE ON messages
+                 WHEN NEW.id = 'SERVERID1'
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        }
+        let outcome = send_text(&h.deps, 11, "peer@s.whatsapp.net", "hi", None).await;
+        assert!(matches!(outcome, Err(SendError::Storage(_))), "{outcome:?}");
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id: 11,
+                    error: Some(ErrorCode::Storage),
+                }))
+        );
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "pending-11").as_deref(),
+            Some(STATUS_FAILED)
+        );
+    }
+
+    /// M-C1 (F5a): a media send inserts its pending row (kind/media_id/
+    /// caption set) before the link resolves, then adopts the server id.
+    #[tokio::test]
+    async fn send_media_pending_then_adopts() {
+        let h = harness();
+        h.link.block.store(true, Ordering::SeqCst);
+        let deps = h.deps.clone();
+        let up = uploaded();
+        let task = tokio::spawn(async move {
+            send_media(
+                &deps,
+                21,
+                "peer@s.whatsapp.net",
+                "image",
+                "image/jpeg",
+                Some("beach"),
+                None,
+                &hex_of(&up.file_sha256),
+                &up,
+            )
+            .await
+        });
+        let mut pending: Option<(String, Option<String>, String)> = None;
+        for _ in 0..400 {
+            pending = {
+                let conn = lock_db(&h.deps);
+                conn.query_row(
+                    "SELECT kind, media_id, body FROM messages WHERE id = 'pending-21'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok()
+            };
+            if pending.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            pending,
+            Some((
+                "image".to_string(),
+                Some(hex_of(&[7u8; 32])),
+                "beach".to_string()
+            ))
+        );
+        h.link.gate.notify_one();
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "SERVERID1").as_deref(),
+            Some(STATUS_SENT)
+        );
+        assert_eq!(
+            h.link.calls(),
+            [Call::SendMedia {
+                chat: "peer@s.whatsapp.net".to_string(),
+                kind: "image".to_string(),
+                mime: "image/jpeg".to_string(),
+                caption: "beach".to_string(),
+                media_id: hex_of(&[7u8; 32]),
+            }]
+        );
+        assert!(
+            h.sink
+                .events()
+                .contains(&DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id: 21,
+                    error: None,
+                }))
+        );
+    }
+
+    /// M-C1 (F5a): the live proto builder carries the CDN coordinates and
+    /// caption onto the right media field; an unknown kind is an explicit
+    /// error, never a text fallback.
+    #[test]
+    fn build_media_message_carries_coordinates() {
+        let up = uploaded();
+        let msg = build_media_message(
+            "image",
+            "image/jpeg",
+            "beach".to_string(),
+            Some("Q1".to_string()),
+            &up,
+        )
+        .unwrap();
+        let img = msg.image_message.as_option().expect("image proto");
+        assert_eq!(img.direct_path.as_deref(), Some("/enc/up"));
+        assert_eq!(img.media_key.as_deref(), Some(&[3u8; 32][..]));
+        assert_eq!(img.file_sha256.as_deref(), Some(&[7u8; 32][..]));
+        assert_eq!(img.file_enc_sha256.as_deref(), Some(&[8u8; 32][..]));
+        assert_eq!(img.file_length, Some(42));
+        assert_eq!(img.mimetype.as_deref(), Some("image/jpeg"));
+        assert_eq!(img.caption.as_deref(), Some("beach"));
+        assert_eq!(
+            img.context_info
+                .as_option()
+                .and_then(|c| c.stanza_id.clone()),
+            Some("Q1".to_string())
+        );
+        assert!(matches!(
+            build_media_message("poll", "text/plain", String::new(), None, &up),
+            Err(SendError::Link(_))
+        ));
     }
 
     fn outbound_row(chat: &str, id: &str, status: &str) -> MessageRow {
@@ -799,7 +1370,9 @@ mod tests {
     async fn failure_marks_failed_with_retry() {
         let h = harness();
         *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = Some("boom".to_string());
-        send_text(&h.deps, 8, "peer@s.whatsapp.net", "hi", None).await;
+        send_text(&h.deps, 8, "peer@s.whatsapp.net", "hi", None)
+            .await
+            .unwrap_err();
         assert_eq!(
             row_status(&h.deps, "peer@s.whatsapp.net", "pending-8").as_deref(),
             Some(STATUS_FAILED)
@@ -815,7 +1388,9 @@ mod tests {
         // Retry is a fresh send: the failed row stays as history, the retry
         // adopts the server id.
         *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None).await;
+        send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None)
+            .await
+            .unwrap();
         assert_eq!(
             row_status(&h.deps, "peer@s.whatsapp.net", "SERVERID1").as_deref(),
             Some(STATUS_SENT)
@@ -884,6 +1459,90 @@ mod tests {
                     chat: "peer@s.whatsapp.net".to_string(),
                 }))
         );
+    }
+
+    /// M-I9 (F5a): only unreceipted inbound rows at or before the
+    /// watermark are receipted — an already-receipted old row and a
+    /// future row stay out, and a second mark-read sends nothing new
+    /// (the accepted receipts advance the local watermark).
+    #[tokio::test]
+    async fn mark_read_receipts_only_unreceipted_inbound() {
+        let h = harness();
+        {
+            let conn = lock_db(&h.deps);
+            crate::store::chats::upsert_chat(
+                &conn,
+                &crate::store::chats::ChatRow {
+                    jid: "peer@s.whatsapp.net".to_string(),
+                    unread: 5,
+                    ..crate::store::chats::ChatRow::default()
+                },
+            );
+            for (id, ts) in [
+                ("old", 100),
+                ("n1", 200),
+                ("n2", 210),
+                ("n3", 220),
+                ("future", 999),
+            ] {
+                assert!(upsert_message(
+                    &conn,
+                    &MessageRow {
+                        chat: "peer@s.whatsapp.net".to_string(),
+                        id: id.to_string(),
+                        sender: "peer@s.whatsapp.net".to_string(),
+                        ts,
+                        server_ts: ts,
+                        kind: "text".to_string(),
+                        body: id.to_string(),
+                        status: STATUS_DELIVERED.to_string(),
+                        ..MessageRow::default()
+                    }
+                ));
+            }
+            crate::store::messages::set_receipt(
+                &conn,
+                "peer@s.whatsapp.net",
+                "old",
+                "peer@s.whatsapp.net",
+                "read",
+                100,
+            );
+        }
+        mark_read(&h.deps, "peer@s.whatsapp.net", 220)
+            .await
+            .unwrap();
+        let sent: Vec<(String, String)> = h
+            .link
+            .calls()
+            .iter()
+            .flat_map(|c| match c {
+                Call::ReadReceipt { ids, .. } => ids.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("peer@s.whatsapp.net".to_string(), "n1".to_string()),
+                ("peer@s.whatsapp.net".to_string(), "n2".to_string()),
+                ("peer@s.whatsapp.net".to_string(), "n3".to_string()),
+            ]
+        );
+        // Watermark advanced locally: re-marking sends nothing more.
+        mark_read(&h.deps, "peer@s.whatsapp.net", 220)
+            .await
+            .unwrap();
+        let sent2: usize = h
+            .link
+            .calls()
+            .iter()
+            .map(|c| match c {
+                Call::ReadReceipt { ids, .. } => ids.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(sent2, 3);
     }
 
     #[tokio::test]

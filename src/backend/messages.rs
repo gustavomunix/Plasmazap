@@ -83,6 +83,34 @@ pub enum Command {
         kind: String,
         mime: String,
     },
+    /// M-C1 (F5a): upload `path` and send it as a media message to `chat`
+    /// in one command (the UploadMedia indexing step plus the send path):
+    /// stat+cap, upload, optimistic pending row, proto send, id adoption.
+    /// `caption` rides the media proto (image/video/document). Correlated
+    /// by `req_id` as `SendResult` on the delta path.
+    SendMedia {
+        req_id: u64,
+        chat: String,
+        path: String,
+        kind: String,
+        mime: String,
+        caption: String,
+    },
+    /// M-C1 (F5a): open the view-once row `(chat, msg_id)` exactly once;
+    /// the store clears body/media so the timeline re-renders the opened
+    /// placeholder off the resulting `MessageChanged`.
+    ConsumeViewOnce {
+        chat: String,
+        msg_id: String,
+    },
+    /// M-C1 (F5a): re-send a `failed` outbound row: stored text body/quoted
+    /// take the text path again, stored media coordinates take the media
+    /// path again — always under a fresh `pending-{req_id}` row. An
+    /// explicit error surfaces when the row is gone or not `failed`.
+    RetryMessage {
+        chat: String,
+        msg_id: String,
+    },
     /// Task 13: archive/unarchive `chat` via the crate `chat_actions` facade.
     ArchiveChat {
         chat: String,

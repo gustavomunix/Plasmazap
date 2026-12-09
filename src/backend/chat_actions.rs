@@ -136,7 +136,7 @@ fn plant_read_stub(conn: &Connection, jid: &str, read: bool, now: i64) -> bool {
     ) {
         Ok(n) => n == 1,
         Err(e) => {
-            log::warn!("read stub failed for {jid}: {e}");
+            log::warn!("read stub failed: {e}");
             false
         }
     }

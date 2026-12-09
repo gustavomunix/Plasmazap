@@ -56,6 +56,22 @@ pub trait LinkDriver: Send + Sync {
         mode: Option<PairMode>,
         events: mpsc::UnboundedSender<DomainEvent>,
     ) -> Result<(), String>;
+    /// Start on the caller's already-open `app.db` handle (M-I2, F5a):
+    /// the actor passes its own `SharedDb` so the session hooks and the
+    /// actor share ONE backend connection instead of opening a second
+    /// one. The default ignores the handle and delegates to [`start`];
+    /// `WaLink` overrides it to reuse the provided connection.
+    async fn start_with_db(
+        &self,
+        paths: &AccountPaths,
+        key: &DbKey,
+        mode: Option<PairMode>,
+        events: mpsc::UnboundedSender<DomainEvent>,
+        db: Option<SharedDb>,
+    ) -> Result<(), String> {
+        let _ = db;
+        self.start(paths, key, mode, events).await
+    }
     /// Ask the phone for older history of `chat` (PDO history-sync
     /// on-demand). Fire-and-forget: the answer arrives later as ordinary
     /// `HistorySync` events through the existing import path.
@@ -326,18 +342,30 @@ struct Actor {
     last_dropped: u64,
     /// Groups already covered by the one-time group-info fetch (missing
     /// subject): each unknown-subject group costs the phone one query, ever.
-    fetched_groups: HashSet<String>,
-    /// LIDs already resolved against the crate's LID∼PN cache (hit or miss):
-    /// each unknown-mapping LID costs one cache lookup, ever.
-    looked_up_lids: HashSet<String>,
+    /// Shared (M-I1): the post-connect refresh runs on a spawned task.
+    fetched_groups: Arc<Mutex<HashSet<String>>>,
+    /// LIDs resolved against the crate's LID∼PN cache (hits only stay
+    /// guarded; misses are removed so later triggers retry — M-I10).
+    /// Shared (M-I1) with the spawned refresh task.
+    looked_up_lids: Arc<Mutex<HashSet<String>>>,
     /// A contact-collection snapshot was requested this process (or the
     /// mirror needed none): at most one replay per process, never a
-    /// per-reconnect storm.
-    contact_resync_done: bool,
+    /// per-reconnect storm. Shared (M-I1) with the spawned resync task.
+    contact_resync_done: Arc<Mutex<bool>>,
     /// Avatars with a fetch in flight (Task 5): bulk and event refreshes
     /// share this so a JID is never fetched twice concurrently.
     avatar_inflight: Arc<Mutex<HashSet<String>>>,
+    /// Media downloads in flight (M-I7, F5a): the same dedup shape as
+    /// avatars — a media id is never downloaded twice concurrently, and
+    /// `media_sem` bounds how many distinct downloads run at once.
+    media_inflight: Arc<Mutex<HashSet<String>>>,
+    /// Download concurrency bound (M-I7, F5a): excess distinct downloads
+    /// queue on the semaphore instead of spawning unbounded transfers.
+    media_sem: Arc<tokio::sync::Semaphore>,
 }
+
+/// Maximum concurrent media downloads (M-I7, F5a).
+const MEDIA_DOWNLOAD_CONCURRENCY: usize = 4;
 
 pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Command>) {
     let reg = match load_registry(&deps.root) {
@@ -357,10 +385,12 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
         db: None,
         file_key: None,
         last_dropped: 0,
-        fetched_groups: HashSet::new(),
-        looked_up_lids: HashSet::new(),
-        contact_resync_done: false,
+        fetched_groups: Arc::new(Mutex::new(HashSet::new())),
+        looked_up_lids: Arc::new(Mutex::new(HashSet::new())),
+        contact_resync_done: Arc::new(Mutex::new(false)),
         avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
+        media_inflight: Arc::new(Mutex::new(HashSet::new())),
+        media_sem: Arc::new(tokio::sync::Semaphore::new(MEDIA_DOWNLOAD_CONCURRENCY)),
     };
     actor.startup().await;
     // Local scheduled messages (Task 33): 1 s sweep tick; the first tick
@@ -401,6 +431,22 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                 Some(Command::DownloadMedia { media_id }) => actor.download_media(media_id),
                 Some(Command::UploadMedia { req_id, path, kind, mime }) => {
                     actor.upload_media(req_id, path, kind, mime);
+                }
+                Some(Command::SendMedia {
+                    req_id,
+                    chat,
+                    path,
+                    kind,
+                    mime,
+                    caption,
+                }) => {
+                    actor.send_media(req_id, chat, path, kind, mime, caption);
+                }
+                Some(Command::ConsumeViewOnce { chat, msg_id }) => {
+                    actor.consume_view_once(chat, msg_id);
+                }
+                Some(Command::RetryMessage { chat, msg_id }) => {
+                    actor.run_retry_message(chat, msg_id).await;
                 }
                 Some(Command::ArchiveChat { chat, archived }) => {
                     actor.run_chat_action(chat, ChatAction::Archive(archived)).await;
@@ -1043,6 +1089,12 @@ async fn recv_link(rx: &mut Option<mpsc::UnboundedReceiver<DomainEvent>>) -> Opt
     }
 }
 
+/// True when `path` exists and holds bytes (M-C4 key-loss guard): a
+/// zero-byte placeholder is not existing data, a non-empty file is.
+fn db_file_has_data(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
 /// True when some DM row still shows an empty or phone-fallback name: the
 /// mirror missed contact sources (restored database, dropped events) and a
 /// contact-collection snapshot may repair it. Group rows resolve through
@@ -1223,8 +1275,30 @@ impl Actor {
     /// names are backfilled once here, so they gain names without re-pairing.
     /// Also retains the key bytes for the P2-1 encrypted media cache.
     async fn prepare(&mut self, paths: &AccountPaths, id: &str) -> Option<(DbKey, SharedDb)> {
-        let key = match get_or_create_key(self.deps.keys.as_ref(), id).await {
-            Ok(k) => k,
+        // M-C4 (F5a): never mint over existing data. A lost keystore entry
+        // with non-empty `app.db`/`whatsapp.db` on disk means the account
+        // already holds history sealed under the lost key; minting a new
+        // one would fail `WrongKey` forever. Surface a distinct KeyLost
+        // error instead — fresh pairing (no data files yet) still mints.
+        let key = match self.deps.keys.get(id).await {
+            Ok(Some(k)) => k,
+            Ok(None) => {
+                if db_file_has_data(&paths.app_db) || db_file_has_data(&paths.whatsapp_db) {
+                    self.error(
+                        ErrorCode::Keystore,
+                        "database key missing for existing account data; \
+                         refusing to mint a new key",
+                    );
+                    return None;
+                }
+                match get_or_create_key(self.deps.keys.as_ref(), id).await {
+                    Ok(k) => k,
+                    Err(e) => {
+                        self.error(ErrorCode::Keystore, e.to_string());
+                        return None;
+                    }
+                }
+            }
             Err(e) => {
                 self.error(ErrorCode::Keystore, e.to_string());
                 return None;
@@ -1249,7 +1323,14 @@ impl Actor {
     async fn start_link(&mut self, paths: &AccountPaths, key: &DbKey, mode: Option<PairMode>) {
         let (tx, rx) = mpsc::unbounded_channel();
         self.link_rx = Some(rx);
-        if let Err(e) = self.deps.link.start(paths, key, mode, tx).await {
+        // M-I2 (F5a): hand the session our own `app.db` handle so hooks
+        // and actor share one connection (`prepare` already set `db`).
+        if let Err(e) = self
+            .deps
+            .link
+            .start_with_db(paths, key, mode, tx, self.db.clone())
+            .await
+        {
             self.link_rx = None;
             self.error(ErrorCode::Link, e);
         }
@@ -1307,7 +1388,7 @@ impl Actor {
         let paths = account_paths(&self.deps.root, &id);
         let Some((key, db)) = self.prepare(&paths, &id).await else {
             if created && let Err(e) = remove_account(&self.deps.root, &mut self.reg, &id) {
-                log::warn!("could not remove account {id} after failure: {e}");
+                log::warn!("could not remove account after failure: {e}");
             }
             return;
         };
@@ -1356,20 +1437,16 @@ impl Actor {
                 self.intake_group(jid, subject, parts).await;
             }
             DomainEvent::Connected => {
-                // The connection is up, so the crate serves a contact
-                // snapshot now: when the mirror shows phone numbers instead
-                // of names, one replay per process replays every contact
-                // through the ordinary intake path. Runs before the forward
-                // so the replayed names land with the connect itself.
-                self.maybe_resync_contacts().await;
+                // M-I4 (F5a): purge disappearing-message rows past their
+                // deadline (fast local DELETE, safe inline).
+                self.sweep_expired_now();
+                // M-I1 (F5a): forward `Connected` FIRST — a slow contact
+                // resync or name refresh must not stall the connect (the
+                // serial loop awaits inline otherwise). The crate serves
+                // a contact snapshot now, so resync + refresh + the avatar
+                // sweep run as spawned work right behind the forward.
                 self.emit(DomainEvent::Connected);
-                // The crate's LID∼PN cache is warm now: resolve stored LIDs,
-                // fetch missing group subjects and refill fallback names, so
-                // history-era rows gain names without re-pairing.
-                self.refresh_names().await;
-                // Same trigger for avatars (Task 5): one sweep for self plus
-                // the most recent chats; the link can serve picture IQs now.
-                self.sync_avatars_bulk();
+                self.spawn_connect_work();
             }
             DomainEvent::HistorySynced {
                 sync_type,
@@ -1436,6 +1513,10 @@ impl Actor {
         }
         let Some(db) = self.db.as_ref() else { return };
         let mut lids: Vec<String> = Vec::new();
+        // M-C1 (F5a): auto-download candidates collected under the lock
+        // (kind + indexed size), fired through the deduped download spawn
+        // after the batch lands.
+        let mut auto_download: Vec<String> = Vec::new();
         {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
             let mut received: HashMap<&str, usize> = HashMap::new();
@@ -1469,6 +1550,14 @@ impl Actor {
                         ensure_chat_name(&conn, &m.chat, &m.push_name);
                     }
                     crate::store::names::note_push_name(&conn, &m.sender, &m.push_name);
+                }
+                if m.op == super::messages::ReceivedOp::Insert
+                    && let Some(mid) = &m.media_id
+                    && let Some(mrow) = crate::store::media::get_media(&conn, mid)
+                    && super::media::should_auto_download(&m.kind, mrow.size)
+                    && !auto_download.contains(mid)
+                {
+                    auto_download.push(mid.clone());
                 }
                 for jid in [&m.chat, &m.sender] {
                     let canon = crate::store::chats::resolve_canonical(&conn, jid);
@@ -1507,24 +1596,21 @@ impl Actor {
                 }
             }
         }
+        for mid in auto_download {
+            self.download_media(mid);
+        }
         for lid in lids {
             self.maybe_learn_lid(&lid).await;
         }
     }
 
-    /// Ask the crate's LID∼PN cache for `lid` once ever (hit or miss) and
-    /// record a hit in `jid_alias`, so later traffic canonicalises to the
-    /// phone JID and names resolve to a formatted number.
-    async fn maybe_learn_lid(&mut self, lid: &str) {
-        if !self.looked_up_lids.insert(lid.to_string()) {
-            return;
-        }
-        let Some(pn) = self.deps.link.lid_to_pn(lid.to_string()).await else {
-            return;
-        };
-        let Some(db) = self.db.as_ref() else { return };
-        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        crate::store::chats::link_alias(&conn, lid, &pn);
+    /// Ask the crate's LID∼PN cache for `lid` (guarded on hits only —
+    /// misses retry on later triggers, M-I10) and record a hit in
+    /// `jid_alias`, so later traffic canonicalises to the phone JID and
+    /// names resolve to a formatted number.
+    async fn maybe_learn_lid(&self, lid: &str) {
+        let Some(db) = self.db.clone() else { return };
+        learn_lid(&self.deps.link, &db, &self.looked_up_lids, lid).await;
     }
 
     /// App-state contact intake: names flow through the ranked chain (contact
@@ -1555,11 +1641,11 @@ impl Actor {
         // fields — refetch about/business via `get_user_info` and upsert.
         if full_name.is_none()
             && first_name.is_none()
-            && let Err(e) =
+            && let Err(_e) =
                 crate::backend::contacts::refresh_about(&self.deps.link, &self.db, &jid).await
         {
-            // No JID/name in the log: profile fields stay private.
-            log::warn!("contact about refresh failed: {e:?}");
+            // No JID/name/error detail in the log: profile fields stay private.
+            log::warn!("contact about refresh failed");
         }
         // Profile notifications (incl. picture changes) revalidate the avatar.
         self.refresh_avatar_for(&jid);
@@ -1596,25 +1682,40 @@ impl Actor {
     /// clear so the next connect retries; success (or a healthy mirror) sets
     /// it. Error detail stays out of the log: collection outcomes name
     /// collections only, failures name nothing.
-    async fn maybe_resync_contacts(&mut self) {
-        if self.contact_resync_done {
-            return;
+    /// M-I1 (F5a): post-connect repair work as spawned tasks — contact
+    /// resync (when the mirror shows phone numbers instead of names, one
+    /// replay per process replays every contact through the ordinary
+    /// intake path), the name refresh (the crate's LID∼PN cache is warm
+    /// now: resolve stored LIDs, fetch missing group subjects, refill
+    /// fallback names), and the avatar sweep (Task 5: self plus the most
+    /// recent chats; the link can serve picture IQs now). Nothing here
+    /// blocks the serial event loop.
+    fn spawn_connect_work(&self) {
+        if let Some(db) = self.db.clone() {
+            let link = self.deps.link.clone();
+            let sink = self.deps.sink.clone();
+            let done = self.contact_resync_done.clone();
+            let looked = self.looked_up_lids.clone();
+            let fetched = self.fetched_groups.clone();
+            tokio::spawn(async move {
+                resync_if_stale(&db, &link, &done).await;
+                refresh_names_inner(db, link, sink, &looked, &fetched).await;
+            });
         }
-        let stale = self.db.as_ref().is_some_and(|db| {
-            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-            mirror_needs_contact_resync(&conn)
-        });
-        if !stale {
-            self.contact_resync_done = true;
-            return;
-        }
-        match self.deps.link.resync_contact_names().await {
-            Ok(summary) => {
-                log::info!("contact resync requested: {summary}");
-                self.contact_resync_done = true;
-            }
-            Err(_) => log::warn!("contact resync failed; will retry on next connect"),
-        }
+        self.sync_avatars_bulk();
+    }
+
+    /// M-I4 (F5a): purge disappearing-message rows past their deadline.
+    /// Called from the 1 s tick and on `Connected` (stamping `expires_at`
+    /// happens in the store upsert).
+    fn sweep_expired_now(&self) {
+        let Some(db) = self.db.as_ref() else { return };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::store::messages::sweep_expired(&conn, now);
     }
 
     /// Resolve `jid` itself when it is an unmapped LID (contact events name
@@ -1641,80 +1742,18 @@ impl Actor {
     /// refill empty/fallback stored names, and refresh every changed chat
     /// row. Converges: learned mappings migrate rows, the guards make
     /// repeats cheap, and the backfill only rewrites improving names.
-    async fn refresh_names(&mut self) {
+    /// The work itself lives in [`refresh_names_inner`] so the connect
+    /// path can spawn it off the event loop (M-I1).
+    async fn refresh_names(&self) {
         let Some(db) = self.db.clone() else { return };
-        // Candidate collection is synchronous; the lock never crosses an await.
-        let (lids, groups): (Vec<String>, Vec<String>) = {
-            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-            let mut seen_lids = HashSet::new();
-            let mut lids = Vec::new();
-            let candidates: Vec<String> = conn
-                .prepare(
-                    "SELECT jid FROM chats WHERE jid LIKE '%@lid'
-                     UNION SELECT sender FROM messages WHERE sender LIKE '%@lid'
-                     UNION SELECT jid FROM contacts WHERE jid LIKE '%@lid'",
-                )
-                .and_then(|mut q| {
-                    q.query_map([], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .unwrap_or_default();
-            for jid in candidates {
-                let canon = crate::store::chats::resolve_canonical(&conn, &jid);
-                if crate::store::names::domain_part(&canon) == "lid"
-                    && crate::store::chats::pn_for_lid(&conn, &canon).is_none()
-                    && seen_lids.insert(canon.clone())
-                {
-                    lids.push(canon);
-                }
-            }
-            let chats: Vec<String> = conn
-                .prepare("SELECT jid FROM chats WHERE kind IN ('group', 'community')")
-                .and_then(|mut q| {
-                    q.query_map([], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .unwrap_or_default();
-            let groups: Vec<String> = chats
-                .into_iter()
-                .filter(|j| {
-                    crate::store::names::group_subject(&conn, j)
-                        .trim()
-                        .is_empty()
-                })
-                .collect();
-            (lids, groups)
-        };
-        for lid in lids {
-            self.maybe_learn_lid(&lid).await;
-        }
-        let mut changed: Vec<String> = Vec::new();
-        for group in &groups {
-            let (canon, fresh) = {
-                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-                let canon = crate::store::chats::resolve_canonical(&conn, group);
-                let fresh = self.fetched_groups.insert(canon.clone());
-                (canon, fresh)
-            };
-            if fresh
-                && let Some(subject) = self.deps.link.group_subject(canon.clone()).await
-                && !subject.trim().is_empty()
-            {
-                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-                crate::store::names::note_group_subject(&conn, &canon, &subject);
-                changed.push(canon);
-            }
-        }
-        {
-            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-            changed.extend(crate::store::names::backfill_chat_names(&conn));
-        }
-        let mut seen = HashSet::new();
-        for jid in changed {
-            if seen.insert(jid.clone()) {
-                self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
-            }
-        }
+        refresh_names_inner(
+            db,
+            self.deps.link.clone(),
+            self.deps.sink.clone(),
+            &self.looked_up_lids,
+            &self.fetched_groups,
+        )
+        .await;
     }
 
     /// Group intake: a subject-change notification applies immediately;
@@ -1749,7 +1788,11 @@ impl Actor {
                     crate::store::names::group_subject(&conn, &canon)
                         .trim()
                         .is_empty()
-                        && self.fetched_groups.insert(canon.clone())
+                        && self
+                            .fetched_groups
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(canon.clone())
                 };
                 if need
                     && let Some(s) = self.deps.link.group_subject(canon).await
@@ -1885,12 +1928,30 @@ impl Actor {
         ) else {
             return;
         };
+        // M-I7 (F5a): dedup like avatars — a second request for an
+        // in-flight id is a no-op (the running transfer emits the ready).
+        {
+            let mut inflight = self
+                .media_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(media_id.clone()) {
+                return;
+            }
+        }
         let media_dir = account_paths(&self.deps.root, &account_id).media;
         let link = super::media::transport_of(self.deps.link.clone());
         let sink = self.deps.sink.clone();
+        let inflight = self.media_inflight.clone();
+        let sem = self.media_sem.clone();
         tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
             let _ =
                 super::media::ensure_cached(&link, &db, &media_dir, &key, &media_id, &sink).await;
+            inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&media_id);
         });
     }
 
@@ -1910,20 +1971,24 @@ impl Actor {
         let link = super::media::transport_of(self.deps.link.clone());
         let sink = self.deps.sink.clone();
         tokio::spawn(async move {
-            let data = match tokio::fs::read(&path).await {
-                Ok(d) => d,
-                Err(e) => {
-                    sink.emit(DomainEvent::Error {
-                        code: ErrorCode::Storage,
-                        message: format!("media upload {req_id} cannot read sender file: {e}"),
-                    });
-                    sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
-                        req_id,
-                        error: Some(ErrorCode::Storage),
-                    }));
-                    return;
-                }
-            };
+            // M-I7 (F5a): stat + cap before reading — an over-cap file
+            // errors here, before any bytes move to the CDN.
+            let data =
+                match super::media::read_upload_capped(std::path::Path::new(&path), &kind).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let code = e.error_code();
+                        sink.emit(DomainEvent::Error {
+                            code: code.clone(),
+                            message: format!("media upload {req_id} cannot read sender file"),
+                        });
+                        sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                            req_id,
+                            error: Some(code),
+                        }));
+                        return;
+                    }
+                };
             let error =
                 super::media::upload_new(&link, &db, &media_dir, &key, data, &mime, &kind, &sink)
                     .await
@@ -1931,6 +1996,191 @@ impl Actor {
                     .map(|e| e.error_code());
             sink.emit(DomainEvent::Delta(ModelDelta::SendResult { req_id, error }));
         });
+    }
+
+    /// M-C1 (F5a): upload + send one media file on a spawned task (like
+    /// `upload_media`): stat+cap the file before reading, index the CDN
+    /// coordinates via `media::upload_new`, then drive the send path
+    /// (`send_media` inserts the pending row with kind/media_id set and
+    /// adopts the server id). Every failure correlates by `req_id` as
+    /// `SendResult`; the pending row appears only once bytes are hosted.
+    #[allow(clippy::too_many_arguments)]
+    fn send_media(
+        &self,
+        req_id: u64,
+        chat: String,
+        path: String,
+        kind: String,
+        mime: String,
+        caption: String,
+    ) {
+        let (Some(db), Some(key), Some(account_id)) = (
+            self.db.clone(),
+            self.file_key,
+            self.active_entry().map(|e| e.id.clone()),
+        ) else {
+            self.error(ErrorCode::Storage, "no active database");
+            self.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                req_id,
+                error: Some(ErrorCode::Storage),
+            }));
+            return;
+        };
+        let own_id = self
+            .active_entry()
+            .and_then(|a| a.pn.clone())
+            .map(|pn| format!("{pn}@s.whatsapp.net"))
+            .unwrap_or_default();
+        let media_dir = account_paths(&self.deps.root, &account_id).media;
+        let transport = super::media::transport_of(self.deps.link.clone());
+        let driver = self.deps.link.clone();
+        let sink = self.deps.sink.clone();
+        tokio::spawn(async move {
+            let data =
+                match super::media::read_upload_capped(std::path::Path::new(&path), &kind).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                            req_id,
+                            error: Some(e.error_code()),
+                        }));
+                        return;
+                    }
+                };
+            let row = match super::media::upload_new(
+                &transport, &db, &media_dir, &key, data, &mime, &kind, &sink,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: Some(e.error_code()),
+                    }));
+                    return;
+                }
+            };
+            let Some(uploaded) = super::media::uploaded_from_media_row(&row) else {
+                sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id,
+                    error: Some(ErrorCode::Internal),
+                }));
+                return;
+            };
+            let link: Arc<dyn super::send::SendLink> = match driver.send_link().await {
+                Some(l) => l,
+                None => Arc::new(super::send::NoLink),
+            };
+            let deps = super::send::SendDeps {
+                db,
+                link,
+                sink,
+                own_id,
+            };
+            drop(
+                super::send::send_media(
+                    &deps,
+                    req_id,
+                    &chat,
+                    &kind,
+                    &mime,
+                    Some(&caption),
+                    None,
+                    &row.id,
+                    &uploaded,
+                )
+                .await,
+            );
+        });
+    }
+
+    /// M-C1 (F5a): open one view-once row exactly once (store side clears
+    /// body/media); the timeline re-renders off `MessageChanged` either
+    /// way, so an already-opened row refreshes harmlessly.
+    fn consume_view_once(&self, chat: String, msg_id: String) {
+        let Some(db) = self.db.as_ref() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let canon = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let canon = crate::store::chats::resolve_canonical(&conn, &chat);
+            crate::store::messages::consume_view_once(&conn, &canon, &msg_id);
+            canon
+        };
+        self.emit(DomainEvent::Delta(ModelDelta::MessageChanged {
+            chat: canon,
+            msg_id,
+        }));
+    }
+
+    /// M-C1 (F5a): re-send one `failed` outbound row under a fresh
+    /// `pending-{req_id}` row: text rows resend their stored body/quoted,
+    /// media rows resend their stored CDN coordinates through the media
+    /// path. A missing row, a non-failed row, or missing media
+    /// coordinates surface an explicit error — never a silent no-op.
+    async fn run_retry_message(&self, chat: String, msg_id: String) {
+        let Some(db) = self.db.clone() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let row = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::store::messages::message_by_id(&conn, &chat, &msg_id)
+        };
+        let Some(row) = row else {
+            self.error(ErrorCode::Internal, "cannot retry: message not found");
+            return;
+        };
+        if row.status != super::send::STATUS_FAILED {
+            self.error(ErrorCode::Internal, "cannot retry: message is not failed");
+            return;
+        }
+        let Some(deps) = self.send_deps().await else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let req_id = super::messages::next_req_id();
+        if let Some(media_id) = &row.media_id {
+            let media_row = {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::media::get_media(&conn, media_id)
+            };
+            let uploaded = media_row
+                .as_ref()
+                .and_then(super::media::uploaded_from_media_row);
+            let Some(uploaded) = uploaded else {
+                self.error(ErrorCode::Internal, "cannot retry: media data missing");
+                return;
+            };
+            let media_row = media_row.expect("checked above");
+            drop(
+                super::send::send_media(
+                    &deps,
+                    req_id,
+                    &row.chat,
+                    &row.kind,
+                    &media_row.mime,
+                    (!row.body.is_empty()).then_some(row.body.as_str()),
+                    row.quoted_id.as_deref(),
+                    media_id,
+                    &uploaded,
+                )
+                .await,
+            );
+        } else {
+            drop(
+                super::send::send_text(
+                    &deps,
+                    req_id,
+                    &row.chat,
+                    &row.body,
+                    row.quoted_id.as_deref(),
+                )
+                .await,
+            );
+        }
     }
 
     /// Fire a PDO history-sync on-demand request at the phone. The answer
@@ -2010,7 +2260,9 @@ impl Actor {
             self.error(ErrorCode::Storage, "no active database");
             return;
         };
-        super::send::send_text(&deps, req_id, &chat, &body, quoted_id.as_deref()).await;
+        // The outcome already surfaces on the delta path as `SendResult`
+        // (M-I6: `send_text` also returns it for bulk callers).
+        drop(super::send::send_text(&deps, req_id, &chat, &body, quoted_id.as_deref()).await);
     }
 
     /// `Command::MarkRead` (F1a): receipt the inbound rows, then zero the
@@ -2032,6 +2284,9 @@ impl Actor {
         let Some(db) = self.db.clone() else {
             return;
         };
+        // M-I4 (F5a): the 1 s tick also purges expired rows (cheap DELETE;
+        // runs even on ticks with nothing scheduled).
+        self.sweep_expired_now();
         // Idle ticks stay cheap: no due rows, no link resolution.
         let any_due = {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
@@ -2222,7 +2477,7 @@ impl Actor {
                 "UPDATE chats SET unread = ?1, unread_mention = 0 WHERE jid = ?2",
                 rusqlite::params![unread, canon],
             ) {
-                log::warn!("read-self clear unread failed for {canon}: {e}");
+                log::warn!("read-self clear unread failed: {e}");
             }
             self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid: canon }));
         }
@@ -2260,10 +2515,150 @@ impl Actor {
             self.error(ErrorCode::Storage, e.to_string());
         }
         if let Err(e) = self.deps.keys.delete(&id).await {
-            log::warn!("could not delete key of account {id}: {e}");
+            log::warn!("could not delete account key: {e}");
         }
         self.emit(DomainEvent::LoggedOut { account_id: id });
         self.emit(DomainEvent::NeedsOnboarding);
+    }
+}
+
+/// Resolve one `@lid` JID through the crate's LID∼PN cache (M-I10, F5a):
+/// the guard set keeps hits only — a miss removes the lid again so the
+/// next intake/history trigger retries (the cache learns mappings over
+/// time; retrying only on triggers keeps the loop cold). A hit links the
+/// alias so later traffic canonicalises to the phone JID.
+async fn learn_lid(
+    link: &Arc<dyn LinkDriver>,
+    db: &SharedDb,
+    looked: &Arc<Mutex<HashSet<String>>>,
+    lid: &str,
+) {
+    {
+        let mut set = looked.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(lid.to_string()) {
+            return;
+        }
+    }
+    match link.lid_to_pn(lid.to_string()).await {
+        Some(pn) => {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::store::chats::link_alias(&conn, lid, &pn);
+        }
+        None => {
+            looked.lock().unwrap_or_else(|e| e.into_inner()).remove(lid);
+        }
+    }
+}
+
+/// One contact-collection snapshot per process, and only when the mirror
+/// looks stale (M-I1 spawnable form of `maybe_resync_contacts`): a
+/// failure keeps the flag clear so the next connect retries; success (or
+/// a healthy mirror) sets it. Error detail stays out of the log.
+async fn resync_if_stale(db: &SharedDb, link: &Arc<dyn LinkDriver>, done: &Arc<Mutex<bool>>) {
+    if *done.lock().unwrap_or_else(|e| e.into_inner()) {
+        return;
+    }
+    let stale = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        mirror_needs_contact_resync(&conn)
+    };
+    if !stale {
+        *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        return;
+    }
+    match link.resync_contact_names().await {
+        Ok(_summary) => {
+            log::info!("contact resync requested");
+            *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        }
+        Err(_) => log::warn!("contact resync failed; will retry on next connect"),
+    }
+}
+
+/// The name-repair pass itself (M-I1 spawnable form of `refresh_names`):
+/// resolve stored `@lid` JIDs, fetch missing group subjects (each once
+/// ever), refill empty/fallback stored names, refresh changed chat rows.
+async fn refresh_names_inner(
+    db: SharedDb,
+    link: Arc<dyn LinkDriver>,
+    sink: Arc<dyn EventSink>,
+    looked: &Arc<Mutex<HashSet<String>>>,
+    fetched: &Arc<Mutex<HashSet<String>>>,
+) {
+    // Candidate collection is synchronous; the lock never crosses an await.
+    let (lids, groups): (Vec<String>, Vec<String>) = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen_lids = HashSet::new();
+        let mut lids = Vec::new();
+        let candidates: Vec<String> = conn
+            .prepare(
+                "SELECT jid FROM chats WHERE jid LIKE '%@lid'
+                 UNION SELECT sender FROM messages WHERE sender LIKE '%@lid'
+                 UNION SELECT jid FROM contacts WHERE jid LIKE '%@lid'",
+            )
+            .and_then(|mut q| {
+                q.query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default();
+        for jid in candidates {
+            let canon = crate::store::chats::resolve_canonical(&conn, &jid);
+            if crate::store::names::domain_part(&canon) == "lid"
+                && crate::store::chats::pn_for_lid(&conn, &canon).is_none()
+                && seen_lids.insert(canon.clone())
+            {
+                lids.push(canon);
+            }
+        }
+        let chats: Vec<String> = conn
+            .prepare("SELECT jid FROM chats WHERE kind IN ('group', 'community')")
+            .and_then(|mut q| {
+                q.query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default();
+        let groups: Vec<String> = chats
+            .into_iter()
+            .filter(|j| {
+                crate::store::names::group_subject(&conn, j)
+                    .trim()
+                    .is_empty()
+            })
+            .collect();
+        (lids, groups)
+    };
+    for lid in lids {
+        learn_lid(&link, &db, looked, &lid).await;
+    }
+    let mut changed: Vec<String> = Vec::new();
+    for group in &groups {
+        let (canon, fresh) = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let canon = crate::store::chats::resolve_canonical(&conn, group);
+            let fresh = fetched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(canon.clone());
+            (canon, fresh)
+        };
+        if fresh
+            && let Some(subject) = link.group_subject(canon.clone()).await
+            && !subject.trim().is_empty()
+        {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::store::names::note_group_subject(&conn, &canon, &subject);
+            changed.push(canon);
+        }
+    }
+    {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        changed.extend(crate::store::names::backfill_chat_names(&conn));
+    }
+    let mut seen = HashSet::new();
+    for jid in changed {
+        if seen.insert(jid.clone()) {
+            sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid }));
+        }
     }
 }
 
@@ -2404,6 +2799,16 @@ mod tests {
         media_expired: Mutex<bool>,
         media_reupload_to: Mutex<Option<String>>,
         media_upload: Mutex<Option<UploadedMedia>>,
+        /// M-I7 (F5a) counters/gate for the download-dedup tests.
+        media_downloads: Mutex<usize>,
+        media_upload_calls: Mutex<usize>,
+        download_block: Mutex<bool>,
+        download_gate: std::sync::Arc<tokio::sync::Notify>,
+        /// M-I1/I10 (F5a) gates/counters for connect-stall + LID-retry tests.
+        resync_block: Mutex<bool>,
+        resync_gate: std::sync::Arc<tokio::sync::Notify>,
+        resync_started: Mutex<usize>,
+        lid_calls: Mutex<Vec<String>>,
         status_link: Mutex<Option<Arc<dyn crate::backend::status::StatusLink>>>,
     }
 
@@ -2453,6 +2858,7 @@ mod tests {
             *self.drops.lock().unwrap()
         }
         async fn lid_to_pn(&self, lid: String) -> Option<String> {
+            self.lid_calls.lock().unwrap().push(lid.clone());
             self.lid_map.lock().unwrap().get(&lid).cloned()
         }
         async fn group_subject(&self, jid: String) -> Option<String> {
@@ -2479,6 +2885,10 @@ mod tests {
             _params: &whatsapp_rust::download::DownloadParams,
             _limits: whatsapp_rust::download::DownloadLimits,
         ) -> Result<Vec<u8>, String> {
+            *self.media_downloads.lock().unwrap() += 1;
+            if *self.download_block.lock().unwrap() {
+                self.download_gate.notified().await;
+            }
             if *self.media_expired.lock().unwrap() {
                 return Err("CDN copy expired".to_string());
             }
@@ -2489,6 +2899,7 @@ mod tests {
             _data: Vec<u8>,
             _media_type: whatsapp_rust::download::MediaType,
         ) -> Result<UploadedMedia, String> {
+            *self.media_upload_calls.lock().unwrap() += 1;
             self.media_upload
                 .lock()
                 .unwrap()
@@ -2509,6 +2920,10 @@ mod tests {
         }
 
         async fn resync_contact_names(&self) -> Result<String, String> {
+            *self.resync_started.lock().unwrap() += 1;
+            if *self.resync_block.lock().unwrap() {
+                self.resync_gate.notified().await;
+            }
             let summary = "synced=[critical_unblock_low]".to_string();
             self.resyncs.lock().unwrap().push(summary.clone());
             Ok(summary)
@@ -2557,6 +2972,7 @@ mod tests {
     struct RecordingSendLink {
         texts: Mutex<Vec<(String, String, Option<String>)>>,
         receipts: Mutex<Vec<ReceiptCall>>,
+        media: Mutex<Vec<(String, String, String, String)>>,
         fail: Mutex<bool>,
     }
 
@@ -2572,6 +2988,27 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((chat.to_string(), body, quoted_id));
+            if *self.fail.lock().unwrap() {
+                return Err(crate::backend::send::SendError::Link("down".to_string()));
+            }
+            Ok("SERVER1".to_string())
+        }
+
+        async fn send_media_message(
+            &self,
+            chat: &str,
+            kind: &str,
+            mime: &str,
+            caption: String,
+            _quoted_id: Option<String>,
+            _uploaded: &UploadedMedia,
+        ) -> Result<String, crate::backend::send::SendError> {
+            self.media.lock().unwrap().push((
+                chat.to_string(),
+                kind.to_string(),
+                mime.to_string(),
+                caption,
+            ));
             if *self.fail.lock().unwrap() {
                 return Err(crate::backend::send::SendError::Link("down".to_string()));
             }
@@ -2711,6 +3148,55 @@ mod tests {
         assert_eq!(h.wait_events(1).await[0], DomainEvent::NeedsOnboarding);
         let root = h.shutdown().await;
         assert!(!root.path().join("accounts").exists());
+    }
+
+    /// M-C4 (F5a): a paired account whose keystore lost the key but whose
+    /// databases still hold data must fail with an explicit Keystore error
+    /// — minting a fresh key would seal the old data forever behind
+    /// `WrongKey`. The store stays empty and no link starts.
+    #[tokio::test]
+    async fn missing_key_over_existing_db_is_key_lost_not_reminted() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("acc1", true)], "acc1");
+        let paths = account_paths(root.path(), "acc1");
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        std::fs::write(&paths.app_db, b"existing encrypted data").unwrap();
+        let h = spawn_with(root, MemoryStore::default());
+        let events = h.wait_events(1).await;
+        assert!(
+            matches!(&events[0], DomainEvent::Error { code: ErrorCode::Keystore, message } if message.contains("key")),
+            "expected KeyLost Keystore error, got {events:?}"
+        );
+        assert!(
+            h.keys.get("acc1").await.unwrap().is_none(),
+            "no key may be minted over existing data"
+        );
+        assert!(
+            h.link.starts.lock().unwrap().is_empty(),
+            "link must not start without the real key"
+        );
+        h.shutdown().await;
+    }
+
+    /// M-C4 (F5a): the same guard keys off `whatsapp.db`; an empty (0-byte)
+    /// placeholder file is not existing data, so fresh pairing still mints.
+    #[tokio::test]
+    async fn missing_key_over_empty_db_files_still_mints() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("acc1", true)], "acc1");
+        let paths = account_paths(root.path(), "acc1");
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        std::fs::write(&paths.app_db, b"").unwrap();
+        std::fs::write(&paths.whatsapp_db, b"").unwrap();
+        let h = spawn_with(root, MemoryStore::default());
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        assert!(
+            h.keys.get("acc1").await.unwrap().is_some(),
+            "fresh pairing with only empty placeholders must mint"
+        );
+        h.shutdown().await;
     }
 
     #[tokio::test]
@@ -2952,6 +3438,145 @@ mod tests {
         assert_eq!(business, "Acme Inc");
     }
 
+    /// M-I1 (F5a): `Connected` reaches the sink before a blocked contact
+    /// resync completes — the connect stall is gone (resync + name
+    /// refresh run as spawned work after the forward).
+    #[tokio::test]
+    async fn connected_emits_before_blocked_resync_completes() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name, last_ts)
+                 VALUES ('5511917765309@s.whatsapp.net','dm','+55 11 91776-5309',10)",
+                [],
+            )
+            .unwrap();
+        }
+        let h = spawn_with(root, keys);
+        h.wait_events(2).await;
+        *h.link.resync_block.lock().unwrap() = true;
+        h.link.inject(DomainEvent::Connected);
+        until(|| *h.link.resync_started.lock().unwrap() == 1).await;
+        assert!(
+            h.sink.events().contains(&DomainEvent::Connected),
+            "Connected must forward while resync is still blocked"
+        );
+        assert!(
+            h.link.resyncs.lock().unwrap().is_empty(),
+            "resync has not completed yet"
+        );
+        h.link.resync_gate.notify_waiters();
+        until(|| h.link.resyncs.lock().unwrap().len() == 1).await;
+        h.shutdown().await;
+    }
+
+    /// M-I10 (F5a): a LID lookup miss does not burn the guard — the next
+    /// intake trigger retries and links the alias when the cache learned
+    /// the mapping meanwhile.
+    #[tokio::test]
+    async fn lid_lookup_miss_retries_on_later_intake() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let mut m1 = received("12345@lid", "L1");
+        m1.sender = "12345@lid".into();
+        h.link
+            .inject(DomainEvent::MessageReceived { messages: vec![m1] });
+        until(|| h.link.lid_calls.lock().unwrap().len() == 1).await;
+        h.link
+            .lid_map
+            .lock()
+            .unwrap()
+            .insert("12345@lid".into(), "5511917765309@s.whatsapp.net".into());
+        let mut m2 = received("12345@lid", "L2");
+        m2.sender = "12345@lid".into();
+        h.link
+            .inject(DomainEvent::MessageReceived { messages: vec![m2] });
+        until(|| h.link.lid_calls.lock().unwrap().len() == 2).await;
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("startup key")
+            .to_hex();
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        assert_eq!(
+            crate::store::chats::pn_for_lid(&conn, "12345@lid").as_deref(),
+            Some("5511917765309@s.whatsapp.net")
+        );
+        h.shutdown().await;
+    }
+
+    /// M-I4 (F5a): expired rows are swept on Connected and by the 1 s tick.
+    #[tokio::test]
+    async fn expired_rows_swept_on_connect_and_tick() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        let root_path = root.path().to_path_buf();
+        let insert_expired = |id: &str| {
+            let conn = open_p1(&account_paths(&root_path, "a").app_db, &key_hex).unwrap();
+            assert!(crate::store::messages::upsert_message(
+                &conn,
+                &crate::store::messages::MessageRow {
+                    chat: "c@s.whatsapp.net".into(),
+                    id: id.into(),
+                    sender: "c@s.whatsapp.net".into(),
+                    from_me: false,
+                    ts: 10,
+                    server_ts: 10,
+                    kind: "text".into(),
+                    body: "old".into(),
+                    expires_at: Some(1),
+                    status: "delivered".into(),
+                    ..Default::default()
+                }
+            ));
+        };
+        insert_expired("exp1");
+        let h = spawn_with(root, keys);
+        h.wait_events(2).await;
+        h.link.inject(DomainEvent::Connected);
+        until(|| {
+            h.sink.events().contains(&DomainEvent::Connected)
+                && crate::store::messages::message_by_id(
+                    &open_p1(&account_paths(h.root.path(), "a").app_db, &key_hex).unwrap(),
+                    "c@s.whatsapp.net",
+                    "exp1",
+                )
+                .is_none()
+        })
+        .await;
+        // Tick path: a row expiring after connect goes on the 1 s sweep.
+        insert_expired("exp2");
+        until(|| {
+            crate::store::messages::message_by_id(
+                &open_p1(&account_paths(h.root.path(), "a").app_db, &key_hex).unwrap(),
+                "c@s.whatsapp.net",
+                "exp2",
+            )
+            .is_none()
+        })
+        .await;
+        h.shutdown().await;
+    }
+
     #[tokio::test]
     async fn connected_resyncs_contact_collection_when_names_missing() {
         use crate::backend::keystore::get_or_create_key;
@@ -2973,9 +3598,10 @@ mod tests {
         let h = spawn_with(root, keys);
         h.wait_events(2).await;
         h.link.inject(DomainEvent::Connected);
-        // The resync decision precedes the `Connected` forward, so the
-        // forwarded event itself proves the decision ran.
+        // M-I1: `Connected` forwards first; the resync runs behind it as
+        // spawned work, so wait for the resync itself, not the forward.
         assert_eq!(h.wait_events(3).await[2], DomainEvent::Connected);
+        until(|| h.link.resyncs.lock().unwrap().len() == 1).await;
         assert_eq!(
             *h.link.resyncs.lock().unwrap(),
             vec!["synced=[critical_unblock_low]".to_string()]
@@ -3300,6 +3926,465 @@ mod tests {
         let media_dir = account_paths(root.path(), "a").media;
         let back = crate::store::media::load_media_file(&media_dir, &file_key, "mid-doc").unwrap();
         assert_eq!(back, b"pdf-plaintext-bytes!");
+    }
+
+    /// M-I7 (F5a): two concurrent downloads of the same media id hit the
+    /// transport once (avatar-style in-flight dedup); a distinct id still
+    /// proceeds.
+    #[tokio::test]
+    async fn duplicate_download_media_dedupes_in_flight() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            conn.execute(
+                "INSERT INTO chats(jid, kind, name) VALUES ('c@s.whatsapp.net','dm','C')",
+                [],
+            )
+            .unwrap();
+            for (mid, msg) in [("mid-1", "M1"), ("mid-2", "M2")] {
+                crate::store::media::insert_media(
+                    &conn,
+                    &crate::store::media::MediaRow {
+                        id: mid.into(),
+                        mime: "image/jpeg".into(),
+                        size: 5,
+                        sha256: Some(vec![1u8; 32]),
+                        enc_sha256: Some(vec![2u8; 32]),
+                        direct_path: Some("/enc/x".into()),
+                        media_key: Some(vec![0x5au8; 32]),
+                        state: "pending".into(),
+                        ..Default::default()
+                    },
+                );
+                conn.execute(
+                    "INSERT INTO messages(chat, id, sender, from_me, kind, media_id) VALUES
+                     ('c@s.whatsapp.net',?1,'c@s.whatsapp.net',0,'image',?2)",
+                    rusqlite::params![msg, mid],
+                )
+                .unwrap();
+            }
+        }
+        let h = spawn_with(root, keys);
+        *h.link.media_bytes.lock().unwrap() = b"thumb".to_vec();
+        *h.link.download_block.lock().unwrap() = true;
+        h.wait_events(2).await;
+        h.tx.send(Command::DownloadMedia {
+            media_id: "mid-1".into(),
+        })
+        .unwrap();
+        h.tx.send(Command::DownloadMedia {
+            media_id: "mid-1".into(),
+        })
+        .unwrap();
+        h.tx.send(Command::DownloadMedia {
+            media_id: "mid-2".into(),
+        })
+        .unwrap();
+        until(|| *h.link.media_downloads.lock().unwrap() == 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *h.link.media_downloads.lock().unwrap(),
+            2,
+            "duplicate mid-1 must not reach the transport again"
+        );
+        h.link.download_gate.notify_waiters();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::MediaReady { media_id }) if media_id == "mid-1")
+            })
+        })
+        .await;
+        h.shutdown().await;
+    }
+
+    /// M-I7 (F5a): an over-cap upload file is rejected from its stat size
+    /// before any read — the transport upload is never called.
+    #[tokio::test]
+    async fn oversize_upload_errors_without_upload_call() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let big = h.root.path().join("big.webp");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(super::super::media::upload_cap_for_kind("sticker") + 1)
+            .unwrap();
+        drop(f);
+        h.tx.send(Command::UploadMedia {
+            req_id: 5,
+            path: big.to_string_lossy().into_owned(),
+            kind: "sticker".into(),
+            mime: "image/webp".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: 5,
+                        error: Some(_)
+                    })
+                )
+            })
+        })
+        .await;
+        assert_eq!(
+            *h.link.media_upload_calls.lock().unwrap(),
+            0,
+            "over-cap file must be rejected before the upload call"
+        );
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): `SendMedia` uploads the file, then sends it through the
+    /// media path: the adopted row carries kind/media_id/caption.
+    #[tokio::test]
+    async fn send_media_command_uploads_sends_and_adopts() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        *h.link.media_upload.lock().unwrap() = Some(UploadedMedia {
+            url: String::new(),
+            direct_path: "/enc/up".into(),
+            media_key: [3u8; 32],
+            file_sha256: [7u8; 32],
+            file_enc_sha256: [8u8; 32],
+            file_length: 5,
+        });
+        let link = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        let path = h.root.path().join("pic.jpg");
+        std::fs::write(&path, b"thumb").unwrap();
+        h.tx.send(Command::SendMedia {
+            req_id: 21,
+            chat: "c@s.whatsapp.net".into(),
+            path: path.to_string_lossy().into_owned(),
+            kind: "image".into(),
+            mime: "image/jpeg".into(),
+            caption: "beach".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: 21,
+                        error: None
+                    })
+                )
+            })
+        })
+        .await;
+        assert_eq!(
+            *link.media.lock().unwrap(),
+            [(
+                "c@s.whatsapp.net".to_string(),
+                "image".to_string(),
+                "image/jpeg".to_string(),
+                "beach".to_string()
+            )]
+        );
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("startup key")
+            .to_hex();
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let row = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "SERVER1")
+            .expect("adopted media row");
+        assert_eq!(row.kind, "image");
+        assert_eq!(row.body, "beach");
+        assert_eq!(row.status, "sent");
+        assert_eq!(row.media_id.as_deref(), Some("07".repeat(32).as_str()));
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): an over-cap SendMedia file is rejected from stat before
+    /// upload or send — no transport upload call, explicit SendResult.
+    #[tokio::test]
+    async fn send_media_oversize_rejected_before_upload() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let link = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        let big = h.root.path().join("big.webp");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(super::super::media::upload_cap_for_kind("sticker") + 1)
+            .unwrap();
+        drop(f);
+        h.tx.send(Command::SendMedia {
+            req_id: 23,
+            chat: "c@s.whatsapp.net".into(),
+            path: big.to_string_lossy().into_owned(),
+            kind: "sticker".into(),
+            mime: "image/webp".into(),
+            caption: String::new(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: 23,
+                        error: Some(_)
+                    })
+                )
+            })
+        })
+        .await;
+        assert_eq!(*h.link.media_upload_calls.lock().unwrap(), 0);
+        assert!(link.media.lock().unwrap().is_empty());
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): an image intake whose indexed size passes the auto rule
+    /// triggers exactly one download through the deduped spawn.
+    #[tokio::test]
+    async fn image_intake_triggers_one_auto_download() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            crate::store::media::insert_media(
+                &conn,
+                &crate::store::media::MediaRow {
+                    id: "mid-auto".into(),
+                    mime: "image/jpeg".into(),
+                    size: 5,
+                    sha256: Some(vec![1u8; 32]),
+                    enc_sha256: Some(vec![2u8; 32]),
+                    direct_path: Some("/enc/x".into()),
+                    media_key: Some(vec![0x5au8; 32]),
+                    state: "pending".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let h = spawn_with(root, keys);
+        *h.link.media_bytes.lock().unwrap() = b"thumb".to_vec();
+        h.wait_events(2).await;
+        let mut m = received("c@s.whatsapp.net", "IMG1");
+        m.kind = "image".into();
+        m.media_id = Some("mid-auto".into());
+        h.link
+            .inject(DomainEvent::MessageReceived { messages: vec![m] });
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::MediaReady { media_id }) if media_id == "mid-auto")
+            })
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *h.link.media_downloads.lock().unwrap(),
+            1,
+            "auto-download fires exactly once"
+        );
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): retrying a failed text row resends the stored
+    /// body/quoted under a fresh pending row; the failed row stays.
+    #[tokio::test]
+    async fn retry_failed_text_resends_stored_body() {
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let link = Arc::new(RecordingSendLink::default());
+        *link.fail.lock().unwrap() = true;
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        h.tx.send(Command::SendText {
+            req_id: 31,
+            chat: "c@s.whatsapp.net".into(),
+            body: "hello again".into(),
+            quoted_id: Some("Q1".into()),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: 31,
+                        error: Some(ErrorCode::Link)
+                    })
+                )
+            })
+        })
+        .await;
+        *link.fail.lock().unwrap() = false;
+        h.tx.send(Command::RetryMessage {
+            chat: "c@s.whatsapp.net".into(),
+            msg_id: "pending-31".into(),
+        })
+        .unwrap();
+        until(|| link.texts.lock().unwrap().len() == 2).await;
+        assert_eq!(
+            *link.texts.lock().unwrap(),
+            [
+                (
+                    "c@s.whatsapp.net".to_string(),
+                    "hello again".to_string(),
+                    Some("Q1".to_string())
+                ),
+                (
+                    "c@s.whatsapp.net".to_string(),
+                    "hello again".to_string(),
+                    Some("Q1".to_string())
+                ),
+            ]
+        );
+        let paths = account_paths(h.root.path(), "a");
+        let key = h
+            .keys
+            .get("a")
+            .await
+            .unwrap()
+            .expect("startup key")
+            .to_hex();
+        let conn = open_p1(&paths.app_db, &key).unwrap();
+        let sent = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "SERVER1")
+            .expect("retried row adopted");
+        assert_eq!(sent.status, "sent");
+        assert_eq!(sent.body, "hello again");
+        let failed = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "pending-31")
+            .expect("failed row stays as history");
+        assert_eq!(failed.status, "failed");
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): retry errors explicitly when the row is gone or not
+    /// failed — never a silent no-op.
+    #[tokio::test]
+    async fn retry_missing_or_not_failed_errors() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(2).await;
+        let link = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(link.clone());
+        h.tx.send(Command::RetryMessage {
+            chat: "c@s.whatsapp.net".into(),
+            msg_id: "nope".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Error { code: ErrorCode::Internal, message } if message.contains("not found"))
+            })
+        })
+        .await;
+        h.tx.send(Command::SendText {
+            req_id: 41,
+            chat: "c@s.whatsapp.net".into(),
+            body: "hi".into(),
+            quoted_id: None,
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id: 41,
+                        error: None
+                    })
+                )
+            })
+        })
+        .await;
+        h.tx.send(Command::RetryMessage {
+            chat: "c@s.whatsapp.net".into(),
+            msg_id: "SERVER1".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Error { code: ErrorCode::Internal, message } if message.contains("not failed"))
+            })
+        })
+        .await;
+        assert_eq!(link.texts.lock().unwrap().len(), 1, "no extra send fired");
+        h.shutdown().await;
+    }
+
+    /// M-C1 (F5a): ConsumeViewOnce clears the row's body/media exactly
+    /// once and refreshes the timeline off MessageChanged.
+    #[tokio::test]
+    async fn consume_view_once_command_clears_row() {
+        use crate::backend::keystore::get_or_create_key;
+        use crate::store::open_p1;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let keys = MemoryStore::default();
+        let key_hex = get_or_create_key(&keys, "a").await.unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
+            assert!(crate::store::messages::upsert_message(
+                &conn,
+                &crate::store::messages::MessageRow {
+                    chat: "c@s.whatsapp.net".into(),
+                    id: "V1".into(),
+                    sender: "c@s.whatsapp.net".into(),
+                    from_me: false,
+                    ts: 100,
+                    server_ts: 100,
+                    kind: "image".into(),
+                    body: "secret".into(),
+                    view_once: true,
+                    status: "delivered".into(),
+                    ..Default::default()
+                }
+            ));
+        }
+        let h = spawn_with(root, keys);
+        h.wait_events(2).await;
+        h.tx.send(Command::ConsumeViewOnce {
+            chat: "c@s.whatsapp.net".into(),
+            msg_id: "V1".into(),
+        })
+        .unwrap();
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(e, DomainEvent::Delta(ModelDelta::MessageChanged { msg_id, .. }) if msg_id == "V1")
+            })
+        })
+        .await;
+        let paths = account_paths(h.root.path(), "a");
+        let conn = open_p1(&paths.app_db, &key_hex).unwrap();
+        let row = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "V1")
+            .expect("row remains as opened placeholder");
+        assert!(row.body.is_empty(), "view-once body cleared after open");
+        h.shutdown().await;
     }
 
     #[tokio::test]
