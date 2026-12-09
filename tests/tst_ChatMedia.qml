@@ -449,6 +449,31 @@ TestCase {
         c.destroy();
     }
 
+    // M-I21: date pills/grouping bind the model roles directly. The
+    // role values deliberately contradict the old side-effectful QML
+    // computation (same sender/day runs), so only a role binding passes.
+    function test_chatpage_date_pill_reads_model_roles() {
+        const ctx = makePage();
+        appendRow(ctx.model, { msgId: "d0", ts: 1700000000, dayBreak: false, groupBegin: false });
+        appendRow(ctx.model, { msgId: "d1", ts: 1699996400, dayBreak: true, groupBegin: true });
+        appendRow(ctx.model, { msgId: "d2", ts: 1699910000, dayBreak: false, groupBegin: true });
+        wait(80);
+        const delegates = findAllDeep(ctx.page, function(it) {
+            return it.msgId !== undefined && it.showDateHeader !== undefined && it.mediaDownloadRequested !== undefined;
+        });
+        delegates.sort(function(a, b) {
+            return a.index - b.index;
+        });
+        verify(delegates.length === 3, "three delegates must exist, got: " + delegates.length);
+        compare(delegates[0].showDateHeader, false, "row 0 pill must follow its dayBreak role");
+        compare(delegates[1].showDateHeader, true, "row 1 pill must follow its dayBreak role");
+        compare(delegates[2].showDateHeader, false, "row 2 pill must follow its dayBreak role");
+        compare(delegates[0].groupBegin, false, "row 0 grouping must follow its groupBegin role");
+        compare(delegates[1].groupBegin, true, "row 1 grouping must follow its groupBegin role");
+        compare(delegates[2].groupBegin, true, "row 2 grouping must follow its groupBegin role");
+        ctx.window.destroy();
+    }
+
     // M-I14: sendText() -> false keeps the composer text and the reply
     // strip (and emits no page sendRequested); true clears as before.
     function test_chatpage_send_text_false_keeps_composer() {

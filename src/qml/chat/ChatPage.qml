@@ -74,26 +74,10 @@ Kirigami.ScrollablePage {
     // Tiled timeline backdrop (Kaidan ImageBackground).
     background: Elements.ImageBackground {}
 
-    // First-seen row per day drives the date pills. Model resets (openChat)
-    // clear it; delegates are created in row order on first fill.
-    property var _firstIndexForDay: ({})
-    // Sender/side/day recorded per row so group begin/end (Kaidan
-    // ChatMessage.isGroupBegin/isGroupEnd) is computed in QML/JS by
-    // comparing with the neighbouring row; the model exposes no such roles.
-    property var _rowInfo: ({})
-
-    function dayKey(ts) {
-        return Qt.formatDate(new Date(ts * 1000), Qt.locale(), "yyyy-MM-dd");
-    }
-
-    function isDayBreak(index, ts) {
-        const key = page.dayKey(ts);
-        if (page._firstIndexForDay[key] === undefined) {
-            page._firstIndexForDay[key] = index;
-            return true;
-        }
-        return page._firstIndexForDay[key] === index;
-    }
+    // Date pills and sender grouping bind the model's `dayBreak` /
+    // `groupBegin` roles directly (M-I21): the previous side-effectful
+    // QML computation mutated maps during binding and never recomputed
+    // for pooled (`reuseItems`) delegates.
 
     // WA-style day labels: Today / Yesterday / weekday / full date.
     function dayLabel(ts) {
@@ -110,26 +94,6 @@ Kirigami.ScrollablePage {
         if (diff < 7)
             return Qt.formatDate(day, Qt.locale(), "dddd");
         return Qt.formatDate(day, Qt.SystemLocaleLongDate);
-    }
-
-    function resetDays() {
-        page._firstIndexForDay = ({});
-        page._rowInfo = ({});
-    }
-
-    // True when this row starts a new visual group: a day break, a sender
-    // (or side) change, or no recorded neighbour (out-of-order creation).
-    function isGroupBegin(index, sender, fromMe, ts) {
-        const day = page.dayKey(ts);
-        page._rowInfo[index] = {
-            sender: sender,
-            fromMe: fromMe,
-            day: day
-        };
-        const prev = page._rowInfo[index - 1];
-        if (prev === undefined)
-            return true;
-        return prev.day !== day || prev.sender !== sender || prev.fromMe !== fromMe;
     }
 
     // Padded header row (Kaidan SearchBarPage toolbar idiom): avatar + name
@@ -379,7 +343,6 @@ Kirigami.ScrollablePage {
     }
 
     onChatJidChanged: {
-        page.resetDays();
         page.openNewest();
     }
 
@@ -418,9 +381,12 @@ Kirigami.ScrollablePage {
             width: timeline.width
             locked: timelineModel.locked
             isGroupChat: page.chatIsGroup
-            showDateHeader: page.isDayBreak(index, ts)
+            // `model.` prefix: bare role names do not resolve on this
+            // required-property delegate (and `groupBegin` would shadow
+            // the same-named role anyway).
+            showDateHeader: model.dayBreak ?? false
             dateLabel: page.dayLabel(ts)
-            groupBegin: page.isGroupBegin(index, sender, fromMe, ts)
+            groupBegin: model.groupBegin ?? false
             onReplyRequested: (msgId, senderName) => {
                 composer.replyToBody = msgId;
                 composer.replyToSender = senderName;
