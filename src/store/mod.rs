@@ -229,6 +229,19 @@ impl CachedConn {
         !self.path.is_empty()
     }
 
+    /// Database path this handle points at (empty when unconfigured).
+    /// PERF-3: the timeline reader thread opens its *own* connection
+    /// at this path instead of borrowing the GUI thread's handle.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// SQLCipher key hex paired with [`path`](Self::path) (empty when
+    /// unconfigured; PERF-3 reader thread, same contract as `path`).
+    pub fn key_hex(&self) -> &str {
+        &self.key_hex
+    }
+
     /// Lazily open (the first use runs `open_p1`); `false` when
     /// unconfigured or the key fails. The handle comes from the shared
     /// GUI-thread slot, so the second model opening the same database pays

@@ -1350,6 +1350,7 @@ pub mod qobject {
         #[qproperty(bool, has_more)]
         #[qproperty(bool, peer_typing)]
         #[qproperty(bool, locked)]
+        #[qproperty(bool, loading)]
         type MessageModel = super::MessageModelRust;
 
         #[inherit]
@@ -1508,6 +1509,13 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "fetchOrder"]
         fn fetch_order(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
+
+        /// PERF-3: the reader thread's window for the latest `openChat`
+        /// has been installed (`loading` flipped false first). QML
+        /// positions the timeline here instead of right after the call.
+        #[qsignal]
+        #[cxx_name = "chatLoaded"]
+        fn chat_loaded(self: Pin<&mut MessageModel>);
     }
 
     impl cxx_qt::Threading for MessageModel {}
@@ -1519,6 +1527,13 @@ pub struct MessageModelRust {
     has_more: bool,
     peer_typing: bool,
     locked: bool,
+    /// PERF-3: mirrored from `state.loading()` by `sync_props`; QML
+    /// reads it verbatim like the sibling snake_case properties.
+    loading: bool,
+    /// PERF-3: sender half of the lazily-started reader thread's
+    /// channel; `None` until the first `openChat` spawns it (the
+    /// thread exits when this sender drops with the model).
+    reader_tx: Option<std::sync::mpsc::Sender<LoadRequest>>,
     state: MessageState,
     /// Lazily-opened, reused handle: `open_p1` (key KDF + migrations) runs
     /// once, not on every flush/open/load (F1b item 7.1).
@@ -1534,6 +1549,8 @@ impl Default for MessageModelRust {
             has_more: false,
             peer_typing: false,
             locked: false,
+            loading: false,
+            reader_tx: None,
             state: MessageState::new(),
             db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
@@ -1552,12 +1569,18 @@ impl qobject::MessageModel {
     }
 
     fn sync_props(mut self: Pin<&mut Self>) {
-        let (has_more, typing, chat) = {
+        let (has_more, typing, chat, loading) = {
             let st = &self.as_mut().rust_mut().state;
-            (st.has_more(), st.peer_typing(), st.chat().to_string())
+            (
+                st.has_more(),
+                st.peer_typing(),
+                st.chat().to_string(),
+                st.loading(),
+            )
         };
         self.as_mut().set_has_more(has_more);
         self.as_mut().set_peer_typing(typing);
+        self.as_mut().set_loading(loading);
         self.as_mut().set_chat_jid(QString::from(&chat));
         let locked = match self.as_mut().db_ptr() {
             // SAFETY: `ptr` is this model's cached handle; `is_open_locked`
@@ -1779,6 +1802,18 @@ impl qobject::MessageModel {
 
     fn flush_backlog(mut self: Pin<&mut Self>) {
         self.as_mut().try_auto_open();
+        // PERF-3: while a chat window loads on the reader thread,
+        // timeline events stay queued — applying them to the empty
+        // pre-load rows would lose or duplicate them. Logout and
+        // needs-onboarding still act immediately (and `clear` bumps
+        // the generation, dropping the in-flight result).
+        {
+            let rust = self.as_mut().rust_mut();
+            let held = rust.backlog.lock().unwrap_or_else(|e| e.into_inner());
+            if backlog_must_hold(rust.state.loading(), &held) {
+                return;
+            }
+        }
         let events = self
             .as_mut()
             .rust_mut()
@@ -1822,26 +1857,109 @@ impl qobject::MessageModel {
 
     fn open_chat(mut self: Pin<&mut Self>, jid: &QString) {
         self.as_mut().flush_backlog();
-        let Some(ptr) = self.as_mut().db_ptr() else {
-            return;
-        };
-        // SAFETY: `ptr` is this model's cached handle; opening never calls
-        // `db.set`/`db.clear`.
-        let conn: &Connection = unsafe { &*ptr };
         let jid = jid.to_string();
+        // The reader thread opens its own connection at the configured
+        // (path, key); reading the strings is not a store access. An
+        // unconfigured database keeps today's behaviour (no-op).
+        let (path, key_hex) = {
+            let db = &self.as_mut().rust_mut().db;
+            (db.path().to_string(), db.key_hex().to_string())
+        };
+        if path.is_empty() {
+            log_timeline_fallback_once(
+                "timeline: openChat with no database configured; chat not opened",
+            );
+            return;
+        }
         unsafe {
             self.as_mut().begin_reset_model();
         }
-        self.as_mut().rust_mut().state.open(conn, &jid);
+        let generation = self.as_mut().rust_mut().state.begin_open(&jid);
         let _ = self.as_mut().rust_mut().state.take_ops();
         unsafe {
             self.as_mut().end_reset_model();
         }
         self.as_mut().sync_props();
+        // No window SQL on this thread (PERF-3): the reader loads it
+        // and queues `apply_loaded` back; events arriving meanwhile
+        // hold in the backlog (see `flush_backlog`).
+        let request = LoadRequest {
+            generation,
+            jid: jid.clone(),
+            authed: self.as_mut().rust_mut().state.authed.clone(),
+            path,
+            key_hex,
+        };
+        let sent = self
+            .as_mut()
+            .ensure_reader()
+            .is_some_and(|tx| tx.send(request).is_ok());
+        if sent {
+            return;
+        }
+        // The reader thread is unavailable: today's synchronous load
+        // on this thread (same window, same commands via apply_loaded).
+        log_timeline_fallback_once(
+            "timeline: reader thread unavailable; loading chat synchronously",
+        );
+        match self.as_mut().db_ptr() {
+            // SAFETY: `ptr` is this model's cached handle; the load
+            // never calls `db.set`/`db.clear`, and the owned window
+            // drops the derived reference before `apply_loaded`.
+            Some(ptr) => {
+                let authed = self.as_mut().rust_mut().state.authed.clone();
+                let window = load_window(unsafe { &*ptr }, &jid, &authed);
+                self.as_mut().apply_loaded(generation, window);
+            }
+            None => self.as_mut().apply_load_failed(generation),
+        }
+    }
+
+    /// Lazily spawn the PERF-3 reader thread (one per model): it owns
+    /// its own connection and queues windows back via `qt_thread()`
+    /// (verified against cxx-qt 0.8 Threading, `newsletter_model`
+    /// pattern). Returns the request sender.
+    fn ensure_reader(mut self: Pin<&mut Self>) -> Option<std::sync::mpsc::Sender<LoadRequest>> {
+        if let Some(tx) = self.as_mut().rust_mut().reader_tx.clone() {
+            return Some(tx);
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<LoadRequest>();
+        let thread = self.as_mut().qt_thread();
+        std::thread::spawn(move || reader_loop(rx, thread));
+        self.as_mut().rust_mut().reader_tx = Some(tx.clone());
+        Some(tx)
+    }
+
+    /// Install a reader-loaded window on the GUI thread (PERF-3):
+    /// drop stale generations; otherwise reset-install, sync the
+    /// properties, fire the open-time commands (mark-read built by
+    /// the worker, presence for the canonical chat), emit
+    /// `chatLoaded`, then drain the backlog held during the load.
+    fn apply_loaded(mut self: Pin<&mut Self>, generation: u64, window: LoadedWindow) {
+        if generation != self.as_mut().rust_mut().state.generation() {
+            return;
+        }
+        let mark_read = window.mark_read.clone();
+        unsafe {
+            self.as_mut().begin_reset_model();
+        }
+        let installed = self
+            .as_mut()
+            .rust_mut()
+            .state
+            .finish_open(generation, window);
+        let _ = self.as_mut().rust_mut().state.take_ops();
+        unsafe {
+            self.as_mut().end_reset_model();
+        }
+        if !installed {
+            return;
+        }
+        self.as_mut().sync_props();
         // Opening shows every row, so the unread count the roster captured
         // earlier is now stale: mark read (fire-and-forget) when the chat
         // has unread rows and is not locked.
-        if let Some(cmd) = open_mark_read_command(conn, &jid) {
+        if let Some(cmd) = mark_read {
             send_or_report(hub(), cmd);
         }
         // M-I5: presence for the canonical chat just opened (typing /
@@ -1849,6 +1967,41 @@ impl qobject::MessageModel {
         let canon = self.as_mut().rust_mut().state.chat().to_string();
         if let Some(cmd) = presence_command(&canon) {
             send_or_report(hub(), cmd);
+        }
+        self.as_mut().chat_loaded();
+        self.as_mut().flush_backlog();
+    }
+
+    /// The reader thread could not open the database (PERF-3
+    /// fallback): reload synchronously on the GUI thread through the
+    /// model's own handle, or install an empty window when even that
+    /// is gone so `loading` never sticks.
+    fn apply_load_failed(mut self: Pin<&mut Self>, generation: u64) {
+        if generation != self.as_mut().rust_mut().state.generation() {
+            return;
+        }
+        log_timeline_fallback_once(
+            "timeline: reader could not open the database; loading synchronously",
+        );
+        let jid = self.as_mut().rust_mut().state.chat().to_string();
+        match self.as_mut().db_ptr() {
+            // SAFETY: as in `open_chat`'s fallback — owned window, no
+            // `db.set`/`db.clear` while the reference is live.
+            Some(ptr) => {
+                let authed = self.as_mut().rust_mut().state.authed.clone();
+                let window = load_window(unsafe { &*ptr }, &jid, &authed);
+                self.as_mut().apply_loaded(generation, window);
+            }
+            None => {
+                let empty = LoadedWindow {
+                    canon: jid,
+                    rows: Vec::new(),
+                    has_more: false,
+                    locked: false,
+                    mark_read: None,
+                };
+                self.as_mut().apply_loaded(generation, empty);
+            }
         }
     }
 
@@ -2115,6 +2268,66 @@ fn chat_or_first(ev: &DomainEvent) -> String {
             receipts.first().map(|r| r.chat.clone()).unwrap_or_default()
         }
         _ => String::new(),
+    }
+}
+
+/// Whether a backlog flush must hold (PERF-3): while a chat window
+/// is loading, timeline events wait for `finish_open`; logout and
+/// needs-onboarding never hold (they supersede the load instead).
+fn backlog_must_hold(loading: bool, events: &[DomainEvent]) -> bool {
+    loading
+        && !events.iter().any(|ev| {
+            matches!(
+                ev,
+                DomainEvent::LoggedOut { .. } | DomainEvent::NeedsOnboarding
+            )
+        })
+}
+
+/// Log a PERF-3 fallback exactly once per process (stderr, like the
+/// backend's flatpak note): the fallback is a safety net, not a loop.
+fn log_timeline_fallback_once(message: &str) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| eprintln!("{message}"));
+}
+
+/// One `openChat` load for the reader thread (PERF-3): everything
+/// [`load_window`] needs, owned (`Send`) across the channel.
+struct LoadRequest {
+    generation: u64,
+    jid: String,
+    authed: HashSet<String>,
+    path: String,
+    key_hex: String,
+}
+
+/// Reader-thread loop (PERF-3): owns one connection (reopened only
+/// when path/key change), loads each requested window, and queues it
+/// back to the GUI thread as `apply_loaded`. An open failure queues
+/// `apply_load_failed` so the GUI side falls back to a synchronous
+/// load. Exits when the model's sender half drops.
+fn reader_loop(
+    rx: std::sync::mpsc::Receiver<LoadRequest>,
+    thread: cxx_qt::CxxQtThread<qobject::MessageModel>,
+) {
+    let mut conn: Option<Connection> = None;
+    let mut opened_for: Option<(String, String)> = None;
+    while let Ok(req) = rx.recv() {
+        let wanted = (req.path.clone(), req.key_hex.clone());
+        if opened_for.as_ref() != Some(&wanted) {
+            conn = crate::store::open_app_db(std::path::Path::new(&req.path), &req.key_hex).ok();
+            opened_for = conn.as_ref().map(|_| wanted);
+        }
+        let generation = req.generation;
+        match conn.as_ref() {
+            Some(conn) => {
+                let window = load_window(conn, &req.jid, &req.authed);
+                let _ = thread.queue(move |mut o| o.as_mut().apply_loaded(generation, window));
+            }
+            None => {
+                let _ = thread.queue(move |mut o| o.as_mut().apply_load_failed(generation));
+            }
+        }
     }
 }
 
@@ -3553,6 +3766,94 @@ mod tests {
         assert!(s.finish_open(g, w));
         assert!(s.rows().is_empty());
         assert!(!s.loading());
+    }
+
+    /// PERF-3: while a window loads, timeline backlog events hold
+    /// (the Qt `flush_backlog` decision below); once `finish_open`
+    /// installs the snapshot taken before the message arrived, the
+    /// held insert applies exactly once — not lost, not duplicated.
+    #[test]
+    fn backlog_held_while_loading() {
+        // The hold rule itself: loading holds everything except
+        // logout/onboarding, which always act immediately.
+        let incoming = DomainEvent::Delta(ModelDelta::MessagesInserted {
+            chat: CHAT.into(),
+            rows: 1,
+        });
+        assert!(backlog_must_hold(true, std::slice::from_ref(&incoming)));
+        assert!(!backlog_must_hold(false, std::slice::from_ref(&incoming)));
+        assert!(!backlog_must_hold(true, &[DomainEvent::NeedsOnboarding]));
+        assert!(!backlog_must_hold(
+            true,
+            &[DomainEvent::LoggedOut {
+                account_id: "test".into()
+            }]
+        ));
+        // The state sequence the held backlog drains through.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed(&conn, 2);
+        let mut s = MessageState::new();
+        let generation = s.begin_open(CHAT);
+        let window = load_window(&conn, CHAT, &HashSet::new());
+        // A message arrives (and its event queues behind the load).
+        assert!(messages::upsert_message(&conn, &msg("m3", 3)));
+        assert!(s.loading());
+        assert!(s.rows().is_empty(), "nothing applies while loading");
+        assert!(s.finish_open(generation, window));
+        assert_eq!(
+            s.rows().iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            ["m2", "m1"],
+            "the snapshot predates m3"
+        );
+        // Drain: the held insert lands at the head exactly once.
+        let plan = s.plan_head(&conn, 1);
+        assert_eq!(
+            plan.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["m3"]
+        );
+        assert_eq!(
+            s.commit_head(plan),
+            Some(ModelOp::BeginInsertRows { first: 0, last: 0 })
+        );
+        assert_eq!(
+            s.rows().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["m3", "m2", "m1"]
+        );
+        assert!(
+            s.plan_head(&conn, 1).is_empty(),
+            "redelivery must not duplicate the held row"
+        );
+    }
+
+    /// PERF-3: `load_window` is pure over its connection — a spawned
+    /// thread with its own `open_app_db` handle loads the same window
+    /// the GUI thread's synchronous open produces.
+    #[test]
+    fn load_window_runs_on_a_spawned_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        {
+            let conn = crate::store::open_p1(&path, KEY).unwrap();
+            seed(&conn, 25);
+        }
+        let thread_path = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let conn = crate::store::open_app_db(&thread_path, KEY).unwrap();
+            let window = load_window(&conn, CHAT, &HashSet::new());
+            tx.send(window).unwrap();
+        });
+        let window = rx.recv().unwrap();
+        handle.join().unwrap();
+        assert_eq!(window.rows.len(), 20);
+        assert!(window.has_more);
+        assert_eq!(window.rows[0].id, "m25");
+        let conn = crate::store::open_p1(&path, KEY).unwrap();
+        let mut s = MessageState::new();
+        s.open(&conn, CHAT);
+        assert_eq!(window.rows, s.rows().to_vec());
+        assert_eq!(window.canon, s.chat());
     }
 
     #[test]
