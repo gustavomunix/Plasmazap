@@ -31,14 +31,15 @@ Kirigami.ScrollablePage {
     id: page
 
     signal sendRequested(string chatJid, string body, string quotedId)
-    // P2-4 media plumbing (Task 11 commands run behind these; the send
-    // lot routes them to the backend, like sendRequested above).
+    // P2-4 media plumbing: this page routes them to the MessageModel
+    // invokables below (downloadMedia/sendMedia, M-C1); the signals
+    // stay for outside observers.
     signal mediaOpenRequested(string chatJid, string msgId, string kind, string mediaId, string mediaUrl, string caption)
     signal mediaDownloadRequested(string chatJid, string mediaId)
     signal mediaSendRequested(string chatJid, string kind, string fileUrl)
-    // TODO(backend): forward needs a chat picker; it stays a page signal
-    // until that lot lands. Star/delete/react/revoke/edit drive the
-    // MessageModel invokables directly below.
+    // Forward routes through the picker below (M-I15); the signal
+    // stays for outside observers. Star/delete/react/revoke/edit drive
+    // the MessageModel invokables directly.
     signal forwardRequested(string chatJid, string msgId)
     signal e2eeInfoRequested(string chatJid)
     // TODO(info-drawers): open the contact/group info drawer once its lot
@@ -59,39 +60,24 @@ Kirigami.ScrollablePage {
     // is a group: set by ReadyPage.openChat from the row's `avatarUrl`.
     property string chatAvatarUrl: ""
     property bool chatIsGroup: false
-    property bool peerTyping: false
     // Presence line under the name when the backend provides it
-    // ("Online", "last seen …"); empty hides the subtitle.
+    // ("Online", "last seen …"); empty hides the subtitle. Typing
+    // comes from the model (`peer_typing`, verbatim snake_case prop;
+    // SubscribePresence fires on openChat, M-I6).
     property bool peerOnline: false
     property string presenceText: ""
 
-    readonly property string subtitleText: page.peerTyping ? i18nc("@info", "typing…") : (page.peerOnline ? i18nc("@info", "Online") : page.presenceText)
+    readonly property string subtitleText: timelineModel.peer_typing ? i18nc("@info", "typing…") : (page.peerOnline ? i18nc("@info", "Online") : page.presenceText)
 
     title: page.chatName !== "" ? page.chatName : i18nc("@title", "Chat")
 
     // Tiled timeline backdrop (Kaidan ImageBackground).
     background: Elements.ImageBackground {}
 
-    // First-seen row per day drives the date pills. Model resets (openChat)
-    // clear it; delegates are created in row order on first fill.
-    property var _firstIndexForDay: ({})
-    // Sender/side/day recorded per row so group begin/end (Kaidan
-    // ChatMessage.isGroupBegin/isGroupEnd) is computed in QML/JS by
-    // comparing with the neighbouring row; the model exposes no such roles.
-    property var _rowInfo: ({})
-
-    function dayKey(ts) {
-        return Qt.formatDate(new Date(ts * 1000), Qt.locale(), "yyyy-MM-dd");
-    }
-
-    function isDayBreak(index, ts) {
-        const key = page.dayKey(ts);
-        if (page._firstIndexForDay[key] === undefined) {
-            page._firstIndexForDay[key] = index;
-            return true;
-        }
-        return page._firstIndexForDay[key] === index;
-    }
+    // Date pills and sender grouping bind the model's `dayBreak` /
+    // `groupBegin` roles directly (M-I21): the previous side-effectful
+    // QML computation mutated maps during binding and never recomputed
+    // for pooled (`reuseItems`) delegates.
 
     // WA-style day labels: Today / Yesterday / weekday / full date.
     function dayLabel(ts) {
@@ -108,26 +94,6 @@ Kirigami.ScrollablePage {
         if (diff < 7)
             return Qt.formatDate(day, Qt.locale(), "dddd");
         return Qt.formatDate(day, Qt.SystemLocaleLongDate);
-    }
-
-    function resetDays() {
-        page._firstIndexForDay = ({});
-        page._rowInfo = ({});
-    }
-
-    // True when this row starts a new visual group: a day break, a sender
-    // (or side) change, or no recorded neighbour (out-of-order creation).
-    function isGroupBegin(index, sender, fromMe, ts) {
-        const day = page.dayKey(ts);
-        page._rowInfo[index] = {
-            sender: sender,
-            fromMe: fromMe,
-            day: day
-        };
-        const prev = page._rowInfo[index - 1];
-        if (prev === undefined)
-            return true;
-        return prev.day !== day || prev.sender !== sender || prev.fromMe !== fromMe;
     }
 
     // Padded header row (Kaidan SearchBarPage toolbar idiom): avatar + name
@@ -209,7 +175,7 @@ Kirigami.ScrollablePage {
                             Layout.fillWidth: true
                             elide: Text.ElideRight
                             font: Kirigami.Theme.smallFont
-                            color: (page.peerTyping || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
+                            color: (timelineModel.peer_typing || page.peerOnline) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
                             text: page.subtitleText
                             visible: page.subtitleText !== ""
                         }
@@ -261,9 +227,9 @@ Kirigami.ScrollablePage {
 
                 QQC2.Menu {
                     id: headerMenu
-                    // TODO(backend/info-drawers): every entry below awaits its
-                    // target (media overview, in-chat search, mute,
-                    // clear-chat); disabled until those land. View contact
+                    // Mute/Clear drive the own ChatListModel below (the
+                    // invokables the chat-list context menu uses, M-I24).
+                    // Media/search stay disabled (backlog). View contact
                     // opens the info page (F2b wiring + F2a payload).
                     QQC2.MenuItem {
                         icon.name: "user"
@@ -283,13 +249,15 @@ Kirigami.ScrollablePage {
                     QQC2.MenuItem {
                         icon.name: "audio-volume-muted"
                         text: i18nc("@action:button", "Mute notifications")
-                        enabled: false
+                        enabled: page.chatJid !== ""
+                        onTriggered: chatListModel.muteChat(page.chatJid, 0)
                     }
                     QQC2.MenuSeparator {}
                     QQC2.MenuItem {
                         icon.name: "edit-delete"
                         text: i18nc("@action:button", "Clear chat")
-                        enabled: false
+                        enabled: page.chatJid !== ""
+                        onTriggered: chatListModel.clearChat(page.chatJid)
                     }
                 }
             }
@@ -307,6 +275,17 @@ Kirigami.ScrollablePage {
         id: scheduledModel
         objectName: "scheduledModel"
     }
+
+    // Own chat-list model (NewChatDialog idiom): the forward picker
+    // lists chats from it, and the header menu's Mute/Clear drive it
+    // (the invokables ChatListPage's context menu uses).
+    ChatListModel {
+        id: chatListModel
+        objectName: "chatListModel"
+    }
+
+    // Message awaiting its forward target in the picker below.
+    property string _forwardMsgId: ""
 
     // Kaidan Main.qml secondaryBackgroundColor formula (theme roles only,
     // so the jump button follows Breeze light/dark like Kaidan's does).
@@ -366,7 +345,6 @@ Kirigami.ScrollablePage {
     }
 
     onChatJidChanged: {
-        page.resetDays();
         page.openNewest();
     }
 
@@ -405,9 +383,12 @@ Kirigami.ScrollablePage {
             width: timeline.width
             locked: timelineModel.locked
             isGroupChat: page.chatIsGroup
-            showDateHeader: page.isDayBreak(index, ts)
+            // `model.` prefix: bare role names do not resolve on this
+            // required-property delegate (and `groupBegin` would shadow
+            // the same-named role anyway).
+            showDateHeader: model.dayBreak ?? false
             dateLabel: page.dayLabel(ts)
-            groupBegin: page.isGroupBegin(index, sender, fromMe, ts)
+            groupBegin: model.groupBegin ?? false
             onReplyRequested: (msgId, senderName) => {
                 composer.replyToBody = msgId;
                 composer.replyToSender = senderName;
@@ -417,13 +398,30 @@ Kirigami.ScrollablePage {
                 composer.editingBody = body;
             }
             onReactRequested: (msgId, emoji) => timelineModel.reactToMessage(page.chatJid, msgId, emoji)
-            onForwardRequested: (msgId) => page.forwardRequested(page.chatJid, msgId)
+            onForwardRequested: (msgId) => {
+                page._forwardMsgId = msgId;
+                forwardDialog.open();
+            }
             onStarRequested: (msgId) => timelineModel.starMessage(page.chatJid, msgId, !starred)
             onRevokeRequested: (msgId) => timelineModel.revokeMessage(page.chatJid, msgId)
             onDeleteRequested: (msgId) => timelineModel.deleteMessageForMe(page.chatJid, msgId)
             onMediaDownloadRequested: (mediaId) => {
-                page.mediaDownloadRequested(page.chatJid, mediaId);
+                // M-C1: route to the backend download; the bridge reports
+                // a refused build on the shared error surface, so the
+                // page signal only follows a queued download.
+                if (timelineModel.downloadMedia(mediaId))
+                    page.mediaDownloadRequested(page.chatJid, mediaId);
             }
+            onViewOnceOpenRequested: (msgId) => {
+                // M-I4: download first when uncached (the M-C1 path),
+                // then consume exactly once; a refused download leaves
+                // the row untouched for another try.
+                if (mediaId !== "" && mediaUrl === "" && !timelineModel.downloadMedia(mediaId))
+                    return;
+                timelineModel.openViewOnce(page.chatJid, msgId);
+            }
+            onRetryRequested: (msgId) => timelineModel.retryMessage(page.chatJid, msgId)
+            onOrderRefreshRequested: (msgId) => timelineModel.fetchOrder(page.chatJid, msgId)
             onMediaOpenRequested: (msgId, kind, mediaId, mediaUrl, caption) => {
                 page.mediaOpenRequested(page.chatJid, msgId, kind, mediaId, mediaUrl, caption);
                 if (kind === "image" || kind === "sticker") {
@@ -580,7 +578,15 @@ Kirigami.ScrollablePage {
         // sendRequested stays for outside observers (ReadyPage owns no
         // timeline, so ChatPage drives MessageModel.sendText directly).
         onSendRequested: (body) => {
-            timelineModel.sendText(page.chatJid, body, composer.replyToBody);
+            // M-I14: sendText() -> bool; only a dispatched send clears
+            // the reply/edit strip. Composer.trySend already cleared
+            // its field, so restore the text on false and keep the
+            // strip for a retry (the bridge reports the failure on
+            // the shared error surface).
+            if (!timelineModel.sendText(page.chatJid, body, composer.replyToBody)) {
+                composer.fieldText = body;
+                return;
+            }
             page.sendRequested(page.chatJid, body, composer.replyToBody);
             composer.replyToBody = "";
             composer.replyToSender = "";
@@ -597,12 +603,87 @@ Kirigami.ScrollablePage {
             composer.editingBody = "";
             composer.editingMsgId = "";
         }
-        onFileChosen: (kind, fileUrl) => page.mediaSendRequested(page.chatJid, kind, fileUrl)
+        // M-C1: attach/drop/paste funnel into sendMedia; the page
+        // signal (and the bridge's shared error surface on false)
+        // follows the model outcome, never a fake success.
+        onFileChosen: (kind, fileUrl) => {
+            if (timelineModel.sendMedia(page.chatJid, kind, fileUrl))
+                page.mediaSendRequested(page.chatJid, kind, fileUrl);
+        }
         onPreviewDismissed: {
             composer.replyToBody = "";
             composer.replyToSender = "";
             composer.editingBody = "";
             composer.editingMsgId = "";
+        }
+    }
+
+    // Forward picker (M-I15, NewChatDialog idiom): chats from the own
+    // ChatListModel; picking one forwards through forwardMessage.
+    // Media forwards are refused backend-side (F5a) and surface on the
+    // shared error banner — never a fake success here.
+    Kirigami.Dialog {
+        id: forwardDialog
+        title: i18nc("@title", "Forward message")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 22
+        maximumWidth: preferredWidth
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            ListView {
+                id: forwardList
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(count * Kirigami.Units.gridUnit * 3, Kirigami.Units.gridUnit * 12)
+                clip: true
+                model: chatListModel
+
+                delegate: QQC2.ItemDelegate {
+                    required property var model
+                    required property int index
+
+                    width: ListView.view.width
+                    // The open chat is not a forward target.
+                    visible: model.jid !== page.chatJid
+                    height: visible ? implicitHeight : 0
+                    Accessible.name: i18nc("@info:accessibility", "Forward to %1", (model.displayName ?? "") !== "" ? model.displayName : ((model.name ?? "") !== "" ? model.name : model.jid))
+                    onClicked: {
+                        if (timelineModel.forwardMessage(model.jid, page.chatJid, page._forwardMsgId))
+                            page.forwardRequested(page.chatJid, page._forwardMsgId);
+                        forwardDialog.close();
+                    }
+
+                    contentItem: RowLayout {
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Elements.Avatar {
+                            Layout.alignment: Qt.AlignVCenter
+                            avatarUrl: model.avatarUrl ?? ""
+                            displayName: (model.displayName ?? "") !== "" ? model.displayName : ((model.name ?? "") !== "" ? model.name : model.jid)
+                            isGroup: (model.kind ?? "") === "group" || (model.kind ?? "") === "community"
+                        }
+
+                        Kirigami.Heading {
+                            Layout.fillWidth: true
+                            level: 4
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
+                            text: (model.displayName ?? "") !== "" ? model.displayName : ((model.name ?? "") !== "" ? model.name : model.jid)
+                        }
+                    }
+                }
+            }
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                color: Kirigami.Theme.disabledTextColor
+                visible: forwardList.count === 0
+                text: i18nc("@info", "No chats yet")
+            }
         }
     }
 

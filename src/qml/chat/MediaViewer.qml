@@ -23,6 +23,24 @@ Item {
 
     Accessible.name: i18nc("@info:accessibility", "Media viewer")
 
+    // Escape closes the viewer (M-I22, StoryViewer pattern): focus is
+    // forced on open so keys land here instead of reaching the shell's
+    // Esc-to-close-chat shortcut while the viewer is up.
+    Component.onCompleted: {
+        if (viewer.visible)
+            viewer.forceActiveFocus();
+    }
+
+    onVisibleChanged: {
+        if (viewer.visible)
+            viewer.forceActiveFocus();
+    }
+
+    Keys.onEscapePressed: (event) => {
+        viewer.closed();
+        event.accepted = true;
+    }
+
     // Scrim and caption use theme roles only: `backgroundColor` adapts to
     // Breeze light and dark instead of a hardcoded black/white pair.
     Rectangle {

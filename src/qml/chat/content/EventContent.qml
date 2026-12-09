@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Event card (WhatsApp event idiom on Kaidan bubble structure): name,
 // date range, location and join link from the `richData` model role,
-// plus Going/Maybe/Declined RSVP buttons riding `respondRequested`
-// (the send lot records the response, like the poll vote flow).
+// plus Going/Maybe/Declined RSVP buttons. Respond sends are scoped
+// out (M-I4 backlog: no session wrapper/command exists yet), so the
+// buttons stay honestly disabled with a "Not available yet" tooltip
+// instead of dead clicks; `respondRequested` remains for the send lot.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -117,8 +119,11 @@ ColumnLayout {
                 Layout.fillWidth: true
                 checkable: true
                 checked: root.myResponse === modelData.response
+                enabled: false
                 text: modelData.count > 0 ? i18nc("@action:button", "%1 (%2)", modelData.label, modelData.count) : modelData.label
                 Accessible.name: modelData.label
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Not available yet")
+                QQC2.ToolTip.visible: hovered
                 onClicked: root.respondRequested(modelData.response)
             }
         }
