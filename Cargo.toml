@@ -17,6 +17,13 @@ path = "src/main.rs"
 [workspace]
 exclude = [".agents"]
 
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+debug = "line-tables-only"
+
 [dependencies]
 cxx = "1.0.194"
 cxx-qt = "0.8.1"
