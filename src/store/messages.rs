@@ -450,6 +450,32 @@ pub fn set_receipt(
     }
 }
 
+/// Unreceipted inbound rows of `chat` at or before `up_to_ts`, oldest
+/// first, as `(sender, id)` pairs — the read-receipt watermark query
+/// (M-I9/F5b). A row counts as receipted once any `receipts` row exists
+/// for `(chat, id)` (anti-join), so re-running `mark_read` only re-sends
+/// what the phone has not acknowledged yet; F5a batches the sends.
+/// Storage errors surface as `Err` (never a fake empty watermark).
+pub fn unreceipted_inbound(
+    conn: &Connection,
+    chat: &str,
+    up_to_ts: i64,
+) -> Result<Vec<(String, String)>, rusqlite::Error> {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    let mut stmt = conn.prepare_cached(
+        "SELECT sender, id FROM messages
+         WHERE chat = ?1 AND from_me = 0 AND ts <= ?2
+           AND NOT EXISTS (
+             SELECT 1 FROM receipts r
+             WHERE r.chat = messages.chat AND r.msg_id = messages.id)
+         ORDER BY ts, rowid",
+    )?;
+    let rows = stmt.query_map((canon, up_to_ts), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    rows.collect()
+}
+
 /// One message row by `(chat, id)` (Task 19: the message-ops target
 /// lookup). The chat canonicalises like `upsert_message`, so alias-side
 /// ids resolve to the stored row. `None` when no row carries the id.
@@ -1389,6 +1415,43 @@ mod tests {
         let mut after = msg("after-readd");
         after.ts = 6000;
         assert_eq!(try_upsert_message(&conn, &after).unwrap(), true);
+    }
+
+    /// M-I9 (F5b): the watermark query returns only unreceipted inbound
+    /// rows at or before `up_to_ts`, oldest first; storage errors surface.
+    #[test]
+    fn unreceipted_inbound_excludes_receipted_and_future_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let chat = "chat1@s.whatsapp.net";
+        for (id, ts, from_me) in [
+            ("m1", 100, false),
+            ("m2", 200, false),
+            ("m3", 300, false),
+            ("m4", 150, true),
+        ] {
+            let mut m = msg(id);
+            m.ts = ts;
+            m.from_me = from_me;
+            assert!(upsert_message(&conn, &m));
+        }
+        set_receipt(&conn, chat, "m2", "other@s.whatsapp.net", "read", 250);
+        assert_eq!(
+            unreceipted_inbound(&conn, chat, 250).unwrap(),
+            [("other@s.whatsapp.net".to_string(), "m1".to_string())]
+        );
+        assert_eq!(
+            unreceipted_inbound(&conn, chat, 300).unwrap(),
+            [
+                ("other@s.whatsapp.net".to_string(), "m1".to_string()),
+                ("other@s.whatsapp.net".to_string(), "m3".to_string()),
+            ]
+        );
+        set_receipt(&conn, chat, "m1", "other@s.whatsapp.net", "read", 400);
+        set_receipt(&conn, chat, "m3", "other@s.whatsapp.net", "read", 400);
+        assert!(unreceipted_inbound(&conn, chat, 300).unwrap().is_empty());
+        conn.execute_batch("DROP TABLE receipts").unwrap();
+        assert!(unreceipted_inbound(&conn, chat, 300).is_err());
     }
 
     /// M-I4 (F5b): intake stamps `expires_at = ts + ephemeral_secs` from
