@@ -182,6 +182,28 @@ Kirigami.Page {
     function openChat(jid, name, avatarUrl, isGroup, unread) {
         if (ready.listSections.indexOf(ready.currentSection) === -1)
             ready.currentSection = "chats";
+        // PERF-2: reuse the open ChatPage on a chat switch instead of
+        // destroying and recreating it. Pop anything above it (contact
+        // info), then retarget it in place: unreadCount/chatName/
+        // chatAvatarUrl/chatIsGroup land before chatJid, because
+        // onChatJidChanged -> openNewest reads unreadCount.
+        // Re-selecting the same jid is a no-op (drafts survive).
+        if (contentRow.depth >= 2) {
+            while (contentRow.depth > 2)
+                contentRow.pop();
+            const existing = contentRow.currentItem;
+            if (existing && existing.isChatPage === true) {
+                if (existing.chatJid !== jid) {
+                    existing.unreadCount = unread ?? 0;
+                    existing.chatName = name;
+                    existing.chatAvatarUrl = avatarUrl ?? "";
+                    existing.chatIsGroup = isGroup ?? false;
+                    existing.chatJid = jid;
+                }
+                return;
+            }
+            contentRow.pop();
+        }
         while (contentRow.depth > 1)
             contentRow.pop();
         pushContent(chatPageComp, {

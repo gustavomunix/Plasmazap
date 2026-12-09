@@ -93,6 +93,29 @@ ColumnLayout {
             composer.sendRequested(body);
     }
 
+    // PERF-2: clear every per-chat transient when the reused composer
+    // switches chats (ChatPage calls this from onChatJidChanged before
+    // openNewest): field text, reply/edit preview, quick-reply popup
+    // state and every open attach/schedule/file surface. The global
+    // quick-reply store (quickReplies/_modelQuickReplies) is not
+    // per-chat and survives.
+    function resetChatState() {
+        field.text = "";
+        composer.replyToSender = "";
+        composer.replyToBody = "";
+        composer.editingBody = "";
+        composer.editingMsgId = "";
+        composer._qrDismissed = false;
+        composer._lastSlashToken = "";
+        quickReplyList.currentIndex = 0;
+        attachPopup.close();
+        scheduleDialog.body = "";
+        scheduleDialog.quotedId = "";
+        scheduleDialog.close();
+        fileDialog.close();
+        photosDialog.close();
+    }
+
     function handleReturn(event) {
         if (event.modifiers & Qt.ShiftModifier)
             return;

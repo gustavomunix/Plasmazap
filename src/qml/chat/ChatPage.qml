@@ -344,7 +344,37 @@ Kirigami.ScrollablePage {
         });
     }
 
+    // PERF-2: clear every per-chat transient when this page is reused
+    // for another chat (ReadyPage.openChat retargets chatJid in place).
+    // Runs before openNewest, which re-stamps _newBelow/_readBaseline
+    // from the new chat's unreadCount and re-opens the timeline model
+    // (the model itself resets peer_typing/has_more/locked on open).
+    // Not per-chat, so untouched: the forward picker's chatListModel
+    // roster (the open chat is hidden by binding), scheduledModel
+    // (schedule-only here; ScheduledListPage owns its chat filter),
+    // and the global quick-reply store in the composer.
+    function resetChatState() {
+        page._forwardMsgId = "";
+        forwardDialog.close();
+        forwardList.currentIndex = -1;
+        headerMenu.close();
+        mediaViewer.visible = false;
+        mediaViewer.imageUrl = "";
+        mediaViewer.videoUrl = "";
+        mediaViewer.caption = "";
+        page.peerOnline = false;
+        page.presenceText = "";
+        page._newBelow = 0;
+        page._readBaseline = 0;
+        composer.resetChatState();
+    }
+
     onChatJidChanged: {
+        // First open (_openedJid still "") keeps the creation path:
+        // fresh state needs no reset and Component.onCompleted
+        // re-runs openNewest for the initial chat.
+        if (page._openedJid !== "" && page._openedJid !== page.chatJid)
+            page.resetChatState();
         page.openNewest();
     }
 
