@@ -18,6 +18,10 @@ FormCard.FormCardPage {
 
     title: i18nc("@title", "Privacy")
 
+    // Shell navigation: the blocked-contacts entry switches the shell
+    // to the Blocklist section (ReadyPage owns section routing).
+    signal blocklistRequested
+
     PrivacyModel {
         id: nativePrivacyModel
         objectName: "nativePrivacyModel"
@@ -196,6 +200,20 @@ FormCard.FormCardPage {
                 { display: i18nc("@item:inlistbox", "Everyone"), value: "all" },
                 { display: i18nc("@item:inlistbox", "Nobody"), value: "none" }
             ]
+        }
+    }
+
+    FormCard.FormHeader {
+        title: i18nc("@title:group", "Blocked contacts")
+    }
+
+    FormCard.FormCard {
+        FormCard.FormButtonDelegate {
+            text: i18nc("@action:button", "Blocked contacts")
+            description: i18nc("@info", "See and manage who you blocked")
+            icon.name: "im-ban-user-symbolic"
+            Accessible.name: i18nc("@info:accessibility", "Open blocklist")
+            onClicked: page.blocklistRequested()
         }
     }
 }

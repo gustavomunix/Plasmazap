@@ -135,6 +135,11 @@ Kirigami.Page {
             entryLabel: i18nc("@action:button", "Updates")
         }
         RailEntry {
+            section: "channels"
+            entryIcon: "rss"
+            entryLabel: i18nc("@action:button", "Channels")
+        }
+        RailEntry {
             section: "communities"
             entryIcon: "system-users"
             entryLabel: i18nc("@action:button", "Communities")
@@ -148,6 +153,11 @@ Kirigami.Page {
             section: "media"
             entryIcon: "folder-pictures"
             entryLabel: i18nc("@action:button", "Media")
+        }
+        RailEntry {
+            section: "scheduled"
+            entryIcon: "view-calendar"
+            entryLabel: i18nc("@action:button", "Scheduled")
         }
         // Task 22 stub sections (PlaceholderMessage pages until their lots).
         RailEntry {
@@ -231,6 +241,11 @@ Kirigami.Page {
                 section: "starred"
                 entryIcon: "rating"
                 entryLabel: i18nc("@action:button", "Starred")
+            }
+            RailEntry {
+                section: "blocklist"
+                entryIcon: "im-ban-user-symbolic"
+                entryLabel: i18nc("@action:button", "Blocklist")
             }
         }
 

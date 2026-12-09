@@ -26,6 +26,8 @@ import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import io.github.whatsapp_plasma.WhatsAppPlasma
 
+import "../labels" as Labels
+
 Kirigami.ScrollablePage {
     id: page
 
@@ -57,6 +59,7 @@ Kirigami.ScrollablePage {
     // it is read from `model` in delegate scope, no bridge change needed.
     signal chatSelected(string jid, string name, string avatarUrl, bool isGroup, double unread)
     signal newGroupRequested
+    signal settingsRequested
     signal showStarredRequested
     // Row "View contact" target: ReadyPage pushes the contact info page.
     signal contactInfoRequested(string jid)
@@ -74,6 +77,26 @@ Kirigami.ScrollablePage {
     // History-sync progress (0-100); -1 while idle so the empty state falls
     // back to the static string. Fed by the backend SyncProgress delta path.
     property int syncProgress: -1
+
+    // Label filter state (ChatListModel.setLabelFilter): "" = no label
+    // filter; availableLabels mirrors the store via labels() JSON.
+    property string activeLabelId: ""
+    property var availableLabels: []
+
+    function refreshLabels() {
+        if (typeof chatModel.labels !== "function")
+            return;
+        try {
+            page.availableLabels = JSON.parse(chatModel.labels() || "[]");
+        } catch (e) {
+            page.availableLabels = [];
+        }
+    }
+
+    function setActiveLabelFilter(labelId) {
+        page.activeLabelId = labelId ?? "";
+        chatModel.setLabelFilter(page.activeLabelId);
+    }
 
     // Rows draw edge to edge like the macOS app; the header and footer keep
     // their own inner margins.
@@ -103,6 +126,7 @@ Kirigami.ScrollablePage {
     Component.onCompleted: {
         if (page.listMode === "archived")
             chatModel.requestChatFilter(4);
+        page.refreshLabels();
     }
 
     // Single toolbar-height header row (Kaidan SearchBarPage idiom): menu +
@@ -185,30 +209,56 @@ Kirigami.ScrollablePage {
         }
     }
 
-    // Kaidan filter-button menu: the WhatsApp filters (All/Unread/Favorites/Groups).
+    // Kaidan filter-button menu: the WhatsApp filters (All/Unread/Favorites/Groups),
+    // then one entry per label (setLabelFilter) and a clear entry.
     QQC2.Menu {
         id: filterMenu
+        onAboutToShow: page.refreshLabels()
         Repeater {
             model: [0, 1, 2, 3]
             delegate: QQC2.MenuItem {
                 required property int modelData
                 checkable: true
-                checked: chatModel.chat_filter === modelData
+                checked: chatModel.chat_filter === modelData && page.activeLabelId === ""
                 text: page.filterLabel(modelData)
-                onTriggered: chatModel.requestChatFilter(modelData)
+                onTriggered: {
+                    page.setActiveLabelFilter("");
+                    chatModel.requestChatFilter(modelData);
+                }
             }
+        }
+        QQC2.MenuSeparator {
+            visible: page.availableLabels.length > 0 || page.activeLabelId !== ""
+        }
+        Repeater {
+            model: page.availableLabels
+            delegate: QQC2.MenuItem {
+                required property var modelData
+                checkable: true
+                checked: page.activeLabelId === String(modelData.id)
+                text: modelData.name ?? ""
+                icon.name: "tag"
+                onTriggered: page.setActiveLabelFilter(String(modelData.id))
+            }
+        }
+        QQC2.MenuItem {
+            visible: page.activeLabelId !== ""
+            checkable: true
+            checked: page.activeLabelId === ""
+            text: i18nc("@option:check", "All labels")
+            onTriggered: page.setActiveLabelFilter("")
         }
     }
 
     // ⋯ menu per C-spec §12. Items without backend support stay disabled
-    // with a TODO (never fake data); Archived/Starred navigate.
+    // (never fake data); Archived/Starred navigate, New group and
+    // Settings forward to the shell, Manage labels opens the editor.
     QQC2.Menu {
         id: listMenu
         QQC2.MenuItem {
-            // Disabled: group creation has no backend support.
             text: i18nc("@action:menu", "New group")
             icon.name: "list-add"
-            enabled: false
+            onTriggered: page.newGroupRequested()
         }
         QQC2.MenuItem {
             // Disabled: community creation has no backend support.
@@ -228,13 +278,21 @@ Kirigami.ScrollablePage {
             icon.name: "rating"
             onTriggered: page.showStarredRequested()
         }
+        QQC2.MenuItem {
+            text: i18nc("@action:menu", "Manage labels")
+            icon.name: "tag"
+            onTriggered: {
+                labelEditor.targetJid = "";
+                labelEditor.targetLabelIds = [];
+                labelEditor.open();
+            }
+        }
         QQC2.MenuSeparator {
         }
         QQC2.MenuItem {
-            // Disabled: settings navigation lands with the settings lot.
             text: i18nc("@action:menu", "Settings")
             icon.name: "settings-configure"
-            enabled: false
+            onTriggered: page.settingsRequested()
         }
         QQC2.MenuItem {
             // Disabled: logout has no backend support (destructive — never fake).
@@ -330,6 +388,20 @@ Kirigami.ScrollablePage {
         onGroupCreateRequested: page.newGroupRequested()
     }
 
+    // Label editor (Task 32): manage mode from the ⋯ menu, apply mode
+    // from the row context menu. Writes go straight to this page's
+    // ChatListModel label invokables; reads use the editor's own
+    // model (NewChatDialog precedent). The row model carries label
+    // names only (no ids role), so apply opens with nothing
+    // pre-selected rather than guessing ids by name.
+    Labels.LabelEditor {
+        id: labelEditor
+        onCreateRequested: (name, color) => chatModel.createLabel(name, color)
+        onRenameRequested: (id, name, color) => chatModel.renameLabel(id, name, color)
+        onDeleteRequested: (id) => chatModel.deleteLabel(id)
+        onApplyRequested: (jid, labelIds) => chatModel.applyChatLabels(jid, labelIds.join(","))
+    }
+
     ChatContextMenu {
         id: rowMenu
         // Task 13: row actions run through the model invokables (link →
@@ -339,6 +411,7 @@ Kirigami.ScrollablePage {
         // the typeof guard keeps clicks warning-free until it lands.
         onFavoriteRequested: (jid) => { if (typeof chatModel.favoriteChat === "function") chatModel.favoriteChat(jid, true); }
         onUnfavoriteRequested: (jid) => { if (typeof chatModel.favoriteChat === "function") chatModel.favoriteChat(jid, false); }
+        onLabelsRequested: (jid) => labelEditor.openForChat(jid, [])
         onViewContactRequested: (jid) => page.contactInfoRequested(jid)
         onUnlockRequested: (jid) => { chatModel.unlockChat(jid); chatModel.lockChat(jid, false); }
         onLockRequested: (jid) => chatModel.lockChat(jid, true)

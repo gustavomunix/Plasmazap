@@ -4,7 +4,7 @@
 // and a media mode (file dialog, caption). Posting goes through
 // StatusModel.postText / postImage / postVideo; a picked file first
 // rides uploadMediaForStatus into the media cache and the resulting
-// media id lands in uploadedMediaId, which the poll below turns into
+// media id lands in uploaded_media_id, which the poll below turns into
 // the post. Privacy is gated to "contacts" for now: the restricted
 // audience modes (denylist/allowlist) resolve against the persisted
 // audience list, which no UI can edit yet — offering them would post
@@ -145,11 +145,13 @@ Kirigami.Dialog {
             composer.failUpload(i18nc("@info", "Upload timed out. Try again."));
             return;
         }
-        const mediaId = composer.statusModel.uploadedMediaId ?? "";
+        // Rust qproperties are snake_case verbatim (uploaded_media_id /
+        // upload_pending); the camelCase fallback only serves probe fakes.
+        const mediaId = composer.statusModel.uploaded_media_id ?? composer.statusModel.uploadedMediaId ?? "";
         if (mediaId !== "") {
             composer.awaitingUpload = false;
             composer.postMedia(mediaId);
-        } else if (composer.statusModel.uploadPending === false) {
+        } else if ((composer.statusModel.upload_pending ?? composer.statusModel.uploadPending) === false) {
             composer.failUpload(i18nc("@info", "Could not upload the selected file."));
         }
     }

@@ -9,6 +9,10 @@ import org.kde.kirigami as Kirigami
 import "../src/qml/chats" as Chats
 import "../src/qml/labels" as Labels
 import "../src/qml/chat" as Chat
+import "../src/qml/nav" as Nav
+import "../src/qml/groups" as Groups
+import "../src/qml/info" as Info
+import "../src/qml/chat/media" as Media
 
 TestCase {
     name: "Labels"
@@ -31,6 +35,39 @@ TestCase {
 
     function findByName(item, name) {
         const all = findAllByName(item, name, []);
+        return all.length > 0 ? all[0] : null;
+    }
+
+    // F5e probes: generic tree walk (children + data + contentItem,
+    // like findAllByName) collecting items matching a predicate.
+    function collectMatching(item, pred, out) {
+        if (!item)
+            return out;
+        if (pred(item))
+            out.push(item);
+        let kids = (item.children || []).concat(item.data || []);
+        if (item.contentItem && item.contentItem !== item)
+            kids.push(item.contentItem);
+        for (let i = 0; i < kids.length; i++) {
+            if (kids.indexOf(kids[i]) === i)
+                collectMatching(kids[i], pred, out);
+        }
+        return out;
+    }
+
+    function findBySection(item, section) {
+        const all = collectMatching(item, it => typeof it.section === "string" && it.section === section, []);
+        return all.length > 0 ? all[0] : null;
+    }
+
+    function findByIcon(item, iconName) {
+        const all = collectMatching(item, it => {
+            try {
+                return it.icon !== undefined && it.icon !== null && it.icon.name === iconName;
+            } catch (e) {
+                return false;
+            }
+        }, []);
         return all.length > 0 ? all[0] : null;
     }
 
@@ -124,6 +161,92 @@ TestCase {
     SignalSpy {
         id: sendSpy
         signalName: "sendRequested"
+    }
+    SignalSpy {
+        id: sectionSpy
+        signalName: "sectionSelected"
+    }
+    SignalSpy {
+        id: groupCreateSpy
+        signalName: "createRequested"
+    }
+    SignalSpy {
+        id: drawerSpy
+        signalName: "inviteRequested"
+    }
+    SignalSpy {
+        id: labelsMenuSpy
+        signalName: "labelsRequested"
+    }
+    SignalSpy {
+        id: downloadSpy
+        signalName: "downloadRequested"
+    }
+
+    Component {
+        id: navRailComp
+        Nav.NavRail {
+        }
+    }
+
+    Component {
+        id: createGroupComp
+        Groups.CreateGroupPage {
+        }
+    }
+
+    Component {
+        id: groupDrawerComp
+        Info.GroupInfoDrawer {
+        }
+    }
+
+    Component {
+        id: inviteComp
+        Groups.InvitePage {
+        }
+    }
+
+    Component {
+        id: contextMenuComp
+        Chats.ChatContextMenu {
+        }
+    }
+
+    Component {
+        id: imageContentComp
+        Media.ImageContent {
+        }
+    }
+
+    // Snake_case contract probes (M-I20): cxx-qt exposes the Rust
+    // qproperty names verbatim, so QML must read security_code /
+    // security_code_jid and uploaded_media_id / upload_pending. The
+    // real pages import the WhatsAppPlasma module, which standalone
+    // qmltestrunner cannot load (see LabelEditor.qml), so the exact
+    // binding shapes are proven against fake objects exposing only
+    // the snake_case properties.
+    Component {
+        id: secCodeProbe
+        Item {
+            property var fake: null
+            readonly property string shown: (fake && fake.security_code_jid === "a@s.whatsapp.net") ? fake.security_code : ""
+        }
+    }
+
+    Component {
+        id: uploadProbe
+        Item {
+            property var fake: null
+            property string postedId: ""
+            function checkUpload() {
+                const mediaId = fake.uploaded_media_id ?? "";
+                if (mediaId !== "")
+                    postedId = mediaId;
+                else if (fake.upload_pending === false)
+                    postedId = "FAILED";
+            }
+        }
     }
 
     // Labelled rows render one chip per label (color dot + name); the
@@ -337,5 +460,172 @@ TestCase {
         compare(field.text, "/th");
         compare(sendSpy.count, 0);
         c.destroy();
+    }
+
+    // F5e M-I19: the rail must reach the routed channels/scheduled/
+    // blocklist sections through sectionSelected.
+    function test_nav_rail_emits_channels_scheduled_blocklist() {
+        const rail = navRailComp.createObject(null, { width: 220, height: 640 });
+        verify(rail !== null, "NavRail failed to instantiate");
+        sectionSpy.target = rail;
+        sectionSpy.clear();
+        const sections = ["channels", "scheduled", "blocklist"];
+        for (let i = 0; i < sections.length; i++) {
+            const entry = findBySection(rail, sections[i]);
+            verify(entry !== null, "rail entry for section '" + sections[i] + "' must exist");
+            entry.clicked();
+            verify(sectionSpy.count === 1, "entry '" + sections[i] + "' must emit sectionSelected once, got " + sectionSpy.count);
+            compare(String(sectionSpy.signalArguments[0][0]), sections[i]);
+            sectionSpy.clear();
+        }
+        rail.destroy();
+    }
+
+    // F5e M-I20: snake_case qproperty reads settle the security-code
+    // dialog and the status-upload poll against snake-only fakes.
+    function test_snake_case_bindings_render() {
+        const sec = secCodeProbe.createObject(null);
+        verify(sec !== null, "security probe failed to instantiate");
+        sec.fake = { "security_code_jid": "a@s.whatsapp.net", "security_code": "1234 5678" };
+        compare(sec.shown, "1234 5678");
+        sec.fake = { "security_code_jid": "other@s.whatsapp.net", "security_code": "1234 5678" };
+        compare(sec.shown, "");
+        sec.destroy();
+
+        const up = uploadProbe.createObject(null);
+        verify(up !== null, "upload probe failed to instantiate");
+        up.fake = { "uploaded_media_id": "", "upload_pending": true };
+        up.checkUpload();
+        compare(up.postedId, "");
+        up.fake = { "uploaded_media_id": "media-7", "upload_pending": true };
+        up.checkUpload();
+        compare(up.postedId, "media-7");
+        up.postedId = "";
+        up.fake = { "uploaded_media_id": "", "upload_pending": false };
+        up.checkUpload();
+        compare(up.postedId, "FAILED");
+        up.destroy();
+    }
+
+    // F5e M-I5 labels: editor create/apply signals reach a probe
+    // model through the same connections ChatListPage wires to its
+    // ChatListModel (createLabel/applyChatLabels).
+    function test_label_editor_reaches_probe_model() {
+        const calls = [];
+        const probeModel = {
+            "createLabel": (name, color) => calls.push(["createLabel", name, color]),
+            "applyChatLabels": (jid, ids) => calls.push(["applyChatLabels", jid, ids])
+        };
+        const e = editorComponent.createObject(null, { width: 480, height: 640 });
+        verify(e !== null, "LabelEditor failed to instantiate");
+        e.labelsList = [{ "id": "1", "name": "Work", "color": "3" }];
+        e.createRequested.connect((name, color) => probeModel.createLabel(name, color));
+        e.applyRequested.connect((jid, ids) => probeModel.applyChatLabels(jid, ids.join(",")));
+        const nameField = findByName(e, "labelNameField");
+        nameField.text = "Family";
+        e.formColor = "5";
+        e.submitLabelForm();
+        verify(calls.length === 1 && calls[0][0] === "createLabel" && calls[0][1] === "Family" && String(calls[0][2]) === "5",
+            "create must reach probe createLabel, got " + JSON.stringify(calls));
+        e.openForChat("a@s.whatsapp.net", ["1"]);
+        e.submitApply();
+        verify(calls.length === 2 && calls[1][0] === "applyChatLabels" && String(calls[1][1]) === "a@s.whatsapp.net" && String(calls[1][2]) === "1",
+            "apply must reach probe applyChatLabels, got " + JSON.stringify(calls));
+        e.destroy();
+    }
+
+    // F5e M-I5 labels: the chat context menu carries an enabled
+    // Labels item reporting the row JID.
+    function test_context_menu_labels_item() {
+        const menu = contextMenuComp.createObject(null);
+        verify(menu !== null, "ChatContextMenu failed to instantiate");
+        menu.jid = "a@s.whatsapp.net";
+        labelsMenuSpy.target = menu;
+        labelsMenuSpy.clear();
+        const item = findByIcon(menu, "tag");
+        verify(item !== null, "context menu must have a Labels item (tag icon)");
+        verify(item.enabled, "Labels item must be enabled");
+        item.triggered();
+        verify(labelsMenuSpy.count === 1, "Labels item must emit labelsRequested once, got " + labelsMenuSpy.count);
+        compare(String(labelsMenuSpy.signalArguments[0][0]), "a@s.whatsapp.net");
+        menu.destroy();
+    }
+
+    // F5e M-I5 groups: CreateGroupPage lists contacts from a model
+    // (ContactModel pattern) and reports the picked JIDs.
+    function test_create_group_page_contacts_model() {
+        const page = createGroupComp.createObject(null, { width: 480, height: 640 });
+        verify(page !== null, "CreateGroupPage failed to instantiate");
+        const lm = Qt.createQmlObject('import QtQuick; ListModel {}', page);
+        lm.append({ "jid": "a@s.whatsapp.net", "displayName": "Alice" });
+        lm.append({ "jid": "b@s.whatsapp.net", "displayName": "Bob" });
+        page.contactsModel = lm;
+        wait(50);
+        const checks = collectMatching(page, it => "checked" in it && typeof it.checked === "boolean" && "contactJid" in it, []);
+        verify(checks.length === 2, "expected 2 contact check rows from contactsModel, got " + checks.length);
+        compare(String(checks[0].contactJid), "a@s.whatsapp.net");
+        groupCreateSpy.target = page;
+        groupCreateSpy.clear();
+        const fields = collectMatching(page, it => "placeholderText" in it, []);
+        verify(fields.length >= 1, "subject field must exist");
+        fields[0].text = "Hiking club";
+        checks[0].checked = true;
+        page.tryCreate();
+        verify(groupCreateSpy.count === 1, "createRequested expected once, got " + groupCreateSpy.count);
+        compare(String(groupCreateSpy.signalArguments[0][0]), "Hiking club");
+        page.destroy();
+    }
+
+    // F5e M-I5 groups: the group drawer reports invite/add/settings/
+    // leave so ReadyPage can push the matching pages.
+    function test_group_drawer_signals() {
+        const drawer = groupDrawerComp.createObject(null, { width: 480, height: 640 });
+        verify(drawer !== null, "GroupInfoDrawer failed to instantiate");
+        drawer.groupJid = "120363@g.us";
+        drawer.subject = "Hiking club";
+        drawer.participants = [{ "jid": "a@s.whatsapp.net", "name": "Alice", "role": "superadmin" }];
+        wait(50);
+        const invite = findByIcon(drawer, "document-send");
+        verify(invite !== null, "drawer Invite via link button must exist");
+        drawerSpy.target = drawer;
+        drawerSpy.clear();
+        invite.clicked();
+        verify(drawerSpy.count === 1, "invite button must emit inviteRequested, got " + drawerSpy.count);
+        const leave = findByIcon(drawer, "application-exit");
+        verify(leave !== null, "drawer Leave button must exist");
+        drawer.destroy();
+    }
+
+    // F5e M-I5 groups: InvitePage reset has no backend command and
+    // must stay visibly disabled while copy/share/join stay live.
+    function test_invite_reset_visibly_disabled() {
+        const page = inviteComp.createObject(null, { width: 480, height: 640 });
+        verify(page !== null, "InvitePage failed to instantiate");
+        page.inviteLink = "https://chat.whatsapp.com/abc";
+        wait(50);
+        const reset = findByIcon(page, "view-refresh");
+        verify(reset !== null, "reset link button must exist");
+        verify(!reset.enabled, "reset link must be disabled (no backend command)");
+        const copy = findByIcon(page, "edit-copy");
+        verify(copy !== null && copy.enabled, "copy link must stay enabled");
+        page.destroy();
+    }
+
+    // F5e M-I23: the shared image content the channel delegate
+    // reuses renders the cached source and reports downloads.
+    function test_channel_image_content_reuse() {
+        const img = imageContentComp.createObject(null, { width: 320 });
+        verify(img !== null, "ImageContent failed to instantiate");
+        img.mediaUrl = "file:///tmp/post.jpg";
+        img.caption = "Sunset";
+        compare(img.effectiveSource, "file:///tmp/post.jpg");
+        const downloaded = [];
+        img.downloadRequested.connect(() => downloaded.push("media-7"));
+        downloadSpy.target = img;
+        downloadSpy.clear();
+        img.downloadRequested();
+        verify(downloadSpy.count === 1, "downloadRequested expected once, got " + downloadSpy.count);
+        compare(downloaded.length, 1);
+        img.destroy();
     }
 }

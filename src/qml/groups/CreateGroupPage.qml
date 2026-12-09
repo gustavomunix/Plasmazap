@@ -19,6 +19,11 @@ FormCard.FormCardPage {
     // Contacts offered for the initial member list; empty loads the
     // placeholder so the page opens backend-less (smoke gate).
     property var contacts: []
+    // Live contact source (NewChatDialog ContactModel pattern): when
+    // set, its rows (jid/displayName roles) feed the member list and
+    // `contacts` is ignored. Null keeps the array path above.
+    property var contactsModel: null
+    readonly property int effectiveContactCount: page.contactsModel !== null && page.contactsModel !== undefined ? (page.contactsModel.count ?? 0) : page.contacts.length
 
     signal createRequested(string subject, var participants)
     signal cancelled()
@@ -44,21 +49,30 @@ FormCard.FormCardPage {
 
     Kirigami.PlaceholderMessage {
         Layout.fillWidth: true
-        visible: page.contacts.length === 0
+        visible: page.effectiveContactCount === 0
         icon.name: "contact-new"
         text: i18nc("@info", "No contacts yet")
         explanation: i18nc("@info", "Pair first: contacts appear here for selection.")
     }
 
     FormCard.FormCard {
-        visible: page.contacts.length > 0
+        visible: page.effectiveContactCount > 0
         Repeater {
             id: memberList
-            model: page.contacts
+            model: page.contactsModel !== null && page.contactsModel !== undefined ? page.contactsModel : page.contacts
             delegate: FormCard.FormCheckDelegate {
                 required property var modelData
+                required property var model
                 required property int index
-                text: modelData.name !== undefined && modelData.name !== "" ? modelData.name : modelData.jid
+                // Array rows carry {jid,name}; model rows carry
+                // jid/displayName roles on `model` (modelData absent).
+                readonly property string contactJid: typeof modelData !== "undefined" && modelData && modelData.jid !== undefined ? String(modelData.jid) : String(model.jid ?? "")
+                readonly property string contactName: {
+                    const fromData = typeof modelData !== "undefined" && modelData ? (modelData.name ?? modelData.displayName) : undefined;
+                    const n = fromData ?? model.displayName ?? model.name ?? "";
+                    return n !== "" ? String(n) : contactJid;
+                }
+                text: contactName
                 icon.name: "view-pim-contacts"
             }
         }
@@ -85,8 +99,11 @@ FormCard.FormCardPage {
         const picked = [];
         for (let i = 0; i < memberList.count; ++i) {
             const row = memberList.itemAt(i);
-            if (row !== null && row.checked)
-                picked.push(page.contacts[i].jid);
+            if (row !== null && row.checked) {
+                const jid = row.contactJid !== "" ? row.contactJid : (page.contacts[i] ? page.contacts[i].jid : "");
+                if (jid)
+                    picked.push(jid);
+            }
         }
         page.createRequested(subjectField.text.trim(), picked);
     }

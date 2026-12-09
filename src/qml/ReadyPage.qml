@@ -193,12 +193,142 @@ Kirigami.Page {
         });
     }
 
+    // Shell-owned model for group/label writes (NewChatDialog
+    // precedent: own ChatListModel instance routing through the hub).
+    ChatListModel {
+        id: readyChatModel
+        objectName: "readyChatModel"
+    }
+
+    ContactModel {
+        id: groupContactModel
+        objectName: "groupContactModel"
+    }
+
+    // System clipboard path for the invite-link copy action:
+    // TextEdit.copy() talks to QClipboard directly (MessageContextMenu).
+    TextEdit {
+        id: clipboardHelper
+        visible: false
+    }
+
+    function copyText(text) {
+        clipboardHelper.text = text;
+        clipboardHelper.selectAll();
+        clipboardHelper.copy();
+        clipboardHelper.deselect();
+    }
+
+    function contactInfoFor(jid) {
+        if (typeof readyChatModel.contactInfo !== "function")
+            return null;
+        try {
+            return JSON.parse(readyChatModel.contactInfo(jid) || "null");
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // Stored roster as drawer/participants rows ({member,role} JSON
+    // mapped onto the pages' {jid,role} shape; names resolve to the
+    // JID fallback the delegates already render).
+    function groupParticipantsFor(jid) {
+        if (typeof readyChatModel.groupParticipants !== "function")
+            return [];
+        try {
+            const raw = JSON.parse(readyChatModel.groupParticipants(jid) || "[]");
+            return raw.map(p => ({
+                "jid": p.member ?? "",
+                "name": "",
+                "role": p.role ?? "member"
+            }));
+        } catch (e) {
+            return [];
+        }
+    }
+
+    function groupMutate(jid, action, value) {
+        if (typeof readyChatModel.groupMutate === "function")
+            return readyChatModel.groupMutate(jid, action, value);
+        return false;
+    }
+
+    function leaveGroup(jid) {
+        ready.groupMutate(jid, "leave", "");
+    }
+
+    function openInvitePage(jid) {
+        if (typeof readyChatModel.fetchInviteLink === "function")
+            readyChatModel.fetchInviteLink(jid);
+        const obj = pushContent(invitePageComp);
+        if (!obj)
+            return;
+        obj.copyRequested.connect((link) => ready.copyText(link));
+        obj.shareRequested.connect((link) => { if (link !== "") Qt.openUrlExternally(link); });
+        obj.joinRequested.connect((code) => {
+            if (typeof readyChatModel.joinGroup === "function")
+                readyChatModel.joinGroup(code);
+        });
+    }
+
+    // Self role is not exposed to QML yet, so admin-only actions stay
+    // hidden (isAdmin false) rather than guessing from a phone number.
+    function openParticipantsPage(jid, members) {
+        const obj = pushContent(participantsComp, {
+            "groupJid": jid,
+            "members": members ?? ready.groupParticipantsFor(jid),
+            "isAdmin": false
+        });
+        if (!obj)
+            return;
+        obj.addRequested.connect(() => ready.openInvitePage(jid));
+        obj.promoteRequested.connect((memberJid) => ready.groupMutate(jid, "promote", memberJid));
+        obj.demoteRequested.connect((memberJid) => ready.groupMutate(jid, "demote", memberJid));
+        obj.removeRequested.connect((memberJid) => ready.groupMutate(jid, "remove", memberJid));
+        obj.participantSelected.connect((memberJid) => ready.openContactInfo(memberJid));
+    }
+
+    function openGroupSettingsPage(jid) {
+        const obj = pushContent(groupSettingsPageComp, {
+            "groupJid": jid,
+            "isAdmin": false
+        });
+        if (!obj)
+            return;
+        obj.announceChanged.connect((announce) => ready.groupMutate(jid, "announce", announce ? "true" : "false"));
+        obj.lockedChanged.connect((locked) => ready.groupMutate(jid, "locked", locked ? "true" : "false"));
+        obj.leaveRequested.connect(() => ready.leaveGroup(jid));
+    }
+
+    function openGroupInfo(jid, info) {
+        const obj = pushContent(groupInfoComp, {
+            "groupJid": jid,
+            "subject": info.displayName ?? "",
+            "groupDescription": info.about ?? "",
+            "avatarUrl": info.avatarUrl ?? "",
+            "participants": ready.groupParticipantsFor(jid)
+        });
+        if (!obj)
+            return;
+        obj.inviteRequested.connect(() => ready.openInvitePage(jid));
+        obj.addMembersRequested.connect(() => ready.openParticipantsPage(jid, obj.participants));
+        obj.settingsRequested.connect(() => ready.openGroupSettingsPage(jid));
+        obj.leaveRequested.connect(() => ready.leaveGroup(jid));
+        obj.participantSelected.connect((memberJid) => ready.openContactInfo(memberJid));
+    }
+
     // Row "View contact" and chat header info button land here: the info
     // page/dialog reads its payload from ChatListModel.contactInfo (F2a
     // contract), degrading to a placeholder until that invokable lands.
-    // Kaidan openOverlay idiom: a sane-size closable dialog on wide
-    // shells; the pushed page stays for narrow shells.
+    // Groups route to the group drawer (isGroup in the same payload);
+    // contacts keep the Kaidan openOverlay idiom: a sane-size closable
+    // dialog on wide shells; the pushed page stays for narrow shells.
     function openContactInfo(jid) {
+        const info = ready.contactInfoFor(jid);
+        if (info && info.isGroup) {
+            ready.openGroupInfo(jid, info);
+            return;
+        }
         if (ready.isPhysicallyWide()) {
             const dlg = contactInfoDialogComp.createObject(ready, {
                 "contactJid": jid
@@ -248,19 +378,56 @@ Kirigami.Page {
             onShowStarredRequested: ready.showStarred()
             onContactInfoRequested: (jid) => ready.openContactInfo(jid)
             onNewGroupRequested: ready.openGroupCreate()
+            onSettingsRequested: ready.selectSection("settings")
         }
     }
 
     // New-group entry of the NewChatDialog: pushes the existing
-    // group-create UI; its createRequested lands with the groups lot.
+    // group-create UI fed by the shell ContactModel; createRequested
+    // lands on ChatListModel.createGroup (comma-joined participants).
     function openGroupCreate() {
         if (ready.listSections.indexOf(ready.currentSection) === -1)
             ready.selectSection("chats");
         while (contentRow.depth > 1)
             contentRow.pop();
-        const obj = pushContent(groupCreateComp);
-        if (obj)
+        if (typeof groupContactModel.search === "function")
+            groupContactModel.search("");
+        const obj = pushContent(groupCreateComp, {
+            "contactsModel": groupContactModel
+        });
+        if (obj) {
             obj.cancelled.connect(() => { if (contentRow.currentItem === obj) contentRow.pop(); });
+            obj.createRequested.connect((subject, participants) => {
+                if (typeof readyChatModel.createGroup === "function")
+                    readyChatModel.createGroup(subject, participants.join(","));
+                if (contentRow.currentItem === obj)
+                    contentRow.pop();
+            });
+        }
+    }
+
+    Component {
+        id: groupInfoComp
+        Info.GroupInfoDrawer {
+        }
+    }
+
+    Component {
+        id: invitePageComp
+        Groups.InvitePage {
+        }
+    }
+
+    Component {
+        id: participantsComp
+        Groups.ParticipantsPage {
+        }
+    }
+
+    Component {
+        id: groupSettingsPageComp
+        Groups.GroupSettingsPage {
+        }
     }
 
     Component {
@@ -303,6 +470,7 @@ Kirigami.Page {
     Component {
         id: updatesComp
         Updates.UpdatesPage {
+            onChannelsRequested: ready.selectSection("channels")
         }
     }
 
@@ -393,6 +561,7 @@ Kirigami.Page {
     Component {
         id: privacySettingsComp
         Settings.PrivacyPage {
+            onBlocklistRequested: ready.selectSection("blocklist")
         }
     }
 
@@ -439,16 +608,44 @@ Kirigami.Page {
         }
     }
 
+    // True while any Popup/dialog is open (menus, dialogs, the media
+    // viewer overlay): Esc/Alt+Left must close that surface, never pop
+    // the chat underneath it. Popups carry `opened`; the ChatPage media
+    // viewer is a plain Item shown over the timeline, recognised by its
+    // imageUrl/videoUrl surface while visible.
+    function popupOpen() {
+        const win = ready.Window.window;
+        if (win && win.contentItem && ready._scanPopup(win.contentItem, 0))
+            return true;
+        return ready._scanPopup(ready, 0);
+    }
+
+    function _scanPopup(item, depth) {
+        if (!item || depth > 30)
+            return false;
+        if (item.opened === true)
+            return true;
+        if (item.visible === true && item.imageUrl !== undefined && item.videoUrl !== undefined)
+            return true;
+        let kids = (item.children || []).concat(item.data || []);
+        for (let i = 0; i < kids.length; i++) {
+            if (kids.indexOf(kids[i]) === i && ready._scanPopup(kids[i], depth + 1))
+                return true;
+        }
+        return false;
+    }
+
     // Esc or Alt+Left closes the open conversation in ALL widths (wide: back
     // to the empty-chat pane; narrow: back to the list). Focused fields and
     // popups/menus consume their keys first: the list search and the composer
     // take Esc via their own Keys handlers (bubble-up stops there), and
     // popups/menus live in separate windows whose keys never reach this page.
+    // While a popup/dialog is open neither handler below pops the chat.
     // So this bubble-up handler only fires when nothing consumed the key. The
     // Shortcut below covers the no-focus case only, when no item could have
     // consumed the key.
     Keys.onPressed: (event) => {
-        if ((event.key === Qt.Key_Escape || (event.key === Qt.Key_Left && (event.modifiers & Qt.AltModifier))) && ready.chatOpen) {
+        if ((event.key === Qt.Key_Escape || (event.key === Qt.Key_Left && (event.modifiers & Qt.AltModifier))) && ready.chatOpen && !ready.popupOpen()) {
             ready.closeChat();
             event.accepted = true;
         }
@@ -456,8 +653,11 @@ Kirigami.Page {
     Shortcut {
         sequences: ["Escape", "Alt+Left"]
         context: Qt.WindowShortcut
-        enabled: ready.chatOpen && ready.Window.window !== null && ready.Window.window.activeFocusItem === null
-        onActivated: ready.closeChat()
+        enabled: ready.chatOpen && ready.Window.window !== null && ready.Window.window.activeFocusItem === null && !ready.popupOpen()
+        onActivated: {
+            if (!ready.popupOpen())
+                ready.closeChat();
+        }
     }
 
     // App-wide notifications (P1-1): instantiated once with the shell so

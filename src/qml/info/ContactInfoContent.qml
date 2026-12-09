@@ -24,8 +24,11 @@ ColumnLayout {
     property var info: null
     readonly property string contactJid: root.info !== null ? root.info.jid : ""
     // The code to show: only a code issued for this contact's JID counts,
-    // a stale code for another contact must never render here.
-    readonly property string displayedSecurityCode: (root.contactJid !== "" && contactModel.securityCodeJid === root.contactJid) ? contactModel.securityCode : ""
+    // a stale code for another contact must never render here. The Rust
+    // qproperties are snake_case (security_code/security_code_jid) and
+    // cxx-qt exposes them verbatim, so they are read first; the camelCase
+    // fallback only serves probe fakes (and the t28 pin).
+    readonly property string displayedSecurityCode: (root.contactJid !== "" && (contactModel.security_code_jid === root.contactJid || contactModel.securityCodeJid === root.contactJid)) ? (contactModel.security_code ?? contactModel.securityCode ?? "") : ""
 
     spacing: Kirigami.Units.smallSpacing
     visible: root.info !== null
