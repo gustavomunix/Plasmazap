@@ -2,7 +2,8 @@
 //! `AppController` QML singleton: pairing state machine fed by backend `DomainEvent`s.
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::QString;
@@ -11,7 +12,7 @@ use rusqlite::Connection;
 use crate::backend::messages::{
     Command, DomainEvent, EventSink, ModelDelta, PairMode, hub, next_req_id,
 };
-use crate::bridge::chat_list_model::send_or_report;
+use crate::bridge::chat_list_model::{COALESCE_WINDOW, SinkGate, send_or_report};
 use crate::bridge::qr_image::qr_matrix;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -305,6 +306,11 @@ pub struct AppControllerRust {
     self_about: QString,
     self_status_text: QString,
     ctl: ControllerState,
+    /// Coalescing gate + parked-event backlog (M-I16, shared shape
+    /// with the list models): a burst of hub events queues once and
+    /// flushes as one `sync()`.
+    gate: Arc<Mutex<SinkGate>>,
+    backlog: Arc<Mutex<Vec<DomainEvent>>>,
 }
 
 impl Default for AppControllerRust {
@@ -326,8 +332,17 @@ impl Default for AppControllerRust {
             self_about: QString::default(),
             self_status_text: QString::default(),
             ctl,
+            gate: Arc::new(Mutex::new(SinkGate::new())),
+            backlog: Arc::new(Mutex::new(Vec::new())),
         }
     }
+}
+
+/// Whether a QML property's current value differs from the candidate
+/// (M-I16): `sync()` and the custom writers skip the setter/emission
+/// entirely when it does not.
+fn prop_differs(cur: &QString, new: &str) -> bool {
+    cur.to_string() != new
 }
 
 /// Reused handle for the published database (M-I11): `open_p1` pays the
@@ -376,26 +391,95 @@ pub fn read_self_fields() -> Option<(String, String, String)> {
 }
 
 impl qobject::AppController {
+    /// Push the controller state to the QML properties, skipping every
+    /// setter whose value did not change (M-I16): a burst of identical
+    /// events re-emits nothing.
     fn sync(mut self: Pin<&mut Self>) {
-        let c = self.ctl.clone();
+        let c = self.as_mut().rust_mut().ctl.clone();
         let (side, modules) = c.qr.clone().unwrap_or_default();
-        self.as_mut().set_state(QString::from(c.state));
-        self.as_mut().set_qr_side(i32::try_from(side).unwrap_or(0));
-        self.as_mut().set_qr_modules(QString::from(&modules));
-        self.as_mut()
-            .set_qr_timeout_secs(i32::try_from(c.qr_timeout_secs).unwrap_or(i32::MAX));
-        self.as_mut().set_qr_exhausted(c.qr_exhausted);
-        self.as_mut().set_pair_code(QString::from(&c.pair_code));
-        self.as_mut().set_phone_number(QString::from(&c.phone));
-        self.as_mut().set_error_text(QString::from(&c.error));
-        self.as_mut().set_banned(c.banned);
-        self.as_mut().set_sync_progress(c.sync_progress);
-        self.as_mut()
-            .set_self_avatar_url(QString::from(&c.self_avatar_url));
-        self.as_mut().write_self_name(QString::from(&c.self_name));
-        self.as_mut().write_self_about(QString::from(&c.self_about));
-        self.as_mut()
-            .set_self_status_text(QString::from(&c.self_status_text));
+        let side = i32::try_from(side).unwrap_or(0);
+        let timeout = i32::try_from(c.qr_timeout_secs).unwrap_or(i32::MAX);
+        // Snapshot the live properties first; setters below take
+        // `Pin<&mut Self>`, so compares cannot borrow across them.
+        let (
+            cur_state,
+            cur_side,
+            cur_modules,
+            cur_timeout,
+            cur_exhausted,
+            cur_pair_code,
+            cur_phone,
+            cur_error,
+            cur_banned,
+            cur_progress,
+            cur_avatar,
+            cur_name,
+            cur_about,
+            cur_status,
+        ) = {
+            let pinned = self.as_mut();
+            let r = pinned.rust();
+            (
+                r.state.to_string(),
+                r.qr_side,
+                r.qr_modules.to_string(),
+                r.qr_timeout_secs,
+                r.qr_exhausted,
+                r.pair_code.to_string(),
+                r.phone_number.to_string(),
+                r.error_text.to_string(),
+                r.banned,
+                r.sync_progress,
+                r.self_avatar_url.to_string(),
+                r.self_name.to_string(),
+                r.self_about.to_string(),
+                r.self_status_text.to_string(),
+            )
+        };
+        if cur_state != c.state {
+            self.as_mut().set_state(QString::from(c.state));
+        }
+        if cur_side != side {
+            self.as_mut().set_qr_side(side);
+        }
+        if cur_modules != modules {
+            self.as_mut().set_qr_modules(QString::from(&modules));
+        }
+        if cur_timeout != timeout {
+            self.as_mut().set_qr_timeout_secs(timeout);
+        }
+        if cur_exhausted != c.qr_exhausted {
+            self.as_mut().set_qr_exhausted(c.qr_exhausted);
+        }
+        if cur_pair_code != c.pair_code {
+            self.as_mut().set_pair_code(QString::from(&c.pair_code));
+        }
+        if cur_phone != c.phone {
+            self.as_mut().set_phone_number(QString::from(&c.phone));
+        }
+        if cur_error != c.error {
+            self.as_mut().set_error_text(QString::from(&c.error));
+        }
+        if cur_banned != c.banned {
+            self.as_mut().set_banned(c.banned);
+        }
+        if cur_progress != c.sync_progress {
+            self.as_mut().set_sync_progress(c.sync_progress);
+        }
+        if cur_avatar != c.self_avatar_url {
+            self.as_mut()
+                .set_self_avatar_url(QString::from(&c.self_avatar_url));
+        }
+        if cur_name != c.self_name {
+            self.as_mut().write_self_name(QString::from(&c.self_name));
+        }
+        if cur_about != c.self_about {
+            self.as_mut().write_self_about(QString::from(&c.self_about));
+        }
+        if cur_status != c.self_status_text {
+            self.as_mut()
+                .set_self_status_text(QString::from(&c.self_status_text));
+        }
     }
 
     fn apply(mut self: Pin<&mut Self>, ev: &DomainEvent) {
@@ -420,6 +504,26 @@ impl qobject::AppController {
             // same stored value, never dead.
             self.as_mut().rust_mut().ctl.self_status_text = about.clone();
             self.as_mut().rust_mut().ctl.self_about = about;
+        }
+    }
+
+    /// Drain the parked backlog through `apply`, then sync once
+    /// (M-I16): a burst of events costs one queue, one flush, one
+    /// property sync instead of one closure + sync per event.
+    fn flush_backlog(mut self: Pin<&mut Self>) {
+        let events = self
+            .as_mut()
+            .rust_mut()
+            .backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect::<Vec<_>>();
+        if events.is_empty() {
+            return;
+        }
+        for ev in &events {
+            self.as_mut().apply(ev);
         }
         self.sync();
     }
@@ -600,27 +704,76 @@ impl qobject::AppController {
     // property assignment lands here without sending a command (the
     // `setSelfName`/`setSelfAbout` invokables own the command path).
     fn write_self_name(mut self: Pin<&mut Self>, value: QString) {
+        // M-I16: an unchanged write emits nothing.
+        if !prop_differs(&self.as_mut().rust().self_name, &value.to_string()) {
+            return;
+        }
         self.as_mut().rust_mut().self_name = value;
         self.as_mut().self_name_changed();
     }
 
     fn write_self_about(mut self: Pin<&mut Self>, value: QString) {
+        if !prop_differs(&self.as_mut().rust().self_about, &value.to_string()) {
+            return;
+        }
         self.as_mut().rust_mut().self_about = value;
         self.as_mut().self_about_changed();
     }
 }
 
-struct QtSink(CxxQtThread<qobject::AppController>);
+struct QtSink {
+    thread: CxxQtThread<qobject::AppController>,
+    gate: Arc<Mutex<SinkGate>>,
+    backlog: Arc<Mutex<Vec<DomainEvent>>>,
+}
 
 impl EventSink for QtSink {
     fn emit(&self, ev: DomainEvent) -> bool {
-        self.0.queue(move |o| o.apply(&ev)).is_ok()
+        // M-I16: route through the shared SinkGate like the list
+        // models — at most one queue per coalescing window; parked
+        // events flush via the trailing timer (one per burst).
+        let admitted = self
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(Instant::now());
+        self.backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ev);
+        if !admitted {
+            if self
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claim_trailing()
+            {
+                let thread = self.thread.clone();
+                let gate = self.gate.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(COALESCE_WINDOW);
+                    gate.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_trailing();
+                    let _ = thread.queue(|mut o| o.as_mut().flush_backlog());
+                });
+            }
+            return true;
+        }
+        self.thread
+            .queue(|mut o| o.as_mut().flush_backlog())
+            .is_ok()
     }
 }
 
 impl cxx_qt::Initialize for qobject::AppController {
-    fn initialize(self: Pin<&mut Self>) {
-        hub().subscribe(Arc::new(QtSink(self.qt_thread())));
+    fn initialize(mut self: Pin<&mut Self>) {
+        let sink = Arc::new(QtSink {
+            thread: self.as_mut().qt_thread(),
+            gate: self.as_mut().rust_mut().gate.clone(),
+            backlog: self.as_mut().rust_mut().backlog.clone(),
+        });
+        hub().subscribe(sink);
     }
 }
 
@@ -1021,6 +1174,35 @@ mod tests {
             "second read must reuse the cached connection"
         );
         clear_active_db();
+    }
+
+    #[test]
+    fn unchanged_properties_skip_the_setter() {
+        // M-I16: `sync()` compares before writing, and the custom
+        // writers (`write_self_name`/`write_self_about`) skip the emit
+        // when the value did not change — a burst of identical events
+        // must not re-emit `selfNameChanged`.
+        assert!(!prop_differs(&QString::from("Me"), "Me"));
+        assert!(prop_differs(&QString::from("Me"), "You"));
+        assert!(!prop_differs(&QString::default(), ""));
+        assert!(prop_differs(&QString::default(), "x"));
+    }
+
+    #[test]
+    fn sink_gate_coalesces_a_burst_to_one_queue() {
+        // M-I16: the AppController sink routes through the shared
+        // `SinkGate` — first event of a burst admits (one queue), the
+        // rest park, and exactly one trailing flush is claimed.
+        use crate::bridge::chat_list_model::SinkGate;
+        use std::time::Instant;
+        let mut g = SinkGate::new();
+        let now = Instant::now();
+        assert!(g.admit(now), "first event of a burst queues once");
+        for _ in 0..16 {
+            assert!(!g.admit(now), "burst events park in the backlog");
+        }
+        assert!(g.claim_trailing());
+        assert!(!g.claim_trailing(), "one trailing flush per burst");
     }
 
     #[test]
