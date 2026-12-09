@@ -25,7 +25,10 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
 use rusqlite::Connection;
 
-use crate::backend::messages::{Command, DomainEvent, ErrorCode, EventSink, Hub, ModelDelta, hub};
+use crate::backend::messages::groups::GroupMutation;
+use crate::backend::messages::{
+    Command, DomainEvent, ErrorCode, EventSink, Hub, ModelDelta, hub, next_req_id,
+};
 use crate::desktop::tray;
 use crate::store::CachedConn;
 use crate::store::chats::{self, CHAT_COLS, ChatFilter, ChatRow};
@@ -336,6 +339,173 @@ pub fn clear_command(jid: &str) -> Command {
     Command::ClearChat {
         chat: jid.to_string(),
     }
+}
+
+/// Split a comma-separated JID/id list from QML (M-I5 invokable shapes
+/// carry one string where the command carries a `Vec`): entries trim,
+/// empties drop.
+pub fn split_jid_list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// M-I5: create a group with `subject` and comma-separated
+/// `participants`, or `None` for a blank subject.
+pub fn create_group_command(subject: &str, participants: &str) -> Option<Command> {
+    (!subject.trim().is_empty()).then(|| Command::CreateGroup {
+        subject: subject.trim().to_string(),
+        participants: split_jid_list(participants),
+    })
+}
+
+/// Interpret an `announce`/`locked` mutation value: only an explicit
+/// boolean spelling builds; anything else refuses (`None`).
+fn mutation_bool(value: &str) -> Option<bool> {
+    match value.trim().to_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// M-I5: one group mutation. `action` ∈ add/remove/promote/demote
+/// (comma-separated member JIDs in `value`), subject/description
+/// (free text; an empty description deletes it), announce/locked
+/// (boolean spellings only), leave (value ignored). Unknown actions
+/// and blank chats build nothing.
+pub fn group_mutate_command(chat: &str, action: &str, value: &str) -> Option<Command> {
+    if chat.trim().is_empty() {
+        return None;
+    }
+    let members = |v: &str| {
+        let list = split_jid_list(v);
+        (!list.is_empty()).then_some(list)
+    };
+    let mutation = match action.trim().to_lowercase().as_str() {
+        "add" => GroupMutation::AddMembers(members(value)?),
+        "remove" => GroupMutation::RemoveMembers(members(value)?),
+        "promote" => GroupMutation::Promote(members(value)?),
+        "demote" => GroupMutation::Demote(members(value)?),
+        "subject" => {
+            if value.trim().is_empty() {
+                return None;
+            }
+            GroupMutation::Subject(value.to_string())
+        }
+        "description" => {
+            GroupMutation::Description((!value.trim().is_empty()).then(|| value.to_string()))
+        }
+        "announce" => GroupMutation::Announce(mutation_bool(value)?),
+        "locked" => GroupMutation::Locked(mutation_bool(value)?),
+        "leave" => GroupMutation::Leave,
+        _ => return None,
+    };
+    Some(Command::GroupMutate {
+        chat: chat.to_string(),
+        mutation,
+    })
+}
+
+/// M-I5: fetch a group's invite link (the answer arrives as an
+/// `InviteLink` delta), or `None` for a blank chat.
+pub fn fetch_invite_link_command(chat: &str) -> Option<Command> {
+    (!chat.trim().is_empty()).then(|| Command::FetchInviteLink {
+        chat: chat.to_string(),
+    })
+}
+
+/// M-I5: join a group by invite code or full link (the backend
+/// extracts the code), or `None` for a blank code.
+pub fn join_group_command(code: &str) -> Option<Command> {
+    (!code.trim().is_empty()).then(|| Command::JoinGroup {
+        code: code.trim().to_string(),
+    })
+}
+
+/// M-I5: the stored roster of `jid` as JSON
+/// (`[{"member":…,"role":…}]`, the store row's own keys, member order).
+/// The chat canonicalises first, like `contact_info_json`.
+pub fn group_participants_json(conn: &Connection, jid: &str) -> String {
+    let canon = chats::resolve_canonical(conn, jid);
+    let items: Vec<serde_json::Value> = crate::store::groups::list_participants(conn, &canon)
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "member": p.member,
+                "role": p.role,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
+}
+
+/// M-I5: create a label (the bridge mints the id from the command's
+/// `req_id`, so parallel creates never collide), or `None` for a
+/// blank name.
+pub fn create_label_command(name: &str, color: &str) -> Option<Command> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    let req_id = next_req_id();
+    Some(Command::CreateLabel {
+        req_id,
+        id: format!("label-{req_id}"),
+        name: name.to_string(),
+        color: color.to_string(),
+    })
+}
+
+/// M-I5: rename/recolor one label. There is no dedicated rename
+/// command: the existing `CreateLabel` is an upsert by id on the wire
+/// ("creates a new label and renames/recolors an existing one",
+/// backend/labels.rs), so this sends that one command with the
+/// existing id — never a create+delete pair.
+pub fn rename_label_command(id: &str, name: &str, color: &str) -> Option<Command> {
+    if id.trim().is_empty() || name.trim().is_empty() {
+        return None;
+    }
+    Some(Command::CreateLabel {
+        req_id: next_req_id(),
+        id: id.to_string(),
+        name: name.to_string(),
+        color: color.to_string(),
+    })
+}
+
+/// M-I5: delete one label, or `None` for a blank id.
+pub fn delete_label_command(id: &str) -> Option<Command> {
+    (!id.trim().is_empty()).then(|| Command::DeleteLabel {
+        label_id: id.to_string(),
+    })
+}
+
+/// M-I5: replace the label set of one chat (comma-separated ids; an
+/// empty list clears), or `None` for a blank chat.
+pub fn apply_chat_labels_command(jid: &str, label_ids: &str) -> Option<Command> {
+    (!jid.trim().is_empty()).then(|| Command::ApplyChatLabels {
+        jid: jid.to_string(),
+        label_ids: split_jid_list(label_ids),
+    })
+}
+
+/// M-I5: upsert one quick reply, or `None` for a blank id/shortcut.
+pub fn set_quick_reply_command(id: &str, shortcut: &str, body: &str) -> Option<Command> {
+    if id.trim().is_empty() || shortcut.trim().is_empty() {
+        return None;
+    }
+    Some(Command::SetQuickReply {
+        id: id.to_string(),
+        shortcut: shortcut.to_string(),
+        body: body.to_string(),
+    })
+}
+
+/// M-I5: delete one quick reply, or `None` for a blank id.
+pub fn delete_quick_reply_command(id: &str) -> Option<Command> {
+    (!id.trim().is_empty()).then(|| Command::DeleteQuickReply { id: id.to_string() })
 }
 
 fn read_contact_row(conn: &Connection, key: &str) -> Option<crate::store::contacts::ContactRow> {
@@ -987,6 +1157,67 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "startChat"]
         fn start_chat(self: Pin<&mut ChatListModel>, input: &QString, name: &QString) -> QString;
+        /// M-I5 (F5c→F5d contract): group actions. Lists ride one
+        /// comma-separated string; each returns the hub result.
+        #[qinvokable]
+        #[cxx_name = "createGroup"]
+        fn create_group(
+            self: Pin<&mut ChatListModel>,
+            subject: &QString,
+            participants: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "groupMutate"]
+        fn group_mutate(
+            self: Pin<&mut ChatListModel>,
+            chat_jid: &QString,
+            action: &QString,
+            value: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "fetchInviteLink"]
+        fn fetch_invite_link(self: Pin<&mut ChatListModel>, chat_jid: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "joinGroup"]
+        fn join_group(self: Pin<&mut ChatListModel>, code: &QString) -> bool;
+        /// M-I5: stored roster as JSON (`[{member,role}]`, see
+        /// [`super::group_participants_json`]).
+        #[qinvokable]
+        #[cxx_name = "groupParticipants"]
+        fn group_participants(self: Pin<&mut ChatListModel>, chat_jid: &QString) -> QString;
+        /// M-I5: label/quick-reply writes, each returning the hub result.
+        #[qinvokable]
+        #[cxx_name = "createLabel"]
+        fn create_label(self: Pin<&mut ChatListModel>, name: &QString, color: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "renameLabel"]
+        fn rename_label(
+            self: Pin<&mut ChatListModel>,
+            id: &QString,
+            name: &QString,
+            color: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "deleteLabel"]
+        fn delete_label(self: Pin<&mut ChatListModel>, id: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "applyChatLabels"]
+        fn apply_chat_labels(
+            self: Pin<&mut ChatListModel>,
+            jid: &QString,
+            label_ids: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "setQuickReply"]
+        fn set_quick_reply(
+            self: Pin<&mut ChatListModel>,
+            id: &QString,
+            shortcut: &QString,
+            body: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "deleteQuickReply"]
+        fn delete_quick_reply(self: Pin<&mut ChatListModel>, id: &QString) -> bool;
         #[qinvokable]
         #[cxx_name = "refreshNow"]
         fn refresh_now(self: Pin<&mut ChatListModel>);
@@ -1468,6 +1699,100 @@ impl qobject::ChatListModel {
         // `db.set`/`db.clear`.
         let conn: &Connection = unsafe { &*ptr };
         QString::from(&contact_info_json(conn, &jid.to_string()))
+    }
+
+    /// M-I5: send one built command (or report the refused build) and
+    /// flush the backlog like the row actions above.
+    fn send_built(mut self: Pin<&mut Self>, cmd: Option<Command>) -> bool {
+        let sent = match cmd {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        };
+        self.as_mut().flush_backlog();
+        sent
+    }
+
+    fn create_group(mut self: Pin<&mut Self>, subject: &QString, participants: &QString) -> bool {
+        let cmd = create_group_command(&subject.to_string(), &participants.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn group_mutate(
+        mut self: Pin<&mut Self>,
+        chat_jid: &QString,
+        action: &QString,
+        value: &QString,
+    ) -> bool {
+        let cmd = group_mutate_command(
+            &chat_jid.to_string(),
+            &action.to_string(),
+            &value.to_string(),
+        );
+        self.as_mut().send_built(cmd)
+    }
+
+    fn fetch_invite_link(mut self: Pin<&mut Self>, chat_jid: &QString) -> bool {
+        let cmd = fetch_invite_link_command(&chat_jid.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn join_group(mut self: Pin<&mut Self>, code: &QString) -> bool {
+        let cmd = join_group_command(&code.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    /// M-I5: stored roster as JSON (see [`super::group_participants_json`]).
+    /// Without a database the drawer gets an empty array.
+    fn group_participants(mut self: Pin<&mut Self>, chat_jid: &QString) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        // SAFETY: `ptr` is this model's cached handle; nothing below calls
+        // `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&group_participants_json(conn, &chat_jid.to_string()))
+    }
+
+    fn create_label(mut self: Pin<&mut Self>, name: &QString, color: &QString) -> bool {
+        let cmd = create_label_command(&name.to_string(), &color.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn rename_label(
+        mut self: Pin<&mut Self>,
+        id: &QString,
+        name: &QString,
+        color: &QString,
+    ) -> bool {
+        let cmd = rename_label_command(&id.to_string(), &name.to_string(), &color.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn delete_label(mut self: Pin<&mut Self>, id: &QString) -> bool {
+        let cmd = delete_label_command(&id.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn apply_chat_labels(mut self: Pin<&mut Self>, jid: &QString, label_ids: &QString) -> bool {
+        let cmd = apply_chat_labels_command(&jid.to_string(), &label_ids.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn set_quick_reply(
+        mut self: Pin<&mut Self>,
+        id: &QString,
+        shortcut: &QString,
+        body: &QString,
+    ) -> bool {
+        let cmd =
+            set_quick_reply_command(&id.to_string(), &shortcut.to_string(), &body.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn delete_quick_reply(mut self: Pin<&mut Self>, id: &QString) -> bool {
+        let cmd = delete_quick_reply_command(&id.to_string());
+        self.as_mut().send_built(cmd)
     }
 
     fn refresh_now(mut self: Pin<&mut Self>) {
@@ -2504,6 +2829,202 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(Command::Logout));
         assert_eq!(sink.errors.load(Ordering::SeqCst), 1);
         let _ = ErrorCode::Internal;
+    }
+
+    #[test]
+    fn group_and_label_builders_shape_commands() {
+        // M-I5: every new ChatListModel invokable rides a pure builder
+        // (house pattern, like `mute_command`); blank shapes build None.
+        use crate::backend::messages::groups::GroupMutation;
+        assert_eq!(
+            create_group_command("Hiking", "a@s.whatsapp.net, b@s.whatsapp.net"),
+            Some(Command::CreateGroup {
+                subject: "Hiking".into(),
+                participants: vec!["a@s.whatsapp.net".into(), "b@s.whatsapp.net".into()],
+            })
+        );
+        assert_eq!(create_group_command("  ", "a@s.whatsapp.net"), None);
+        let g = "123@g.us";
+        assert_eq!(
+            group_mutate_command(g, "add", "a@s.whatsapp.net,b@s.whatsapp.net"),
+            Some(Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::AddMembers(vec![
+                    "a@s.whatsapp.net".into(),
+                    "b@s.whatsapp.net".into()
+                ]),
+            })
+        );
+        assert_eq!(
+            group_mutate_command(g, "remove", "a@s.whatsapp.net").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::RemoveMembers(vec!["a@s.whatsapp.net".into()]),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "promote", "a@s.whatsapp.net").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Promote(vec!["a@s.whatsapp.net".into()]),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "demote", "a@s.whatsapp.net").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Demote(vec!["a@s.whatsapp.net".into()]),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "subject", "New name").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Subject("New name".into()),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "description", "About us").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Description(Some("About us".into())),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "description", "").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Description(None),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "announce", "true").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Announce(true),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "locked", "0").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Locked(false),
+            }
+        );
+        assert_eq!(
+            group_mutate_command(g, "leave", "").unwrap(),
+            Command::GroupMutate {
+                chat: g.into(),
+                mutation: GroupMutation::Leave,
+            }
+        );
+        assert_eq!(group_mutate_command(g, "explode", "x"), None);
+        assert_eq!(group_mutate_command(g, "announce", "maybe"), None);
+        assert_eq!(group_mutate_command(g, "add", ""), None);
+        assert_eq!(group_mutate_command("", "leave", ""), None);
+        assert_eq!(
+            fetch_invite_link_command(g),
+            Some(Command::FetchInviteLink { chat: g.into() })
+        );
+        assert_eq!(fetch_invite_link_command(" "), None);
+        assert_eq!(
+            join_group_command("AbC123xYz"),
+            Some(Command::JoinGroup {
+                code: "AbC123xYz".into()
+            })
+        );
+        assert_eq!(join_group_command(""), None);
+    }
+
+    #[test]
+    fn label_and_quick_reply_builders_shape_commands() {
+        // M-I5: rename rides the existing `CreateLabel` command — the
+        // wire create is an upsert by id (backend/labels.rs), so no
+        // create+delete pair is ever sent.
+        let created = create_label_command("Work", "3").expect("non-blank name builds");
+        let Command::CreateLabel {
+            req_id,
+            id,
+            name,
+            color,
+        } = created
+        else {
+            panic!("expected CreateLabel");
+        };
+        assert!(req_id > 0 && !id.is_empty());
+        assert_eq!(name, "Work");
+        assert_eq!(color, "3");
+        assert_eq!(create_label_command(" ", "3"), None);
+        let renamed = rename_label_command(&id, "Job", "5").expect("rename builds");
+        let Command::CreateLabel {
+            id: rid,
+            name: rname,
+            color: rcolor,
+            ..
+        } = renamed
+        else {
+            panic!("expected CreateLabel for rename");
+        };
+        assert_eq!(rid, id);
+        assert_eq!(rname, "Job");
+        assert_eq!(rcolor, "5");
+        assert_eq!(rename_label_command("", "Job", "5"), None);
+        assert_eq!(
+            delete_label_command("7"),
+            Some(Command::DeleteLabel {
+                label_id: "7".into()
+            })
+        );
+        assert_eq!(delete_label_command(""), None);
+        assert_eq!(
+            apply_chat_labels_command("a@s.whatsapp.net", "7, 9"),
+            Some(Command::ApplyChatLabels {
+                jid: "a@s.whatsapp.net".into(),
+                label_ids: vec!["7".into(), "9".into()],
+            })
+        );
+        assert_eq!(
+            apply_chat_labels_command("a@s.whatsapp.net", ""),
+            Some(Command::ApplyChatLabels {
+                jid: "a@s.whatsapp.net".into(),
+                label_ids: Vec::new(),
+            })
+        );
+        assert_eq!(apply_chat_labels_command("", "7"), None);
+        assert_eq!(
+            set_quick_reply_command("qr1", "/ty", "Thank you!"),
+            Some(Command::SetQuickReply {
+                id: "qr1".into(),
+                shortcut: "/ty".into(),
+                body: "Thank you!".into(),
+            })
+        );
+        assert_eq!(set_quick_reply_command("", "/ty", "x"), None);
+        assert_eq!(set_quick_reply_command("qr1", "", "x"), None);
+        assert_eq!(
+            delete_quick_reply_command("qr1"),
+            Some(Command::DeleteQuickReply { id: "qr1".into() })
+        );
+        assert_eq!(delete_quick_reply_command(" "), None);
+    }
+
+    #[test]
+    fn group_participants_json_carries_member_and_role() {
+        // M-I5: `groupParticipants` returns the stored roster as JSON
+        // with the store row's own keys.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::groups::upsert_participant(&conn, "123@g.us", "a@s.whatsapp.net", "admin");
+        crate::store::groups::upsert_participant(&conn, "123@g.us", "b@s.whatsapp.net", "member");
+        let json = group_participants_json(&conn, "123@g.us");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["member"], "a@s.whatsapp.net");
+        assert_eq!(arr[0]["role"], "admin");
+        assert_eq!(arr[1]["member"], "b@s.whatsapp.net");
+        assert_eq!(arr[1]["role"], "member");
+        assert_eq!(group_participants_json(&conn, "nope@g.us"), "[]");
     }
 
     #[test]

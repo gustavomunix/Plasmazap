@@ -1107,6 +1107,15 @@ pub fn open_mark_read_command(conn: &Connection, jid: &str) -> Option<Command> {
     })
 }
 
+/// Build the presence subscription for an opened chat (M-I5), or `None`
+/// for a blank chat. The caller passes the canonical chat the state
+/// opened, so no store round-trip is needed here.
+pub fn presence_command(chat: &str) -> Option<Command> {
+    (!chat.trim().is_empty()).then(|| Command::SubscribePresence {
+        chat: chat.to_string(),
+    })
+}
+
 // Qt face: notes §B/§E, same shape as `chat_list_model`.
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -1623,6 +1632,12 @@ impl qobject::MessageModel {
         // earlier is now stale: mark read (fire-and-forget) when the chat
         // has unread rows and is not locked.
         if let Some(cmd) = open_mark_read_command(conn, &jid) {
+            send_or_report(hub(), cmd);
+        }
+        // M-I5: presence for the canonical chat just opened (typing /
+        // online state rides it), alongside the mark-read above.
+        let canon = self.as_mut().rust_mut().state.chat().to_string();
+        if let Some(cmd) = presence_command(&canon) {
             send_or_report(hub(), cmd);
         }
     }
@@ -2762,6 +2777,18 @@ mod tests {
         assert_eq!(open_mark_read_command(&conn, "locked@s.whatsapp.net"), None);
         // Unknown chat: nothing to mark.
         assert_eq!(open_mark_read_command(&conn, "ghost@s.whatsapp.net"), None);
+    }
+
+    #[test]
+    fn open_chat_also_subscribes_presence() {
+        // M-I5: opening a chat subscribes its presence alongside the
+        // mark-read above (the actor arm consumes `SubscribePresence`).
+        assert_eq!(
+            presence_command(CHAT),
+            Some(Command::SubscribePresence { chat: CHAT.into() })
+        );
+        assert_eq!(presence_command(""), None);
+        assert_eq!(presence_command("  "), None);
     }
 
     #[test]
