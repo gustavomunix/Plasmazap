@@ -13,7 +13,12 @@ QtObject {
     property string selfAvatarUrl: ""
     property string selfName: ""
     property string selfAbout: ""
+    // Pairing states (labs-patterns T4): PairCodePage binds these.
+    property string pairCode: ""
+    property bool qrExhausted: false
     property var calls: []
+
+    function startCodePairing(phone) { calls.push(["startCodePairing", phone]); }
 
     function retry() { calls.push(["retry"]); }
     function securityCode(jid) { calls.push(["securityCode", jid]); }

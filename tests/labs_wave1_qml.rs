@@ -85,6 +85,13 @@ fn nav_rail_labels_go_through_i18n() {
     }
 }
 
+/// Behavioural proof: tst_PairCodePage.qml pins the empty / sending /
+/// code / expired / error states of the pairing page.
+#[test]
+fn pair_code_page_states_qml() {
+    run_qml_test("tst_PairCodePage.qml", "tst_PairCodePage.qml");
+}
+
 fn tail(text: &str, max: usize) -> String {
     if text.len() <= max {
         text.to_string()
