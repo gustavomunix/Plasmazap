@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Stub MessageModel for offscreen qmltestrunner loads (tst_ChatSwitch,
+// tst_ChatMedia recipe): records invokables and mirrors the real
+// bridge's snake_case properties ChatPage reads.
+import QtQuick
+
+ListModel {
+    property string chat_jid: ""
+    property bool locked: false
+    property bool has_more: false
+    property bool peer_typing: false
+    property bool loading: false
+    signal chatLoaded()
+    property bool sendTextResult: true
+    property bool sendMediaResult: true
+    property bool downloadMediaResult: true
+    property bool forwardResult: true
+    property bool openViewOnceResult: true
+    property bool retryResult: true
+    property bool fetchOrderResult: true
+    property var calls: []
+
+    function openChat(jid) {
+        calls.push(["openChat", jid]);
+        chat_jid = jid;
+        // The real model emits chatLoaded once its reader-thread
+        // window lands; the stub is synchronous, so emit inline.
+        chatLoaded();
+    }
+    function sendText(chatJid, body, quotedId) {
+        calls.push(["sendText", chatJid, body, quotedId]);
+        return sendTextResult;
+    }
+    function sendMedia(chatJid, kind, fileUrl) {
+        calls.push(["sendMedia", chatJid, kind, fileUrl]);
+        return sendMediaResult;
+    }
+    function downloadMedia(mediaId) {
+        calls.push(["downloadMedia", mediaId]);
+        return downloadMediaResult;
+    }
+    function forwardMessage(toJid, fromJid, msgId) {
+        calls.push(["forwardMessage", toJid, fromJid, msgId]);
+        return forwardResult;
+    }
+    function openViewOnce(chatJid, msgId) {
+        calls.push(["openViewOnce", chatJid, msgId]);
+        return openViewOnceResult;
+    }
+    function retryMessage(chatJid, msgId) {
+        calls.push(["retryMessage", chatJid, msgId]);
+        return retryResult;
+    }
+    function fetchOrder(chatJid, msgId) {
+        calls.push(["fetchOrder", chatJid, msgId]);
+        return fetchOrderResult;
+    }
+    function reactToMessage(a, b, c) { calls.push(["reactToMessage", a, b, c]); }
+    function starMessage(a, b, c) { calls.push(["starMessage", a, b, c]); }
+    function revokeMessage(a, b) { calls.push(["revokeMessage", a, b]); }
+    function deleteMessageForMe(a, b) { calls.push(["deleteMessageForMe", a, b]); }
+    function editMessage(a, b, c) { calls.push(["editMessage", a, b, c]); }
+    function unlockChat(jid) { calls.push(["unlockChat", jid]); }
+    function loadOlder() { calls.push(["loadOlder"]); }
+    function markChatRead(jid) { calls.push(["markChatRead", jid]); }
+}

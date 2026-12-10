@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Stub ChatListModel for offscreen qmltestrunner loads: empty roster,
+// recording invokables, JSON payloads for the contact/group readers.
+import QtQuick
+
+ListModel {
+    property int chat_filter: 0
+    property int total_unread: 0
+    property int unread_chats: 0
+    property var calls: []
+
+    function muteChat(jid, secs) { calls.push(["muteChat", jid, secs]); }
+    function unmuteChat(jid) { calls.push(["unmuteChat", jid]); }
+    function clearChat(jid) { calls.push(["clearChat", jid]); }
+    function deleteChat(jid) { calls.push(["deleteChat", jid]); }
+    function pinChat(jid, pinned) { calls.push(["pinChat", jid, pinned]); }
+    function unpinChat(jid) { calls.push(["unpinChat", jid]); }
+    function archiveChat(jid, archived) { calls.push(["archiveChat", jid, archived]); }
+    function unarchiveChat(jid, archived) { calls.push(["unarchiveChat", jid, archived]); }
+    function favoriteChat(jid, fav) { calls.push(["favoriteChat", jid, fav]); }
+    function lockChat(jid, locked) { calls.push(["lockChat", jid, locked]); }
+    function unlockChat(jid) { calls.push(["unlockChat", jid]); }
+    function markChatRead(jid, read) { calls.push(["markChatRead", jid, read]); }
+    function requestChatFilter(filter) { calls.push(["requestChatFilter", filter]); chat_filter = filter; }
+    function createLabel(name, color) { calls.push(["createLabel", name, color]); }
+    function renameLabel(id, name, color) { calls.push(["renameLabel", id, name, color]); }
+    function deleteLabel(id) { calls.push(["deleteLabel", id]); }
+    function applyChatLabels(jid, labelIds) { calls.push(["applyChatLabels", jid, labelIds]); }
+    function labels() { return "[]"; }
+    function quickReplies() { return "[]"; }
+    function contactInfo(jid) {
+        calls.push(["contactInfo", jid]);
+        return JSON.stringify({ "jid": jid, "displayName": jid, "isGroup": false });
+    }
+    function groupParticipants(jid) { calls.push(["groupParticipants", jid]); return "[]"; }
+    function groupMutate(jid, action, value) { calls.push(["groupMutate", jid, action, value]); return true; }
+    function fetchInviteLink(jid) { calls.push(["fetchInviteLink", jid]); }
+    function joinGroup(code) { calls.push(["joinGroup", code]); }
+    function createGroup(subject, participants) { calls.push(["createGroup", subject, participants]); }
+}

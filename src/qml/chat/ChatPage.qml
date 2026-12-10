@@ -269,6 +269,29 @@ Kirigami.ScrollablePage {
         objectName: "timelineModel"
     }
 
+    // PERF-3: the chat window loads on the model's reader thread, so
+    // positioning waits for chatLoaded. The callLater keeps the
+    // proven one-frame deferral (delegates/layout settled after the
+    // model reset) without tying it to the synchronous openChat.
+    Connections {
+        target: timelineModel
+        function onChatLoaded() {
+            const unread = page._openUnread;
+            Qt.callLater(() => {
+                if (unread > 0 && timeline.count > 0) {
+                    // Center (not Kaidan's End): a 200-row offscreen probe
+                    // proves End always lands on the latest end instead of
+                    // showing the unread row, while Center shows it with
+                    // context on both sides.
+                    timeline.positionViewAtIndex(Math.min(unread - 1, timeline.count - 1), ListView.Center);
+                    page._readBaseline = Math.max(0, timeline.count - unread);
+                } else if (!timeline.atYEnd) {
+                    page.positionViewAtLatestMessage();
+                }
+            });
+        }
+    }
+
     // Local scheduled sends (Task 33): the composer clock button
     // reports (body, quotedId, dueTsMs); this page owns the chat JID.
     ScheduledModel {
@@ -307,44 +330,69 @@ Kirigami.ScrollablePage {
 
     // Jid this page instance already opened: onChatJidChanged and
     // Component.onCompleted both call openNewest for the same chat, so the
-    // second call is a no-op (each open replays a full synchronous model
-    // load on the GUI thread).
+    // second call is a no-op (each open replays a full model load).
     property string _openedJid: ""
+
+    // PERF-3: unread count captured at open time for the chatLoaded
+    // positioning above. Captured before openChat because the load
+    // finishes after openChat returns, by when the mark-read it fires
+    // may already have cleared the roster row.
+    property int _openUnread: 0
 
     // Newest-first model (index 0 = newest) shown Kaidan-style: index 0
     // at the visual bottom, so the chat opens at the newest message; with
     // unread messages it opens at the first unread instead (Kaidan :717-721
     // intent: the unread rows sit below the viewport, badged on the button).
+    // The window itself now loads asynchronously (PERF-3): openChat only
+    // starts the load, and the Connections handler above positions the
+    // timeline when chatLoaded lands.
     function openNewest() {
         if (page._openedJid === page.chatJid)
             return;
         page._openedJid = page.chatJid;
         page._readBaseline = 0;
-        if (page.chatJid !== "")
-            timelineModel.openChat(page.chatJid);
         // The counter is the row's value captured by ReadyPage.openChat
         // before any mark-read clears it (Component.onCompleted re-runs
         // this open, so creation-property order does not matter).
         const unread = page.unreadCount;
+        page._openUnread = unread;
         page._newBelow = unread;
-        // The model reset already lands on the latest end; re-assert after
-        // layout only when stranded mid-history, and move to the first
-        // unread when there is one.
-        Qt.callLater(() => {
-            if (unread > 0 && timeline.count > 0) {
-                // Center (not Kaidan's End): a 200-row offscreen probe
-                // proves End always lands on the latest end instead of
-                // showing the unread row, while Center shows it with
-                // context on both sides.
-                timeline.positionViewAtIndex(Math.min(unread - 1, timeline.count - 1), ListView.Center);
-                page._readBaseline = Math.max(0, timeline.count - unread);
-            } else if (!timeline.atYEnd) {
-                page.positionViewAtLatestMessage();
-            }
-        });
+        if (page.chatJid !== "")
+            timelineModel.openChat(page.chatJid);
+    }
+
+    // PERF-2: clear every per-chat transient when this page is reused
+    // for another chat (ReadyPage.openChat retargets chatJid in place).
+    // Runs before openNewest, which re-stamps _newBelow/_readBaseline
+    // from the new chat's unreadCount and re-opens the timeline model
+    // (the model itself resets peer_typing/has_more/locked on open).
+    // Not per-chat, so untouched: the forward picker's chatListModel
+    // roster (the open chat is hidden by binding), scheduledModel
+    // (schedule-only here; ScheduledListPage owns its chat filter),
+    // and the global quick-reply store in the composer.
+    function resetChatState() {
+        page._forwardMsgId = "";
+        forwardDialog.close();
+        forwardList.currentIndex = -1;
+        headerMenu.close();
+        mediaViewer.visible = false;
+        mediaViewer.imageUrl = "";
+        mediaViewer.videoUrl = "";
+        mediaViewer.caption = "";
+        page.peerOnline = false;
+        page.presenceText = "";
+        page._newBelow = 0;
+        page._readBaseline = 0;
+        page._openUnread = 0;
+        composer.resetChatState();
     }
 
     onChatJidChanged: {
+        // First open (_openedJid still "") keeps the creation path:
+        // fresh state needs no reset and Component.onCompleted
+        // re-runs openNewest for the initial chat.
+        if (page._openedJid !== "" && page._openedJid !== page.chatJid)
+            page.resetChatState();
         page.openNewest();
     }
 
