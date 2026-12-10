@@ -27,6 +27,15 @@ ListModel {
     function unlockChat(jid) { calls.push(["unlockChat", jid]); }
     function markChatRead(jid, read) { calls.push(["markChatRead", jid, read]); }
     function requestChatFilter(filter) { calls.push(["requestChatFilter", filter]); chat_filter = filter; }
+    // Plain-JS copy of a ListModel element: get() wrappers point into
+    // model storage and die on clear(), so snapshots must copy roles.
+    function plainRow(el) {
+        const o = {};
+        const ks = Object.keys(el);
+        for (let k = 0; k < ks.length; k++)
+            o[ks[k]] = el[ks[k]];
+        return o;
+    }
     // Labs-patterns T1/T2 stub: filter the ListModel rows by
     // displayName/name/jid, restoring the snapshot when cleared.
     function setSearchText(q) {
@@ -35,7 +44,7 @@ ListModel {
         if (savedAll === null) {
             savedAll = [];
             for (let i = 0; i < stubModel.count; i++)
-                savedAll.push(stubModel.get(i));
+                savedAll.push(plainRow(stubModel.get(i)));
         }
         const needle = String(q).toLowerCase();
         const keep = needle === "" ? savedAll : savedAll.filter(function(r) {

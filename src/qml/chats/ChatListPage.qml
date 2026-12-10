@@ -17,8 +17,9 @@
 // (All/Unread/Favorites/Groups) in the filter-button menu with the active
 // filter indicated on the button, rows with a context menu, and an
 // end-to-end-encrypted footer. The Locked and Archived sidebar entries reuse
-// this page with `listMode` filtering the rows; the model exposes no text
-// filter, so search stays delegate-local.
+// this page with `listMode` filtering the rows; text search goes through
+// the model (`setSearchText`, labs-patterns T1/T2) instead of hiding
+// delegates locally, so it composes with the chip/label filters.
 import QtCore
 import QtQuick
 import QtQuick.Layouts
@@ -153,11 +154,21 @@ Kirigami.ScrollablePage {
 
             Kirigami.SearchField {
                 id: searchField
+                objectName: "searchField"
                 Layout.fillWidth: true
                 implicitHeight: Kirigami.Units.gridUnit * 2
                 placeholderText: i18nc("@info:placeholder", "Search")
                 Accessible.name: i18nc("@info:accessibility", "Search chats")
-                onTextChanged: page.searchText = text
+                // Model-backed search (labs-patterns T1): the model
+                // filters its rows and reloads; Esc below clears via
+                // clear(), which re-fires this with the empty text.
+                // The typeof guard keeps page-only loads warning-free
+                // against stubs without the invokable.
+                onTextChanged: {
+                    page.searchText = text;
+                    if (typeof chatModel.setSearchText === "function")
+                        chatModel.setSearchText(text);
+                }
                 Keys.onEscapePressed: {
                     clear();
                     roster.currentIndex = -1;
@@ -356,11 +367,12 @@ Kirigami.ScrollablePage {
 
         delegate: ChatDelegate {
             width: roster.width
-            // Locked rows stay visible regardless of the query; the rest
-            // match the resolved title (displayName, name or phone number).
-            // In "locked" mode only locked rows show; archived rows are
-            // already excluded by the model filter in "archived" mode.
-            searchVisible: (page.listMode === "locked" ? isLocked : true) && (page.searchText === "" || isLocked || displayTitle.toLowerCase().indexOf(page.searchText.toLowerCase()) !== -1)
+            // Text search is model-side now (setSearchText): the model
+            // only holds matching rows, so delegates never hide for the
+            // query. In "locked" mode only locked rows show; archived
+            // rows are already excluded by the model filter in
+            // "archived" mode.
+            searchVisible: page.listMode === "locked" ? isLocked : true
             onChatOpened: (jid, name, avatarUrl, isGroup) => {
                 roster.currentIndex = index;
                 page.chatSelected(jid, name, avatarUrl, isGroup, model.unreadCount);

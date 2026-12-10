@@ -128,7 +128,9 @@ TestCase {
         env.field.text = "ana";
         wait(80);
         verify(env.roster.count === 1, "search 'ana' must leave only Ana, roster count = " + env.roster.count);
-        verify(env.model.get(0).name === "Ana", "remaining row must be Ana, got " + env.model.get(0).name);
+        const first = env.roster.itemAtIndex(0);
+        verify(first !== null && first.displayTitle === "Ana",
+            "remaining visible row must be Ana, got " + (first ? first.displayTitle : "null"));
         const calls = searchCalls(env.model);
         verify(calls.length >= 1 && calls[calls.length - 1][1] === "ana",
             "page must drive setSearchText('ana'), calls = " + JSON.stringify(env.model.calls));
