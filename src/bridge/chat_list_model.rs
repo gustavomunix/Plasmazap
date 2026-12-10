@@ -734,6 +734,10 @@ pub struct ChatListState {
     /// set it wins over the chip `filter` in [`Self::replace`] /
     /// [`Self::plan_fetch`] (the UI drives one filter at a time).
     label_filter: String,
+    /// Search text filter (labs-patterns T2), empty for none. Unlike
+    /// the label filter it combines with the chip/label filters: a row
+    /// must satisfy both (see [`Self::matches_search`]).
+    search_text: String,
     authed: HashSet<String>,
     /// A full first window means older rows may exist (loaded on `fetchMore`).
     has_more: bool,
@@ -752,6 +756,7 @@ impl ChatListState {
             rows: Vec::new(),
             filter: ChatFilter::All,
             label_filter: String::new(),
+            search_text: String::new(),
             authed: HashSet::new(),
             has_more: false,
             ops: Vec::new(),
@@ -786,6 +791,32 @@ impl ChatListState {
         self.label_filter = label_id.to_string();
     }
 
+    /// Active search text (labs-patterns T2); empty means no search.
+    pub fn search_text(&self) -> &str {
+        &self.search_text
+    }
+
+    /// Set (or clear, with `""`) the search text (labs-patterns T2).
+    /// Takes effect on the next [`Self::replace`]; combines with the
+    /// chip/label filters instead of replacing them.
+    pub fn set_search_text(&mut self, text: &str) {
+        self.search_text = text.trim().to_string();
+    }
+
+    /// Whether `row` satisfies the search text: a case-insensitive
+    /// substring match over the resolved display name, the stored
+    /// name or the JID. Locked rows always match (the cover owns
+    /// their state, mirroring the former delegate-local search).
+    fn matches_search(&self, row: &ChatRowView) -> bool {
+        if self.search_text.is_empty() || row.locked {
+            return true;
+        }
+        let q = self.search_text.to_lowercase();
+        row.display_name.to_lowercase().contains(&q)
+            || row.name.to_lowercase().contains(&q)
+            || row.jid.to_lowercase().contains(&q)
+    }
+
     pub fn total_unread(&self) -> i64 {
         self.rows.iter().map(|r| r.unread).sum()
     }
@@ -794,6 +825,7 @@ impl ChatListState {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.label_filter.clear();
+        self.search_text.clear();
         self.authed.clear();
         self.has_more = false;
         self.ops.clear();
@@ -886,9 +918,43 @@ impl ChatListState {
         }
     }
 
+    /// Every store row for the active chip/label filters, page by
+    /// page. Only the search path needs the full set (the resolved
+    /// display name is not a stored column, so search filters after
+    /// enrichment); small accounts stay well inside one page.
+    fn window_all(&self, conn: &Connection) -> Vec<ChatRow> {
+        let mut out = Vec::new();
+        let mut offset: i64 = 0;
+        loop {
+            let page = self.window(conn, offset);
+            let short = (page.len() as i64) < CHAT_WINDOW;
+            offset += page.len() as i64;
+            out.extend(page);
+            if short {
+                break;
+            }
+        }
+        out
+    }
+
+    /// All rows matching the active search, in list order (pinned
+    /// first, then recency — `sort_key` descending).
+    fn matched_rows(&self, conn: &Connection) -> Vec<ChatRowView> {
+        let mut rows = enrich_many(conn, &self.window_all(conn));
+        rows.retain(|r| self.matches_search(r));
+        rows.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)));
+        rows
+    }
+
     pub fn replace(&mut self, conn: &Connection) {
-        self.rows = enrich_many(conn, &self.window(conn, 0));
-        self.has_more = self.rows.len() as i64 == CHAT_WINDOW;
+        if self.search_text.is_empty() {
+            self.rows = enrich_many(conn, &self.window(conn, 0));
+            self.has_more = self.rows.len() as i64 == CHAT_WINDOW;
+            return;
+        }
+        let matched = self.matched_rows(conn);
+        self.has_more = matched.len() as i64 > CHAT_WINDOW;
+        self.rows = matched.into_iter().take(CHAT_WINDOW as usize).collect();
     }
 
     /// Plan the next older window after the held rows (Qt brackets commit).
@@ -896,7 +962,16 @@ impl ChatListState {
         if !self.has_more {
             return Vec::new();
         }
-        enrich_many(conn, &self.window(conn, self.rows.len() as i64))
+        if self.search_text.is_empty() {
+            return enrich_many(conn, &self.window(conn, self.rows.len() as i64));
+        }
+        let matched = self.matched_rows(conn);
+        let start = self.rows.len();
+        if start >= matched.len() {
+            return Vec::new();
+        }
+        let end = (start + CHAT_WINDOW as usize).min(matched.len());
+        matched[start..end].to_vec()
     }
 
     /// Commit a fetched window; exactly one Qt primitive (or none). A short
@@ -950,17 +1025,18 @@ impl ChatListState {
     /// filter wins over the chip filter, mirroring `window()`; the
     /// chip predicates mirror `store::chats::list_chats` exactly.
     fn matches_filters(&self, conn: &Connection, row: &ChatRowView) -> bool {
-        if !self.label_filter.is_empty() {
-            return crate::store::labels::chat_label_ids(conn, &row.canon_jid)
-                .contains(&self.label_filter);
-        }
-        match self.filter {
-            ChatFilter::All => true,
-            ChatFilter::Unread => row.unread > 0,
-            ChatFilter::Favorites => row.favorite,
-            ChatFilter::Groups => matches!(row.kind.as_str(), "group" | "community"),
-            ChatFilter::Archived => row.archived,
-        }
+        let base = if !self.label_filter.is_empty() {
+            crate::store::labels::chat_label_ids(conn, &row.canon_jid).contains(&self.label_filter)
+        } else {
+            match self.filter {
+                ChatFilter::All => true,
+                ChatFilter::Unread => row.unread > 0,
+                ChatFilter::Favorites => row.favorite,
+                ChatFilter::Groups => matches!(row.kind.as_str(), "group" | "community"),
+                ChatFilter::Archived => row.archived,
+            }
+        };
+        base && self.matches_search(row)
     }
 
     /// Index of the held row for `canon`, if any (M-I12): string
@@ -1140,6 +1216,9 @@ pub mod qobject {
         /// the roster badge (F1b; `total_unread` stays the message sum for
         /// the tray).
         #[qproperty(i32, unread_chats)]
+        /// Active search text (labs-patterns T2, `setSearchText`):
+        /// `""` when no search runs. Mirrors `chat_filter`.
+        #[qproperty(QString, search_text)]
         type ChatListModel = super::ChatListModelRust;
 
         #[inherit]
@@ -1218,6 +1297,12 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setLabelFilter"]
         fn set_label_filter(self: Pin<&mut ChatListModel>, label_id: &QString);
+        /// Labs-patterns T2: set/clear the search text filter (`""`
+        /// clears). Combines with the chip/label filters; QML drives
+        /// it from the search field (`ChatListPage.qml`).
+        #[qinvokable]
+        #[cxx_name = "setSearchText"]
+        fn set_search_query(self: Pin<&mut ChatListModel>, text: &QString);
         /// Task 31: every live label as JSON (`[{id,name,color}]`, see
         /// [`super::labels_json`]); QML re-reads it on `LabelsChanged`.
         #[qinvokable]
@@ -1348,6 +1433,7 @@ pub struct ChatListModelRust {
     chat_filter: i32,
     total_unread: i32,
     unread_chats: i32,
+    search_text: QString,
     state: ChatListState,
     /// Lazily-opened, reused handle: `open_p1` (key KDF + migrations) runs
     /// once, not on every flush/open/reload/filter switch (F1b item 7.1).
@@ -1362,6 +1448,7 @@ impl Default for ChatListModelRust {
             chat_filter: 0,
             total_unread: 0,
             unread_chats: 0,
+            search_text: QString::default(),
             state: ChatListState::new(),
             db: CachedConn::new(),
             gate: Arc::new(Mutex::new(SinkGate::new())),
@@ -1464,6 +1551,8 @@ impl qobject::ChatListModel {
         let filter = self.as_mut().rust_mut().state.filter();
         self.as_mut().set_chat_filter(filter_to_int(filter));
         self.as_mut().set_unread_chats(unread_chats(conn));
+        let search = self.as_mut().rust_mut().state.search_text().to_string();
+        self.as_mut().set_search_text(QString::from(&search));
     }
 
     fn reload_reset(mut self: Pin<&mut Self>, conn: &Connection) {
@@ -1584,6 +1673,7 @@ impl qobject::ChatListModel {
         // No database: every count drops to zero (same shape as `sync_totals`).
         self.as_mut().set_total_unread(0);
         self.as_mut().set_unread_chats(0);
+        self.as_mut().set_search_text(QString::default());
         let filter = self.as_mut().rust_mut().state.filter();
         self.as_mut().set_chat_filter(filter_to_int(filter));
         // Logout/wipe: no chats, no badge.
@@ -1697,6 +1787,23 @@ impl qobject::ChatListModel {
             .rust_mut()
             .state
             .set_label_filter(&label_id.to_string());
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return;
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
+    }
+
+    /// Labs-patterns T2: set/clear the search text filter and reload
+    /// the window (mirrors `set_label_filter`).
+    fn set_search_query(mut self: Pin<&mut Self>, text: &QString) {
+        self.as_mut()
+            .rust_mut()
+            .state
+            .set_search_text(&text.to_string());
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
             return;
@@ -2181,6 +2288,91 @@ mod tests {
             ["a@x"]
         );
         assert_eq!(s.total_unread(), 5);
+    }
+
+    #[test]
+    fn chat_list_pins_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Newest activity is unpinned; pinned rows keep the top slots,
+        // newest pin first among themselves.
+        let mut newest = chat("new@x", 0, 999);
+        newest.name = "Newest".into();
+        chats::upsert_chat(&conn, &newest);
+        let mut pinned_old = chat("pin-old@x", 0, 500);
+        pinned_old.name = "Pinned Old".into();
+        pinned_old.pinned_ts = 100;
+        chats::upsert_chat(&conn, &pinned_old);
+        let mut pinned_new = chat("pin-new@x", 0, 5);
+        pinned_new.name = "Pinned New".into();
+        pinned_new.pinned_ts = 200;
+        chats::upsert_chat(&conn, &pinned_new);
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        assert_eq!(
+            s.rows().iter().map(|r| r.jid.clone()).collect::<Vec<_>>(),
+            ["pin-new@x", "pin-old@x", "new@x"]
+        );
+        // A freshly inserted pinned row also lands ahead of unpinned rows.
+        let mut pin_mid = chat("pin-mid@x", 0, 1);
+        pin_mid.name = "Pinned Mid".into();
+        pin_mid.pinned_ts = 150;
+        chats::upsert_chat(&conn, &pin_mid);
+        let plan = s.plan_upsert(&conn, "pin-mid@x");
+        assert!(matches!(plan, UpsertPlan::Insert { pos: 1, .. }));
+    }
+
+    #[test]
+    fn chat_list_filter_unread_and_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let named = |jid: &str, name: &str, unread: i64, last_ts: i64| {
+            let mut r = chat(jid, unread, last_ts);
+            r.name = name.into();
+            r
+        };
+        chats::upsert_chat(&conn, &named("ana@x", "Ana", 3, 30));
+        chats::upsert_chat(&conn, &named("bruno@x", "Bruno", 2, 20));
+        chats::upsert_chat(&conn, &named("anabela@x", "Anabela", 0, 10));
+        let mut s = ChatListState::new();
+        s.set_filter(ChatFilter::Unread);
+        s.set_search_text("ana");
+        s.replace(&conn);
+        assert_eq!(
+            s.rows().iter().map(|r| r.jid.clone()).collect::<Vec<_>>(),
+            ["ana@x"],
+            "Unread + search 'ana' keeps only unread matches (Anabela is read)"
+        );
+        // Case-insensitive; clearing the search restores the chip list.
+        s.set_search_text("ANA");
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 1);
+        s.set_search_text("");
+        s.replace(&conn);
+        assert_eq!(
+            s.rows().iter().map(|r| r.jid.clone()).collect::<Vec<_>>(),
+            ["ana@x", "bruno@x"]
+        );
+        // Search alone (All chip) matches display names.
+        s.set_filter(ChatFilter::All);
+        s.set_search_text("ana");
+        s.replace(&conn);
+        assert_eq!(
+            s.rows().iter().map(|r| r.jid.clone()).collect::<Vec<_>>(),
+            ["ana@x", "anabela@x"]
+        );
+        // Delta upserts honour the active search: a non-matching new
+        // chat never enters the view, a matching one does.
+        chats::upsert_chat(&conn, &named("carlos@x", "Carlos", 1, 40));
+        assert!(matches!(
+            s.plan_upsert(&conn, "carlos@x"),
+            UpsertPlan::Missing
+        ));
+        chats::upsert_chat(&conn, &named("diana@x", "Diana", 1, 50));
+        assert!(matches!(
+            s.plan_upsert(&conn, "diana@x"),
+            UpsertPlan::Insert { .. }
+        ));
     }
 
     #[test]
