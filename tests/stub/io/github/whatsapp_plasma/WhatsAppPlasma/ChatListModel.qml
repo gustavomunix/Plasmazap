@@ -4,10 +4,15 @@
 import QtQuick
 
 ListModel {
+    id: stubModel
     property int chat_filter: 0
     property int total_unread: 0
     property int unread_chats: 0
+    property string search_text: ""
     property var calls: []
+    // Snapshot taken on the first setSearchText (labs-patterns T1):
+    // rows appended before searching are the full unfiltered set.
+    property var savedAll: null
 
     function muteChat(jid, secs) { calls.push(["muteChat", jid, secs]); }
     function unmuteChat(jid) { calls.push(["unmuteChat", jid]); }
@@ -22,6 +27,26 @@ ListModel {
     function unlockChat(jid) { calls.push(["unlockChat", jid]); }
     function markChatRead(jid, read) { calls.push(["markChatRead", jid, read]); }
     function requestChatFilter(filter) { calls.push(["requestChatFilter", filter]); chat_filter = filter; }
+    // Labs-patterns T1/T2 stub: filter the ListModel rows by
+    // displayName/name/jid, restoring the snapshot when cleared.
+    function setSearchText(q) {
+        calls.push(["setSearchText", q]);
+        search_text = q;
+        if (savedAll === null) {
+            savedAll = [];
+            for (let i = 0; i < stubModel.count; i++)
+                savedAll.push(stubModel.get(i));
+        }
+        const needle = String(q).toLowerCase();
+        const keep = needle === "" ? savedAll : savedAll.filter(function(r) {
+            const title = r.displayName || r.name || r.jid || "";
+            return title.toLowerCase().indexOf(needle) !== -1
+                || String(r.jid || "").toLowerCase().indexOf(needle) !== -1;
+        });
+        stubModel.clear();
+        for (let i = 0; i < keep.length; i++)
+            stubModel.append(keep[i]);
+    }
     function createLabel(name, color) { calls.push(["createLabel", name, color]); }
     function renameLabel(id, name, color) { calls.push(["renameLabel", id, name, color]); }
     function deleteLabel(id) { calls.push(["deleteLabel", id]); }
