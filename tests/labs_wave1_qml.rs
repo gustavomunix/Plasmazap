@@ -92,6 +92,25 @@ fn pair_code_page_states_qml() {
     run_qml_test("tst_PairCodePage.qml", "tst_PairCodePage.qml");
 }
 
+/// Text pin (labs-patterns T4): the expiry/sending strings are i18n()
+/// and cannot evaluate under a bare qmltestrunner, so pin them (and
+/// the qrExhausted binding) on the source.
+#[test]
+fn pair_code_page_strings_go_through_i18n() {
+    let qml = include_str!("../src/qml/onboarding/PairCodePage.qml");
+    for needle in [
+        "AppController.qrExhausted && AppController.pairCode === \"\"",
+        "i18nc(\"@info\", \"This code has expired. Get a new code to link your phone.\")",
+        "i18nc(\"@info\", \"Sending code…\")",
+        "i18nc(\"@action:button\", \"Copy code\")",
+    ] {
+        assert!(
+            qml.contains(needle),
+            "T4: PairCodePage must keep `{needle}`"
+        );
+    }
+}
+
 fn tail(text: &str, max: usize) -> String {
     if text.len() <= max {
         text.to_string()

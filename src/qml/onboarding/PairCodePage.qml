@@ -13,16 +13,48 @@ FormCard.FormCardPage {
 
     title: i18nc("@title", "Link with Phone Number")
 
+    // True between requesting a code and its arrival/error (the
+    // controller exposes no sending flag; the page owns this leg of
+    // the state machine, labs-patterns T4).
+    property bool sending: false
+
     function requestCode() {
+        page.sending = true;
         AppController.startCodePairing(phoneField.text);
     }
 
+    Connections {
+        target: AppController
+        function onPairCodeChanged() {
+            if (AppController.pairCode !== "")
+                page.sending = false;
+        }
+        function onErrorTextChanged() {
+            if (AppController.errorText !== "")
+                page.sending = false;
+        }
+        function onQrExhaustedChanged() {
+            if (AppController.qrExhausted)
+                page.sending = false;
+        }
+    }
+
     Kirigami.InlineMessage {
+        objectName: "errorMessage"
         Layout.fillWidth: true
         Layout.margins: Kirigami.Units.largeSpacing
         type: Kirigami.MessageType.Error
         text: AppController.errorText
         visible: text !== ""
+    }
+
+    Kirigami.InlineMessage {
+        objectName: "expiredMessage"
+        Layout.fillWidth: true
+        Layout.margins: Kirigami.Units.largeSpacing
+        type: Kirigami.MessageType.Warning
+        text: i18nc("@info", "This code has expired. Get a new code to link your phone.")
+        visible: AppController.qrExhausted && AppController.pairCode === ""
     }
 
     FormCard.FormCard {
@@ -32,6 +64,7 @@ FormCard.FormCardPage {
             background: null
             contentItem: QQC2.TextField {
                 id: phoneField
+                objectName: "phoneField"
                 inputMethodHints: Qt.ImhDialableCharactersOnly
                 placeholderText: i18nc("@info:placeholder", "Phone number with country code")
                 Accessible.name: i18nc("@info:accessibility", "Phone number with country code")
@@ -42,14 +75,38 @@ FormCard.FormCardPage {
         FormCard.FormDelegateSeparator {}
 
         FormCard.FormButtonDelegate {
+            objectName: "getCodeButton"
             icon.name: "dialog-ok"
             text: i18nc("@action:button", "Get code")
-            enabled: phoneField.text.trim() !== ""
+            enabled: phoneField.text.trim() !== "" && !page.sending
             onClicked: page.requestCode()
         }
     }
 
     FormCard.FormCard {
+        objectName: "sendingState"
+        Layout.topMargin: Kirigami.Units.largeSpacing
+        visible: page.sending
+
+        FormCard.AbstractFormDelegate {
+            background: null
+            contentItem: RowLayout {
+                spacing: Kirigami.Units.largeSpacing
+
+                QQC2.BusyIndicator {
+                    Layout.alignment: Qt.AlignHCenter
+                    running: page.sending
+                }
+                QQC2.Label {
+                    Layout.alignment: Qt.AlignHCenter
+                    text: i18nc("@info", "Sending code…")
+                }
+            }
+        }
+    }
+
+    FormCard.FormCard {
+        objectName: "codeCard"
         Layout.topMargin: Kirigami.Units.largeSpacing
         visible: AppController.pairCode !== ""
 
@@ -68,6 +125,7 @@ FormCard.FormCardPage {
                     }
 
                     QQC2.ToolButton {
+                        objectName: "copyCodeButton"
                         icon.name: "edit-copy"
                         text: i18nc("@action:button", "Copy code")
                         display: QQC2.AbstractButton.IconOnly
