@@ -942,7 +942,7 @@ impl ChatListState {
     fn matched_rows(&self, conn: &Connection) -> Vec<ChatRowView> {
         let mut rows = enrich_many(conn, &self.window_all(conn));
         rows.retain(|r| self.matches_search(r));
-        rows.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)));
+        rows.sort_by_key(|a| std::cmp::Reverse(sort_key(a)));
         rows
     }
 
