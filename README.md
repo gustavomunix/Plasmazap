@@ -48,6 +48,13 @@ toolchain plus everything above:
 nix develop
 ```
 
+### Run fast
+
+Debug builds compile dependencies (including the bundled SQLCipher C code)
+at `opt-level = 3` (`[profile.dev.package."*"]` in `Cargo.toml`); the app
+crate itself stays unoptimized for fast iteration. For a fast binary use
+`cargo build --release` (thin LTO, line-tables-only debug info).
+
 ## Acceptance gate
 
 Run these on every change, in the dev shell:
