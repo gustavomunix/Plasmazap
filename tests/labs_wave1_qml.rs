@@ -44,6 +44,47 @@ fn chat_list_search_filters_via_model_qml() {
     run_qml_test("tst_ChatListSearch.qml", "tst_ChatListSearch.qml");
 }
 
+/// Behavioural proof: tst_NavRail.qml pins the unread badge (> 0
+/// visible, 99+ cap, hidden at zero) in labelled and icon-only modes.
+#[test]
+fn nav_rail_badge_qml() {
+    run_qml_test("tst_NavRail.qml", "tst_NavRail.qml");
+}
+
+/// Text pin (labs-patterns T3): under a bare qmltestrunner there is
+/// no i18nc, so the i18n routing of every section label is pinned on
+/// the source instead; the badge behaviour itself is proven above.
+#[test]
+fn nav_rail_labels_go_through_i18n() {
+    let qml = include_str!("../src/qml/nav/NavRail.qml");
+    assert!(
+        qml.contains("Accessible.name: entry.entryLabel"),
+        "T3: every RailEntry must expose its label as the accessible name"
+    );
+    assert!(
+        qml.contains("Elements.MessageCounter"),
+        "T3: the unread badge must reuse the MessageCounter pill"
+    );
+    for label in [
+        "Chats",
+        "Updates",
+        "Channels",
+        "Communities",
+        "Calls",
+        "Media",
+        "Scheduled",
+        "Locked",
+        "Archived",
+        "Starred",
+        "Blocklist",
+    ] {
+        assert!(
+            qml.contains(&format!("i18nc(\"@action:button\", \"{label}\")")),
+            "T3: section label '{label}' must go through i18nc"
+        );
+    }
+}
+
 fn tail(text: &str, max: usize) -> String {
     if text.len() <= max {
         text.to_string()
