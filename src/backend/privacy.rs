@@ -194,6 +194,22 @@ async fn run(
             link.set_privacy_setting(category.clone(), value.clone())
                 .await
                 .map_err(|_| ErrorCode::Link)?;
+            // T28 (WN `set_privacy_category`): the SET response is only
+            // a dhash — re-fetch and only cache/emit when the server
+            // reports the requested value. A failed or divergent
+            // read-back errors with the cache untouched (the change
+            // may have been sent; we never pretend otherwise).
+            let fresh = link
+                .fetch_privacy_settings()
+                .await
+                .map_err(|_| ErrorCode::Link)?;
+            let observed = fresh
+                .iter()
+                .find(|(c, _)| c == &category)
+                .map(|(_, v)| v.as_str());
+            if observed != Some(value.as_str()) {
+                return Err(ErrorCode::Link);
+            }
             {
                 let conn = store.lock().unwrap_or_else(|e| e.into_inner());
                 crate::store::privacy::set_privacy(&conn, &category, &value)
@@ -221,6 +237,11 @@ mod tests {
         calls: Mutex<Vec<String>>,
         blocked: Mutex<Vec<(String, Option<i64>)>>,
         privacy: Mutex<Vec<(String, String)>>,
+        /// T28: when set, the read-back after a SET reports `last=all`
+        /// no matter what was asked (server ignored the change).
+        diverge_readback: Mutex<bool>,
+        /// T28: when set, every privacy fetch fails.
+        fail_fetch: Mutex<bool>,
     }
 
     impl MockLink {
@@ -229,6 +250,8 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 blocked: Mutex::new(Vec::new()),
                 privacy: Mutex::new(Vec::new()),
+                diverge_readback: Mutex::new(false),
+                fail_fetch: Mutex::new(false),
             }
         }
         fn calls(&self) -> Vec<String> {
@@ -280,6 +303,12 @@ mod tests {
         }
         async fn fetch_privacy_settings(&self) -> Result<Vec<(String, String)>, String> {
             self.calls.lock().unwrap().push("fetch_privacy".to_string());
+            if *self.fail_fetch.lock().unwrap() {
+                return Err("fetch down".to_string());
+            }
+            if *self.diverge_readback.lock().unwrap() {
+                return Ok(vec![("last".to_string(), "all".to_string())]);
+            }
             Ok(self.privacy.lock().unwrap().clone())
         }
         async fn set_privacy_setting(&self, category: String, value: String) -> Result<(), String> {
@@ -287,6 +316,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("set_privacy:{category}={value}"));
+            // The mock server applies the change so the T28 read-back
+            // observes it (unless `diverge_readback` overrides fetch).
+            let mut privacy = self.privacy.lock().unwrap();
+            if let Some(row) = privacy.iter_mut().find(|(c, _)| c == &category) {
+                row.1 = value;
+            } else {
+                privacy.push((category, value));
+            }
             Ok(())
         }
     }
@@ -457,7 +494,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(delta, Some(ModelDelta::PrivacyChanged));
-        assert_eq!(link.calls(), ["set_privacy:last=contacts"]);
+        // T28: SET + read-back fetch.
+        assert_eq!(link.calls(), ["set_privacy:last=contacts", "fetch_privacy"]);
         {
             let conn = store.as_ref().unwrap().lock().unwrap();
             assert_eq!(
@@ -492,16 +530,129 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(link.calls(), ["set_privacy:last=contacts"]);
+        assert_eq!(link.calls(), ["set_privacy:last=contacts", "fetch_privacy"]);
 
         // Fetch replaces the cache with the server's full map (the
-        // mock's preset map is `[online=all]`).
+        // mock's map now also holds the applied `last=contacts`).
         let delta = handle_command(Command::RefreshPrivacy { req_id: 4 }, &driver, &store).unwrap();
         assert_eq!(delta, Some(ModelDelta::PrivacyChanged));
         let conn = store.as_ref().unwrap().lock().unwrap();
         assert_eq!(
             crate::store::privacy::privacy_all(&conn),
-            [("online".to_string(), "all".to_string())]
+            [
+                ("last".to_string(), "contacts".to_string()),
+                ("online".to_string(), "all".to_string())
+            ]
         );
+    }
+
+    /// T28 (WN `set_privacy_category`): after SET, re-fetch and only
+    /// cache/emit when the server reports the requested value.
+    /// Divergent read-back and failed re-fetch both error with no
+    /// cache write; `contact_blacklist` on `messages`/`calladd`
+    /// (S1: invalid there) is rejected before any IQ.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn privacy_set_requires_matching_readback() {
+        let (_dir, store) = temp_store();
+        let link = Arc::new(MockLink::new());
+        let driver: Arc<dyn LinkDriver> = link.clone();
+
+        // Divergent read-back: Err, nothing cached.
+        *link.diverge_readback.lock().unwrap() = true;
+        assert!(
+            handle_command(
+                Command::SetPrivacy {
+                    req_id: 1,
+                    category: "last".to_string(),
+                    value: "contacts".to_string(),
+                },
+                &driver,
+                &store,
+            )
+            .is_err()
+        );
+        {
+            let conn = store.as_ref().unwrap().lock().unwrap();
+            assert!(
+                crate::store::privacy::privacy_all(&conn).is_empty(),
+                "divergent read-back must not cache"
+            );
+        }
+
+        // Failed re-fetch after SET: Err, nothing cached.
+        *link.diverge_readback.lock().unwrap() = false;
+        *link.fail_fetch.lock().unwrap() = true;
+        assert!(
+            handle_command(
+                Command::SetPrivacy {
+                    req_id: 2,
+                    category: "last".to_string(),
+                    value: "contacts".to_string(),
+                },
+                &driver,
+                &store,
+            )
+            .is_err()
+        );
+        {
+            let conn = store.as_ref().unwrap().lock().unwrap();
+            assert!(crate::store::privacy::privacy_all(&conn).is_empty());
+        }
+        *link.fail_fetch.lock().unwrap() = false;
+
+        // S1 values: blacklist is invalid for messages/calladd and
+        // must never reach the IQ; the valid values do go through.
+        let calls_before = link.calls().len();
+        for (category, value) in [
+            ("messages", "contact_blacklist"),
+            ("calladd", "contact_blacklist"),
+        ] {
+            assert!(
+                handle_command(
+                    Command::SetPrivacy {
+                        req_id: 3,
+                        category: category.to_string(),
+                        value: value.to_string(),
+                    },
+                    &driver,
+                    &store,
+                )
+                .is_err(),
+                "{category}={value}"
+            );
+        }
+        assert_eq!(
+            link.calls().len(),
+            calls_before,
+            "zero IQ for invalid combos"
+        );
+        for (category, value) in [("messages", "contacts"), ("calladd", "known")] {
+            let delta = handle_command(
+                Command::SetPrivacy {
+                    req_id: 4,
+                    category: category.to_string(),
+                    value: value.to_string(),
+                },
+                &driver,
+                &store,
+            )
+            .expect("valid S1 combo with matching read-back");
+            assert_eq!(delta, Some(ModelDelta::PrivacyChanged));
+        }
+
+        // Failed fetch on refresh: explicit error, cache untouched
+        // (callers read "no fresh row" as unavailable, never a
+        // fabricated value).
+        let before = {
+            let conn = store.as_ref().unwrap().lock().unwrap();
+            crate::store::privacy::privacy_all(&conn)
+        };
+        *link.fail_fetch.lock().unwrap() = true;
+        assert!(handle_command(Command::RefreshPrivacy { req_id: 5 }, &driver, &store).is_err());
+        let after = {
+            let conn = store.as_ref().unwrap().lock().unwrap();
+            crate::store::privacy::privacy_all(&conn)
+        };
+        assert_eq!(before, after);
     }
 }
