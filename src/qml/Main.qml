@@ -180,6 +180,12 @@ Kirigami.ApplicationWindow {
         case "ready":
             showReady();
             break;
+        case "disconnected":
+            // T41: the disconnect banner lives in ReadyPage; going
+            // offline after pairing must not bounce to Welcome.
+            if (currentKind !== "ready")
+                showReady();
+            break;
         default:
             console.warn("applyState: unknown state '" + AppController.state + "', falling back to WelcomePage");
             showWelcome();

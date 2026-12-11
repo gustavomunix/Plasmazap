@@ -21,6 +21,7 @@ QtObject {
     function startCodePairing(phone) { calls.push(["startCodePairing", phone]); }
 
     function retry() { calls.push(["retry"]); }
+    function reconnectSession() { calls.push(["reconnectSession"]); }
     function securityCode(jid) { calls.push(["securityCode", jid]); }
     function blockUser(jid) { calls.push(["blockUser", jid]); }
     function unblockUser(jid) { calls.push(["unblockUser", jid]); }

@@ -60,9 +60,9 @@ Kirigami.ScrollablePage {
     // is a group: set by ReadyPage.openChat from the row's `avatarUrl`.
     property string chatAvatarUrl: ""
     property bool chatIsGroup: false
-    // Presence line under the name when the backend provides it
-    // ("Online", "last seen …"); empty hides the subtitle. Typing
-    // comes from the model (`peer_typing`, verbatim snake_case prop;
+    // Presence line under the name, live from the model (T41):
+    // `peer_online`/`peer_last_seen` are fed by PresenceChanged for
+    // the open chat; typing comes from `peer_typing` (snake_case prop;
     // SubscribePresence fires on openChat, M-I6).
     property bool peerOnline: false
     property string presenceText: ""
@@ -78,6 +78,31 @@ Kirigami.ScrollablePage {
     // `groupBegin` roles directly (M-I21): the previous side-effectful
     // QML computation mutated maps during binding and never recomputed
     // for pooled (`reuseItems`) delegates.
+
+    // T41: guarded i18n (bare qmltestrunner has no ki18n context, so
+    // the fallback keeps the English text instead of throwing).
+    function loc(fmt, arg) {
+        if (typeof i18nc === "function")
+            return arg === undefined ? i18nc("@info", fmt) : i18nc("@info", fmt, arg);
+        return arg === undefined ? fmt : fmt.replace("%1", arg);
+    }
+
+    // "last seen today 09:41" / yesterday / weekday / full date.
+    function formatLastSeen(tsSecs) {
+        if (!tsSecs || tsSecs <= 0)
+            return "";
+        const day = new Date(tsSecs * 1000);
+        const time = Qt.formatTime(day, Qt.LocaleShortFormat);
+        const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+        const dayMidnight = new Date(day); dayMidnight.setHours(0, 0, 0, 0);
+        const diff = Math.round((midnight - dayMidnight) / 86400000);
+        if (diff <= 0)
+            return page.loc("last seen today %1", time);
+        if (diff === 1)
+            return page.loc("last seen yesterday %1", time);
+        const stamp = diff < 7 ? Qt.formatDate(day, "dddd") + " " + time : Qt.formatDate(day, Qt.SystemLocaleShortDate) + " " + time;
+        return page.loc("last seen %1", stamp);
+    }
 
     // WA-style day labels: Today / Yesterday / weekday / full date.
     function dayLabel(ts) {
@@ -267,6 +292,20 @@ Kirigami.ScrollablePage {
     MessageModel {
         id: timelineModel
         objectName: "timelineModel"
+    }
+
+    // T41 live presence: the bridge pushes online/last-seen for the
+    // open chat; guarded bindings keep stub loads warning-free.
+    Connections {
+        target: timelineModel
+        function onPeer_onlineChanged() {
+            if (timelineModel.peer_online !== undefined)
+                page.peerOnline = timelineModel.peer_online;
+        }
+        function onPeer_last_seenChanged() {
+            if (timelineModel.peer_last_seen !== undefined)
+                page.presenceText = page.formatLastSeen(timelineModel.peer_last_seen);
+        }
     }
 
     // PERF-3: the chat window loads on the model's reader thread, so

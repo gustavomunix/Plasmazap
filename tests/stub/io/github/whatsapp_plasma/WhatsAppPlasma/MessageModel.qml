@@ -9,6 +9,8 @@ ListModel {
     property bool locked: false
     property bool has_more: false
     property bool peer_typing: false
+    property bool peer_online: false
+    property int peer_last_seen: 0
     property bool loading: false
     signal chatLoaded()
     property bool sendTextResult: true

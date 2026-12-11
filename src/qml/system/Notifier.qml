@@ -33,6 +33,8 @@ Item {
     signal replySent(string chatJid, string text)
     /// Mark-read action invoked from a message notification.
     signal markReadRequested(string chatJid)
+    /// Notification activated/opened (T41): the shell opens this chat.
+    signal messageClicked(string chatJid)
     /// Incoming-call Accept pressed (UI only; the call itself lands in P6).
     signal acceptCallRequested(string callId)
     /// Incoming-call Decline pressed.
@@ -138,6 +140,13 @@ Item {
                 }
             }
             actions: [
+                KNotif.NotificationAction {
+                    objectName: "openChatAction"
+                    label: i18nc("@action:notification", "Open chat")
+                    onActivated: {
+                        notifier.messageClicked(chatJid);
+                    }
+                },
                 KNotif.NotificationAction {
                     label: i18nc("@action:notification", "Mark as read")
                     onActivated: {

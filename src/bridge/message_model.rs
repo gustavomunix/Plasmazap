@@ -691,6 +691,10 @@ pub struct MessageState {
     rows: Vec<MessageView>,
     has_more: bool,
     peer_typing: bool,
+    /// T41: live peer presence for the open 1:1 chat (online flag +
+    /// last-seen epoch seconds, 0 unknown), fed by `PresenceChanged`.
+    peer_online: bool,
+    peer_last_seen: i64,
     authed: HashSet<String>,
     /// PERF-3: monotonically increasing open generation. `begin_open`
     /// bumps it; a `finish_open` carrying an older generation is a
@@ -730,6 +734,8 @@ impl MessageState {
             rows: Vec::new(),
             has_more: false,
             peer_typing: false,
+            peer_online: false,
+            peer_last_seen: 0,
             authed: HashSet::new(),
             generation: 0,
             loading: false,
@@ -753,6 +759,8 @@ impl MessageState {
         self.peer_typing = false;
         self.authed.clear();
         self.starred_only = false;
+        self.peer_online = false;
+        self.peer_last_seen = 0;
         self.ops.clear();
         self.media_progress.clear();
         self.requested_older_for = None;
@@ -778,6 +786,30 @@ impl MessageState {
 
     pub fn peer_typing(&self) -> bool {
         self.peer_typing
+    }
+
+    pub fn peer_online(&self) -> bool {
+        self.peer_online
+    }
+
+    pub fn peer_last_seen(&self) -> i64 {
+        self.peer_last_seen
+    }
+
+    /// T41: record a `PresenceChanged` for the open chat; returns false
+    /// (no change) when the event names another chat. JID variants
+    /// (lid vs pn, device suffix) match on the bare user part.
+    pub fn apply_peer_presence(&mut self, jid: &str, online: bool, last_seen: Option<i64>) -> bool {
+        let same = self.chat == jid
+            || (!self.chat.is_empty()
+                && crate::store::names::user_part(&self.chat)
+                    == crate::store::names::user_part(jid));
+        if !same {
+            return false;
+        }
+        self.peer_online = online;
+        self.peer_last_seen = last_seen.unwrap_or(0);
+        true
     }
 
     /// Current open generation (PERF-3): the value `begin_open`
@@ -867,6 +899,8 @@ impl MessageState {
         self.rows.clear();
         self.has_more = false;
         self.peer_typing = false;
+        self.peer_online = false;
+        self.peer_last_seen = 0;
         self.media_progress.clear();
         self.requested_older_for = None;
         self.loading = true;
@@ -910,6 +944,8 @@ impl MessageState {
         self.starred_only = true;
         self.rows.clear();
         self.peer_typing = false;
+        self.peer_online = false;
+        self.peer_last_seen = 0;
         self.media_progress.clear();
         self.requested_older_for = None;
         self.has_more = false;
@@ -1674,6 +1710,8 @@ pub mod qobject {
         #[qproperty(QString, chat_jid)]
         #[qproperty(bool, has_more)]
         #[qproperty(bool, peer_typing)]
+        #[qproperty(bool, peer_online)]
+        #[qproperty(i64, peer_last_seen)]
         #[qproperty(bool, locked)]
         #[qproperty(bool, loading)]
         type MessageModel = super::MessageModelRust;
@@ -1922,6 +1960,8 @@ pub struct MessageModelRust {
     chat_jid: QString,
     has_more: bool,
     peer_typing: bool,
+    peer_online: bool,
+    peer_last_seen: i64,
     locked: bool,
     /// PERF-3: mirrored from `state.loading()` by `sync_props`; QML
     /// reads it verbatim like the sibling snake_case properties.
@@ -1944,6 +1984,8 @@ impl Default for MessageModelRust {
             chat_jid: QString::default(),
             has_more: false,
             peer_typing: false,
+            peer_online: false,
+            peer_last_seen: 0,
             locked: false,
             loading: false,
             reader_tx: None,
@@ -1965,17 +2007,21 @@ impl qobject::MessageModel {
     }
 
     fn sync_props(mut self: Pin<&mut Self>) {
-        let (has_more, typing, chat, loading) = {
+        let (has_more, typing, chat, loading, online, last_seen) = {
             let st = &self.as_mut().rust_mut().state;
             (
                 st.has_more(),
                 st.peer_typing(),
                 st.chat().to_string(),
                 st.loading(),
+                st.peer_online(),
+                st.peer_last_seen(),
             )
         };
         self.as_mut().set_has_more(has_more);
         self.as_mut().set_peer_typing(typing);
+        self.as_mut().set_peer_online(online);
+        self.as_mut().set_peer_last_seen(last_seen);
         self.as_mut().set_loading(loading);
         self.as_mut().set_chat_jid(QString::from(&chat));
         let locked = match self.as_mut().db_ptr() {
@@ -2141,6 +2187,27 @@ impl qobject::MessageModel {
                 let _ = self.as_mut().rust_mut().state.take_ops();
                 if let Some(ModelOp::DataChanged { first, last }) = op {
                     self.as_mut().emit_data_changed(first, last);
+                }
+            }
+            DomainEvent::PresenceChanged {
+                jid,
+                online,
+                last_seen,
+            } => {
+                // T41: live presence for the open chat (header subtitle);
+                // events for other chats belong to the roster dot.
+                let applied = self
+                    .as_mut()
+                    .rust_mut()
+                    .state
+                    .apply_peer_presence(jid, *online, *last_seen);
+                if applied {
+                    let (on, seen) = {
+                        let st = &self.as_mut().rust_mut().state;
+                        (st.peer_online(), st.peer_last_seen())
+                    };
+                    self.as_mut().set_peer_online(on);
+                    self.as_mut().set_peer_last_seen(seen);
                 }
             }
             DomainEvent::ChatPresenceChanged { chat, state } => {

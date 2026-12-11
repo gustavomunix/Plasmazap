@@ -241,6 +241,27 @@ Kirigami.Page {
         clipboardHelper.deselect();
     }
 
+    // T41: notification activation opens the chat (name/avatar/group
+    // resolved through the shell model, JID fallback like the rows).
+    function openChatFromNotification(jid) {
+        if (jid === "")
+            return;
+        const info = ready.contactInfoFor(jid);
+        ready.openChat(jid, (info && info.displayName) ? info.displayName : jid,
+                       info ? (info.avatarUrl ?? "") : "", info ? info.isGroup === true : false, 0);
+    }
+
+    // T41: E2EE footer link opens the security dialog for the chat;
+    // the code itself comes from ContactModel (securityCode request).
+    property string _securityJid: ""
+
+    function openSecurityInfo(jid) {
+        ready._securityJid = jid;
+        if (typeof AppController.securityCode === "function")
+            AppController.securityCode(jid);
+        securityDialog.open();
+    }
+
     function contactInfoFor(jid) {
         if (typeof readyChatModel.contactInfo !== "function")
             return null;
@@ -468,6 +489,7 @@ Kirigami.Page {
         id: chatPageComp
         Chat.ChatPage {
             onInfoRequested: (jid) => ready.openContactInfo(jid)
+            onE2eeInfoRequested: (jid) => ready.openSecurityInfo(jid)
         }
     }
 
@@ -693,6 +715,7 @@ Kirigami.Page {
         unreadCount: ready.listPage ? ready.listPage.unreadChats : 0
         onReplySent: (chatJid, text) => NotifierBridge.reply(chatJid, text)
         onMarkReadRequested: (chatJid) => NotifierBridge.markRead(chatJid)
+        onMessageClicked: (chatJid) => ready.openChatFromNotification(chatJid)
     }
 
     // Inbound firing path (P1-1): the bridge emits one signal per survived
@@ -708,9 +731,66 @@ Kirigami.Page {
         }
     }
 
+    // T41 security dialog (E2EE footer link): shows the safety code
+    // for the chat from the shell ContactModel once it lands.
+    Kirigami.Dialog {
+        id: securityDialog
+        title: i18nc("@title", "Security code")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 22
+        maximumWidth: preferredWidth
+        standardButtons: Kirigami.Dialog.Ok
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.largeSpacing
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: i18nc("@info", "Messages are end-to-end encrypted. Compare this code with the other person's device to verify the conversation.")
+            }
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                font: Kirigami.Theme.monospaceFont
+                text: {
+                    const m = ready._securityJid !== "" ? groupContactModel : null;
+                    const code = m ? (m.security_code ?? m.securityCode ?? "") : "";
+                    const forJid = m ? (m.security_code_jid ?? m.securityCodeJid ?? "") : "";
+                    return (forJid === ready._securityJid && code !== "") ? code : i18nc("@info", "Requesting code…");
+                }
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
+
+        // T41: disconnected banner (state from AppController, reason
+        // in errorText); Reconnect drives the manual session retry.
+        Kirigami.InlineMessage {
+            objectName: "disconnectBanner"
+            Layout.fillWidth: true
+            type: Kirigami.MessageType.Warning
+            visible: AppController.state === "disconnected"
+            text: AppController.errorText !== "" ? AppController.errorText : i18nc("@info", "Disconnected. You will not receive new messages until you reconnect.")
+            actions: [
+                Kirigami.Action {
+                    text: i18nc("@action:button", "Reconnect")
+                    icon.name: "view-refresh"
+                    onTriggered: {
+                        if (typeof AppController.reconnectSession === "function")
+                            AppController.reconnectSession();
+                        else if (typeof AppController.retry === "function")
+                            AppController.retry();
+                    }
+                }
+            ]
+        }
 
         Kirigami.InlineMessage {
             Layout.fillWidth: true
