@@ -78,6 +78,15 @@ Kirigami.ApplicationWindow {
         }
     }
 
+    // T52/D3: retained server-logout screen (history kept offline).
+    Component {
+        id: loggedOutComp
+        Onboarding.LoggedOutPage {
+            onPairAgainRequested: () => root.showPair("qr")
+            onReadOfflineRequested: () => root.showReady()
+        }
+    }
+
     Component {
         id: syncingComp
         Kirigami.Page {
@@ -97,6 +106,21 @@ Kirigami.ApplicationWindow {
                     wrapMode: Text.Wrap
                     text: i18nc("@info", "Linking…")
                     Accessible.name: i18nc("@info:accessibility", "Linking your account. Please wait.")
+                }
+                // T52: real sync progress from the controller.
+                QQC2.ProgressBar {
+                    objectName: "syncProgressBar"
+                    Layout.fillWidth: true
+                    visible: AppController.syncProgress >= 0
+                    from: 0
+                    to: 100
+                    value: Math.max(0, AppController.syncProgress)
+                    Accessible.name: i18nc("@info:accessibility", "History sync progress")
+                }
+                QQC2.Label {
+                    Layout.alignment: Qt.AlignHCenter
+                    visible: AppController.syncProgress >= 0
+                    text: i18nc("@info", "Syncing history… %1%", AppController.syncProgress)
                 }
                 Kirigami.InlineMessage {
                     Layout.fillWidth: true
@@ -159,6 +183,13 @@ Kirigami.ApplicationWindow {
         place(syncingComp);
     }
 
+    function showLoggedOut() {
+        if (currentKind === "logged_out")
+            return;
+        currentKind = "logged_out";
+        place(loggedOutComp);
+    }
+
     function showReady() {
         if (currentKind === "ready")
             return;
@@ -181,6 +212,10 @@ Kirigami.ApplicationWindow {
             break;
         case "ready":
             showReady();
+            break;
+        case "logged_out":
+            // T52/D3: server logout keeps its own offline screen.
+            showLoggedOut();
             break;
         case "disconnected":
             // T41: the disconnect banner lives in ReadyPage; going

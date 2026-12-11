@@ -18,6 +18,26 @@ FormCard.FormCardPage {
     // the state machine, labs-patterns T4).
     property bool sending: false
 
+    // T52: honest wall-clock countdown from the controller expiry;
+    // a live code past its expiry reads expired even when the
+    // qrExhausted flag never fires.
+    property int remaining: 0
+    readonly property bool codeExpired: AppController.pairCode !== "" && AppController.pairExpiresAtMs > 0 && page.remaining === 0
+
+    function refreshRemaining() {
+        const expires = AppController.pairExpiresAtMs;
+        page.remaining = expires > 0 ? Math.max(0, Math.ceil((expires - Date.now()) / 1000)) : 0;
+    }
+
+    Component.onCompleted: page.refreshRemaining()
+
+    Timer {
+        interval: 250
+        repeat: true
+        running: AppController.pairCode !== ""
+        onTriggered: page.refreshRemaining()
+    }
+
     function requestCode() {
         page.sending = true;
         AppController.startCodePairing(phoneField.text);
@@ -54,7 +74,17 @@ FormCard.FormCardPage {
         Layout.margins: Kirigami.Units.largeSpacing
         type: Kirigami.MessageType.Warning
         text: i18nc("@info", "This code has expired. Get a new code to link your phone.")
-        visible: AppController.qrExhausted && AppController.pairCode === ""
+        visible: page.codeExpired || (AppController.qrExhausted && AppController.pairCode === "")
+    }
+
+    QQC2.Button {
+        objectName: "getNewCodeButton"
+        Layout.alignment: Qt.AlignHCenter
+        visible: page.codeExpired
+        icon.name: "view-refresh"
+        text: i18nc("@action:button", "Get a new code")
+        Accessible.name: i18nc("@info:accessibility", "Request a new pairing code")
+        onClicked: page.requestCode()
     }
 
     FormCard.FormCard {
@@ -144,6 +174,13 @@ FormCard.FormCardPage {
                     wrapMode: Text.Wrap
                     horizontalAlignment: Text.AlignHCenter
                     text: i18nc("@info", "On your phone open WhatsApp → Linked devices → Link with phone number, and enter this code.")
+                }
+
+                QQC2.Label {
+                    objectName: "pairCodeCountdown"
+                    Layout.alignment: Qt.AlignHCenter
+                    visible: !page.codeExpired && page.remaining > 0
+                    text: i18ncp("@info", "The code expires in %1 second.", "The code expires in %1 seconds.", page.remaining)
                 }
             }
         }

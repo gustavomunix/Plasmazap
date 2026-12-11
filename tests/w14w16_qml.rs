@@ -217,6 +217,38 @@ fn media_viewer_wiring() {
     }
 }
 
+/// T52: honest pairing countdowns + offline logged-out screen +
+/// voluntary logout confirmation.
+#[test]
+fn onboarding_logged_out_qml() {
+    run_qml_test("tst_OnboardingLoggedOut.qml", "tst_OnboardingLoggedOut.qml");
+}
+
+#[test]
+fn onboarding_logged_out_wiring() {
+    let main = include_str!("../src/qml/Main.qml");
+    for needle in ["logged_out", "LoggedOutPage", "syncProgressBar", "showLoggedOut"] {
+        assert!(main.contains(needle), "T52: Main must contain `{needle}`");
+    }
+    let qr = include_str!("../src/qml/onboarding/PairQrPage.qml");
+    for needle in ["qrExpiresAtMs", "refreshRemaining", "qrProgressBar", "qrLowTimeWarning"] {
+        assert!(qr.contains(needle), "T52: PairQrPage must contain `{needle}`");
+    }
+    let code = include_str!("../src/qml/onboarding/PairCodePage.qml");
+    for needle in ["pairExpiresAtMs", "codeExpired", "getNewCodeButton"] {
+        assert!(code.contains(needle), "T52: PairCodePage must contain `{needle}`");
+    }
+    let account = include_str!("../src/qml/settings/AccountPage.qml");
+    for needle in ["logoutButton", "logoutConfirmDialog", "logoutConfirmButton"] {
+        assert!(account.contains(needle), "T52: AccountPage must contain `{needle}`");
+    }
+    let chat = include_str!("../src/qml/chat/ChatPage.qml");
+    assert!(
+        chat.contains("AppController.canSend !== false"),
+        "T52: composer must stay disabled while logged out (D3)"
+    );
+}
+
 #[test]
 fn in_chat_search_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");

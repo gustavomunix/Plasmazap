@@ -1063,7 +1063,8 @@ Kirigami.ScrollablePage {
         id: composer
         width: parent.width
         height: implicitHeight
-        enabled: !timelineModel.locked
+        // T52/D3: offline (logged-out) reading disables sending.
+        enabled: !timelineModel.locked && AppController.canSend !== false
         // T48: typing-out + per-chat drafts key off the open chat.
         chatJid: page.chatJid
         onTypingOutRequested: (typing) => {

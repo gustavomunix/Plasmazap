@@ -16,9 +16,20 @@ QtObject {
     // Pairing states (labs-patterns T4): PairCodePage binds these.
     property string pairCode: ""
     property bool qrExhausted: false
+    // T52 wall-clock pairing props (real bridge: qr/pair issued+expiry).
+    property int qrSide: 0
+    property string qrModules: ""
+    property int qrTimeoutSecs: 0
+    property var qrExpiresAtMs: 0
+    property var qrIssuedAtMs: 0
+    property var pairExpiresAtMs: 0
+    property var pairIssuedAtMs: 0
+    property bool canSend: true
     property var calls: []
 
     function startCodePairing(phone) { calls.push(["startCodePairing", phone]); }
+    function startQrPairing() { calls.push(["startQrPairing"]); }
+    function logout() { calls.push(["logout"]); }
 
     function retry() { calls.push(["retry"]); }
     function reconnectSession() { calls.push(["reconnectSession"]); }
