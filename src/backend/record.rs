@@ -389,6 +389,112 @@ pub async fn send_ptt(
     .await
 }
 
+// ---------------------------------------------------------------------------
+// PTV (W6/T34, D8 second stage; S2 decision 2): QCamera + QMediaRecorder
+// in one QMediaCaptureSession produce a short mp4; the preview surface is
+// QML (composer/camera bridge wave). This module owns capture validation
+// and the `ptv_message` send, exactly like the PTT half above.
+// ---------------------------------------------------------------------------
+
+/// PTV clips are short by design (a circular inset note, not a video
+/// file): captures past this are reported capped at the ceiling.
+pub const MAX_PTV_SECS: u32 = 60;
+
+/// One camera capture: encoded mp4 bytes plus what the recorder reported.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedVideo {
+    pub bytes: Vec<u8>,
+    pub duration_secs: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A PTV ready to send: the mp4 bytes (already encoded by the camera
+/// recorder) and the metadata the `ptv_message` proto carries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PtvNote {
+    pub bytes: Vec<u8>,
+    pub duration_secs: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The camera half, injected: the production implementation drives
+/// `QCamera` + `QMediaRecorder` (mp4) in one `QMediaCaptureSession`
+/// (S2) behind the composer/camera bridge. Everything past capture —
+/// validation, cancel, send — is this module's.
+pub trait CameraCapture: Send + Sync {
+    fn capture_ptv(&self) -> Result<RecordedVideo, RecordError>;
+}
+
+/// Validate one capture into a sendable PTV: empty encodes refuse,
+/// under one second refuses (same floor as PTT), over the ceiling is
+/// reported capped rather than growing unbounded.
+pub fn prepare_ptv(video: RecordedVideo) -> Result<PtvNote, RecordError> {
+    if video.bytes.is_empty() {
+        return Err(RecordError::Encode("empty camera capture".to_string()));
+    }
+    if video.duration_secs < MIN_RECORDING_SECS {
+        return Err(RecordError::TooShort {
+            duration_secs: video.duration_secs,
+        });
+    }
+    Ok(PtvNote {
+        duration_secs: video.duration_secs.min(MAX_PTV_SECS),
+        bytes: video.bytes,
+        width: video.width,
+        height: video.height,
+    })
+}
+
+/// Capture → validate, discarding whole on cancel.
+pub fn record_ptv(
+    capture: &dyn CameraCapture,
+    cancelled: &AtomicBool,
+) -> Result<PtvNote, RecordError> {
+    let video = capture.capture_ptv()?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(RecordError::Cancelled);
+    }
+    prepare_ptv(video)
+}
+
+/// Stamp the PTV metadata onto an uploaded object: seconds and pixel
+/// dimensions for the `ptv_message` proto.
+pub fn apply_ptv_to_upload(note: &PtvNote, uploaded: &mut UploadedMedia) {
+    uploaded.seconds = Some(note.duration_secs);
+    uploaded.width = Some(note.width);
+    uploaded.height = Some(note.height);
+    uploaded.file_length = note.bytes.len() as u64;
+}
+
+/// Send a prepared PTV as `ptv_message` (never plain video): consume
+/// the already-uploaded mp4 through `send_media`'s `ptv` branch.
+pub async fn send_ptv(
+    deps: &SendDeps,
+    req_id: u64,
+    chat: &str,
+    quoted_id: Option<&str>,
+    media_id: &str,
+    note: &PtvNote,
+    uploaded: &mut UploadedMedia,
+) -> Result<(), SendError> {
+    apply_ptv_to_upload(note, uploaded);
+    crate::backend::send::send_media(
+        deps,
+        req_id,
+        chat,
+        "ptv",
+        "video/mp4",
+        None,
+        quoted_id,
+        false,
+        media_id,
+        uploaded,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +590,8 @@ mod tests {
             seconds: None,
             ptt: false,
             waveform: None,
+            width: None,
+            height: None,
         };
         apply_to_upload(&encoded, &mut up);
         let msg =
@@ -493,5 +601,99 @@ mod tests {
         assert_eq!(audio.seconds, Some(3));
         assert_eq!(audio.waveform.as_deref(), Some(encoded.waveform.as_slice()));
         assert_eq!(audio.waveform.as_ref().unwrap().len(), 64);
+    }
+
+    /// T34: only after T33 — a prepared PTV sends as `ptv_message`,
+    /// never as a plain `video_message` (WN materialize kind split).
+    #[test]
+    fn ptv_proto_sets_ptv_message_not_video() {
+        use crate::backend::media::media_type_for_kind;
+        use whatsapp_rust::download::MediaType;
+        assert_eq!(media_type_for_kind("ptv"), Some(MediaType::Video));
+        let note = PtvNote {
+            bytes: vec![0u8; 2048],
+            duration_secs: 12,
+            width: 720,
+            height: 1280,
+        };
+        let mut up = UploadedMedia {
+            url: String::new(),
+            direct_path: "/1".to_string(),
+            media_key: [7u8; 32],
+            file_sha256: [1u8; 32],
+            file_enc_sha256: [2u8; 32],
+            file_length: note.bytes.len() as u64,
+            jpeg_thumbnail: Some(vec![9u8, 8, 7]),
+            seconds: None,
+            ptt: false,
+            waveform: None,
+            width: None,
+            height: None,
+        };
+        apply_ptv_to_upload(&note, &mut up);
+        let msg = build_media_message("ptv", "video/mp4", String::new(), None, false, &up).unwrap();
+        assert!(msg.video_message.as_option().is_none(), "not plain video");
+        let ptv = msg.ptv_message.as_option().expect("ptv proto");
+        assert_eq!(ptv.mimetype.as_deref(), Some("video/mp4"));
+        assert_eq!(ptv.seconds, Some(12));
+        assert_eq!(ptv.width, Some(720));
+        assert_eq!(ptv.height, Some(1280));
+        assert_eq!(ptv.jpeg_thumbnail.as_deref(), Some(&[9u8, 8, 7][..]));
+    }
+
+    /// T34: camera prepare refuses empty/short captures and a cancel
+    /// discards the clip whole (same capture rules as PTT).
+    #[test]
+    fn ptv_prepare_rules_and_cancel() {
+        let empty = RecordedVideo {
+            bytes: Vec::new(),
+            duration_secs: 5,
+            width: 720,
+            height: 1280,
+        };
+        assert!(matches!(prepare_ptv(empty), Err(RecordError::Encode(_))));
+        let short = RecordedVideo {
+            bytes: vec![1u8; 64],
+            duration_secs: 0,
+            width: 720,
+            height: 1280,
+        };
+        assert!(matches!(
+            prepare_ptv(short),
+            Err(RecordError::TooShort { .. })
+        ));
+        struct FakeCamera;
+        impl CameraCapture for FakeCamera {
+            fn capture_ptv(&self) -> Result<RecordedVideo, RecordError> {
+                Ok(RecordedVideo {
+                    bytes: vec![2u8; 128],
+                    duration_secs: 4,
+                    width: 720,
+                    height: 1280,
+                })
+            }
+        }
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            record_ptv(&FakeCamera, &cancelled),
+            Err(RecordError::Cancelled)
+        ));
+        let live = AtomicBool::new(false);
+        let note = record_ptv(&FakeCamera, &live).unwrap();
+        assert_eq!(note.duration_secs, 4);
+        assert_eq!(note.bytes.len(), 128);
+    }
+
+    /// T34: the PTV ceiling caps over-long captures to a short clip.
+    #[test]
+    fn ptv_prepare_caps_duration() {
+        let long = RecordedVideo {
+            bytes: vec![3u8; 128],
+            duration_secs: MAX_PTV_SECS + 30,
+            width: 720,
+            height: 1280,
+        };
+        let note = prepare_ptv(long).unwrap();
+        assert_eq!(note.duration_secs, MAX_PTV_SECS);
     }
 }

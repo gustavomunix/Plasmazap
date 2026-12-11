@@ -482,6 +482,26 @@ pub fn build_media_message(
             m.context_info = ctx.map(MessageField::some).unwrap_or_default();
             msg.video_message = MessageField::some(m);
         }
+        // W6/T34: PTV rides `ptv_message`, never plain `video_message`
+        // (WN materialize kind split; intake T12 reads it back as "ptv").
+        "ptv" => {
+            let mut m = wa::message::VideoMessage::default();
+            m.url = url;
+            m.mimetype = Some(mime.to_string());
+            m.file_sha256 = Some(up.file_sha256.to_vec());
+            m.file_length = Some(up.file_length);
+            m.media_key = Some(up.media_key.to_vec());
+            m.caption = caption;
+            m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+            m.direct_path = Some(up.direct_path.clone());
+            m.jpeg_thumbnail = up.jpeg_thumbnail.clone();
+            m.seconds = up.seconds;
+            m.width = up.width;
+            m.height = up.height;
+            m.view_once = view_once_flag;
+            m.context_info = ctx.map(MessageField::some).unwrap_or_default();
+            msg.ptv_message = MessageField::some(m);
+        }
         "document" => {
             let mut m = wa::message::DocumentMessage::default();
             m.url = url;
@@ -1294,6 +1314,8 @@ mod tests {
             seconds: None,
             ptt: false,
             waveform: None,
+            width: None,
+            height: None,
         }
     }
 

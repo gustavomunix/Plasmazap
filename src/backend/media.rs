@@ -54,7 +54,7 @@ pub const ON_DEMAND_MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub fn media_type_for_kind(kind: &str) -> Option<MediaType> {
     match kind {
         "image" => Some(MediaType::Image),
-        "video" => Some(MediaType::Video),
+        "video" | "ptv" => Some(MediaType::Video),
         "audio" => Some(MediaType::Audio),
         "document" => Some(MediaType::Document),
         "sticker" => Some(MediaType::Sticker),
@@ -232,6 +232,8 @@ pub fn uploaded_from_media_row(row: &MediaRow) -> Option<UploadedMedia> {
         seconds: row.duration.and_then(|d| u32::try_from(d).ok()),
         ptt: row.mime == "audio/ogg" && row.waveform.is_some(),
         waveform: row.waveform.clone(),
+        width: row.width.and_then(|w| u32::try_from(w).ok()),
+        height: row.height.and_then(|h| u32::try_from(h).ok()),
     })
 }
 
@@ -252,6 +254,10 @@ pub struct UploadedMedia {
     pub ptt: bool,
     /// Waveform64-ish amplitude bytes for voice notes (T21).
     pub waveform: Option<Vec<u8>>,
+    /// Pixel dimensions for video/PTV sends (W6/T34); `None` when the
+    /// capture path did not report them.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 impl std::fmt::Debug for UploadedMedia {
@@ -1440,6 +1446,8 @@ mod tests {
             seconds: None,
             ptt: false,
             waveform: None,
+            width: None,
+            height: None,
         });
         let esink = esink(&sink);
         let link: Arc<dyn MediaTransport> = Arc::new(fake);

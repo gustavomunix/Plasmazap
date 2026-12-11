@@ -1141,6 +1141,8 @@ impl LinkDriver for WaLink {
             seconds: None,
             ptt: false,
             waveform: None,
+            width: None,
+            height: None,
         })
     }
 
@@ -1261,6 +1263,8 @@ impl LinkDriver for WaLink {
             seconds: None,
             ptt: false,
             waveform: None,
+            width: None,
+            height: None,
         })
     }
 

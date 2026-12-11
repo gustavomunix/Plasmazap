@@ -4531,6 +4531,8 @@ mod tests {
             seconds: None,
             ptt: false,
             waveform: None,
+            width: None,
+            height: None,
         });
         let link = Arc::new(RecordingSendLink::default());
         *h.link.send_link.lock().unwrap() = Some(link.clone());
