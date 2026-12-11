@@ -197,7 +197,7 @@ fn protocol_target(pm: &wa::message::ProtocolMessage) -> Option<String> {
 /// descends the same wrappers, so intake only maps — no ported
 /// materialize). `edited_message` is deliberately not descended here:
 /// protocol-message edits keep their in-place application semantics.
-fn unwrap_step<'a>(msg: &'a wa::Message) -> Option<(&'a wa::Message, bool)> {
+fn unwrap_step(msg: &wa::Message) -> Option<(&wa::Message, bool)> {
     if let Some(w) = msg
         .device_sent_message
         .as_option()
@@ -236,7 +236,7 @@ fn unwrap_step<'a>(msg: &'a wa::Message) -> Option<(&'a wa::Message, bool)> {
 
 /// Descend every wrapper layer (bounded at 32, like WN) and report whether
 /// any layer was a view-once carrier.
-fn unwrap_with_flags<'a>(mut base: &'a wa::Message) -> (&'a wa::Message, bool) {
+fn unwrap_with_flags(mut base: &wa::Message) -> (&wa::Message, bool) {
     let mut view_once = false;
     for _ in 0..32 {
         match unwrap_step(base) {
@@ -670,9 +670,9 @@ fn push_label(buttons: &mut Vec<String>, label: Option<String>) {
 }
 
 /// The interactive payload of a template, when it wraps one (W2/T14).
-fn template_interactive<'a>(
-    template: &'a wa::message::TemplateMessage,
-) -> Option<&'a wa::message::InteractiveMessage> {
+fn template_interactive(
+    template: &wa::message::TemplateMessage,
+) -> Option<&wa::message::InteractiveMessage> {
     match template.format.as_ref() {
         Some(wa::message::template_message::Format::InteractiveMessageTemplate(inner)) => {
             Some(inner.as_ref())
@@ -681,9 +681,9 @@ fn template_interactive<'a>(
     }
 }
 
-fn hydrated_template<'a>(
-    template: &'a wa::message::TemplateMessage,
-) -> Option<&'a wa::message::template_message::HydratedFourRowTemplate> {
+fn hydrated_template(
+    template: &wa::message::TemplateMessage,
+) -> Option<&wa::message::template_message::HydratedFourRowTemplate> {
     template
         .hydrated_template
         .as_option()
@@ -1463,11 +1463,17 @@ fn history_conversation_to_chat(conv: &wa::Conversation) -> ChatRow {
     // W2/T11: the chat timer's source of truth on the history path — the
     // last advertised `ContextInfo.expiration` across the conversation's
     // messages (0/off never advertises, so absence keeps any stored timer).
-    let ephemeral_secs = conv
-        .messages
-        .iter()
-        .filter_map(|m| ephemeral_secs_of(m.message.as_option()?.message.as_option()?))
-        .last();
+    let mut ephemeral_secs = None;
+    for m in &conv.messages {
+        if let Some(secs) = m
+            .message
+            .as_option()
+            .and_then(|i| i.message.as_option())
+            .and_then(ephemeral_secs_of)
+        {
+            ephemeral_secs = Some(secs);
+        }
+    }
     ChatRow {
         jid: conv.id.clone(),
         ephemeral_secs,
@@ -2016,11 +2022,7 @@ fn group_update_text(g: &GroupUpdate) -> Option<String> {
     })
 }
 
-fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
-    received_from_inbound_with_own(m, &[])
-}
-
-/// As [`received_from_inbound`], with the account's own JID forms for the
+/// One inbound message against the account's own JID forms for the
 /// mention flag (W2/T13): `is_mention_of` against `own_jids`.
 fn received_from_inbound_with_own(m: &InboundMessage, own_jids: &[String]) -> ReceivedMessage {
     let info = &m.info;

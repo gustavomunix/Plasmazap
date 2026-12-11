@@ -787,8 +787,10 @@ mod tests {
     #[test]
     fn group_ephemeral_timer_populates_chat_and_expires_rows() {
         let (_dir, conn) = test_db();
-        let mut parts = super::super::GroupUpdateParts::default();
-        parts.ephemeral_secs = Some(604_800);
+        let parts = super::super::GroupUpdateParts {
+            ephemeral_secs: Some(604_800),
+            ..Default::default()
+        };
         let outcome = intake_group_update(&conn, "123@g.us", &parts);
         assert!(outcome.applied);
         let secs: Option<i64> = conn
@@ -812,8 +814,10 @@ mod tests {
             .unwrap();
         assert_eq!(expires, Some(1_000 + 604_800));
         // Timer off (0) records the chat value but stamps no expiry.
-        let mut off = super::super::GroupUpdateParts::default();
-        off.ephemeral_secs = Some(0);
+        let off = super::super::GroupUpdateParts {
+            ephemeral_secs: Some(0),
+            ..Default::default()
+        };
         intake_group_update(&conn, "123@g.us", &off);
         let mut msg2 = row("123@g.us", "M2", 1_000);
         msg2.kind = "text".to_string();
