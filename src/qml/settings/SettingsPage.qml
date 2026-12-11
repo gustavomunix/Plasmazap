@@ -56,6 +56,12 @@ FormCard.FormCardPage {
             Accessible.name: i18nc("@info:accessibility", "Notification settings")
         }
         SettingsRow {
+            pageName: "calldevices"
+            text: i18nc("@action:button", "Calls and devices")
+            icon.name: "call-start"
+            Accessible.name: i18nc("@info:accessibility", "Call device settings")
+        }
+        SettingsRow {
             pageName: "privacy"
             text: i18nc("@action:button", "Privacy")
             icon.name: "security-high"

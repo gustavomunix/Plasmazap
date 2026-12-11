@@ -88,6 +88,29 @@ fn calls_wiring() {
 }
 
 #[test]
+fn call_devices_settings_wiring() {
+    let page = include_str!("../src/qml/settings/CallDevicesPage.qml");
+    assert!(
+        page.contains("MediaDevices") && page.contains("callMicrophoneCombo"),
+        "T57 correction: settings must list real devices via MediaDevices"
+    );
+    assert!(
+        page.contains("enabled: false") && page.contains("ToolTip"),
+        "T57 correction: until a capture binding exists, selectors stay disabled with an honest tooltip"
+    );
+    let settings = include_str!("../src/qml/settings/SettingsPage.qml");
+    assert!(
+        settings.contains("calldevices"),
+        "T57 correction: Settings hub must row to the call devices page"
+    );
+    let ready = include_str!("../src/qml/ReadyPage.qml");
+    assert!(
+        ready.contains("calldevices") && ready.contains("CallDevicesPage"),
+        "T57 correction: ReadyPage must route the call devices settings page"
+    );
+}
+
+#[test]
 fn i18n_wiring() {
     let general = include_str!("../src/qml/settings/GeneralPage.qml");
     assert!(

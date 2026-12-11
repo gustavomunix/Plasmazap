@@ -196,6 +196,36 @@ TestCase {
     }
 
     Component {
+        id: callDevicesComponent
+        Window {
+            property alias page: inner
+            width: 600
+            height: 800
+            visible: true
+            Settings.CallDevicesPage { id: inner; anchors.fill: parent }
+        }
+    }
+
+    // T57 correction: call device selectors exist in Settings, list
+    // devices, and stay disabled until a capture binding exists.
+    function test_call_devices_disabled_with_fallbacks() {
+        const win = callDevicesComponent.createObject(null);
+        verify(win !== null, "CallDevicesPage window failed");
+        _retain.push(win);
+        wait(80);
+        const page = win.page;
+        const mic = findByName(page, "callMicrophoneCombo");
+        const spk = findByName(page, "callSpeakerCombo");
+        const cam = findByName(page, "callCameraSettingsCombo");
+        verify(mic !== null && spk !== null && cam !== null, "all three device selectors must exist");
+        verify(mic.enabled === false && spk.enabled === false && cam.enabled === false,
+               "device selectors must be disabled until capture binding");
+        // (Model entries are i18nc/MediaDevices-derived; the stub has
+        // neither, so presence+disabled is the assertion here.)
+        win.destroy();
+    }
+
+    Component {
         id: aboutComponent
         Window {
             property alias page: inner

@@ -812,6 +812,7 @@ Kirigami.Page {
             "notifications": notificationsSettingsComp,
             "appearance": appearanceSettingsComp,
             "privacy": privacySettingsComp,
+            "calldevices": callDevicesSettingsComp,
             "storage": storageSettingsComp,
             "about": aboutSettingsComp,
             "help": helpSettingsComp
@@ -856,6 +857,12 @@ Kirigami.Page {
     Component {
         id: storageSettingsComp
         Settings.StoragePage {
+        }
+    }
+
+    Component {
+        id: callDevicesSettingsComp
+        Settings.CallDevicesPage {
         }
     }
 
