@@ -213,6 +213,45 @@ pub trait LinkDriver: Send + Sync {
     ) -> Result<UploadedMedia, String> {
         Err("media upload unavailable".to_string())
     }
+    /// Download with byte-counted progress (T23): the default reports
+    /// completion only (never a fake ramp) and honours `cancel`; the
+    /// live link overrides with a counting writer (spike S3).
+    async fn download_media_progress(
+        &self,
+        params: &whatsapp_rust::download::DownloadParams,
+        limits: whatsapp_rust::download::DownloadLimits,
+        progress: &super::media::ProgressFn,
+        cancel: &super::media::TransferCancel,
+    ) -> Result<Vec<u8>, String> {
+        if cancel.is_cancelled() {
+            return Err(super::media::CANCELLED_MSG.to_string());
+        }
+        let bytes = self.download_media(params, limits).await?;
+        if cancel.is_cancelled() {
+            return Err(super::media::CANCELLED_MSG.to_string());
+        }
+        progress(bytes.len() as u64, bytes.len() as u64);
+        Ok(bytes)
+    }
+    /// Upload with byte-counted progress (T23): same honesty rule.
+    async fn upload_media_progress(
+        &self,
+        data: Vec<u8>,
+        media_type: whatsapp_rust::download::MediaType,
+        progress: &super::media::ProgressFn,
+        cancel: &super::media::TransferCancel,
+    ) -> Result<UploadedMedia, String> {
+        if cancel.is_cancelled() {
+            return Err(super::media::CANCELLED_MSG.to_string());
+        }
+        let total = data.len() as u64;
+        let up = self.upload_media(data, media_type).await?;
+        if cancel.is_cancelled() {
+            return Err(super::media::CANCELLED_MSG.to_string());
+        }
+        progress(total, total);
+        Ok(up)
+    }
     /// Ask the phone to re-host an expired object (P2-1): the fresh
     /// `direct_path`, or `None` when the phone reports it gone. The default
     /// reports gone so fakes stay offline-capable; the live link implements
@@ -417,6 +456,8 @@ struct Actor {
     /// avatars — a media id is never downloaded twice concurrently, and
     /// `media_sem` bounds how many distinct downloads run at once.
     media_inflight: Arc<Mutex<HashSet<String>>>,
+    /// T23: live download cancel tokens by media id.
+    media_cancels: Arc<Mutex<std::collections::HashMap<String, super::media::TransferCancel>>>,
     /// Download concurrency bound (M-I7, F5a): excess distinct downloads
     /// queue on the semaphore instead of spawning unbounded transfers.
     media_sem: Arc<tokio::sync::Semaphore>,
@@ -454,6 +495,7 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::Receiver<Command>) {
         contact_resync_done: Arc::new(Mutex::new(false)),
         avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
         media_inflight: Arc::new(Mutex::new(HashSet::new())),
+        media_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
         media_sem: Arc::new(tokio::sync::Semaphore::new(MEDIA_DOWNLOAD_CONCURRENCY)),
         typing_gens: Arc::new(Mutex::new(HashMap::new())),
     };
@@ -512,6 +554,9 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::Receiver<Command>) {
                     actor.fetch_older_history(chat, oldest_msg_id, from_me, ts_ms, count).await;
                 }
                 Some(Command::DownloadMedia { media_id }) => actor.download_media(media_id),
+                Some(Command::CancelMediaTransfer { media_id }) => {
+                    actor.cancel_media_transfer(media_id)
+                }
                 Some(Command::UploadMedia { req_id, path, kind, mime }) => {
                     actor.upload_media(req_id, path, kind, mime);
                 }
@@ -1643,6 +1688,7 @@ impl Actor {
         let mut auto_download: Vec<String> = Vec::new();
         {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let policy = super::media::auto_download_policy(&conn);
             let mut received: HashMap<&str, usize> = HashMap::new();
             let mut changed: Vec<(String, String)> = Vec::new();
             for m in &messages {
@@ -1678,7 +1724,7 @@ impl Actor {
                 if m.op == super::messages::ReceivedOp::Insert
                     && let Some(mid) = &m.media_id
                     && let Some(mrow) = crate::store::media::get_media(&conn, mid)
-                    && super::media::should_auto_download(&m.kind, mrow.size)
+                    && super::media::should_auto_download_with_policy(&m.kind, mrow.size, &policy)
                     && !auto_download.contains(mid)
                 {
                     auto_download.push(mid.clone());
@@ -2068,15 +2114,43 @@ impl Actor {
         let sink = self.deps.sink.clone();
         let inflight = self.media_inflight.clone();
         let sem = self.media_sem.clone();
+        // T23: register the cancel token before spawning so a
+        // CancelMediaTransfer landing during the transfer finds it.
+        let cancel = super::media::TransferCancel::new();
+        self.media_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(media_id.clone(), cancel.clone());
+        let cancels = self.media_cancels.clone();
         tokio::spawn(async move {
             let _permit = sem.acquire_owned().await;
-            let _ =
-                super::media::ensure_cached(&link, &db, &media_dir, &key, &media_id, &sink).await;
+            let _ = super::media::ensure_cached_with_cancel(
+                &link, &db, &media_dir, &key, &media_id, &sink, &cancel,
+            )
+            .await;
+            cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&media_id);
             inflight
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&media_id);
         });
+    }
+
+    /// T23: cancel the in-flight download of `media_id`, if any. The
+    /// transfer stops at its next I/O checkpoint (spike S3) and the row
+    /// lands `failed` with an explicit error — never a fake ready.
+    fn cancel_media_transfer(&self, media_id: String) {
+        let token = self
+            .media_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&media_id);
+        if let Some(token) = token {
+            token.cancel();
+        }
     }
 
     /// P2-1: upload a local file for sending on a spawned task. Indexes the

@@ -93,6 +93,11 @@ pub enum Command {
     DownloadMedia {
         media_id: String,
     },
+    /// T23: cancel the in-flight download of `media_id` (token-checked
+    /// by the counting transport; no-op when nothing is in flight).
+    CancelMediaTransfer {
+        media_id: String,
+    },
     /// P2-1: upload a local file for sending. `path` is a filesystem path
     /// (picked in QML), `kind` the timeline kind, `mime` its content type.
     /// Indexes the CDN coordinates + an encrypted local copy; the actual

@@ -129,6 +129,105 @@ fn resolve_shared_db(
     }
 }
 
+/// Unique temp path for one streaming transfer (T23).
+fn temp_media_path(prefix: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+}
+
+/// Counting download writer (T23, spike S3): forwards each write to the
+/// file, reports plaintext bytes written, and fails the write when the
+/// transfer is cancelled or the progress sink refuses.
+struct CountingWriter {
+    file: std::fs::File,
+    received: u64,
+    total: u64,
+    progress: super::media::ProgressFn,
+    cancel: super::media::TransferCancel,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let n = self.file.write(buf)?;
+        self.received += n as u64;
+        if !self.progress.clone()(self.received, self.total) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl std::io::Seek for CountingWriter {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+impl whatsapp_rust::download::DownloadWriter for CountingWriter {
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        self.file.set_len(len)
+    }
+}
+
+/// Upload source over the encrypted temp file (T23): each attempt's
+/// reader counts bytes read past its resume offset.
+struct CountingUploadSource {
+    path: std::path::PathBuf,
+    progress: super::media::ProgressFn,
+    cancel: super::media::TransferCancel,
+}
+
+struct CountingReader {
+    file: std::fs::File,
+    base: u64,
+    read: u64,
+    total: u64,
+    progress: super::media::ProgressFn,
+    cancel: super::media::TransferCancel,
+}
+
+impl std::io::Read for CountingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let n = self.file.read(buf)?;
+        self.read += n as u64;
+        if !self.progress.clone()(self.base + self.read, self.total) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        Ok(n)
+    }
+}
+
+impl whatsapp_rust::wacore::upload::UploadSource for CountingUploadSource {
+    fn len(&self) -> u64 {
+        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+    }
+    fn reader_from(&self, offset: u64) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::File::open(&self.path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(Box::new(CountingReader {
+            file,
+            base: offset,
+            read: 0,
+            total: self.len(),
+            progress: self.progress.clone(),
+            cancel: self.cancel.clone(),
+        }))
+    }
+}
+
 #[async_trait]
 impl LinkDriver for WaLink {
     async fn start(
@@ -802,6 +901,126 @@ impl LinkDriver for WaLink {
             .upload(data, media_type, UploadOptions::default())
             .await
             .map_err(|e| format!("media upload failed: {e}"))?;
+        Ok(super::media::UploadedMedia {
+            url: up.url,
+            direct_path: up.direct_path,
+            media_key: up.media_key,
+            file_sha256: up.file_sha256,
+            file_enc_sha256: up.file_enc_sha256,
+            file_length: up.file_length,
+            jpeg_thumbnail: None,
+            seconds: None,
+            ptt: false,
+            waveform: None,
+        })
+    }
+
+    /// Download with byte-counted progress (T23, spike S3): a counting
+    /// writer over a temp file feeds `download_to_writer`; cancel makes
+    /// the writer fail at the next write and nothing is published.
+    async fn download_media_progress(
+        &self,
+        params: &whatsapp_rust::download::DownloadParams,
+        limits: whatsapp_rust::download::DownloadLimits,
+        progress: &super::media::ProgressFn,
+        cancel: &super::media::TransferCancel,
+    ) -> Result<Vec<u8>, String> {
+        use whatsapp_rust::download::Downloadable;
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        if cancel.is_cancelled() {
+            return Err(super::media::CANCELLED_MSG.to_string());
+        }
+        let total = params.file_length().unwrap_or(0);
+        let tmp = temp_media_path("wa-dl");
+        let file = std::fs::File::create(&tmp).map_err(|e| format!("media temp: {e}"))?;
+        let writer = CountingWriter {
+            file,
+            received: 0,
+            total,
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+        };
+        let _writer = client
+            .download_to_writer(params, writer, limits)
+            .await
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                if cancel.is_cancelled() {
+                    super::media::CANCELLED_MSG.to_string()
+                } else {
+                    format!("media download failed: {e}")
+                }
+            })?;
+        let bytes = std::fs::read(&tmp).map_err(|e| format!("media temp: {e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+        if cancel.is_cancelled() {
+            return Err(super::media::CANCELLED_MSG.to_string());
+        }
+        Ok(bytes)
+    }
+
+    /// Upload with byte-counted progress (T23, spike S3): encrypt to a
+    /// temp file with `encrypt_media_streaming`, then `upload_stream`
+    /// over a counting reader. Cancel stops the next reader call; a
+    /// blocking send already on the wire is not interrupted (honest —
+    /// resume continues from the server offset on retry).
+    async fn upload_media_progress(
+        &self,
+        data: Vec<u8>,
+        media_type: whatsapp_rust::download::MediaType,
+        progress: &super::media::ProgressFn,
+        cancel: &super::media::TransferCancel,
+    ) -> Result<super::media::UploadedMedia, String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        if cancel.is_cancelled() {
+            return Err(super::media::CANCELLED_MSG.to_string());
+        }
+        let tmp = temp_media_path("wa-up");
+        let enc_path = tmp.clone();
+        let info = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::create(&enc_path)?;
+            whatsapp_rust::wacore::upload::encrypt_media_streaming(
+                std::io::Cursor::new(data),
+                file,
+                media_type,
+            )
+            .map_err(std::io::Error::other)
+        })
+        .await
+        .map_err(|e| format!("media encrypt join: {e}"))?
+        .map_err(|e| format!("media encrypt failed: {e}"))?;
+        let source = CountingUploadSource {
+            path: tmp.clone(),
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+        };
+        let up = client
+            .upload_stream(source, info, media_type)
+            .await
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                if cancel.is_cancelled() {
+                    super::media::CANCELLED_MSG.to_string()
+                } else {
+                    format!("media upload failed: {e}")
+                }
+            })?;
+        let _ = std::fs::remove_file(&tmp);
+        if cancel.is_cancelled() {
+            return Err(super::media::CANCELLED_MSG.to_string());
+        }
         Ok(super::media::UploadedMedia {
             url: up.url,
             direct_path: up.direct_path,

@@ -21,6 +21,7 @@
 //! (`src/download.rs`, `src/download/budget.rs`).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -81,6 +82,100 @@ pub fn kind_for_mime(mime: &str) -> &'static str {
 pub fn should_auto_download(kind: &str, size: i64) -> bool {
     size >= 0 && (size as u64) <= AUTO_DOWNLOAD_MAX_BYTES && AUTO_DOWNLOAD_KINDS.contains(&kind)
 }
+
+/// Auto-download mode setting (T23): `never` downloads nothing on its
+/// own, `auto` is the P2-1 rule, `always` admits any kind under the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoDownloadMode {
+    Never,
+    Auto,
+    Always,
+}
+
+/// Effective auto-download policy (T23): mode plus byte cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoDownloadPolicy {
+    pub mode: AutoDownloadMode,
+    pub max_bytes: u64,
+}
+
+impl Default for AutoDownloadPolicy {
+    fn default() -> Self {
+        Self {
+            mode: AutoDownloadMode::Auto,
+            max_bytes: AUTO_DOWNLOAD_MAX_BYTES,
+        }
+    }
+}
+
+/// Policy-gated auto-download rule (T23). `size < 0` (unknown) never
+/// auto-downloads under any mode.
+pub fn should_auto_download_with_policy(
+    kind: &str,
+    size: i64,
+    policy: &AutoDownloadPolicy,
+) -> bool {
+    if size < 0 || (size as u64) > policy.max_bytes {
+        return false;
+    }
+    match policy.mode {
+        AutoDownloadMode::Never => false,
+        AutoDownloadMode::Always => true,
+        AutoDownloadMode::Auto => AUTO_DOWNLOAD_KINDS.contains(&kind),
+    }
+}
+
+/// Read the policy from `settings_kv` (`media.auto_download_mode`,
+/// `media.auto_download_max_bytes`); absent/invalid values fall back to
+/// the current default — never widened beyond it.
+pub fn auto_download_policy(conn: &Connection) -> AutoDownloadPolicy {
+    let get = |key: &str| -> Option<String> {
+        conn.query_row("SELECT value FROM settings_kv WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+        .ok()
+    };
+    let mode = match get("media.auto_download_mode").as_deref() {
+        Some("never") => AutoDownloadMode::Never,
+        Some("always") => AutoDownloadMode::Always,
+        _ => AutoDownloadMode::Auto,
+    };
+    let max_bytes = get("media.auto_download_max_bytes")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(AUTO_DOWNLOAD_MAX_BYTES);
+    AutoDownloadPolicy { mode, max_bytes }
+}
+
+/// Cooperative transfer cancel token (T23): the actor's
+/// `CancelMediaTransfer` sets it; counting writers/readers and the
+/// chunked transports stop at the next checkpoint (spike S3: abort =
+/// dropar o future / parar no próximo I/O — nunca afirmar cancel com
+/// o sink publicado).
+#[derive(Clone, Default)]
+pub struct TransferCancel {
+    flag: Arc<AtomicBool>,
+}
+
+impl TransferCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+/// Progress callback for one transfer (T23): `(received, total)` with
+/// `total == 0` meaning unknown/indeterminate. Returning `false`
+/// aborts the transfer.
+pub type ProgressFn = Arc<dyn Fn(u64, u64) -> bool + Send + Sync>;
+
+/// Sentinel `LinkDriver` error string for a cancelled transfer (T23),
+/// mapped back to [`MediaError::Cancelled`] by [`LinkTransport`].
+pub const CANCELLED_MSG: &str = "media transfer cancelled";
 
 /// Upload size cap per timeline `kind` (M-I7, F5a): WhatsApp-bound small
 /// kinds (audio notes, stickers) cap at the auto-download ceiling; the
@@ -188,6 +283,8 @@ pub enum MediaError {
     TooLarge { size: u64, cap: u64 },
     /// Encrypted-cache write/read failure.
     Cache(String),
+    /// The user cancelled the transfer (T23).
+    Cancelled,
 }
 
 impl MediaError {
@@ -195,9 +292,10 @@ impl MediaError {
     /// problems; malformed commands are internal.
     pub fn error_code(&self) -> ErrorCode {
         match self {
-            MediaError::Transport(_) | MediaError::Cache(_) | MediaError::Expired => {
-                ErrorCode::Link
-            }
+            MediaError::Transport(_)
+            | MediaError::Cache(_)
+            | MediaError::Expired
+            | MediaError::Cancelled => ErrorCode::Link,
             MediaError::MissingRow
             | MediaError::UnsupportedKind(_)
             | MediaError::TooLarge { .. } => ErrorCode::Internal,
@@ -221,6 +319,49 @@ pub trait MediaTransport: Send + Sync {
         data: Vec<u8>,
         media_type: MediaType,
     ) -> Result<UploadedMedia, MediaError>;
+    /// Download with byte-counted progress (T23, spike S3): transports
+    /// that stream report intermediates; the whole-buffer default
+    /// reports only completion — never a fake 0→100 ramp. `false` from
+    /// `progress` or a set `cancel` aborts with [`MediaError::Cancelled`]
+    /// and no bytes are published.
+    async fn download_with_progress(
+        &self,
+        params: &DownloadParams,
+        limits: DownloadLimits,
+        progress: &ProgressFn,
+        cancel: &TransferCancel,
+    ) -> Result<Vec<u8>, MediaError> {
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        let bytes = self.download(params, limits).await?;
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        progress(bytes.len() as u64, bytes.len() as u64);
+        Ok(bytes)
+    }
+    /// Upload with byte-counted progress (T23): same honesty rule as
+    /// [`Self::download_with_progress`] — streaming transports count
+    /// reader bytes, the one-shot default reports completion only.
+    async fn upload_with_progress(
+        &self,
+        data: Vec<u8>,
+        media_type: MediaType,
+        progress: &ProgressFn,
+        cancel: &TransferCancel,
+    ) -> Result<UploadedMedia, MediaError> {
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        let total = data.len() as u64;
+        let up = self.upload(data, media_type).await?;
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        progress(total, total);
+        Ok(up)
+    }
     /// Ask the phone to re-host an expired object (`Client::media_reupload`):
     /// the fresh `direct_path`, or `None` when the phone reports it gone.
     async fn reupload_path(
@@ -323,6 +464,31 @@ pub async fn ensure_cached(
     media_id: &str,
     sink: &Arc<dyn EventSink>,
 ) -> Result<MediaRow, MediaError> {
+    ensure_cached_with_cancel(
+        link,
+        db,
+        dir,
+        file_key,
+        media_id,
+        sink,
+        &TransferCancel::new(),
+    )
+    .await
+}
+
+/// [`ensure_cached`] with a cancel token (T23). Progress is byte-counted
+/// by the transport (spike S3); a set token aborts with
+/// [`MediaError::Cancelled`] and nothing is published to the cache.
+#[allow(clippy::too_many_arguments)]
+pub async fn ensure_cached_with_cancel(
+    link: &Arc<dyn MediaTransport>,
+    db: &SharedDb,
+    dir: &Path,
+    file_key: &[u8; 32],
+    media_id: &str,
+    sink: &Arc<dyn EventSink>,
+    cancel: &TransferCancel,
+) -> Result<MediaRow, MediaError> {
     let (row, kind) = {
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
         let row = get_media(&conn, media_id).ok_or(MediaError::MissingRow)?;
@@ -348,23 +514,57 @@ pub async fn ensure_cached(
         mark_failed(db, sink, media_id);
         return Err(MediaError::TooLarge { size, cap });
     }
-    let total = size.max(1);
+    if cancel.is_cancelled() {
+        mark_failed(db, sink, media_id);
+        return Err(MediaError::Cancelled);
+    }
     update_media_state_locked(db, media_id, "downloading");
-    emit_progress(sink, media_id, 0, total);
-    // First attempt with the indexed CDN columns. Any download failure reads
-    // as expiry (a gone copy and a down network both need the reupload leg
-    // to distinguish them); missing columns skip straight to it.
-    let bytes = match build_download_params(&row, &kind, false) {
-        Some(p) => link.download(&p, DownloadLimits::new(cap, cap)).await.ok(),
+    let progress = make_progress(sink.clone(), media_id, size, cancel.clone());
+    // First attempt with the indexed CDN columns. Any download failure
+    // (except cancel) reads as expiry (a gone copy and a down network
+    // both need the reupload leg to distinguish them); missing columns
+    // skip straight to it.
+    let first = match build_download_params(&row, &kind, false) {
+        Some(p) => Some(
+            link.download_with_progress(&p, DownloadLimits::new(cap, cap), &progress, cancel)
+                .await,
+        ),
         None => None,
     };
-    let bytes = match bytes {
-        Some(b) => b,
-        None => reupload_and_fetch(link, db, media_id, &row, cap, sink).await?,
+    let bytes = match first {
+        Some(Ok(b)) => b,
+        Some(Err(MediaError::Cancelled)) => {
+            mark_failed(db, sink, media_id);
+            return Err(MediaError::Cancelled);
+        }
+        _ => reupload_and_fetch(link, db, media_id, &row, cap, sink, &progress, cancel).await?,
     };
-    let total = total.max(bytes.len() as u64);
-    emit_progress(sink, media_id, bytes.len() as u64, total);
+    if cancel.is_cancelled() {
+        mark_failed(db, sink, media_id);
+        return Err(MediaError::Cancelled);
+    }
     finish_cached(db, dir, file_key, &row, &bytes, sink)
+}
+
+/// Progress closure forwarding byte counts to `MediaProgress` deltas
+/// (T23): a transport `total` of 0 falls back to the declared size, and
+/// stays 0 (indeterminate, percent -1) when neither is known. A set
+/// cancel token makes the closure refuse further progress.
+fn make_progress(
+    sink: Arc<dyn EventSink>,
+    media_id: &str,
+    declared_total: u64,
+    cancel: TransferCancel,
+) -> ProgressFn {
+    let media_id = media_id.to_string();
+    Arc::new(move |received: u64, total: u64| {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let total = if total > 0 { total } else { declared_total };
+        emit_progress(&sink, &media_id, received, total);
+        true
+    })
 }
 
 /// Reupload leg of [`ensure_cached`]: find the referencing message, ask the
@@ -379,6 +579,8 @@ async fn reupload_and_fetch(
     row: &MediaRow,
     cap: u64,
     sink: &Arc<dyn EventSink>,
+    progress: &ProgressFn,
+    cancel: &TransferCancel,
 ) -> Result<Vec<u8>, MediaError> {
     let media_key: [u8; 32] = row
         .media_key
@@ -432,7 +634,7 @@ async fn reupload_and_fetch(
             message_kind(&conn, media_id).unwrap_or_else(|| kind_for_mime(&row.mime).to_string());
         build_download_params(&row, &kind, true).ok_or(MediaError::Expired)?
     };
-    link.download(&params, DownloadLimits::new(cap, cap))
+    link.download_with_progress(&params, DownloadLimits::new(cap, cap), progress, cancel)
         .await
         .inspect_err(|_| mark_failed(db, sink, media_id))
 }
@@ -470,6 +672,21 @@ fn finish_cached(
 /// + thumbnail, then emits completion progress and `MediaReady`. Uploads are
 ///   one-shot in the crate API, so there is a single progress event.
 #[allow(clippy::too_many_arguments)]
+pub async fn upload_new_with_cancel(
+    link: &Arc<dyn MediaTransport>,
+    db: &SharedDb,
+    dir: &Path,
+    file_key: &[u8; 32],
+    data: Vec<u8>,
+    mime: &str,
+    kind: &str,
+    sink: &Arc<dyn EventSink>,
+    cancel: &TransferCancel,
+) -> Result<MediaRow, MediaError> {
+    upload_new_inner(link, db, dir, file_key, data, mime, kind, sink, cancel).await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn upload_new(
     link: &Arc<dyn MediaTransport>,
     db: &SharedDb,
@@ -479,6 +696,32 @@ pub async fn upload_new(
     mime: &str,
     kind: &str,
     sink: &Arc<dyn EventSink>,
+) -> Result<MediaRow, MediaError> {
+    upload_new_inner(
+        link,
+        db,
+        dir,
+        file_key,
+        data,
+        mime,
+        kind,
+        sink,
+        &TransferCancel::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_new_inner(
+    link: &Arc<dyn MediaTransport>,
+    db: &SharedDb,
+    dir: &Path,
+    file_key: &[u8; 32],
+    data: Vec<u8>,
+    mime: &str,
+    kind: &str,
+    sink: &Arc<dyn EventSink>,
+    cancel: &TransferCancel,
 ) -> Result<MediaRow, MediaError> {
     let media_type =
         media_type_for_kind(kind).ok_or_else(|| MediaError::UnsupportedKind(kind.into()))?;
@@ -493,7 +736,14 @@ pub async fn upload_new(
     let prov_id = format!("pending-{}", hex_bytes(&prov));
     let prov_path = write_media_file(dir, file_key, &prov_id, &data)
         .map_err(|e| MediaError::Cache(e.to_string()))?;
-    let up = match link.upload(data, media_type).await {
+    // T23: byte-counted upload progress under the provisional id (the
+    // content-addressed id only exists once the upload returns); the
+    // completion event below still keys on the real id.
+    let progress = make_progress(sink.clone(), &prov_id, total, cancel.clone());
+    let up = match link
+        .upload_with_progress(data, media_type, &progress, cancel)
+        .await
+    {
         Ok(u) => u,
         Err(e) => {
             let _ = std::fs::remove_file(&prov_path);
@@ -626,6 +876,44 @@ impl MediaTransport for LinkTransport {
             .map_err(MediaError::Transport)
     }
 
+    async fn download_with_progress(
+        &self,
+        params: &DownloadParams,
+        limits: DownloadLimits,
+        progress: &ProgressFn,
+        cancel: &TransferCancel,
+    ) -> Result<Vec<u8>, MediaError> {
+        self.link
+            .download_media_progress(params, limits, progress, cancel)
+            .await
+            .map_err(|e| {
+                if e == CANCELLED_MSG {
+                    MediaError::Cancelled
+                } else {
+                    MediaError::Transport(e)
+                }
+            })
+    }
+
+    async fn upload_with_progress(
+        &self,
+        data: Vec<u8>,
+        media_type: MediaType,
+        progress: &ProgressFn,
+        cancel: &TransferCancel,
+    ) -> Result<UploadedMedia, MediaError> {
+        self.link
+            .upload_media_progress(data, media_type, progress, cancel)
+            .await
+            .map_err(|e| {
+                if e == CANCELLED_MSG {
+                    MediaError::Cancelled
+                } else {
+                    MediaError::Transport(e)
+                }
+            })
+    }
+
     async fn reupload_path(
         &self,
         chat: &str,
@@ -707,6 +995,7 @@ mod tests {
         expired: Mutex<bool>,
         reupload_to: Option<String>,
         uploaded: Mutex<Option<UploadedMedia>>,
+        chunked: bool,
     }
 
     impl FakeTransport {
@@ -716,6 +1005,7 @@ mod tests {
                 expired: Mutex::new(false),
                 reupload_to: None,
                 uploaded: Mutex::new(None),
+                chunked: false,
             }
         }
 
@@ -725,6 +1015,7 @@ mod tests {
                 expired: Mutex::new(true),
                 reupload_to,
                 uploaded: Mutex::new(None),
+                chunked: false,
             }
         }
     }
@@ -738,6 +1029,31 @@ mod tests {
         ) -> Result<Vec<u8>, MediaError> {
             if *self.expired.lock().unwrap() {
                 return Err(MediaError::Expired);
+            }
+            Ok(self.bytes.clone())
+        }
+
+        async fn download_with_progress(
+            &self,
+            params: &DownloadParams,
+            limits: DownloadLimits,
+            progress: &ProgressFn,
+            cancel: &TransferCancel,
+        ) -> Result<Vec<u8>, MediaError> {
+            if !self.chunked {
+                return self.download(params, limits).await;
+            }
+            if *self.expired.lock().unwrap() {
+                return Err(MediaError::Expired);
+            }
+            let total = self.bytes.len() as u64;
+            for quarter in 1..=4u64 {
+                if cancel.is_cancelled() {
+                    return Err(MediaError::Cancelled);
+                }
+                if !progress(total * quarter / 4, total) {
+                    return Err(MediaError::Cancelled);
+                }
             }
             Ok(self.bytes.clone())
         }
@@ -860,6 +1176,126 @@ mod tests {
         assert!(!should_auto_download("image", -1));
     }
 
+    /// T23: the auto-download policy reads its setting — never blocks
+    /// everything, always admits any kind under the cap, auto keeps the
+    /// P2-1 rule; defaults preserve current behaviour.
+    #[test]
+    fn auto_download_policy_modes() {
+        let never = AutoDownloadPolicy {
+            mode: AutoDownloadMode::Never,
+            max_bytes: AUTO_DOWNLOAD_MAX_BYTES,
+        };
+        assert!(!should_auto_download_with_policy("image", 1024, &never));
+        let always = AutoDownloadPolicy {
+            mode: AutoDownloadMode::Always,
+            max_bytes: AUTO_DOWNLOAD_MAX_BYTES,
+        };
+        assert!(should_auto_download_with_policy("video", 1024, &always));
+        assert!(!should_auto_download_with_policy(
+            "video",
+            AUTO_DOWNLOAD_MAX_BYTES as i64 + 1,
+            &always
+        ));
+        let auto = AutoDownloadPolicy::default();
+        assert!(should_auto_download_with_policy("image", 1024, &auto));
+        assert!(!should_auto_download_with_policy("video", 1024, &auto));
+        assert_eq!(
+            should_auto_download("image", 1024),
+            should_auto_download_with_policy("image", 1024, &auto)
+        );
+    }
+
+    #[test]
+    fn auto_download_policy_from_settings() {
+        let (_tmp, db, _dir, _sink) = harness();
+        let conn = db.lock().unwrap();
+        assert_eq!(auto_download_policy(&conn), AutoDownloadPolicy::default());
+        conn.execute(
+            "INSERT INTO settings_kv(key, value) VALUES ('media.auto_download_mode', 'never')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(auto_download_policy(&conn).mode, AutoDownloadMode::Never);
+    }
+
+    /// T23: a chunked transport reports real 25/50/75/100 progress.
+    #[tokio::test]
+    async fn download_chunked_emits_quarter_progress() {
+        let (_tmp, db, dir, sink) = harness();
+        let plain = jpeg_bytes();
+        {
+            let conn = db.lock().unwrap();
+            index_row(
+                &conn,
+                "mid-chunk",
+                "image/jpeg",
+                plain.len() as i64,
+                "pending",
+            );
+            reference(&conn, "mid-chunk");
+        }
+        let esink = esink(&sink);
+        let mut fake = FakeTransport::serving(plain.clone());
+        fake.chunked = true;
+        let link: Arc<dyn MediaTransport> = Arc::new(fake);
+        let row = ensure_cached_with_cancel(
+            &link,
+            &db,
+            &dir,
+            &MEDIA_KEY,
+            "mid-chunk",
+            &esink,
+            &TransferCancel::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.state, "cached");
+        let prog = sink.progress();
+        let received: Vec<u64> = prog.iter().map(|p| p.1).collect();
+        let total = plain.len() as u64;
+        assert_eq!(
+            received,
+            vec![total / 4, total / 2, total * 3 / 4, total],
+            "{prog:?}"
+        );
+        for p in &prog {
+            assert_eq!(progress_percent(p.1, p.2), (p.1 * 100 / p.2) as i64);
+        }
+    }
+
+    /// T23: cancelling stops the transfer — explicit `Cancelled`, row
+    /// not cached, no ready.
+    #[tokio::test]
+    async fn download_cancel_stops_transfer() {
+        let (_tmp, db, dir, sink) = harness();
+        let plain = jpeg_bytes();
+        {
+            let conn = db.lock().unwrap();
+            index_row(
+                &conn,
+                "mid-cancel",
+                "image/jpeg",
+                plain.len() as i64,
+                "pending",
+            );
+            reference(&conn, "mid-cancel");
+        }
+        let esink = esink(&sink);
+        let mut fake = FakeTransport::serving(plain.clone());
+        fake.chunked = true;
+        let link: Arc<dyn MediaTransport> = Arc::new(fake);
+        let cancel = TransferCancel::new();
+        cancel.cancel();
+        let err =
+            ensure_cached_with_cancel(&link, &db, &dir, &MEDIA_KEY, "mid-cancel", &esink, &cancel)
+                .await
+                .unwrap_err();
+        assert_eq!(err, MediaError::Cancelled);
+        assert!(sink.readies().is_empty());
+        let conn = db.lock().unwrap();
+        assert_ne!(get_media(&conn, "mid-cancel").unwrap().state, "cached");
+    }
+
     #[test]
     fn progress_percent_folds_to_int() {
         assert_eq!(progress_percent(0, 100), 0);
@@ -878,7 +1314,9 @@ mod tests {
             reference(&conn, "mid-dl");
         }
         let esink = esink(&sink);
-        let link: Arc<dyn MediaTransport> = Arc::new(FakeTransport::serving(plain.clone()));
+        let mut fake = FakeTransport::serving(plain.clone());
+        fake.chunked = true;
+        let link: Arc<dyn MediaTransport> = Arc::new(fake);
         let row = ensure_cached(&link, &db, &dir, &MEDIA_KEY, "mid-dl", &esink)
             .await
             .unwrap();
@@ -888,10 +1326,10 @@ mod tests {
         // The bytes round-trip through the encrypted cache.
         let back = crate::store::media::load_media_file(&dir, &MEDIA_KEY, "mid-dl").unwrap();
         assert_eq!(back, plain);
-        // Progress ran 0 → n, then exactly one ready.
+        // Progress ends at n (intermediates depend on the transport),
+        // then exactly one ready.
         let prog = sink.progress();
-        assert!(prog.len() >= 2, "{prog:?}");
-        assert_eq!(prog.first().unwrap().1, 0);
+        assert!(!prog.is_empty(), "{prog:?}");
         assert_eq!(prog.last().unwrap().1, plain.len() as u64);
         assert_eq!(sink.readies(), vec!["mid-dl".to_string()]);
     }
