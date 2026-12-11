@@ -1466,6 +1466,8 @@ impl LinkDriver for WaLink {
             about: u.status.clone(),
             business_name: u.verified_name.as_ref().and_then(|v| v.name.clone()),
             picture_id: u.picture_id.clone(),
+            // T30: the peer's Meta username (bare handle, no `@`).
+            username: u.username.as_ref().map(|name| name.to_string()),
         }))
     }
 

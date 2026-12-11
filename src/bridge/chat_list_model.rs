@@ -540,7 +540,7 @@ pub fn delete_quick_reply_command(id: &str) -> Option<Command> {
 
 fn read_contact_row(conn: &Connection, key: &str) -> Option<crate::store::contacts::ContactRow> {
     conn.query_row(
-        "SELECT jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa
+        "SELECT jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa, username
          FROM contacts WHERE jid = ?1",
         [key],
         |r| {
@@ -553,6 +553,7 @@ fn read_contact_row(conn: &Connection, key: &str) -> Option<crate::store::contac
                 avatar_id: r.get(5)?,
                 blocked: r.get(6)?,
                 is_on_wa: r.get(7)?,
+                username: r.get(8)?,
             })
         },
     )

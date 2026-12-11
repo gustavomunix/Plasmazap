@@ -145,7 +145,7 @@ pub fn ensure_dm_chat(conn: &Connection, input: &str, saved_name: &str) -> Optio
             };
             if let Some(row) = conn
                 .query_row(
-                    "SELECT push_name, business_name, about, avatar_id, blocked, is_on_wa
+                    "SELECT push_name, business_name, about, avatar_id, blocked, is_on_wa, username
                      FROM contacts WHERE jid = ?1",
                     [&jid],
                     |r| {
@@ -158,6 +158,7 @@ pub fn ensure_dm_chat(conn: &Connection, input: &str, saved_name: &str) -> Optio
                             avatar_id: r.get(3)?,
                             blocked: r.get(4)?,
                             is_on_wa: r.get(5)?,
+                            username: r.get(6)?,
                         })
                     },
                 )
@@ -435,7 +436,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
     // Contacts: keep every non-empty field from either side.
     let alias_contact: Option<super::contacts::ContactRow> = conn
         .query_row(
-            "SELECT jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa
+            "SELECT jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa, username
              FROM contacts WHERE jid = ?1",
             [alias],
             |r| {
@@ -448,6 +449,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
                     avatar_id: r.get(5)?,
                     blocked: r.get(6)?,
                     is_on_wa: r.get(7)?,
+                    username: r.get(8)?,
                 })
             },
         )
@@ -455,7 +457,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
     if let Some(a) = alias_contact {
         let c: super::contacts::ContactRow = conn
             .query_row(
-                "SELECT jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa
+                "SELECT jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa, username
                  FROM contacts WHERE jid = ?1",
                 [canonical],
                 |r| {
@@ -468,6 +470,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
                         avatar_id: r.get(5)?,
                         blocked: r.get(6)?,
                         is_on_wa: r.get(7)?,
+                        username: r.get(8)?,
                     })
                 },
             )
@@ -490,6 +493,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
                 avatar_id: c.avatar_id.or(a.avatar_id),
                 blocked: c.blocked || a.blocked,
                 is_on_wa: c.is_on_wa || a.is_on_wa,
+                username: non_empty(&c.username, &a.username),
             },
         );
         if let Err(e) = conn.execute("DELETE FROM contacts WHERE jid = ?1", [alias]) {

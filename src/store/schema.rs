@@ -392,6 +392,12 @@ CREATE INDEX IF NOT EXISTS idx_calls_started ON calls(started DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages(pinned_ts DESC) WHERE pinned_ts > 0;
 ";
 
+/// V10 delta (T30): the peer's Meta username on `contacts`
+/// (reported by `get_user_info`; empty = unknown/cleared).
+pub const V10_DELTA: &str = "
+ALTER TABLE contacts ADD COLUMN username TEXT NOT NULL DEFAULT '';
+";
+
 /// Every table `V2_SCHEMA` must create (checked by `schema_v1_creates_all_tables`).
 pub const V2_TABLES: &[&str] = &[
     "account",

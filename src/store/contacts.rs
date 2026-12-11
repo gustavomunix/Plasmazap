@@ -14,6 +14,8 @@ pub struct ContactRow {
     pub avatar_id: Option<String>,
     pub blocked: bool,
     pub is_on_wa: bool,
+    /// Peer's Meta username (T30; `""` = unknown/cleared).
+    pub username: String,
 }
 
 /// Insert or replace the contact row for `contact.jid` (after
@@ -23,13 +25,13 @@ pub fn upsert_contact(conn: &rusqlite::Connection, contact: &ContactRow) {
     let jid = super::chats::resolve_canonical(conn, &contact.jid);
     if let Err(e) = conn.execute(
         "INSERT INTO contacts(jid, push_name, saved_name, business_name, about,
-            avatar_id, blocked, is_on_wa)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+            avatar_id, blocked, is_on_wa, username)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(jid) DO UPDATE SET
            push_name = excluded.push_name, saved_name = excluded.saved_name,
            business_name = excluded.business_name, about = excluded.about,
            avatar_id = excluded.avatar_id, blocked = excluded.blocked,
-           is_on_wa = excluded.is_on_wa",
+           is_on_wa = excluded.is_on_wa, username = excluded.username",
         rusqlite::params![
             jid,
             contact.push_name,
@@ -39,6 +41,7 @@ pub fn upsert_contact(conn: &rusqlite::Connection, contact: &ContactRow) {
             contact.avatar_id,
             contact.blocked,
             contact.is_on_wa,
+            contact.username,
         ],
     ) {
         log::warn!("upsert_contact failed: {e}");
@@ -55,11 +58,12 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContactRow> {
         avatar_id: r.get(5)?,
         blocked: r.get::<_, i64>(6)? != 0,
         is_on_wa: r.get::<_, i64>(7)? != 0,
+        username: r.get(8)?,
     })
 }
 
 const CONTACT_COLS: &str =
-    "jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa";
+    "jid, push_name, saved_name, business_name, about, avatar_id, blocked, is_on_wa, username";
 
 /// One contact by JID (canonicalised), or `None` when unknown.
 pub fn get_contact(conn: &rusqlite::Connection, jid: &str) -> Option<ContactRow> {

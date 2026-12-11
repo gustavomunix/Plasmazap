@@ -6,11 +6,11 @@ use rusqlite::Connection;
 use super::StoreError;
 use super::schema::{
     V2_SCHEMA, V3_DELTA, V4_DELTA, V5_DELTA, V6_DELTA, V7A_DELTA, V7B_DELTA, V7C_DELTA, V8_DELTA,
-    V9_DELTA,
+    V9_DELTA, V10_DELTA,
 };
 
 /// Current schema version stamped in `PRAGMA user_version`.
-pub const CURRENT_VERSION: i64 = 11;
+pub const CURRENT_VERSION: i64 = 12;
 
 /// Bring `conn` from any older version up to [`CURRENT_VERSION`], idempotently.
 pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
@@ -73,7 +73,12 @@ pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
     }
     if version <= 10 {
         conn.execute_batch(&format!(
-            "BEGIN;\n{V9_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
+            "BEGIN;\n{V9_DELTA}\nPRAGMA user_version = 11;\nCOMMIT;"
+        ))?;
+    }
+    if version <= 11 {
+        conn.execute_batch(&format!(
+            "BEGIN;\n{V10_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
         ))?;
     }
     Ok(())

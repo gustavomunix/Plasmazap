@@ -18,6 +18,8 @@ pub struct ContactHit {
     pub name: String,
     pub about: String,
     pub avatar_url: String,
+    /// Peer's Meta username (T30; `""` = unknown).
+    pub username: String,
 }
 
 /// The `get_user_info` fields the backend persists (about + verified
@@ -29,6 +31,8 @@ pub struct UserInfoHit {
     pub about: Option<String>,
     pub business_name: Option<String>,
     pub picture_id: Option<String>,
+    /// Peer's Meta username without `@` (T30); `Some("")` = cleared.
+    pub username: Option<String>,
 }
 
 /// Display-formatted security code: the crate's 60 digits grouped in
@@ -96,6 +100,7 @@ fn hit_from_row(
             crate::store::avatars::AvatarOwner::Contact,
             &row.jid,
         ),
+        username: row.username.clone(),
     }
 }
 
@@ -116,6 +121,9 @@ fn apply_user_info(
     }
     if let Some(business) = &info.business_name {
         row.business_name = business.clone();
+    }
+    if let Some(username) = &info.username {
+        row.username = username.clone();
     }
     if mark_on_wa {
         row.is_on_wa = true;
@@ -152,8 +160,12 @@ async fn enrich_hit(link: &Arc<dyn LinkDriver>, store: &Option<SharedDb>, jid: &
                 .filter(|b| !b.is_empty())
                 .cloned()
                 .unwrap_or_else(|| jid.to_string()),
-            about: info.and_then(|i| i.about).unwrap_or_default(),
+            about: info
+                .as_ref()
+                .and_then(|i| i.about.clone())
+                .unwrap_or_default(),
             avatar_url: String::new(),
+            username: info.and_then(|i| i.username).unwrap_or_default(),
         },
     }
 }
@@ -206,9 +218,54 @@ pub async fn security_code(link: &Arc<dyn LinkDriver>, jid: &str) -> Result<Stri
     Ok(format_security_code(&raw))
 }
 
+/// Edit the local saved (address-book) name for `jid` (T30): reads
+/// the canonical row first so push/about/business/username survive
+/// the rewrite; editing via either the LID or the PN side lands on
+/// the one canonical row. An empty (trimmed) name clears the saved
+/// name, falling display back to push/business. Local-only: no link.
+pub fn set_saved_name(store: &SharedDb, jid: &str, name: &str) -> Result<(), ErrorCode> {
+    let conn = store.lock().unwrap_or_else(|e| e.into_inner());
+    let mut row = crate::store::contacts::get_contact(&conn, jid).unwrap_or_default();
+    row.jid = jid.to_string();
+    row.saved_name = name.trim().to_string();
+    crate::store::contacts::upsert_contact(&conn, &row);
+    Ok(())
+}
+
+/// In-flight `get_user_info` refreshes (T30 dedup): opening contact
+/// info repeatedly must not fan out parallel identical pings.
+static REFRESH_INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+struct RefreshGuard(String);
+
+impl RefreshGuard {
+    fn claim(jid: &str) -> Option<Self> {
+        let set = REFRESH_INFLIGHT.get_or_init(|| std::sync::Mutex::new(Default::default()));
+        let mut set = set.lock().unwrap_or_else(|e| e.into_inner());
+        if set.insert(jid.to_string()) {
+            Some(Self(jid.to_string()))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        if let Some(set) = REFRESH_INFLIGHT.get()
+            && let Ok(mut set) = set.lock()
+        {
+            set.remove(&self.0);
+        }
+    }
+}
+
 /// Refresh one contact's about/business name from `get_user_info` and
 /// upsert it (the `ContactUpdated` ping path; see `on_contact_updated`).
-/// A fetch failure leaves the stored row untouched.
+/// A fetch failure leaves the stored row untouched. Concurrent
+/// refreshes of the same JID dedup to the one in-flight call (T30);
+/// a duplicate returns `Ok` without touching the link.
 pub async fn refresh_about(
     link: &Arc<dyn LinkDriver>,
     store: &Option<SharedDb>,
@@ -216,6 +273,10 @@ pub async fn refresh_about(
 ) -> Result<(), ErrorCode> {
     let Some(db) = store else {
         return Ok(());
+    };
+    let _guard = match RefreshGuard::claim(jid) {
+        Some(guard) => guard,
+        None => return Ok(()),
     };
     let info = link
         .user_info(jid.to_string())
@@ -305,6 +366,8 @@ mod tests {
         phone_queries: Mutex<Vec<String>>,
         username_queries: Mutex<Vec<String>>,
         fail_link: Mutex<bool>,
+        info_calls: Mutex<usize>,
+        info_delay: Mutex<bool>,
     }
 
     #[async_trait]
@@ -353,6 +416,10 @@ mod tests {
             Ok(self.usernames.lock().unwrap().get(&username).cloned())
         }
         async fn user_info(&self, jid: String) -> Result<Option<UserInfoHit>, String> {
+            *self.info_calls.lock().unwrap() += 1;
+            if *self.info_delay.lock().unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
             Ok(self.infos.lock().unwrap().get(&jid).cloned())
         }
         async fn security_code(&self, _jid: String) -> Result<String, String> {
@@ -377,6 +444,7 @@ mod tests {
                 about: Some("hey there".to_string()),
                 business_name: Some("Ann Biz".to_string()),
                 picture_id: None,
+                username: None,
             },
         );
         let link: Arc<dyn LinkDriver> = fake.clone();
@@ -581,5 +649,98 @@ mod tests {
         // redelivery of the first.
         assert!(on_identity_change(&curr_only, &db).is_some());
         assert!(on_identity_change(&curr_only, &db).is_none());
+    }
+
+    // -- T30: username / saved_name / refresh dedup -------------------------
+
+    #[tokio::test]
+    async fn enrich_persists_username_and_hit_carries_it() {
+        let (_dir, db) = open_store();
+        let fake = Arc::new(FakeContacts::default());
+        fake.registered.lock().unwrap().insert(PN.to_string(), true);
+        fake.infos.lock().unwrap().insert(
+            PN.to_string(),
+            UserInfoHit {
+                about: Some("hey".to_string()),
+                username: Some("ann.smith".to_string()),
+                ..UserInfoHit::default()
+            },
+        );
+        let link: Arc<dyn LinkDriver> = fake;
+        let hits = search_contacts(&link, &Some(db.clone()), "5511987654321")
+            .await
+            .expect("phone search");
+        assert_eq!(hits[0].username, "ann.smith");
+        let conn = db.lock().unwrap();
+        assert_eq!(get_contact(&conn, PN).expect("row").username, "ann.smith");
+    }
+
+    #[test]
+    fn set_saved_name_preserves_push_about_and_round_trips_lid_pn() {
+        let (_dir, db) = open_store();
+        let lid = "998877665544@lid";
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO jid_alias(alias, canonical) VALUES (?1, ?2)",
+                rusqlite::params![lid, PN],
+            )
+            .unwrap();
+            upsert_contact(
+                &conn,
+                &ContactRow {
+                    jid: PN.to_string(),
+                    push_name: "Ann Push".to_string(),
+                    about: "local about".to_string(),
+                    ..ContactRow::default()
+                },
+            );
+        }
+        // Edit through the LID side: lands on the canonical PN row,
+        // preserving push_name/about.
+        set_saved_name(&db, lid, "Annie").expect("set saved name");
+        let conn = db.lock().unwrap();
+        let row = get_contact(&conn, PN).expect("pn row");
+        assert_eq!(row.saved_name, "Annie");
+        assert_eq!(row.push_name, "Ann Push");
+        assert_eq!(row.about, "local about");
+        // And reads back through the LID side too.
+        assert_eq!(
+            get_contact(&conn, lid).expect("lid row").saved_name,
+            "Annie"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_about_dedups_concurrent_inflight_calls() {
+        let (_dir, db) = open_store();
+        let fake = Arc::new(FakeContacts::default());
+        *fake.info_delay.lock().unwrap() = true;
+        fake.infos.lock().unwrap().insert(
+            PN.to_string(),
+            UserInfoHit {
+                about: Some("fresh".to_string()),
+                ..UserInfoHit::default()
+            },
+        );
+        let link: Arc<dyn LinkDriver> = fake.clone();
+        let store_a = Some(db.clone());
+        let store_b = Some(db.clone());
+        let (r1, r2) = tokio::join!(
+            refresh_about(&link, &store_a, PN),
+            refresh_about(&link, &store_b, PN),
+        );
+        r1.expect("first refresh");
+        r2.expect("second refresh");
+        assert_eq!(
+            *fake.info_calls.lock().unwrap(),
+            1,
+            "concurrent refresh must dedup to one link call"
+        );
+        // After completion the dedup slot is free again.
+        refresh_about(&link, &Some(db.clone()), PN)
+            .await
+            .expect("third refresh");
+        assert_eq!(*fake.info_calls.lock().unwrap(), 2);
     }
 }
