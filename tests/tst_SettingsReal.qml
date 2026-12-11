@@ -143,7 +143,7 @@ TestCase {
         _retain.push(win);
         wait(80);
         const page = win.page;
-        const fake = Qt.createQmlObject("import QtQuick; QtObject { property var calls: []; function setting(c) { return c === 'last' ? 'contacts' : 'all'; } function setSetting(c, v) { calls.push([c, v]); } function settingAvailable(c) { return c !== 'groupadd'; } function validValues(c) { return ['all', 'contacts', 'none']; } }", page);
+        const fake = Qt.createQmlObject("import QtQuick; QtObject { property var calls: []; function setting(c) { return c === 'last' ? 'contacts' : 'all'; } function setSetting(c, v) { calls.push([c, v]); } function settingAvailable(c) { return c !== 'groupadd'; } function validValues(c) { return 'all,contacts,none'; } }", page);
         page.backendModel = fake;
         page.syncSettings();
         wait(40);

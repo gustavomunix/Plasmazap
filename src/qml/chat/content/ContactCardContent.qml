@@ -7,8 +7,10 @@ import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 
-ColumnLayout {
+Item {
     id: root
+    implicitWidth: cardLayout.implicitWidth
+    implicitHeight: cardLayout.implicitHeight
 
     property string displayName: ""
     // Phone lines from the vCard (`richData.phones`).
@@ -18,8 +20,6 @@ ColumnLayout {
     // Bundled cards (`richData.vcards`: [{name, phones}]); when set
     // each card renders its own name + phone lines (T46 multi-vCard).
     property var vcards: []
-
-    spacing: Kirigami.Units.smallSpacing
 
     // T54: tapping the card opens that contact's chat (JID derived
     // from the first phone number's digits).
@@ -35,17 +35,10 @@ ColumnLayout {
         return digits !== "" ? digits + "@s.whatsapp.net" : "";
     }
 
-    MouseArea {
-        objectName: "contactCardTapArea"
+    ColumnLayout {
+        id: cardLayout
         anchors.fill: parent
-        cursorShape: Qt.PointingHandCursor
-        Accessible.name: i18nc("@info:accessibility", "Open chat with this contact")
-        onClicked: {
-            const jid = root.firstPhoneJid();
-            if (jid !== "")
-                root.openRequested(jid);
-        }
-    }
+        spacing: Kirigami.Units.smallSpacing
 
     RowLayout {
         Layout.fillWidth: true
@@ -125,5 +118,18 @@ ColumnLayout {
         font: Kirigami.Theme.smallFont
         color: Kirigami.Theme.disabledTextColor
         text: i18nc("@info", "+ %1 more contacts", root.extraCount)
+    }
+    }
+
+    MouseArea {
+        objectName: "contactCardTapArea"
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        Accessible.name: i18nc("@info:accessibility", "Open chat with this contact")
+        onClicked: {
+            const jid = root.firstPhoneJid();
+            if (jid !== "")
+                root.openRequested(jid);
+        }
     }
 }

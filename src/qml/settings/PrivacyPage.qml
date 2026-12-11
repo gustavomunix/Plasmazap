@@ -76,7 +76,9 @@ FormCard.FormCardPage {
         readonly property int count: innerCombo.count
         readonly property var valueList: {
             if (combo.backendModel && typeof combo.backendModel.validValues === "function") {
-                const values = combo.backendModel.validValues(combo.category) || [];
+                // Real bridge returns a CSV string; fakes may return arrays.
+                const raw = combo.backendModel.validValues(combo.category);
+                const values = Array.isArray(raw) ? raw : String(raw || "").split(",").filter(v => v !== "");
                 if (values.length > 0)
                     return values.map(v => ({ display: combo.labelFor(v), value: v }));
             }
