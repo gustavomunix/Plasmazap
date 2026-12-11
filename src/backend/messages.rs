@@ -440,6 +440,28 @@ pub enum Command {
         name: String,
         address: String,
     },
+    /// T40: place a 1:1 call (audio, or video-kind signaling).
+    PlaceCall {
+        peer: String,
+        video: bool,
+    },
+    /// T40: answer a ringing call.
+    AcceptCall {
+        call_id: String,
+    },
+    /// T40: refuse a ringing call.
+    DeclineCall {
+        call_id: String,
+    },
+    /// T40: hang up (writes the conversation log row when possible).
+    EndCall {
+        call_id: String,
+    },
+    /// T40: mute/unmute the microphone of a live call.
+    SetCallMuted {
+        call_id: String,
+        muted: bool,
+    },
     /// T39: pin/unpin one message in `chat`.
     PinMessage {
         chat: String,
@@ -837,6 +859,16 @@ pub enum ModelDelta {
     /// deduped in the store); bridges surface one tappable notice.
     IdentityChanged {
         jid: String,
+    },
+    /// T40: live call snapshot for the calls overlay (`ended` clears it).
+    CallChanged {
+        call_id: String,
+        peer: String,
+        phase: String,
+        video: bool,
+        muted: bool,
+        roster: Vec<String>,
+        ended: bool,
     },
 }
 

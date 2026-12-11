@@ -102,6 +102,9 @@ struct ActiveEvents {
 pub struct WaLink {
     handle: Mutex<Option<BotHandle>>,
     events: std::sync::Mutex<Option<ActiveEvents>>,
+    /// T40: the one shared voip facade per link (offers in the event
+    /// consumer and call commands in the actor must meet in one registry).
+    voip_facade_slot: Arc<std::sync::Mutex<Option<Arc<super::calls::VoipFacade>>>>,
 }
 
 impl WaLink {
@@ -117,6 +120,61 @@ impl WaLink {
     pub async fn voip_link(&self) -> Option<Arc<dyn super::calls::VoipLink>> {
         let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
         Some(Arc::new(super::calls::ClientVoipLink::new(client)))
+    }
+
+    /// T40: cached shared facade (created once per link lifetime).
+    pub async fn voip_facade(&self) -> Option<Arc<super::calls::VoipFacade>> {
+        {
+            let slot = self
+                .voip_facade_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = slot.as_ref() {
+                return Some(f.clone());
+            }
+        }
+        let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
+        let facade = Arc::new(super::calls::VoipFacade::new(Arc::new(
+            super::calls::ClientVoipLink::new(client),
+        )));
+        let mut slot = self
+            .voip_facade_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(slot.get_or_insert(facade).clone())
+    }
+}
+
+/// T40: get-or-create the shared facade inside the event consumer
+/// (which owns a `Client`, not the `BotHandle`).
+fn ensure_voip_facade(
+    slot: &Arc<std::sync::Mutex<Option<Arc<super::calls::VoipFacade>>>>,
+    client: &Arc<Client>,
+) -> Arc<super::calls::VoipFacade> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(|| {
+            Arc::new(super::calls::VoipFacade::new(Arc::new(
+                super::calls::ClientVoipLink::new(client.clone()),
+            )))
+        })
+        .clone()
+}
+
+/// T40: snapshot delta for one registry entry (mirrors the actor's).
+fn call_snapshot_delta(info: &super::calls::CallInfo) -> ModelDelta {
+    ModelDelta::CallChanged {
+        call_id: info.call_id.clone(),
+        peer: info.peer.clone(),
+        phase: match info.phase {
+            super::calls::CallPhase::Outgoing => "outgoing".to_string(),
+            super::calls::CallPhase::Incoming => "incoming".to_string(),
+            super::calls::CallPhase::Active => "active".to_string(),
+        },
+        video: info.kind.is_video(),
+        muted: info.muted,
+        roster: info.roster.clone(),
+        ended: false,
     }
 }
 
@@ -268,6 +326,7 @@ impl LinkDriver for WaLink {
         // Task 22: clone for the crate-event consumer below (the wave-4
         // `on_<event>` stubs read the same store the hooks write).
         let shared_events = shared.clone();
+        let voip_slot_events = self.voip_facade_slot.clone();
         let hooks = Arc::new(IntakeHooks::new());
         hooks.set_db(shared).await;
         let mut builder = Bot::builder()
@@ -327,6 +386,19 @@ impl LinkDriver for WaLink {
                     }
                     Event::NewsletterLiveUpdate(ev) => {
                         crate::backend::newsletter::on_newsletter_live_update(ev, &shared_events)
+                    }
+                    Event::IncomingCall(ic) => {
+                        let facade = ensure_voip_facade(&voip_slot_events, &client);
+                        facade
+                            .on_offer_call((**ic).clone())
+                            .and_then(|admission| {
+                                use super::calls::Admission;
+                                match admission {
+                                    Admission::Refused => None,
+                                    _ => facade.info(&ic.action.call_id().to_string()),
+                                }
+                            })
+                            .map(|info| call_snapshot_delta(&info))
                     }
                     Event::IdentityChange(ev) => {
                         crate::backend::contacts::on_identity_change(ev, &shared_events)
@@ -1619,6 +1691,11 @@ impl LinkDriver for WaLink {
     async fn status_link(&self) -> Option<Arc<dyn super::status::StatusLink>> {
         let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
         Some(Arc::new(super::status::ClientStatusLink::new(client)))
+    }
+
+    /// T40: delegate to the inherent cached-facade accessor.
+    async fn voip_facade(&self) -> Option<Arc<super::calls::VoipFacade>> {
+        WaLink::voip_facade(self).await
     }
 
     /// Block a user on the phone (Task 29) over

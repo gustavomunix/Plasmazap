@@ -141,6 +141,12 @@ pub trait LinkDriver: Send + Sync {
     async fn send_link(&self) -> Option<Arc<dyn super::send::SendLink>> {
         None
     }
+    /// T40: the shared live voip facade (one registry per session, so
+    /// offers ringing in `session.rs` and commands here agree). `None`
+    /// (default) while no link runs — call commands fail explicitly.
+    async fn voip_facade(&self) -> Option<Arc<super::calls::VoipFacade>> {
+        None
+    }
     /// Live status path (Task 23 fix round): the
     /// [`StatusLink`](super::status::StatusLink) driving
     /// `Client::status()` posts/revokes and status mutes; `None` (default)
@@ -689,6 +695,21 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::Receiver<Command>) {
                     actor
                         .run_msg_op(chat, target_id, MsgOp::Star { starred })
                         .await;
+                }
+                Some(Command::PlaceCall { peer, video }) => {
+                    actor.run_call_place(peer, video).await;
+                }
+                Some(Command::AcceptCall { call_id }) => {
+                    actor.run_call_accept(call_id).await;
+                }
+                Some(Command::DeclineCall { call_id }) => {
+                    actor.run_call_decline(call_id).await;
+                }
+                Some(Command::EndCall { call_id }) => {
+                    actor.run_call_end(call_id).await;
+                }
+                Some(Command::SetCallMuted { call_id, muted }) => {
+                    actor.run_call_set_muted(call_id, muted).await;
                 }
                 Some(Command::PinMessage {
                     chat,
@@ -2914,6 +2935,115 @@ impl Actor {
                 _ => ErrorCode::Link,
             };
             self.error(code, e.to_string());
+        }
+    }
+
+    /// T40: snapshot delta for the calls overlay.
+    fn call_delta(info: &super::calls::CallInfo, ended: bool) -> ModelDelta {
+        ModelDelta::CallChanged {
+            call_id: info.call_id.clone(),
+            peer: info.peer.clone(),
+            phase: match info.phase {
+                super::calls::CallPhase::Outgoing => "outgoing".to_string(),
+                super::calls::CallPhase::Incoming => "incoming".to_string(),
+                super::calls::CallPhase::Active => "active".to_string(),
+            },
+            video: info.kind.is_video(),
+            muted: info.muted,
+            roster: info.roster.clone(),
+            ended,
+        }
+    }
+
+    async fn voip_facade(&self) -> Option<Arc<super::calls::VoipFacade>> {
+        self.deps.link.voip_facade().await
+    }
+
+    async fn run_call_place(&self, peer: String, video: bool) {
+        let Some(facade) = self.voip_facade().await else {
+            self.error(ErrorCode::Link, "calls need a live link");
+            return;
+        };
+        match facade.place(&peer, video).await {
+            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&info, false))),
+            Err(e) => self.error(ErrorCode::Link, e.to_string()),
+        }
+    }
+
+    async fn run_call_accept(&self, call_id: String) {
+        let Some(facade) = self.voip_facade().await else {
+            self.error(ErrorCode::Link, "calls need a live link");
+            return;
+        };
+        match facade.accept(&call_id).await {
+            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&info, false))),
+            Err(e) => self.error(ErrorCode::Link, e.to_string()),
+        }
+    }
+
+    async fn run_call_decline(&self, call_id: String) {
+        let Some(facade) = self.voip_facade().await else {
+            self.error(ErrorCode::Link, "calls need a live link");
+            return;
+        };
+        match facade.decline(&call_id).await {
+            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&info, true))),
+            Err(e) => self.error(ErrorCode::Link, e.to_string()),
+        }
+    }
+
+    async fn run_call_set_muted(&self, call_id: String, muted: bool) {
+        let Some(facade) = self.voip_facade().await else {
+            self.error(ErrorCode::Link, "calls need a live link");
+            return;
+        };
+        match facade.set_muted(&call_id, muted).await {
+            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&info, false))),
+            Err(e) => self.error(ErrorCode::Link, e.to_string()),
+        }
+    }
+
+    async fn run_call_end(&self, call_id: String) {
+        let Some(facade) = self.voip_facade().await else {
+            self.error(ErrorCode::Link, "calls need a live link");
+            return;
+        };
+        let Some(info) = facade.info(&call_id) else {
+            self.error(ErrorCode::Link, format!("unknown call {call_id}"));
+            return;
+        };
+        // Hang up first, then write the conversation log row (T32)
+        // with no connection guard held across the await.
+        let finished = facade.end(&call_id).await;
+        if finished.is_ok()
+            && let Some(db) = &self.db
+        {
+            let now = super::calls::now_secs_pub();
+            let outcome = match info.phase {
+                super::calls::CallPhase::Active => {
+                    super::calls::CallOutcome::Completed((now - info.started_at).max(0) as u32)
+                }
+                super::calls::CallPhase::Outgoing => super::calls::CallOutcome::Missed,
+                super::calls::CallPhase::Incoming => super::calls::CallOutcome::Declined,
+            };
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::store::calls::record_call(
+                &conn,
+                &crate::store::calls::CallRow {
+                    id: info.call_id.clone(),
+                    peer: info.peer.clone(),
+                    group: info.group.clone(),
+                    video: info.kind.is_video(),
+                    direction: if info.outgoing { "out" } else { "in" }.to_string(),
+                    outcome: outcome.store_outcome().to_string(),
+                    started: info.started_at,
+                    duration: i64::from(outcome.duration_secs()),
+                },
+            );
+        }
+        match finished {
+            Ok(_) => self.emit(DomainEvent::Delta(Self::call_delta(&info, true))),
+            Err(e) => self.error(ErrorCode::Link, e.to_string()),
         }
     }
 

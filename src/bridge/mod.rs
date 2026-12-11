@@ -2,6 +2,7 @@
 pub mod app_controller;
 pub mod bots_model;
 pub mod business_model;
+pub mod calls_model;
 pub mod chat_list_model;
 pub mod contact_model;
 pub mod desktop;

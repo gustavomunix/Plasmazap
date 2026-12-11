@@ -369,6 +369,8 @@ fn status_row_from_parts(
         expired: false,
         seen: false,
         recipients: Vec::new(),
+        background_argb: 0,
+        font: 0,
     })
 }
 
@@ -597,6 +599,8 @@ pub async fn run_status_command(
                         expired: false,
                         seen: false,
                         recipients: stored_recipients,
+                        background_argb,
+                        font,
                     },
                 );
             }
@@ -645,6 +649,7 @@ pub async fn run_status_command(
                         expired: false,
                         seen: false,
                         recipients: stored_recipients,
+                        ..Default::default()
                     },
                 );
             }
@@ -693,6 +698,7 @@ pub async fn run_status_command(
                         expired: false,
                         seen: false,
                         recipients: stored_recipients,
+                        ..Default::default()
                     },
                 );
             }

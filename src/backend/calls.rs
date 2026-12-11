@@ -64,6 +64,8 @@ pub struct CallInfo {
     /// Unix seconds when the call last entered its current phase
     /// (ringing for `Incoming`/`Outgoing`, connect time for `Active`).
     pub started_at: i64,
+    /// T40: microphone muted on this device.
+    pub muted: bool,
 }
 
 /// What became of an offer handed to [`VoipFacade::on_offer`] (WN
@@ -237,6 +239,10 @@ pub trait VoipLink: Send + Sync {
     /// Hand a freshly parsed offer to the link so `accept`/`decline` can
     /// drive it. Default: the link keeps no crate call objects (fakes).
     fn note_incoming(&self, _incoming: IncomingCall) {}
+    /// T40: mute/unmute the mic. Default: honest unsupported.
+    async fn set_muted(&self, _call_id: &str, _muted: bool) -> Result<(), CallError> {
+        Err(CallError::Unsupported("mute is not wired on this link"))
+    }
 }
 
 /// Offline [`VoipLink`]: every verb fails as [`CallError::Link`], so the
@@ -395,6 +401,22 @@ impl VoipLink for ClientVoipLink {
         let call_id = incoming.action.call_id().to_string();
         Self::lock(&self.pending_incoming).insert(call_id, incoming);
     }
+
+    async fn set_muted(&self, call_id: &str, muted: bool) -> Result<(), CallError> {
+        let handle = Self::lock(&self.handles)
+            .get(call_id)
+            .cloned()
+            .ok_or_else(|| CallError::UnknownCall(call_id.to_string()))?;
+        handle
+            .set_muted(muted)
+            .await
+            .map_err(|e| CallError::Link(e.to_string()))
+    }
+}
+
+/// T40: wall-clock seconds for the actor's call-log duration math.
+pub fn now_secs_pub() -> i64 {
+    now_secs()
 }
 
 fn now_secs() -> i64 {
@@ -569,6 +591,17 @@ impl VoipFacade {
     /// [`CallPhase::Outgoing`] and a [`CallEvent::Placed`] is emitted.
     /// Placing while a call is already up is [`CallError::Busy`], never a
     /// silent replacement.
+    /// T40: mute/unmute the live call and stamp the registry copy.
+    pub async fn set_muted(&self, call_id: &str, muted: bool) -> Result<CallInfo, CallError> {
+        self.link.set_muted(call_id, muted).await?;
+        let mut state = Self::lock(&self.state);
+        let info = state
+            .find_mut(call_id)
+            .ok_or_else(|| CallError::UnknownCall(call_id.to_string()))?;
+        info.muted = muted;
+        Ok(info.clone())
+    }
+
     pub async fn place(&self, peer: &str, video: bool) -> Result<CallInfo, CallError> {
         if peer.trim().is_empty() {
             return Err(CallError::InvalidPeer);
@@ -592,6 +625,7 @@ impl VoipFacade {
             transaction_id: None,
             roster: Vec::new(),
             started_at: now_secs(),
+            muted: false,
         };
         Self::lock(&self.state).stage = Some(info.clone());
         self.emit(CallEvent::Placed(info.clone()));
@@ -624,6 +658,7 @@ impl VoipFacade {
             transaction_id: offer.transaction_id,
             roster: offer.roster,
             started_at: now_secs(),
+            muted: false,
         };
         if state.stage.is_none() {
             state.stage = Some(info.clone());

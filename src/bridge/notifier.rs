@@ -52,6 +52,12 @@ pub struct NotificationPayload {
     pub body: String,
     pub muted: bool,
     pub locked: bool,
+    /// T40: mention-of-me fired this (title carries "Mentioned in …").
+    pub is_mention: bool,
+    /// T40: per-conversation tag (the chat JID) for grouping popups.
+    pub tag: String,
+    pub msg_id: String,
+    pub sender: String,
 }
 
 /// Map one inbound message to a notification, or `None` when it must stay
@@ -74,11 +80,24 @@ pub fn notification_for_message(
             open_focused: false,
             locked,
         },
-        false,
+        msg.is_mention,
     ) {
         return None;
     }
-    let title = names::resolve_display_name(conn, &msg.chat);
+    let archived: bool = conn
+        .query_row(
+            "SELECT archived FROM chats WHERE jid = ?1",
+            [&msg.chat],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    let chat_name = names::resolve_display_name(conn, &msg.chat);
+    let title = if msg.is_mention && (muted || archived) {
+        format!("Mentioned in {chat_name}")
+    } else {
+        chat_name
+    };
     let preview = names::one_line_preview(&msg.body);
     let mut body = if preview.trim().is_empty() {
         names::media_label(&msg.kind)
@@ -96,6 +115,10 @@ pub fn notification_for_message(
         body,
         muted,
         locked,
+        is_mention: msg.is_mention,
+        tag: msg.chat.clone(),
+        msg_id: msg.msg_id.clone(),
+        sender: msg.sender.clone(),
     })
 }
 
@@ -164,6 +187,8 @@ pub fn notify_candidates(messages: &[ReceivedMessage]) -> Vec<&ReceivedMessage> 
 
 #[derive(Default)]
 pub struct NotifierBridgeRust {
+    /// T40 dedupe of already-announced `(chat, id, sender)` popups.
+    seen_notifications: std::collections::HashSet<(String, String, String)>,
     /// Reused handle for the published database (M-I11): configured
     /// from `store::active_db` per announce; same-database announces
     /// ride the shared slot instead of paying `open_p1` per batch.
@@ -223,6 +248,14 @@ impl qobject::NotifierBridge {
             let Some(payload) = notification_for_message(conn, msg, now) else {
                 continue;
             };
+            if !claim_notification(
+                &mut self.as_mut().rust_mut().seen_notifications,
+                &payload.chat,
+                &payload.msg_id,
+                &payload.sender,
+            ) {
+                continue;
+            }
             self.as_mut().message_arrived(
                 QString::from(&payload.chat),
                 QString::from(&payload.title),
@@ -248,6 +281,16 @@ pub struct ChatNotifyState {
 /// Suppressed when the chat is open+focused or locked; a locked chat never
 /// fires (not even on mention — the preview would leak content past the
 /// lock); a muted chat fires only on mention.
+/// T40: claim one `(chat, id, sender)` notification; `false` on replay.
+pub fn claim_notification(
+    seen: &mut std::collections::HashSet<(String, String, String)>,
+    chat: &str,
+    msg_id: &str,
+    sender: &str,
+) -> bool {
+    seen.insert((chat.to_string(), msg_id.to_string(), sender.to_string()))
+}
+
 pub fn should_notify(state: &ChatNotifyState, is_mention: bool) -> bool {
     if state.open_focused || state.locked {
         return false;
@@ -505,5 +548,45 @@ mod tests {
             qml.contains("notifyMessage"),
             "handler must fire Notifier.notifyMessage"
         );
+    }
+    #[test]
+    fn t40_muted_mention_fires_with_mention_title_others_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(
+            &dir.path().join("app.db"),
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        )
+        .unwrap();
+        crate::store::chats::upsert_chat(
+            &conn,
+            &crate::store::chats::ChatRow {
+                jid: "g@g.us".into(),
+                kind: "group".into(),
+                name: "Group".into(),
+                muted_until: i64::MAX,
+                ..Default::default()
+            },
+        );
+        let mut mention = inbound("g@g.us", "@me hello");
+        mention.is_mention = true;
+        let payload =
+            notification_for_message(&conn, &mention, 1_700_000_000).expect("muted mention fires");
+        assert!(payload.is_mention);
+        assert_eq!(payload.title, "Mentioned in Group");
+        assert_eq!(payload.tag, "g@g.us");
+        let plain = inbound("g@g.us", "hello");
+        assert!(
+            notification_for_message(&conn, &plain, 1_700_000_000).is_none(),
+            "muted without mention stays silent"
+        );
+    }
+
+    #[test]
+    fn t40_replayed_notification_claimed_once() {
+        let mut seen: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::new();
+        assert!(claim_notification(&mut seen, "c@x", "M1", "a@x"));
+        assert!(!claim_notification(&mut seen, "c@x", "M1", "a@x"));
+        assert!(claim_notification(&mut seen, "c@x", "M1", "b@x"));
     }
 }

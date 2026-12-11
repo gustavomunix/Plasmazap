@@ -38,6 +38,9 @@ pub struct StatusRow {
     pub expired: bool,
     pub seen: bool,
     pub recipients: Vec<String>,
+    /// T40 text-status style (0 = unknown/not a text status).
+    pub background_argb: u32,
+    pub font: i32,
 }
 
 /// Per-sender rollup of the active statuses (Updates list sections).
@@ -99,6 +102,48 @@ pub fn ensure_recipients_column(conn: &Connection) {
 fn ensure_status_columns(conn: &Connection) {
     ensure_seen_column(conn);
     ensure_recipients_column(conn);
+    ensure_style_columns(conn);
+}
+
+/// T40: idempotent `background_argb`/`font` columns (same pattern).
+pub fn ensure_style_columns(conn: &Connection) {
+    for (name, ddl) in [
+        (
+            "background_argb",
+            "ALTER TABLE statuses ADD COLUMN background_argb INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "font",
+            "ALTER TABLE statuses ADD COLUMN font INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        let has: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('statuses') WHERE name = ?1)",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has && let Err(e) = conn.execute(ddl, []) {
+            log::warn!("ensure_style_columns({name}) failed: {e}");
+        }
+    }
+}
+
+/// T40: record the received/posted text-status style for `status_id`.
+pub fn set_status_style(
+    conn: &Connection,
+    status_id: &str,
+    background_argb: u32,
+    font: i32,
+) -> bool {
+    ensure_status_columns(conn);
+    conn.execute(
+        "UPDATE statuses SET background_argb = ?1, font = ?2 WHERE status_id = ?3",
+        rusqlite::params![background_argb, font, status_id],
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
 }
 
 fn split_recipients(joined: &str) -> Vec<String> {
@@ -123,10 +168,12 @@ fn row_from(r: &rusqlite::Row<'_>) -> Result<StatusRow, rusqlite::Error> {
         expired: r.get::<_, i64>(8)? != 0,
         seen: r.get::<_, i64>(9)? != 0,
         recipients: split_recipients(&r.get::<_, String>(10)?),
+        background_argb: r.get::<_, i64>(11)? as u32,
+        font: r.get::<_, i64>(12)? as i32,
     })
 }
 
-const STATUS_COLS: &str = "status_id, sender_jid, ts_ms, kind, body, media_id, privacy, revoked, expired, seen, recipients";
+const STATUS_COLS: &str = "status_id, sender_jid, ts_ms, kind, body, media_id, privacy, revoked, expired, seen, recipients, background_argb, font";
 
 /// Insert or refresh one status by id. `seen`, `revoked`, and `expired`
 /// never regress on replay (a redelivered insert cannot un-see, un-expire,
@@ -137,7 +184,7 @@ pub fn upsert_status(conn: &Connection, row: &StatusRow) -> bool {
     ensure_status_columns(conn);
     let out = conn.execute(
         &format!(
-            "INSERT INTO statuses({STATUS_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            "INSERT INTO statuses({STATUS_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(status_id) DO UPDATE SET
                sender_jid = excluded.sender_jid,
                ts_ms = excluded.ts_ms,
@@ -150,7 +197,13 @@ pub fn upsert_status(conn: &Connection, row: &StatusRow) -> bool {
                seen = MAX(statuses.seen, excluded.seen),
                recipients = CASE WHEN excluded.recipients <> ''
                                  THEN excluded.recipients
-                                 ELSE statuses.recipients END"
+                                 ELSE statuses.recipients END,
+               background_argb = CASE WHEN excluded.background_argb <> 0
+                                 THEN excluded.background_argb
+                                 ELSE statuses.background_argb END,
+               font = CASE WHEN excluded.font <> 0
+                                 THEN excluded.font
+                                 ELSE statuses.font END"
         ),
         rusqlite::params![
             row.status_id,
@@ -164,6 +217,8 @@ pub fn upsert_status(conn: &Connection, row: &StatusRow) -> bool {
             row.expired as i64,
             row.seen as i64,
             row.recipients.join(","),
+            row.background_argb,
+            row.font,
         ],
     );
     match out {
@@ -427,6 +482,7 @@ mod tests {
             expired: false,
             seen: false,
             recipients: Vec::new(),
+            ..Default::default()
         }
     }
 

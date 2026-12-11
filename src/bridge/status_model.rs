@@ -33,6 +33,10 @@ pub const ROLE_MEDIA_URL: i32 = 262;
 pub const ROLE_TS_MS: i32 = 263;
 pub const ROLE_SEEN: i32 = 264;
 pub const ROLE_MUTED: i32 = 265;
+/// T40: text-status background (ARGB; 0 = unknown/non-text).
+pub const ROLE_BACKGROUND_ARGB: i32 = 266;
+/// T40: text-status font index (0 = unknown/default).
+pub const ROLE_FONT: i32 = 267;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -55,6 +59,8 @@ pub struct StatusRowView {
     pub seen: bool,
     pub muted: bool,
     pub is_own: bool,
+    pub background_argb: u32,
+    pub font: i32,
 }
 
 fn media_url(conn: &Connection, row: &StatusRow) -> String {
@@ -75,6 +81,35 @@ fn media_url(conn: &Connection, row: &StatusRow) -> String {
 /// successful no-op in the store, and stays `true`).
 pub fn apply_mark_seen(conn: &Connection, sender_jid: &str) -> bool {
     status::mark_sender_seen(conn, sender_jid)
+}
+
+/// T40: mark exactly one segment seen; returns rows newly marked.
+pub fn apply_mark_seen_segment(conn: &Connection, status_id: &str) -> usize {
+    status::mark_seen(conn, &[status_id.to_string()])
+}
+
+/// T40: status reply goes to the sender's DM quoting the status stanza
+/// — never to `status@broadcast` (refused here).
+pub fn status_reply_command(
+    sender_jid: &str,
+    status_id: &str,
+    text: &str,
+    req_id: u64,
+) -> Option<Command> {
+    let body = text.trim();
+    if body.is_empty()
+        || sender_jid.is_empty()
+        || sender_jid == "status@broadcast"
+        || status_id.is_empty()
+    {
+        return None;
+    }
+    Some(Command::SendText {
+        req_id,
+        chat: sender_jid.to_string(),
+        body: body.to_string(),
+        quoted_id: Some(status_id.to_string()),
+    })
 }
 
 /// Plain-data status rows: active statuses at `now_ms`, self section
@@ -146,6 +181,8 @@ impl StatusListState {
                 ts_ms: row.ts_ms,
                 seen: row.seen,
                 muted,
+                background_argb: row.background_argb,
+                font: row.font,
                 is_own: own.contains(&crate::store::chats::resolve_canonical(conn, &sender)),
             });
         }
@@ -177,6 +214,8 @@ impl StatusListState {
             ROLE_TS_MS => Cell::Int(view.ts_ms),
             ROLE_SEEN => Cell::Bool(view.seen),
             ROLE_MUTED => Cell::Bool(view.muted),
+            ROLE_BACKGROUND_ARGB => Cell::Int(view.background_argb as i64),
+            ROLE_FONT => Cell::Int(view.font as i64),
             _ => Cell::Text(String::new()),
         }
     }
@@ -223,6 +262,8 @@ impl StatusListState {
                         "mediaUrl": v.media_url,
                         "tsMs": v.ts_ms,
                         "seen": v.seen,
+                        "backgroundArgb": v.background_argb,
+                        "font": v.font,
                     })).collect::<Vec<_>>(),
                 }))
             })
@@ -369,6 +410,17 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "markSeen"]
         fn mark_seen(self: Pin<&mut StatusModel>, sender_jid: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "markSeenSegment"]
+        fn mark_seen_segment(self: Pin<&mut StatusModel>, status_id: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "sendStatusReply"]
+        fn send_status_reply(
+            self: Pin<&mut StatusModel>,
+            sender_jid: &QString,
+            status_id: &QString,
+            text: &QString,
+        ) -> bool;
         /// Task 24: per-sender rollup JSON (see
         /// [`super::StatusListState::senders_json`]).
         #[qinvokable]
@@ -678,6 +730,38 @@ impl qobject::StatusModel {
         true
     }
 
+    fn mark_seen_segment(mut self: Pin<&mut Self>, status_id: &QString) -> bool {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return false;
+        };
+        // SAFETY: same cached-handle contract as `mark_seen`.
+        let conn: &Connection = unsafe { &*ptr };
+        if apply_mark_seen_segment(conn, &status_id.to_string()) == 0 {
+            return false;
+        }
+        self.as_mut().reload_reset(conn);
+        true
+    }
+
+    fn send_status_reply(
+        self: Pin<&mut Self>,
+        sender_jid: &QString,
+        status_id: &QString,
+        text: &QString,
+    ) -> bool {
+        let _ = self;
+        match status_reply_command(
+            &sender_jid.to_string(),
+            &status_id.to_string(),
+            &text.to_string(),
+            next_req_id(),
+        ) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => false,
+        }
+    }
+
     fn senders_json(&self) -> QString {
         QString::from(self.rust().state.senders_json().as_str())
     }
@@ -738,6 +822,8 @@ impl qobject::StatusModel {
         h.insert(ROLE_TS_MS, QByteArray::from("tsMs"));
         h.insert(ROLE_SEEN, QByteArray::from("seen"));
         h.insert(ROLE_MUTED, QByteArray::from("muted"));
+        h.insert(ROLE_BACKGROUND_ARGB, QByteArray::from("backgroundArgb"));
+        h.insert(ROLE_FONT, QByteArray::from("font"));
         h
     }
 }
@@ -824,6 +910,7 @@ mod tests {
                 expired: false,
                 seen: false,
                 recipients: Vec::new(),
+                ..Default::default()
             },
         );
     }
@@ -1031,5 +1118,57 @@ mod tests {
         );
         holder.execute_batch("ROLLBACK").unwrap();
         assert!(apply_mark_seen(&conn, "peer@s.whatsapp.net"));
+    }
+    #[test]
+    fn t40_mark_seen_by_segment_only() {
+        let conn = open();
+        let now_ms = 1_800_000_000_000i64;
+        seed_status(&conn, "s1", "a@s.whatsapp.net", now_ms, "one");
+        seed_status(&conn, "s2", "a@s.whatsapp.net", now_ms, "two");
+        seed_status(&conn, "s3", "a@s.whatsapp.net", now_ms, "three");
+        assert_eq!(apply_mark_seen_segment(&conn, "s2"), 1);
+        let state = StatusListState::load(&conn, now_ms);
+        let seen: Vec<bool> = state
+            .rows()
+            .iter()
+            .map(|r| (r.status_id.as_str(), r.seen))
+            .map(|(id, seen)| {
+                assert_eq!(seen, id == "s2", "only s2 seen");
+                seen
+            })
+            .collect();
+        assert_eq!(seen.iter().filter(|s| **s).count(), 1);
+        assert_eq!(apply_mark_seen_segment(&conn, "s2"), 0);
+    }
+
+    #[test]
+    fn t40_status_reply_goes_to_dm_never_broadcast() {
+        let cmd =
+            status_reply_command("peer@s.whatsapp.net", "ST1", "nice", 7).expect("reply command");
+        assert_eq!(
+            cmd,
+            Command::SendText {
+                req_id: 7,
+                chat: "peer@s.whatsapp.net".into(),
+                body: "nice".into(),
+                quoted_id: Some("ST1".into()),
+            }
+        );
+        assert!(status_reply_command("status@broadcast", "ST1", "nice", 7).is_none());
+        assert!(status_reply_command("peer@s.whatsapp.net", "ST1", "  ", 7).is_none());
+    }
+
+    #[test]
+    fn t40_text_style_roles_default_honest() {
+        let conn = open();
+        let now_ms = 1_800_000_000_000i64;
+        seed_status(&conn, "s1", "a@s.whatsapp.net", now_ms, "styled");
+        crate::store::status::set_status_style(&conn, "s1", 0xFF1E6E4F, 3);
+        let state = StatusListState::load(&conn, now_ms);
+        assert!(matches!(
+            state.cell(0, ROLE_BACKGROUND_ARGB),
+            Cell::Int(0xFF1E6E4F)
+        ));
+        assert!(matches!(state.cell(0, ROLE_FONT), Cell::Int(3)));
     }
 }
