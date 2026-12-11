@@ -26,6 +26,8 @@ TestCase {
         let kids = (item.children || []).concat(item.data || []);
         if (item.contentItem && item.contentItem !== item)
             kids.push(item.contentItem);
+        if (item.footer)
+            kids.push(item.footer);
         for (let i = 0; i < kids.length; i++) {
             if (kids.indexOf(kids[i]) === i)
                 findAllByName(kids[i], name, out);
@@ -48,6 +50,8 @@ TestCase {
         let kids = (item.children || []).concat(item.data || []);
         if (item.contentItem && item.contentItem !== item)
             kids.push(item.contentItem);
+        if (item.footer)
+            kids.push(item.footer);
         for (let i = 0; i < kids.length; i++) {
             if (kids.indexOf(kids[i]) === i)
                 collectMatching(kids[i], pred, out);
@@ -204,6 +208,17 @@ TestCase {
     Component {
         id: inviteComp
         Groups.InvitePage {
+        }
+    }
+
+    Component {
+        id: inviteWindowComp
+        Window {
+            property alias invitePage: inv
+            width: 480
+            height: 640
+            visible: true
+            Groups.InvitePage { id: inv; anchors.fill: parent }
         }
     }
 
@@ -596,19 +611,33 @@ TestCase {
         drawer.destroy();
     }
 
-    // F5e M-I5 groups: InvitePage reset has no backend command and
-    // must stay visibly disabled while copy/share/join stay live.
-    function test_invite_reset_visibly_disabled() {
-        const page = inviteComp.createObject(null, { width: 480, height: 640 });
-        verify(page !== null, "InvitePage failed to instantiate");
+    // T54 contract (supersedes F5e disabled pin): reset is enabled
+    // behind an explicit confirmation; confirm emits resetRequested.
+    function test_invite_reset_enabled_with_confirmation() {
+        const win = inviteWindowComp.createObject(null);
+        verify(win !== null, "InvitePage window failed to instantiate");
+        const page = win.invitePage;
         page.inviteLink = "https://chat.whatsapp.com/abc";
         wait(50);
-        const reset = findByIcon(page, "view-refresh");
+        const reset = findByName(page, "resetLinkButton");
         verify(reset !== null, "reset link button must exist");
-        verify(!reset.enabled, "reset link must be disabled (no backend command)");
+        verify(reset.enabled, "reset link must be enabled (T54 backend rotation)");
         const copy = findByIcon(page, "edit-copy");
         verify(copy !== null && copy.enabled, "copy link must stay enabled");
-        page.destroy();
+        const seen = [];
+        page.resetRequested.connect(function() { seen.push(1); });
+        const dialog = findByName(page, "resetLinkDialog");
+        verify(dialog !== null, "reset confirmation dialog must exist");
+        const confirm = findByName(dialog, "resetLinkConfirmButton");
+        verify(confirm !== null, "reset confirmation button must exist");
+        // Popup opening needs a window manager surface; offscreen we
+        // drive the confirm button directly (its handler closes the
+        // dialog and emits resetRequested — close() on an unopened
+        // dialog is a no-op in Qt).
+        confirm.clicked();
+        wait(50);
+        verify(seen.length === 1, "confirm must emit resetRequested once, got: " + seen.length);
+        win.destroy();
     }
 
     // F5e M-I23: the shared image content the channel delegate

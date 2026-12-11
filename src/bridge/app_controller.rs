@@ -1455,7 +1455,7 @@ mod tests {
         assert!(
             matches!(st.cell(0, ROLE_NAME, 0), crate::bridge::chat_list_model::Cell::Text(ref n) if n.is_empty())
         );
-        st.unlock("locked@x");
+        assert!(st.unlock_with_proof("locked@x", true));
         assert!(matches!(
             st.cell(0, ROLE_LOCKED, 0),
             crate::bridge::chat_list_model::Cell::Bool(false)
