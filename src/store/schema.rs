@@ -311,6 +311,30 @@ DROP TABLE receipts;
 ALTER TABLE receipts_v7 RENAME TO receipts;
 ";
 
+/// V7b delta (Task 6, WN `offline_receipts`/`audio_played_pending`):
+/// durable evidence for a receipt (or a played observation) that lands
+/// before its message row exists. Applied by the insert that creates
+/// the row; pruned at 7 days / a 4096-row cap (see `messages.rs`).
+pub const V7B_DELTA: &str = "
+CREATE TABLE IF NOT EXISTS offline_receipts(
+  chat TEXT NOT NULL,
+  msg_id TEXT NOT NULL,
+  participant TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'delivered',
+  ts INTEGER NOT NULL DEFAULT 0,
+  received_ts INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(chat, msg_id, participant, kind)
+);
+CREATE TABLE IF NOT EXISTS audio_played_pending(
+  chat TEXT NOT NULL,
+  msg_id TEXT NOT NULL,
+  author TEXT NOT NULL DEFAULT '',
+  received_ts INTEGER NOT NULL DEFAULT 0,
+  ambiguous INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(chat, msg_id, author)
+);
+";
+
 /// Every table `V2_SCHEMA` must create (checked by `schema_v1_creates_all_tables`).
 pub const V2_TABLES: &[&str] = &[
     "account",

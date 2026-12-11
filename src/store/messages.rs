@@ -143,7 +143,192 @@ pub fn try_upsert_message(conn: &Connection, msg: &MessageRow) -> Result<bool, r
         ],
     )? == 1;
     touch_chat_for_message(conn, &chat, msg.ts, inserted && !msg.from_me);
+    if inserted {
+        apply_pending_for_message(conn, &chat, &msg.id, &sender, msg.view_once);
+    }
     Ok(inserted)
+}
+
+/// Max retained offline receipts / played observations (WN cap).
+pub const OFFLINE_MAX_PENDING: i64 = 4096;
+/// Offline-receipt retention: 7 days (WN), in epoch seconds.
+pub const OFFLINE_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Wall-clock epoch seconds for `received_ts` stamps.
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// True when a `messages` row owns `(chat, msg_id)`.
+fn message_exists(conn: &Connection, chat_canon: &str, msg_id: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2)",
+        rusqlite::params![chat_canon, msg_id],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Retain one receipt whose message row does not exist yet (V7b, WN
+/// `offline_receipts::retain`): `MIN(ts)` per key, `received_ts` taken
+/// from the latest sighting. Applied by the insert that creates the row.
+pub fn retain_offline_receipt(
+    conn: &Connection,
+    chat: &str,
+    msg_id: &str,
+    participant: &str,
+    kind: &str,
+    ts: i64,
+    received_ts: i64,
+) {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    if let Err(e) = conn.execute(
+        "INSERT INTO offline_receipts(chat, msg_id, participant, kind, ts, received_ts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(chat, msg_id, participant, kind) DO UPDATE SET
+           ts = min(ts, excluded.ts), received_ts = excluded.received_ts",
+        rusqlite::params![canon, msg_id, participant, kind, ts, received_ts],
+    ) {
+        log::warn!("retain_offline_receipt failed: {e}");
+    }
+}
+
+/// Prune orphaned offline receipts at `now_ts`: older than 7 days, or
+/// beyond the newest [`OFFLINE_MAX_PENDING`] rows (WN `prune`).
+pub fn prune_offline_receipts(conn: &Connection, now_ts: i64) {
+    if let Err(e) = conn.execute(
+        "DELETE FROM offline_receipts WHERE received_ts < ?1
+           OR rowid IN (SELECT rowid FROM offline_receipts
+                        ORDER BY received_ts DESC, rowid DESC
+                        LIMIT -1 OFFSET ?2)",
+        rusqlite::params![now_ts - OFFLINE_RETENTION_SECS, OFFLINE_MAX_PENDING],
+    ) {
+        log::warn!("prune_offline_receipts failed: {e}");
+    }
+}
+
+/// Note one played observation whose message row may not exist yet
+/// (V7b, WN `audio_played::observe`): first sighting wins, then the
+/// account cap prunes the oldest beyond [`OFFLINE_MAX_PENDING`].
+pub fn note_played_pending(
+    conn: &Connection,
+    chat: &str,
+    msg_id: &str,
+    author: &str,
+    received_ts: i64,
+) {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    if let Err(e) = conn.execute(
+        "INSERT INTO audio_played_pending(chat, msg_id, author, received_ts)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(chat, msg_id, author) DO NOTHING",
+        rusqlite::params![canon, msg_id, author, received_ts],
+    ) {
+        log::warn!("note_played_pending failed: {e}");
+        return;
+    }
+    prune_played_pending(conn);
+}
+
+/// Cap-only prune for played observations (WN: no TTL, cap eviction).
+pub fn prune_played_pending(conn: &Connection) {
+    if let Err(e) = conn.execute(
+        "DELETE FROM audio_played_pending WHERE rowid IN
+           (SELECT rowid FROM audio_played_pending
+            ORDER BY received_ts DESC, rowid DESC LIMIT -1 OFFSET ?1)",
+        [OFFLINE_MAX_PENDING],
+    ) {
+        log::warn!("prune_played_pending failed: {e}");
+    }
+}
+
+/// Apply retained evidence for a freshly inserted row: offline receipts
+/// move into `receipts` (MIN semantics, then consumed); played
+/// observations become a `played` receipt — never for view-once rows
+/// (D9). Cheap existence probes keep the hot insert path at two SELECTs.
+fn apply_pending_for_message(
+    conn: &Connection,
+    chat_canon: &str,
+    msg_id: &str,
+    sender: &str,
+    view_once: bool,
+) {
+    let has_offline: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM offline_receipts WHERE chat = ?1 AND msg_id = ?2)",
+            rusqlite::params![chat_canon, msg_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_offline {
+        if let Err(e) = conn.execute(
+            "INSERT INTO receipts(chat, msg_id, participant, kind, ts)
+             SELECT chat, msg_id, participant, kind, ts FROM offline_receipts
+             WHERE chat = ?1 AND msg_id = ?2
+             ON CONFLICT(chat, msg_id, participant, kind) DO UPDATE SET
+               ts = min(ts, excluded.ts)",
+            rusqlite::params![chat_canon, msg_id],
+        ) {
+            log::warn!("apply offline receipts failed: {e}");
+        }
+        if let Err(e) = conn.execute(
+            "DELETE FROM offline_receipts WHERE chat = ?1 AND msg_id = ?2",
+            rusqlite::params![chat_canon, msg_id],
+        ) {
+            log::warn!("consume offline receipts failed: {e}");
+        }
+    }
+    if view_once {
+        return;
+    }
+    let played: Vec<(String, i64, i64)> = conn
+        .prepare_cached(
+            "SELECT author, received_ts, ambiguous FROM audio_played_pending
+             WHERE chat = ?1 AND msg_id = ?2",
+        )
+        .and_then(|mut q| {
+            q.query_map(rusqlite::params![chat_canon, msg_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default();
+    for (author, received_ts, ambiguous) in played {
+        if ambiguous != 0 {
+            continue;
+        }
+        // An empty author matches any sender (DM key carries none); a
+        // named author must be the row's sender (canonicalised at insert).
+        if !author.is_empty() && author != sender {
+            continue;
+        }
+        let participant = if author.is_empty() {
+            sender.to_string()
+        } else {
+            author.clone()
+        };
+        if let Err(e) = conn.execute(
+            "INSERT INTO receipts(chat, msg_id, participant, kind, ts)
+             VALUES (?1, ?2, ?3, 'played', ?4)
+             ON CONFLICT(chat, msg_id, participant, kind) DO UPDATE SET
+               ts = min(ts, excluded.ts)",
+            rusqlite::params![chat_canon, msg_id, participant, received_ts],
+        ) {
+            log::warn!("apply played pending failed: {e}");
+        }
+        if let Err(e) = conn.execute(
+            "DELETE FROM audio_played_pending WHERE chat = ?1 AND msg_id = ?2 AND author = ?3",
+            rusqlite::params![chat_canon, msg_id, author],
+        ) {
+            log::warn!("consume played pending failed: {e}");
+        }
+    }
 }
 
 /// Advance the chat row for one message intake: `last_ts` is the newest seen
@@ -447,7 +632,9 @@ pub fn set_ephemeral_secs(conn: &Connection, chat: &str, secs: Option<i64>) {
 /// participant (V7a, Task 5). States are independent rows keyed by
 /// `(chat, msg_id, participant, kind)` and `ts` keeps the earliest
 /// sighting (`MIN(ts)`): a replay can correct a timestamp backwards but
-/// never erases an earlier state or inflates a later one.
+/// never erases an earlier state or inflates a later one. When the
+/// message row does not exist yet the receipt is retained offline
+/// instead (V7b, Task 6) and applied by the insert that creates it.
 pub fn set_receipt(
     conn: &Connection,
     chat: &str,
@@ -456,12 +643,17 @@ pub fn set_receipt(
     kind: &str,
     ts: i64,
 ) {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    if !message_exists(conn, &canon, msg_id) {
+        retain_offline_receipt(conn, &canon, msg_id, participant, kind, ts, now_secs());
+        return;
+    }
     if let Err(e) = conn.execute(
         "INSERT INTO receipts(chat, msg_id, participant, kind, ts)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(chat, msg_id, participant, kind) DO UPDATE SET
            ts = min(ts, excluded.ts)",
-        (chat, msg_id, participant, kind, ts),
+        (canon, msg_id, participant, kind, ts),
     ) {
         log::warn!("set_receipt failed: {e}");
     }
@@ -1600,6 +1792,105 @@ mod tests {
                 .unwrap()
                 .expires_at,
             None
+        );
+    }
+
+    /// V7b (Task 6): a receipt that lands before its message row is
+    /// retained offline and applied by the insert; a history replay of
+    /// the same insert never duplicates it.
+    #[test]
+    fn offline_receipt_before_row_applies_on_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        set_receipt(&conn, "chat1@s.whatsapp.net", "m1", "peer", "read", 20);
+        assert!(receipts_for(&conn, "chat1@s.whatsapp.net", "m1").is_empty());
+        let pending: i64 = conn
+            .query_row("SELECT count(*) FROM offline_receipts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending, 1);
+        assert!(upsert_message(&conn, &msg("m1")));
+        assert_eq!(
+            receipts_for(&conn, "chat1@s.whatsapp.net", "m1"),
+            vec![("peer".to_string(), "read".to_string(), 20)]
+        );
+        let pending: i64 = conn
+            .query_row("SELECT count(*) FROM offline_receipts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending, 0);
+        // History replay: duplicate insert keeps exactly one receipt row.
+        assert!(!upsert_message(&conn, &msg("m1")));
+        assert_eq!(receipts_for(&conn, "chat1@s.whatsapp.net", "m1").len(), 1);
+    }
+
+    /// V7b (Task 6): orphans prune at 7 days and at the 4096 cap,
+    /// keeping the newest rows.
+    #[test]
+    fn offline_receipts_prune_at_7d_and_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let now = 1_800_000_000i64;
+        retain_offline_receipt(&conn, "c@x", "old", "p", "read", 10, now - 8 * 86_400);
+        retain_offline_receipt(&conn, "c@x", "fresh", "p", "read", 10, now - 86_400);
+        prune_offline_receipts(&conn, now);
+        let ids: Vec<String> = conn
+            .prepare("SELECT msg_id FROM offline_receipts ORDER BY msg_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(ids, ["fresh"]);
+        // Cap: newest 4096 survive.
+        conn.execute_batch("DELETE FROM offline_receipts").unwrap();
+        for n in 0..4097 {
+            retain_offline_receipt(&conn, "c@x", &format!("m{n}"), "p", "read", 10, now + n);
+        }
+        prune_offline_receipts(&conn, now + 5000);
+        let (n, oldest): (i64, String) = conn
+            .query_row(
+                "SELECT count(*), min(msg_id) FROM offline_receipts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(n, 4096);
+        assert_eq!(oldest, "m1");
+    }
+
+    /// V7b (Task 6) + D9: a played observation before its row materialises
+    /// as a `played` receipt on insert — except for view-once rows, which
+    /// never emit `played`.
+    #[test]
+    fn played_pending_applies_on_insert_but_not_view_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        note_played_pending(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "a1",
+            "other@s.whatsapp.net",
+            15,
+        );
+        let mut audio = msg("a1");
+        audio.kind = "audio".to_string();
+        assert!(upsert_message(&conn, &audio));
+        assert_eq!(
+            receipts_for(&conn, "chat1@s.whatsapp.net", "a1"),
+            vec![("other@s.whatsapp.net".to_string(), "played".to_string(), 15)]
+        );
+        note_played_pending(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "v1",
+            "other@s.whatsapp.net",
+            16,
+        );
+        let mut view_once = msg("v1");
+        view_once.view_once = true;
+        assert!(upsert_message(&conn, &view_once));
+        assert!(
+            receipts_for(&conn, "chat1@s.whatsapp.net", "v1").is_empty(),
+            "view-once must never emit played (D9)"
         );
     }
 }
