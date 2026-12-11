@@ -10,3 +10,4 @@ PrivacyModel 1.0 PrivacyModel.qml
 StatusModel 1.0 StatusModel.qml
 singleton AppController 1.0 AppController.qml
 singleton NotifierBridge 1.0 NotifierBridge.qml
+singleton CallsModel 1.0 CallsModel.qml

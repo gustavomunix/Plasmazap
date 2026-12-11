@@ -994,6 +994,26 @@ Kirigami.Page {
         onActivated: globalSearchOverlay.open()
     }
 
+    // T57: live call card overlay (draggable, clamped) over any section.
+    Calls.CallCard {
+        id: liveCallCard
+        objectName: "liveCallCard"
+        anchors.right: parent.right
+        anchors.rightMargin: Kirigami.Units.largeSpacing
+        y: Kirigami.Units.gridUnit * 4
+        visible: typeof CallsModel !== "undefined" && CallsModel.call_id !== ""
+        callId: typeof CallsModel !== "undefined" ? CallsModel.call_id : ""
+        peer: typeof CallsModel !== "undefined" ? CallsModel.peer : ""
+        phase: typeof CallsModel !== "undefined" ? CallsModel.phase : ""
+        video: typeof CallsModel !== "undefined" ? CallsModel.video : false
+        muted: typeof CallsModel !== "undefined" ? CallsModel.muted : false
+        onMuteToggled: (m) => CallsModel.setMuted(callId, m)
+        onEndRequested: CallsModel.endCall(callId)
+        onAcceptRequested: CallsModel.acceptCall(callId)
+        onDeclineRequested: CallsModel.declineCall(callId)
+        onCameraToggled: (on) => CallsModel.setCamera(callId, on)
+    }
+
     Search.GlobalSearchOverlay {
         id: globalSearchOverlay
         objectName: "globalSearchOverlay"

@@ -62,3 +62,18 @@ fn global_search_wiring() {
         "T56: MediaPage must be a real filtered gallery"
     );
 }
+
+#[test]
+fn calls_qml() {
+    run_qml_test("tst_Calls.qml", "tst_Calls.qml");
+}
+
+#[test]
+fn calls_wiring() {
+    let page = include_str!("../src/qml/calls/CallsPage.qml");
+    assert!(page.contains("callHistory") && page.contains("setMissedOnly"), "T57: CallsPage must filter All/Missed via callHistory");
+    let card = include_str!("../src/qml/calls/CallCard.qml");
+    assert!(card.contains("clampToParent") && card.contains("drag.target"), "T57: CallCard must drag+clamp");
+    let chat = include_str!("../src/qml/chat/ChatPage.qml");
+    assert!(chat.contains("placeCall") && chat.contains("onCallBackRequested"), "T57: ChatPage call buttons + call-back wiring");
+}

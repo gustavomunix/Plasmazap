@@ -55,6 +55,8 @@ Item {
     signal rateRequested(int percent)
     // Order card refresh (M-I6): OrderContent's button redelivered.
     signal orderRefreshRequested(string msgId)
+    // T57: conversation call-log row tap -> call back (ChatPage places).
+    signal callBackRequested(string peer)
 
     required property string msgId
     required property string sender
@@ -521,6 +523,17 @@ Item {
                     // the bridge lot lands — every read defaults). Signal
                     // rows (`poll_vote`/`event_response`) never reach the
                     // timeline: the store folds them on intake.
+                    // T57: conversation call-log row (kind `call` from
+                    // the Task 32 projection); tap calls back.
+                    QQC2.ItemDelegate {
+                        Layout.fillWidth: true
+                        visible: !message.locked && message.kind === "call"
+                        icon.name: "call-start"
+                        text: message.body
+                        Accessible.name: i18nc("@info:accessibility", "Call back")
+                        onClicked: message.callBackRequested(message.sender)
+                    }
+
                     Rich.PollContent {
                         Layout.fillWidth: true
                         visible: !message.locked && !message.isViewOnce && message.kind === "poll"
@@ -633,7 +646,7 @@ Item {
                             // placeholder instead of any inner text.
                             if (message.isViewOnce)
                                 return false;
-                            if (["poll", "event", "location", "contact", "order"].indexOf(message.kind) !== -1)
+                            if (["poll", "event", "location", "contact", "order", "call"].indexOf(message.kind) !== -1)
                                 return false;
                             if (message.isBusinessKind)
                                 return false;

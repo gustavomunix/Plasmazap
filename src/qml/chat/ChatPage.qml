@@ -412,26 +412,31 @@ Kirigami.ScrollablePage {
                 }
             }
 
-            // TODO(backend): voice/video calls need the voip facade; the
-            // buttons stay disabled with an explanatory tooltip until then.
+            // T57: voice/video calls route through the CallsModel
+            // singleton (W9 bridge over the W6 voip facade). Camera
+            // capture inside the call card stays honestly refused.
             QQC2.ToolButton {
+                objectName: "voiceCallButton"
                 icon.name: "call-start"
                 text: i18nc("@action:button", "Voice call")
                 display: QQC2.AbstractButton.IconOnly
-                enabled: false
-                Accessible.name: i18nc("@info:accessibility", "Voice call (not yet supported)")
-                QQC2.ToolTip.text: i18nc("@info:tooltip", "Voice calls are not yet supported")
+                enabled: page.chatJid !== "" && typeof CallsModel !== "undefined"
+                Accessible.name: i18nc("@info:accessibility", "Start voice call")
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Voice call")
                 QQC2.ToolTip.visible: hovered
+                onClicked: CallsModel.placeCall(page.chatJid, false)
             }
 
             QQC2.ToolButton {
+                objectName: "videoCallButton"
                 icon.name: "camera-video"
                 text: i18nc("@action:button", "Video call")
                 display: QQC2.AbstractButton.IconOnly
-                enabled: false
-                Accessible.name: i18nc("@info:accessibility", "Video call (not yet supported)")
-                QQC2.ToolTip.text: i18nc("@info:tooltip", "Video calls are not yet supported")
+                enabled: page.chatJid !== "" && typeof CallsModel !== "undefined"
+                Accessible.name: i18nc("@info:accessibility", "Start video call")
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Video call")
                 QQC2.ToolTip.visible: hovered
+                onClicked: CallsModel.placeCall(page.chatJid, true)
             }
 
             // T42 restante: in-conversation search (Ctrl+F / this
@@ -797,6 +802,10 @@ Kirigami.ScrollablePage {
             onEventRespondRequested: (msgId, response) => timelineModel.respondEvent(page.chatJid, msgId, response, 0)
             onReactionDetailRequested: (msgId) => page.openReactionDetail(msgId)
             onContactCardOpenRequested: (jid) => page.contactCardOpenRequested(jid)
+            onCallBackRequested: (peer) => {
+                if (typeof CallsModel !== "undefined" && CallsModel.placeCall)
+                    CallsModel.placeCall(peer, false);
+            }
             onGuestsRequested: (msgId) => page.openGuestList(msgId)
             onForwardRequested: (msgId) => {
                 page._forwardMsgId = msgId;

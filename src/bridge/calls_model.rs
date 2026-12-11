@@ -127,6 +127,17 @@ pub mod qobject {
         fn apply_muted(self: Pin<&mut CallsModel>, call_id: &QString, muted: bool) -> bool;
         #[qinvokable]
         fn set_camera(self: Pin<&mut CallsModel>, call_id: &QString, on: bool) -> bool;
+        /// T57: call history JSON (All/Missed), `[]` without a database.
+        #[qinvokable]
+        #[cxx_name = "callHistory"]
+        fn call_history(self: Pin<&mut CallsModel>, missed_only: bool, limit: i32) -> QString;
+        /// T57: join by call link. Honest refusal: no backend command
+        /// exists yet, so even a valid link reports why and returns
+        /// false without touching the network (invalid links never
+        /// reach any join path either).
+        #[qinvokable]
+        #[cxx_name = "joinCallLink"]
+        fn join_call_link(self: Pin<&mut CallsModel>, link: &QString) -> bool;
 
         /// Fired on every call snapshot change; QML opens/closes the
         /// call overlay from `phase`/`callId` (T40/T57).
@@ -252,6 +263,66 @@ impl qobject::CallsModel {
         // Honest refusal: no camera capture/H.264 bridge exists yet.
         self.fail("Camera is not available yet.")
     }
+
+    fn call_history(self: Pin<&mut Self>, missed_only: bool, limit: i32) -> QString {
+        let Some((path, key)) = crate::store::active_db::active_db() else {
+            return QString::from("[]");
+        };
+        match crate::store::open_p1(&path, &key) {
+            Ok(conn) => QString::from(call_history_json(&conn, missed_only, i64::from(limit)).as_str()),
+            Err(_) => QString::from("[]"),
+        }
+    }
+
+    fn join_call_link(self: Pin<&mut Self>, link: &QString) -> bool {
+        // Honest refusal (T57): the backend exposes no join-by-link
+        // command (spike pending), so never pretend to join.
+        if parse_call_link(&link.to_string()).is_none() {
+            return self.fail("That is not a valid call link.");
+        }
+        self.fail("Joining a call by link is not available yet.")
+    }
+}
+
+/// T57: validate a WhatsApp call link; returns the code or `None`.
+pub fn parse_call_link(link: &str) -> Option<String> {
+    let link = link.trim();
+    let marker = "call.whatsapp.com/";
+    let pos = link.find(marker)?;
+    let rest = &link[pos + marker.len()..];
+    let segment = rest.rsplit('/').next().unwrap_or("");
+    let code: String = segment
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (!code.is_empty()).then(|| code)
+}
+
+/// T57: duration label `m:ss` / `h:mm:ss`.
+pub fn format_call_duration(secs: i64) -> String {
+    let s = secs.max(0);
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// T57: call history JSON (`[{id,peer,peerName,video,direction,outcome,started,duration,durationLabel}]`).
+pub fn call_history_json(conn: &rusqlite::Connection, missed_only: bool, limit: i64) -> String {
+    let filter = if missed_only {
+        crate::store::calls::CallFilter::Missed
+    } else {
+        crate::store::calls::CallFilter::All
+    };
+    let rows = crate::store::calls::list_calls(conn, filter, limit.clamp(1, 500), 0);
+    serde_json::json!(rows.iter().map(|r| serde_json::json!({
+        "id": r.id, "peer": r.peer,
+        "peerName": crate::store::names::resolve_sender_name(conn, &r.peer),
+        "video": r.video, "direction": r.direction, "outcome": r.outcome,
+        "started": r.started, "duration": r.duration,
+        "durationLabel": format_call_duration(r.duration),
+    })).collect::<Vec<_>>()).to_string()
 }
 
 #[cfg(test)]
@@ -316,5 +387,30 @@ mod tests {
                 muted: true,
             })
         );
+    }
+
+    #[test]
+    fn t57_call_link_duration_and_history() {
+        assert_eq!(parse_call_link("https://call.whatsapp.com/video/AbC123"), Some("AbC123".into()));
+        assert_eq!(parse_call_link("not a link"), None);
+        assert_eq!(parse_call_link("https://call.whatsapp.com/"), None);
+        assert_eq!(format_call_duration(65), "1:05");
+        assert_eq!(format_call_duration(3661), "1:01:01");
+        assert_eq!(format_call_duration(-5), "0:00");
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff").unwrap();
+        for (id, dirn, outcome, dur) in [("c1", "in", "completed", 65), ("c2", "in", "missed", 0)] {
+            assert!(crate::store::calls::record_call(&conn, &crate::store::calls::CallRow {
+                id: id.into(), peer: "peer@s.whatsapp.net".into(), group: None,
+                video: false, direction: dirn.into(), outcome: outcome.into(),
+                started: 1700000000, duration: dur,
+            }));
+        }
+        let all: serde_json::Value = serde_json::from_str(&call_history_json(&conn, false, 50)).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 2);
+        let missed: serde_json::Value = serde_json::from_str(&call_history_json(&conn, true, 50)).unwrap();
+        assert_eq!(missed.as_array().unwrap().len(), 1);
+        assert_eq!(missed[0]["id"], "c2");
+        assert_eq!(all[1]["durationLabel"], "1:05");
     }
 }
