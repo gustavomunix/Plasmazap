@@ -297,7 +297,7 @@ pub fn parse_call_link(link: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    (!code.is_empty()).then(|| code)
+    (!code.is_empty()).then_some(code)
 }
 
 /// T57: duration label `m:ss` / `h:mm:ss`.

@@ -1328,22 +1328,28 @@ mod tests {
     fn t62_community_children_hierarchy() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
-        let mut community = ChatRow::default();
-        community.jid = "comm@g.us".into();
-        community.kind = "community".into();
-        community.name = "Bairro".into();
+        let community = ChatRow {
+            jid: "comm@g.us".into(),
+            kind: "community".into(),
+            name: "Bairro".into(),
+            ..ChatRow::default()
+        };
         upsert_chat(&conn, &community);
         for (jid, ts) in [("g1@g.us", 10), ("g2@g.us", 20)] {
-            let mut child = ChatRow::default();
-            child.jid = jid.into();
-            child.kind = "group".into();
-            child.parent_community = Some("comm@g.us".into());
-            child.last_ts = ts;
+            let child = ChatRow {
+                jid: jid.into(),
+                kind: "group".into(),
+                parent_community: Some("comm@g.us".into()),
+                last_ts: ts,
+                ..ChatRow::default()
+            };
             upsert_chat(&conn, &child);
         }
-        let mut other = ChatRow::default();
-        other.jid = "solo@g.us".into();
-        other.kind = "group".into();
+        let other = ChatRow {
+            jid: "solo@g.us".into(),
+            kind: "group".into(),
+            ..ChatRow::default()
+        };
         upsert_chat(&conn, &other);
         let children = community_children(&conn, "comm@g.us");
         assert_eq!(

@@ -166,7 +166,9 @@ pub fn wcag_contrast_ratio(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> f64 {
 /// T59: Breeze light/dark bubble token pairs `(mode, text, bubble)`
 /// mirroring `MessageBackground.qml` (own = tint(bg, positive, 0.2),
 /// other = alternateBackground). Text must clear WCAG AA 4.5:1.
-pub const BUBBLE_TOKEN_PAIRS: [(&str, (u8, u8, u8), (u8, u8, u8)); 4] = [
+pub type Rgb = (u8, u8, u8);
+
+pub const BUBBLE_TOKEN_PAIRS: [(&str, Rgb, Rgb); 4] = [
     ("light-own", (0x23, 0x26, 0x29), (0xd2, 0xe8, 0xd8)),
     ("light-other", (0x23, 0x26, 0x29), (0xef, 0xf0, 0xf1)),
     ("dark-own", (0xef, 0xf0, 0xf1), (0x24, 0x41, 0x34)),

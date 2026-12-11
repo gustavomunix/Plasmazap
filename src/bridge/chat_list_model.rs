@@ -486,11 +486,13 @@ pub fn verify_os_password(password: &str, user: &str) -> bool {
             Ok(c) => c,
             Err(_) => continue,
         };
-        if let Some(stdin) = child.stdin.as_mut() {
-            if stdin.write_all(password.as_bytes()).is_err() {
-                let _ = child.kill();
-                return false;
-            }
+        let write_failed = match child.stdin.as_mut() {
+            Some(stdin) => stdin.write_all(password.as_bytes()).is_err(),
+            None => true,
+        };
+        if write_failed {
+            let _ = child.kill();
+            return false;
         }
         return matches!(child.wait(), Ok(s) if s.success());
     }
@@ -521,8 +523,7 @@ pub fn os_authenticate_unlock() -> bool {
     let password = String::from_utf8_lossy(&out.stdout)
         .trim_end_matches('\n')
         .to_string();
-    let ok = verify_os_password(&password, &user);
-    ok
+    verify_os_password(&password, &user)
 }
 
 pub fn lock_command(jid: &str, locked: bool) -> Command {

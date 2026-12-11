@@ -12,19 +12,6 @@ fn block_after(qml: &str, marker: &str, len: usize) -> String {
     qml[start..std::cmp::min(start + len, qml.len())].to_string()
 }
 
-/// Text from `start` up to the next `end` marker: one combo call
-/// site, so value sets are pinned per category, not file-wide
-/// (r0 Minor).
-fn block_between(qml: &str, start: &str, end: &str) -> String {
-    let s = qml
-        .find(start)
-        .unwrap_or_else(|| panic!("start marker not found: {start}"));
-    let e = qml[s + start.len()..]
-        .find(end)
-        .unwrap_or_else(|| panic!("end marker not found: {end}"));
-    qml[s..s + start.len() + e].to_string()
-}
-
 #[test]
 fn t30_privacy_page_combo_rows_bound_to_model() {
     let qml = include_str!("../src/qml/settings/PrivacyPage.qml");

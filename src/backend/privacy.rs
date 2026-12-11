@@ -226,7 +226,6 @@ mod tests {
     use super::*;
     use crate::backend::messages::history::SharedDb;
     use std::sync::Mutex;
-    use tokio::sync::mpsc;
 
     const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     const JID: &str = "5511999999999@s.whatsapp.net";

@@ -97,7 +97,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn t59_tray_connection_mapping() {
         assert_eq!(
             tray_connection_for("ready", false),
