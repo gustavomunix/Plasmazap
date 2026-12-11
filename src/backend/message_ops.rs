@@ -1044,4 +1044,59 @@ mod tests {
         // Before the message existed is never editable either.
         assert!(!can_edit(&row, 9_999));
     }
+
+    /// W4 edge (T20): forwarding a view-once row is refused at the
+    /// origin — no link call (nothing sent), no destination row.
+    #[tokio::test]
+    async fn forward_view_once_row_refused_without_send() {
+        let (_dir, db) = open_db();
+        {
+            let conn = db.lock().unwrap();
+            crate::store::chats::upsert_chat(
+                &conn,
+                &ChatRow {
+                    jid: "a@s.whatsapp.net".into(),
+                    kind: "dm".into(),
+                    ..ChatRow::default()
+                },
+            );
+            upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: "a@s.whatsapp.net".to_string(),
+                    id: "vo1".to_string(),
+                    sender: "a@s.whatsapp.net".to_string(),
+                    from_me: false,
+                    ts: 100,
+                    server_ts: 100,
+                    kind: "image".to_string(),
+                    body: String::new(),
+                    view_once: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let link = Arc::new(FakeOps::default());
+        let (deps, _sink) = deps(&db, link.clone());
+        let err = execute(
+            &deps,
+            "a@s.whatsapp.net",
+            "vo1",
+            MsgOp::Forward {
+                to_chat: "b@s.whatsapp.net".to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("view-once"), "{err}");
+        assert!(
+            link.calls.lock().unwrap().is_empty(),
+            "view-once forward must never reach the link"
+        );
+        let conn = db.lock().unwrap();
+        assert!(
+            crate::store::messages::message_by_id(&conn, "b@s.whatsapp.net", "SRV1").is_none(),
+            "no destination row may be inserted"
+        );
+    }
 }
