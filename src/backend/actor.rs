@@ -46,6 +46,33 @@ pub enum AvatarFetch {
 /// `ReceiptType::ReadSelf.as_wire_str()` in `read_self_receipt_clears_unread`.
 const READ_SELF_KIND: &str = "read-self";
 
+/// Auto-paused delay after a composing notice (W3/T19): clients renew
+/// while typing, so 2.5 s without renewal means paused.
+const TYPING_PAUSED_AFTER: Duration = Duration::from_millis(2500);
+
+/// Map a send-path failure onto the domain error code (the send module's
+/// own `code()` is private to it).
+fn send_error_code(error: &super::send::SendError) -> ErrorCode {
+    match error {
+        super::send::SendError::Storage(_) => ErrorCode::Storage,
+        _ => ErrorCode::Link,
+    }
+}
+
+/// Played eligibility (W3/T19, WN `played::eligible` + D9): incoming,
+/// not revoked, never view-once; voice notes and PTV always, plain
+/// audio files only in newsletters (where WhatsApp sends played).
+fn played_eligible(row: &crate::store::messages::MessageRow) -> bool {
+    if row.from_me || row.revoked || row.view_once {
+        return false;
+    }
+    match row.kind.as_str() {
+        "ptt" | "ptv" => true,
+        "audio" => row.chat.ends_with("@newsletter"),
+        _ => false,
+    }
+}
+
 #[async_trait]
 pub trait LinkDriver: Send + Sync {
     /// `mode: None` resumes an already-paired account.
@@ -95,6 +122,18 @@ pub trait LinkDriver: Send + Sync {
     /// Release a paused session (W3/T18): `Client::resume()` reconnects
     /// at once, no backoff owed for the offline window.
     async fn resume_session(&self) {}
+    /// Send the played receipt for one incoming voice message
+    /// (W3/T19): `WaLink` drives `Client::mark_message_played`
+    /// (newsletters ride `mark_as_played`). The default keeps fakes
+    /// offline-capable (the actor then persists the play pending).
+    async fn mark_as_played(
+        &self,
+        _chat: String,
+        _msg_id: String,
+        _sender: String,
+    ) -> Result<(), String> {
+        Err("played receipts need a live link".to_string())
+    }
     /// Live send path for `Command::{SendText, MarkRead, SubscribePresence}`
     /// (F1a): the [`SendLink`](super::send::SendLink) driving
     /// `Client::send_message`/`mark_as_read`; `None` (default) while no link
@@ -381,6 +420,10 @@ struct Actor {
     /// Download concurrency bound (M-I7, F5a): excess distinct downloads
     /// queue on the semaphore instead of spawning unbounded transfers.
     media_sem: Arc<tokio::sync::Semaphore>,
+    /// Typing-out generations per chat (W3/T19): every `SetTyping`
+    /// bumps its chat's generation; the auto-paused timer only fires
+    /// when its generation is still current.
+    typing_gens: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 /// Maximum concurrent media downloads (M-I7, F5a).
@@ -412,6 +455,7 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::Receiver<Command>) {
         avatar_inflight: Arc::new(Mutex::new(HashSet::new())),
         media_inflight: Arc::new(Mutex::new(HashSet::new())),
         media_sem: Arc::new(tokio::sync::Semaphore::new(MEDIA_DOWNLOAD_CONCURRENCY)),
+        typing_gens: Arc::new(Mutex::new(HashMap::new())),
     };
     actor.startup().await;
     // Local scheduled messages (Task 33): 1 s sweep tick; the first tick
@@ -440,6 +484,12 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::Receiver<Command>) {
                 }
                 Some(Command::SubscribePresence { chat }) => {
                     actor.run_subscribe_presence(chat).await;
+                }
+                Some(Command::SetTyping { chat, typing }) => {
+                    actor.run_set_typing(chat, typing).await;
+                }
+                Some(Command::MarkAsPlayed { chat, msg_id }) => {
+                    actor.run_mark_as_played(chat, msg_id).await;
                 }
                 Some(Command::Retry) => {
                     // W3/T16: the link died mid-pairing (start refused or
@@ -2388,6 +2438,125 @@ impl Actor {
         }
     }
 
+    /// Typing-out (W3/T19): forward composing/paused over the send link.
+    /// A composing notice arms the 2.5 s auto-paused timer (WN chatstate
+    /// cadence); any newer notice for the chat renews or cancels it via
+    /// the per-chat generation counter.
+    async fn run_set_typing(&self, chat: String, typing: bool) {
+        let generation = {
+            let mut gens = self.typing_gens.lock().unwrap_or_else(|e| e.into_inner());
+            let counter = gens.entry(chat.clone()).or_default();
+            *counter += 1;
+            *counter
+        };
+        let Some(link) = self.deps.link.send_link().await else {
+            self.error(ErrorCode::Link, "not connected");
+            return;
+        };
+        if let Err(e) = link.set_typing(&chat, typing).await {
+            self.error(send_error_code(&e), e.to_string());
+            return;
+        }
+        if typing {
+            let gens = self.typing_gens.clone();
+            let sink = self.deps.sink.clone();
+            let driver = self.deps.link.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(TYPING_PAUSED_AFTER).await;
+                let current = gens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&chat)
+                    .copied();
+                if current != Some(generation) {
+                    return;
+                }
+                if let Some(link) = driver.send_link().await
+                    && let Err(e) = link.set_typing(&chat, false).await
+                {
+                    sink.emit(DomainEvent::Error {
+                        code: send_error_code(&e),
+                        message: e.to_string(),
+                    });
+                }
+            });
+        }
+    }
+
+    /// Played emitter (W3/T19, D9): one played receipt per eligible
+    /// voice message actually played. View-once and own/revoked rows
+    /// never emit; an already-receipted play is a no-op; a transport
+    /// failure persists the observation pending (V7b queue) with no
+    /// receipt row, so a later real play can still send it once.
+    async fn run_mark_as_played(&self, chat: String, msg_id: String) {
+        let Some(db) = self.db.clone() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        enum Play {
+            Missing,
+            Ineligible,
+            AlreadyPlayed,
+            Send(String),
+        }
+        let play = {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            match crate::store::messages::message_by_id(&conn, &chat, &msg_id) {
+                None => Play::Missing,
+                Some(row) if !played_eligible(&row) => Play::Ineligible,
+                Some(row) => {
+                    let already = crate::store::messages::receipts_for(&conn, &chat, &msg_id)
+                        .iter()
+                        .any(|(participant, kind, _)| {
+                            kind == "played" && participant == &row.sender
+                        });
+                    if already {
+                        Play::AlreadyPlayed
+                    } else {
+                        Play::Send(row.sender.clone())
+                    }
+                }
+            }
+        };
+        let sender = match play {
+            Play::Missing => {
+                self.error(ErrorCode::Storage, "audio message is not stored");
+                return;
+            }
+            Play::Ineligible | Play::AlreadyPlayed => return,
+            Play::Send(sender) => sender,
+        };
+        match self
+            .deps
+            .link
+            .mark_as_played(chat.clone(), msg_id.clone(), sender.clone())
+            .await
+        {
+            Ok(()) => {
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::messages::set_receipt(&conn, &chat, &msg_id, &sender, "played", now);
+                let canon = crate::store::chats::resolve_canonical(&conn, &chat);
+                if let Err(e) = conn.execute(
+                    "DELETE FROM audio_played_pending
+                     WHERE chat = ?1 AND msg_id = ?2 AND author = ?3",
+                    rusqlite::params![canon, msg_id, sender],
+                ) {
+                    log::warn!("clear played pending failed: {e}");
+                }
+            }
+            Err(_) => {
+                // Offline observation (WN `record_audio_played(.., false)`):
+                // durable pending, no receipt row, retried by a later play.
+                let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                crate::store::messages::note_played_pending(&conn, &chat, &msg_id, &sender, now);
+            }
+        }
+    }
+
     /// Run one outgoing message operation (Task 19): the link accepts the
     /// mutation first, then the store moves (`message_ops::execute`);
     /// failures surface as explicit `Link` errors, never silently.
@@ -2941,6 +3110,10 @@ mod tests {
         /// W3/T18: pause/resume observations for `ReconnectSession`.
         pauses: Mutex<usize>,
         resumes: Mutex<usize>,
+        /// W3/T19: played-receipt observations `(chat, msg_id, sender)`.
+        played: Mutex<Vec<(String, String, String)>>,
+        /// W3/T19: when set, `mark_as_played` fails (offline transport).
+        played_fail: Mutex<bool>,
     }
 
     #[async_trait]
@@ -2983,6 +3156,18 @@ mod tests {
         }
         async fn resume_session(&self) {
             *self.resumes.lock().unwrap() += 1;
+        }
+        async fn mark_as_played(
+            &self,
+            chat: String,
+            msg_id: String,
+            sender: String,
+        ) -> Result<(), String> {
+            if *self.played_fail.lock().unwrap() {
+                return Err("played transport down (fake)".to_string());
+            }
+            self.played.lock().unwrap().push((chat, msg_id, sender));
+            Ok(())
         }
         async fn stop(&self) {}
         async fn send_link(&self) -> Option<Arc<dyn crate::backend::send::SendLink>> {
@@ -3115,6 +3300,8 @@ mod tests {
         receipts: Mutex<Vec<ReceiptCall>>,
         media: Mutex<Vec<(String, String, String, String)>>,
         fail: Mutex<bool>,
+        /// W3/T19: `(chat, typing)` observations.
+        typings: Mutex<Vec<(String, bool)>>,
     }
 
     #[async_trait]
@@ -3183,9 +3370,13 @@ mod tests {
 
         async fn set_typing(
             &self,
-            _chat: &str,
-            _typing: bool,
+            chat: &str,
+            typing: bool,
         ) -> Result<(), crate::backend::send::SendError> {
+            self.typings
+                .lock()
+                .unwrap()
+                .push((chat.to_string(), typing));
             Ok(())
         }
     }
@@ -4878,6 +5069,165 @@ mod tests {
             "vetoed reconnect surfaces an error: {events:?}"
         );
         assert_eq!(*h.link.pauses.lock().unwrap(), 1, "veto must not pause");
+        h.shutdown().await;
+    }
+
+    /// W3/T19: typing-out emits one composing, then an automatic paused
+    /// after 2.5 s without renewal (paused clock; renewal cancels).
+    #[tokio::test(start_paused = true)]
+    async fn typing_out_pauses_after_timeout_without_renewal() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        let recording = Arc::new(RecordingSendLink::default());
+        *h.link.send_link.lock().unwrap() = Some(recording.clone());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        h.tx.try_send(Command::SetTyping {
+            chat: "peer@s.whatsapp.net".into(),
+            typing: true,
+        })
+        .unwrap();
+        until(|| recording.typings.lock().unwrap().len() == 1).await;
+        assert_eq!(
+            *recording.typings.lock().unwrap(),
+            vec![("peer@s.whatsapp.net".to_string(), true)]
+        );
+        // Renew before the deadline: no paused yet at 2 s.
+        tokio::time::advance(Duration::from_millis(2000)).await;
+        h.tx.try_send(Command::SetTyping {
+            chat: "peer@s.whatsapp.net".into(),
+            typing: true,
+        })
+        .unwrap();
+        until(|| recording.typings.lock().unwrap().len() == 2).await;
+        tokio::time::advance(Duration::from_millis(2000)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            recording.typings.lock().unwrap().len(),
+            2,
+            "renewal must postpone the automatic paused"
+        );
+        // 2.5 s after the last composing: exactly one paused.
+        tokio::time::advance(Duration::from_millis(600)).await;
+        until(|| recording.typings.lock().unwrap().len() == 3).await;
+        assert_eq!(
+            recording.typings.lock().unwrap()[2],
+            ("peer@s.whatsapp.net".to_string(), false)
+        );
+        h.shutdown().await;
+    }
+
+    /// W3/T19 (D9): played emits exactly one receipt for an eligible
+    /// voice note, replays do not duplicate, view-once never emits, and
+    /// an offline play stays pending until a later play sends it.
+    #[tokio::test]
+    async fn played_emitter_once_view_once_excluded_offline_pending() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        let chat = "peer@s.whatsapp.net";
+        let mut ptt = received(chat, "V1");
+        ptt.kind = "ptt".into();
+        let mut vo = received(chat, "V2");
+        vo.kind = "ptt".into();
+        vo.view_once = true;
+        h.link.inject(DomainEvent::MessageReceived {
+            messages: vec![ptt, vo],
+        });
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::MessagesInserted { rows: 2, .. })
+                )
+            })
+        })
+        .await;
+        // First play: one receipt over the link + durable played row.
+        h.tx.try_send(Command::MarkAsPlayed {
+            chat: chat.into(),
+            msg_id: "V1".into(),
+        })
+        .unwrap();
+        until(|| h.link.played.lock().unwrap().len() == 1).await;
+        // Re-play: no duplicate emission.
+        h.tx.try_send(Command::MarkAsPlayed {
+            chat: chat.into(),
+            msg_id: "V1".into(),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(h.link.played.lock().unwrap().len(), 1);
+        // View-once audio: never emits (D9).
+        h.tx.try_send(Command::MarkAsPlayed {
+            chat: chat.into(),
+            msg_id: "V2".into(),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(h.link.played.lock().unwrap().len(), 1);
+        // Offline play of a fresh voice note: pending, no receipt row.
+        let mut ptt3 = received(chat, "V3");
+        ptt3.kind = "ptt".into();
+        h.link.inject(DomainEvent::MessageReceived {
+            messages: vec![ptt3],
+        });
+        until(|| {
+            h.sink.events().iter().any(|e| {
+                matches!(
+                    e,
+                    DomainEvent::Delta(ModelDelta::MessagesInserted { rows: 1, .. })
+                )
+            })
+        })
+        .await;
+        *h.link.played_fail.lock().unwrap() = true;
+        h.tx.try_send(Command::MarkAsPlayed {
+            chat: chat.into(),
+            msg_id: "V3".into(),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let key_hex = h.keys.get("a").await.unwrap().unwrap().to_hex();
+        {
+            let conn = open_p1(&account_paths(h.root.path(), "a").app_db, &key_hex).unwrap();
+            let pending: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM audio_played_pending WHERE chat = ?1 AND msg_id = 'V3'",
+                    [chat],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pending, 1, "offline play must stay pending");
+            assert!(
+                crate::store::messages::receipts_for(&conn, chat, "V3").is_empty(),
+                "offline play has no played receipt yet"
+            );
+            let v1 = crate::store::messages::receipts_for(&conn, chat, "V1");
+            assert_eq!(v1, vec![(chat.to_string(), "played".to_string(), v1[0].2)]);
+        }
+        // Back online: a real re-play sends once and clears the pending.
+        *h.link.played_fail.lock().unwrap() = false;
+        h.tx.try_send(Command::MarkAsPlayed {
+            chat: chat.into(),
+            msg_id: "V3".into(),
+        })
+        .unwrap();
+        until(|| h.link.played.lock().unwrap().len() == 2).await;
+        let conn = open_p1(&account_paths(h.root.path(), "a").app_db, &key_hex).unwrap();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM audio_played_pending WHERE chat = ?1 AND msg_id = 'V3'",
+                [chat],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 0, "sent play clears its pending observation");
         h.shutdown().await;
     }
 

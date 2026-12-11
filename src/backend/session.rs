@@ -878,6 +878,49 @@ impl LinkDriver for WaLink {
         }
     }
 
+    /// W3/T19: played receipt over the crate client (WN `send_played`):
+    /// newsletters ride the raw `mark_as_played`; user/group chats ride
+    /// a validated `MessageRef` (group sends name the participant).
+    async fn mark_as_played(
+        &self,
+        chat: String,
+        msg_id: String,
+        sender: String,
+    ) -> Result<(), String> {
+        use whatsapp_rust::wacore_binary::JidExt;
+        use whatsapp_rust::{MessageId, MessageRef};
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let chat_jid: whatsapp_rust::Jid =
+            chat.parse().map_err(|e| format!("invalid chat JID: {e}"))?;
+        if chat_jid.is_newsletter() {
+            return client
+                .mark_as_played(&chat_jid, None, &[msg_id.as_str()])
+                .await
+                .map_err(|e| e.to_string());
+        }
+        let sender_jid: whatsapp_rust::Jid = sender
+            .parse()
+            .map_err(|e| format!("invalid sender JID: {e}"))?;
+        let participant = chat_jid.is_group().then_some(&sender_jid);
+        let target = MessageRef::new(
+            &chat_jid,
+            MessageId::new(&msg_id).map_err(|e| e.to_string())?,
+            participant,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+        client
+            .mark_message_played(&target)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn stop(&self) {
         if let Some(h) = self.handle.lock().await.take() {
             let report = h.shutdown().await;

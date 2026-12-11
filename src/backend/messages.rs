@@ -73,6 +73,20 @@ pub enum Command {
     SubscribePresence {
         chat: String,
     },
+    /// W3/T19: typing-out for `chat` — `true` sends composing (the actor
+    /// auto-sends paused after 2.5 s without renewal), `false` sends
+    /// paused now. Caller is the composer (Task 48).
+    SetTyping {
+        chat: String,
+        typing: bool,
+    },
+    /// W3/T19: the user actually played voice note `msg_id` in `chat`:
+    /// emit the played receipt exactly once (view-once excluded, D9;
+    /// offline plays persist pending until a later play sends them).
+    MarkAsPlayed {
+        chat: String,
+        msg_id: String,
+    },
     /// P2-1: fetch `media_id` into the encrypted cache (auto or on-demand).
     /// Reuploads via the phone when the CDN copy expired; progress arrives
     /// as `ModelDelta::MediaProgress`, completion as `MediaReady`.
@@ -623,6 +637,34 @@ pub struct GroupUpdateParts {
     pub system: Option<GroupSystemRow>,
 }
 
+/// Notification title/body for a mention (W3/T19): the single payload
+/// shape the notifier (Task 33) consumes from the T13 `is_mention` flag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MentionPayload {
+    pub title: String,
+    pub body: String,
+}
+
+/// Build the mention notification payload for `msg`, or `None` when the
+/// message is not a mention of this account (W3/T19; mirrors the WN
+/// `mentions` title/body construction without its daemon plumbing).
+pub fn mention_payload(msg: &ReceivedMessage) -> Option<MentionPayload> {
+    if !msg.is_mention || msg.from_me {
+        return None;
+    }
+    let title = if msg.push_name.trim().is_empty() {
+        msg.sender.clone()
+    } else {
+        msg.push_name.clone()
+    };
+    // Bounded, char-boundary-safe preview.
+    let mut body = msg.body.trim().to_string();
+    if body.chars().count() > 160 {
+        body = body.chars().take(159).collect::<String>() + "…";
+    }
+    Some(MentionPayload { title, body })
+}
+
 /// One receipt mark, translated to plain data (Task 4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReceiptMark {
@@ -1171,6 +1213,34 @@ mod tests {
         assert_eq!(expires - issued, 60_000);
         assert_eq!(deadline_remaining_ms(expires, issued + 30_000), 30_000);
         assert_eq!(deadline_remaining_ms(expires, expires + 1), 0);
+    }
+
+    #[test]
+    fn mention_payload_only_for_mentions() {
+        // W3/T19: the notification payload consumes the T13 flag — title
+        // from the sender name, body preview; non-mentions get none.
+        let base = ReceivedMessage {
+            chat: "g@g.us".into(),
+            msg_id: "M1".into(),
+            sender: "a@s.whatsapp.net".into(),
+            from_me: false,
+            ts: 1,
+            kind: "text".into(),
+            body: "hello @me".into(),
+            media_id: None,
+            quoted_id: None,
+            push_name: "Ann".into(),
+            view_once: false,
+            is_mention: true,
+            content_blob: None,
+            op: ReceivedOp::Insert,
+        };
+        let payload = mention_payload(&base).expect("mention carries a payload");
+        assert_eq!(payload.title, "Ann");
+        assert!(payload.body.contains("hello"));
+        let mut plain = base.clone();
+        plain.is_mention = false;
+        assert!(mention_payload(&plain).is_none());
     }
 
     #[test]
