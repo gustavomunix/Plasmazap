@@ -115,6 +115,8 @@ pub enum Command {
         kind: String,
         mime: String,
         caption: String,
+        /// T21: send as view-once (image/video/audio proto flag).
+        view_once: bool,
     },
     /// M-C1 (F5a): open the view-once row `(chat, msg_id)` exactly once;
     /// the store clears body/media so the timeline re-renders the opened

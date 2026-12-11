@@ -789,6 +789,10 @@ impl LinkDriver for WaLink {
             file_sha256: up.file_sha256,
             file_enc_sha256: up.file_enc_sha256,
             file_length: up.file_length,
+            jpeg_thumbnail: None,
+            seconds: None,
+            ptt: false,
+            waveform: None,
         })
     }
 

@@ -1291,6 +1291,7 @@ pub fn send_media_command(
     kind: &str,
     file_url: &str,
     caption: &str,
+    view_once: bool,
 ) -> Option<Command> {
     if chat.trim().is_empty() || kind.trim().is_empty() {
         return None;
@@ -1303,6 +1304,7 @@ pub fn send_media_command(
         path,
         kind: kind.to_string(),
         caption: caption.to_string(),
+        view_once,
     })
 }
 
@@ -2206,6 +2208,7 @@ impl qobject::MessageModel {
             &kind.to_string(),
             &file_url.to_string(),
             &caption.to_string(),
+            false,
         ) {
             Some(cmd) => send_or_report(hub(), cmd),
             None => report_send_failed(hub()),
@@ -3105,6 +3108,7 @@ mod tests {
             "image",
             "file:///tmp/my%20pic.jpg",
             "praia",
+            true,
         )
         .expect("file url must build");
         let Command::SendMedia {
@@ -3114,6 +3118,7 @@ mod tests {
             kind,
             mime,
             caption,
+            view_once,
         } = cmd
         else {
             panic!("expected SendMedia");
@@ -3124,22 +3129,35 @@ mod tests {
         assert_eq!(kind, "image");
         assert_eq!(mime, "image/jpeg");
         assert_eq!(caption, "praia");
+        assert!(view_once);
         assert_eq!(
-            send_media_command("a@s.whatsapp.net", "video", "file:///tmp/clip.mp4", "")
-                .map(|c| match c {
-                    Command::SendMedia { mime, .. } => mime,
-                    _ => panic!("expected SendMedia"),
-                })
-                .as_deref(),
+            send_media_command(
+                "a@s.whatsapp.net",
+                "video",
+                "file:///tmp/clip.mp4",
+                "",
+                false
+            )
+            .map(|c| match c {
+                Command::SendMedia { mime, .. } => mime,
+                _ => panic!("expected SendMedia"),
+            })
+            .as_deref(),
             Some("video/mp4")
         );
         assert_eq!(
-            send_media_command("a@s.whatsapp.net", "document", "file:///tmp/blob.zzz", "")
-                .map(|c| match c {
-                    Command::SendMedia { mime, .. } => mime,
-                    _ => panic!("expected SendMedia"),
-                })
-                .as_deref(),
+            send_media_command(
+                "a@s.whatsapp.net",
+                "document",
+                "file:///tmp/blob.zzz",
+                "",
+                false
+            )
+            .map(|c| match c {
+                Command::SendMedia { mime, .. } => mime,
+                _ => panic!("expected SendMedia"),
+            })
+            .as_deref(),
             Some("application/octet-stream")
         );
         assert_eq!(
@@ -3147,20 +3165,21 @@ mod tests {
                 "a@s.whatsapp.net",
                 "image",
                 "http://example.com/pic.jpg",
-                ""
+                "",
+                false
             ),
             None
         );
         assert_eq!(
-            send_media_command("a@s.whatsapp.net", "image", "", ""),
+            send_media_command("a@s.whatsapp.net", "image", "", "", false),
             None
         );
         assert_eq!(
-            send_media_command("", "image", "file:///tmp/pic.jpg", ""),
+            send_media_command("", "image", "file:///tmp/pic.jpg", "", false),
             None
         );
         assert_eq!(
-            send_media_command("a@s.whatsapp.net", "", "file:///tmp/pic.jpg", ""),
+            send_media_command("a@s.whatsapp.net", "", "file:///tmp/pic.jpg", "", false),
             None
         );
     }
@@ -3185,7 +3204,7 @@ mod tests {
             assert_eq!(rx.try_recv(), Ok(expected));
         }
         assert_eq!(
-            send_media_command("a@s.whatsapp.net", "image", "http://x/y.jpg", ""),
+            send_media_command("a@s.whatsapp.net", "image", "http://x/y.jpg", "", false),
             None
         );
         assert!(rx.try_recv().is_err(), "refused build must enqueue nothing");

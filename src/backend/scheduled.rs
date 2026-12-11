@@ -219,6 +219,7 @@ mod tests {
             _mime: &str,
             _caption: String,
             _quote: Option<crate::backend::send::QuoteInfo>,
+            _view_once: bool,
             _uploaded: &crate::backend::media::UploadedMedia,
         ) -> Result<String, SendError> {
             Err(SendError::Link("media sends not faked here".to_string()))

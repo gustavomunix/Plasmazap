@@ -133,6 +133,10 @@ pub fn uploaded_from_media_row(row: &MediaRow) -> Option<UploadedMedia> {
         file_sha256: row.sha256.clone()?.try_into().ok()?,
         file_enc_sha256: row.enc_sha256.clone()?.try_into().ok()?,
         file_length: u64::try_from(row.size).unwrap_or(0),
+        jpeg_thumbnail: row.thumb_blob.clone(),
+        seconds: row.duration.and_then(|d| u32::try_from(d).ok()),
+        ptt: row.mime == "audio/ogg" && row.waveform.is_some(),
+        waveform: row.waveform.clone(),
     })
 }
 
@@ -145,6 +149,14 @@ pub struct UploadedMedia {
     pub file_sha256: [u8; 32],
     pub file_enc_sha256: [u8; 32],
     pub file_length: u64,
+    /// JPEG poster for video sends (T21); `None` until a poster exists.
+    pub jpeg_thumbnail: Option<Vec<u8>>,
+    /// Voice-note duration in seconds (T21); set by the recorder path.
+    pub seconds: Option<u32>,
+    /// Push-to-talk flag for audio sends (T21).
+    pub ptt: bool,
+    /// Waveform64-ish amplitude bytes for voice notes (T21).
+    pub waveform: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for UploadedMedia {
@@ -557,7 +569,10 @@ fn mark_expired(db: &SharedDb, sink: &Arc<dyn EventSink>, media_id: &str) {
 }
 
 fn make_thumb(mime: &str, bytes: &[u8]) -> Option<Vec<u8>> {
-    if mime.starts_with("image/") {
+    // T21: images thumb from their own pixels; videos get a poster attempt
+    // from the same decoder (a real first-frame grab needs a video decoder
+    // the crate does not ship — decode failure honestly yields `None`).
+    if mime.starts_with("image/") || mime.starts_with("video/") {
         crate::store::media::make_thumbnail_jpeg(bytes)
     } else {
         None
@@ -982,6 +997,10 @@ mod tests {
             file_sha256: [7u8; 32],
             file_enc_sha256: [8u8; 32],
             file_length: data.len() as u64,
+            jpeg_thumbnail: None,
+            seconds: None,
+            ptt: false,
+            waveform: None,
         });
         let esink = esink(&sink);
         let link: Arc<dyn MediaTransport> = Arc::new(fake);

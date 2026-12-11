@@ -522,8 +522,9 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::Receiver<Command>) {
                     kind,
                     mime,
                     caption,
+                    view_once,
                 }) => {
-                    actor.send_media(req_id, chat, path, kind, mime, caption);
+                    actor.send_media(req_id, chat, path, kind, mime, caption, view_once);
                 }
                 Some(Command::ConsumeViewOnce { chat, msg_id }) => {
                     actor.consume_view_once(chat, msg_id);
@@ -2136,6 +2137,7 @@ impl Actor {
         kind: String,
         mime: String,
         caption: String,
+        view_once: bool,
     ) {
         let (Some(db), Some(key), Some(account_id)) = (
             self.db.clone(),
@@ -2210,6 +2212,7 @@ impl Actor {
                     &mime,
                     Some(&caption),
                     None,
+                    view_once,
                     &row.id,
                     &uploaded,
                 )
@@ -2287,6 +2290,7 @@ impl Actor {
                     &media_row.mime,
                     (!row.body.is_empty()).then_some(row.body.as_str()),
                     row.quoted_id.as_deref(),
+                    row.view_once,
                     media_id,
                     &uploaded,
                 )
@@ -3329,6 +3333,7 @@ mod tests {
             mime: &str,
             caption: String,
             _quote: Option<crate::backend::send::QuoteInfo>,
+            _view_once: bool,
             _uploaded: &UploadedMedia,
         ) -> Result<String, crate::backend::send::SendError> {
             self.media.lock().unwrap().push((
@@ -4394,6 +4399,10 @@ mod tests {
             file_sha256: [7u8; 32],
             file_enc_sha256: [8u8; 32],
             file_length: 5,
+            jpeg_thumbnail: None,
+            seconds: None,
+            ptt: false,
+            waveform: None,
         });
         let link = Arc::new(RecordingSendLink::default());
         *h.link.send_link.lock().unwrap() = Some(link.clone());
@@ -4406,6 +4415,7 @@ mod tests {
             kind: "image".into(),
             mime: "image/jpeg".into(),
             caption: "beach".into(),
+            view_once: false,
         })
         .unwrap();
         until(|| {
@@ -4470,6 +4480,7 @@ mod tests {
             kind: "sticker".into(),
             mime: "image/webp".into(),
             caption: String::new(),
+            view_once: false,
         })
         .unwrap();
         until(|| {

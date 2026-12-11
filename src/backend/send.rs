@@ -192,6 +192,7 @@ pub trait SendLink: Send + Sync {
         mime: &str,
         caption: String,
         quote: Option<QuoteInfo>,
+        view_once: bool,
         uploaded: &UploadedMedia,
     ) -> Result<String, SendError>;
     /// Send read receipts for `(sender, id)` pairs, grouped per sender.
@@ -230,6 +231,7 @@ impl SendLink for NoLink {
         _mime: &str,
         _caption: String,
         _quote: Option<QuoteInfo>,
+        _view_once: bool,
         _uploaded: &UploadedMedia,
     ) -> Result<String, SendError> {
         Err(SendError::Link("not connected".to_string()))
@@ -299,10 +301,11 @@ impl SendLink for ClientLink {
         mime: &str,
         caption: String,
         quote: Option<QuoteInfo>,
+        view_once: bool,
         uploaded: &UploadedMedia,
     ) -> Result<String, SendError> {
         let to = Self::parse_jid(chat)?;
-        let msg = build_media_message(kind, mime, caption, quote, uploaded)?;
+        let msg = build_media_message(kind, mime, caption, quote, view_once, uploaded)?;
         self.client
             .send_message(to, msg)
             .await
@@ -376,8 +379,10 @@ pub fn build_media_message(
     mime: &str,
     caption: String,
     quote: Option<QuoteInfo>,
+    view_once: bool,
     up: &UploadedMedia,
 ) -> Result<wa::Message, SendError> {
+    let view_once_flag = view_once.then_some(true);
     use whatsapp_rust::waproto::protobuf::MessageField;
     let ctx = quote.map(|q| context_info(&q));
     let url = (!up.url.is_empty()).then(|| up.url.clone());
@@ -394,6 +399,7 @@ pub fn build_media_message(
             m.media_key = Some(up.media_key.to_vec());
             m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
             m.direct_path = Some(up.direct_path.clone());
+            m.view_once = view_once_flag;
             m.context_info = ctx.map(MessageField::some).unwrap_or_default();
             msg.image_message = MessageField::some(m);
         }
@@ -407,6 +413,8 @@ pub fn build_media_message(
             m.caption = caption;
             m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
             m.direct_path = Some(up.direct_path.clone());
+            m.jpeg_thumbnail = up.jpeg_thumbnail.clone();
+            m.view_once = view_once_flag;
             m.context_info = ctx.map(MessageField::some).unwrap_or_default();
             msg.video_message = MessageField::some(m);
         }
@@ -432,6 +440,10 @@ pub fn build_media_message(
             m.media_key = Some(up.media_key.to_vec());
             m.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
             m.direct_path = Some(up.direct_path.clone());
+            m.seconds = up.seconds;
+            m.ptt = up.ptt.then_some(true);
+            m.waveform = up.waveform.clone();
+            m.view_once = view_once_flag;
             m.context_info = ctx.map(MessageField::some).unwrap_or_default();
             msg.audio_message = MessageField::some(m);
         }
@@ -665,6 +677,7 @@ pub async fn send_media(
     mime: &str,
     caption: Option<&str>,
     quoted_id: Option<&str>,
+    view_once: bool,
     media_id: &str,
     uploaded: &UploadedMedia,
 ) -> Result<(), SendError> {
@@ -694,6 +707,7 @@ pub async fn send_media(
                 body: caption.unwrap_or_default().to_string(),
                 media_id: Some(media_id.to_string()),
                 quoted_id: quoted_id.map(str::to_string),
+                view_once,
                 status: STATUS_PENDING.to_string(),
                 ..MessageRow::default()
             },
@@ -709,6 +723,7 @@ pub async fn send_media(
             mime,
             caption.unwrap_or_default().to_string(),
             quote,
+            view_once,
             uploaded,
         )
         .await
@@ -961,6 +976,7 @@ mod tests {
             mime: &str,
             caption: String,
             _quote: Option<QuoteInfo>,
+            _view_once: bool,
             uploaded: &UploadedMedia,
         ) -> Result<String, SendError> {
             self.calls
@@ -1071,6 +1087,10 @@ mod tests {
             file_sha256: [7u8; 32],
             file_enc_sha256: [8u8; 32],
             file_length: 42,
+            jpeg_thumbnail: None,
+            seconds: None,
+            ptt: false,
+            waveform: None,
         }
     }
 
@@ -1285,6 +1305,7 @@ mod tests {
                 "image/jpeg",
                 Some("beach"),
                 None,
+                false,
                 &hex_of(&up.file_sha256),
                 &up,
             )
@@ -1356,6 +1377,7 @@ mod tests {
                 remote_jid: None,
                 quoted: None,
             }),
+            false,
             &up,
         )
         .unwrap();
@@ -1374,7 +1396,7 @@ mod tests {
             Some("Q1".to_string())
         );
         assert!(matches!(
-            build_media_message("poll", "text/plain", String::new(), None, &up),
+            build_media_message("poll", "text/plain", String::new(), None, false, &up),
             Err(SendError::Link(_))
         ));
     }
@@ -1426,6 +1448,7 @@ mod tests {
             "video/mp4",
             "praia".to_string(),
             Some(quote),
+            false,
             &uploaded(),
         )
         .unwrap();
@@ -1434,6 +1457,36 @@ mod tests {
         let vctx = vid.context_info.as_option().expect("context");
         assert_eq!(vctx.participant.as_deref(), Some("bob@s.whatsapp.net"));
         assert_eq!(vctx.remote_jid.as_deref(), Some("g@g.us"));
+    }
+
+    /// T21: view-once flag, video poster and voice metadata ride the
+    /// media protos they belong to.
+    #[test]
+    fn build_media_message_view_once_poster_audio_metadata() {
+        let mut up = uploaded();
+        up.jpeg_thumbnail = Some(vec![9u8, 8, 7]);
+        up.seconds = Some(7);
+        up.ptt = true;
+        up.waveform = Some(vec![1u8, 2, 3]);
+        let img =
+            build_media_message("image", "image/jpeg", String::new(), None, true, &up).unwrap();
+        assert_eq!(img.image_message.as_option().unwrap().view_once, Some(true));
+        let vid =
+            build_media_message("video", "video/mp4", String::new(), None, true, &up).unwrap();
+        let v = vid.video_message.as_option().unwrap();
+        assert_eq!(v.view_once, Some(true));
+        assert_eq!(v.jpeg_thumbnail.as_deref(), Some(&[9u8, 8, 7][..]));
+        let aud =
+            build_media_message("audio", "audio/ogg", String::new(), None, true, &up).unwrap();
+        let a = aud.audio_message.as_option().unwrap();
+        assert_eq!(a.view_once, Some(true));
+        assert_eq!(a.ptt, Some(true));
+        assert_eq!(a.seconds, Some(7));
+        assert_eq!(a.waveform.as_deref(), Some(&[1u8, 2, 3][..]));
+        // view_once=false leaves the flag unset (normal send).
+        let plain =
+            build_media_message("image", "image/jpeg", String::new(), None, false, &up).unwrap();
+        assert_eq!(plain.image_message.as_option().unwrap().view_once, None);
     }
 
     fn outbound_row(chat: &str, id: &str, status: &str) -> MessageRow {
