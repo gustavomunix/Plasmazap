@@ -1299,6 +1299,17 @@ impl ChatListState {
         self.authed.contains(jid)
     }
 
+    /// T62: a community child is hidden only when its parent is
+    /// collapsed AND no search is active (search expands parents so
+    /// matches are never buried under a collapsed community).
+    pub fn community_child_visible(
+        parent_community: &str,
+        collapsed: &std::collections::HashSet<String>,
+        search_active: bool,
+    ) -> bool {
+        parent_community.is_empty() || search_active || !collapsed.contains(parent_community)
+    }
+
     /// T60/W18: per-session auth for a locked chat requires OS proof.
     /// `unlock` runs the OS authenticator (kdialog password prompt
     /// verified through PAM `unix_chkpwd`, fail-closed when any helper
@@ -3371,6 +3382,18 @@ mod tests {
         s.relock_all();
         assert_eq!(s.cell(0, ROLE_LOCKED, 0), Cell::Bool(true));
         assert_eq!(s.cell(0, ROLE_NAME, 0), Cell::Text(String::new()));
+    }
+
+    #[test]
+    fn t62_community_collapse_hides_child_search_expands() {
+        let collapsed: std::collections::HashSet<String> = ["comm@g.us".to_string()].into_iter().collect();
+        // Collapsed + no search: child hidden.
+        assert!(!ChatListState::community_child_visible("comm@g.us", &collapsed, false));
+        // Search active: expanded (child visible even though collapsed).
+        assert!(ChatListState::community_child_visible("comm@g.us", &collapsed, true));
+        // Not collapsed / no parent: always visible.
+        assert!(ChatListState::community_child_visible("comm@g.us", &std::collections::HashSet::new(), false));
+        assert!(ChatListState::community_child_visible("", &collapsed, false));
     }
 
     #[test]

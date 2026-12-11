@@ -179,4 +179,61 @@ mod tests {
         assert_eq!(grouped[1].1[0].collection, "Inverno");
         assert_eq!(get_products(&conn, "biz@s.whatsapp.net").len(), 3);
     }
+
+    /// T62/W18: profile round-trip with a fixed key (mirror of
+    /// labels.rs style): upsert, read back, update overwrites, and a
+    /// different business never sees another's products.
+    #[test]
+    fn t62_business_profile_and_products_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_business_profile(
+            &conn,
+            &BusinessProfileRow {
+                jid: "biz@s.whatsapp.net".into(),
+                name: "Loja A".into(),
+                description: "primeira".into(),
+                cover_id: Some("cover1".into()),
+            },
+        );
+        let got = get_profile(&conn, "biz@s.whatsapp.net").expect("profile cached");
+        assert_eq!(got.name, "Loja A");
+        assert_eq!(got.description, "primeira");
+        assert_eq!(got.cover_id.as_deref(), Some("cover1"));
+        // Update overwrites by canonical JID (no duplicate row).
+        upsert_business_profile(
+            &conn,
+            &BusinessProfileRow {
+                jid: "biz@s.whatsapp.net".into(),
+                name: "Loja A2".into(),
+                description: "segunda".into(),
+                cover_id: None,
+            },
+        );
+        let got = get_profile(&conn, "biz@s.whatsapp.net").unwrap();
+        assert_eq!(got.name, "Loja A2");
+        assert_eq!(got.cover_id, None);
+        assert!(get_profile(&conn, "other@s.whatsapp.net").is_none());
+
+        // Products: empty id skipped; update by id; per-jid isolation.
+        upsert_products(
+            &conn,
+            "biz@s.whatsapp.net",
+            &[
+                CatalogProductRow { id: "p1".into(), jid: "biz@s.whatsapp.net".into(), title: "Velho".into(), price_text: "9".into(), image_url: None, collection: String::new() },
+                CatalogProductRow { id: String::new(), jid: "biz@s.whatsapp.net".into(), title: "Sem id".into(), price_text: "0".into(), image_url: None, collection: String::new() },
+            ],
+        );
+        upsert_products(
+            &conn,
+            "biz@s.whatsapp.net",
+            &[CatalogProductRow { id: "p1".into(), jid: "biz@s.whatsapp.net".into(), title: "Novo".into(), price_text: "10".into(), image_url: Some("file:///tmp/p.jpg".into()), collection: "Promo".into() }],
+        );
+        let products = get_products(&conn, "biz@s.whatsapp.net");
+        assert_eq!(products.len(), 1);
+        assert_eq!(products[0].title, "Novo");
+        assert_eq!(products[0].price_text, "10");
+        assert_eq!(products[0].collection, "Promo");
+        assert!(get_products(&conn, "other@s.whatsapp.net").is_empty());
+    }
 }

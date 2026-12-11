@@ -886,6 +886,27 @@ pub fn list_chats(conn: &Connection, filter: ChatFilter, limit: i64, offset: i64
     }
 }
 
+/// T62/W18: child chats of one community (`parent_community` set),
+/// newest first. The hierarchy is store truth for the roster toggle:
+/// collapsing a community hides exactly these children.
+pub fn community_children(conn: &Connection, parent_jid: &str) -> Vec<ChatRow> {
+    let canon = resolve_canonical(conn, parent_jid);
+    let sql = format!(
+        "SELECT {CHAT_COLS} FROM chats WHERE parent_community = ?1
+         ORDER BY last_ts DESC, jid DESC"
+    );
+    match conn.prepare_cached(&sql).and_then(|mut q| {
+        q.query_map([canon.as_str()], row_to_chat)?
+            .collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("community_children failed: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// Chat-action writers (Task 13, both directions): outgoing commands apply
 /// here after the link accepts the mutation; incoming app-state events apply
 /// here idempotently on re-delivery. Every writer canonicalises the JID
@@ -1299,6 +1320,38 @@ mod tests {
             .query_row("SELECT count(*) FROM chats", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// T62/W18: community hierarchy in the store — children carry
+    /// `parent_community`, the parent and unrelated chats do not leak.
+    #[test]
+    fn t62_community_children_hierarchy() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut community = ChatRow::default();
+        community.jid = "comm@g.us".into();
+        community.kind = "community".into();
+        community.name = "Bairro".into();
+        upsert_chat(&conn, &community);
+        for (jid, ts) in [("g1@g.us", 10), ("g2@g.us", 20)] {
+            let mut child = ChatRow::default();
+            child.jid = jid.into();
+            child.kind = "group".into();
+            child.parent_community = Some("comm@g.us".into());
+            child.last_ts = ts;
+            upsert_chat(&conn, &child);
+        }
+        let mut other = ChatRow::default();
+        other.jid = "solo@g.us".into();
+        other.kind = "group".into();
+        upsert_chat(&conn, &other);
+        let children = community_children(&conn, "comm@g.us");
+        assert_eq!(
+            children.iter().map(|c| c.jid.as_str()).collect::<Vec<_>>(),
+            ["g2@g.us", "g1@g.us"]
+        );
+        assert!(children.iter().all(|c| c.parent_community.as_deref() == Some("comm@g.us")));
+        assert!(community_children(&conn, "solo@g.us").is_empty());
     }
 
     #[test]
