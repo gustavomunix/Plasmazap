@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# T61/W18: CI gate mirroring the AGENTS.md acceptance gate inside the
+# project nix dev shell (Qt/KF6/qmltestrunner come from the flake).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: cargo test (locked, honest QML harness)
+        run: nix develop --command cargo test --locked
+      - name: clippy (-D warnings)
+        run: nix develop --command cargo clippy --all-targets -- -D warnings
+      - name: offscreen smoke (main + calls/media pages)
+        run: nix develop --command ./tests/smoke.sh calls media

@@ -5,6 +5,8 @@ pub mod bots;
 pub mod business;
 pub mod calls;
 pub mod contacts;
+#[cfg(test)]
+pub(crate) mod fake_link;
 pub mod keystore;
 pub mod labels;
 pub mod media;

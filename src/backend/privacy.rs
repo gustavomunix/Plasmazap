@@ -225,7 +225,6 @@ async fn run(
 mod tests {
     use super::*;
     use crate::backend::messages::history::SharedDb;
-    use async_trait::async_trait;
     use std::sync::Mutex;
     use tokio::sync::mpsc;
 
@@ -233,100 +232,7 @@ mod tests {
     const JID: &str = "5511999999999@s.whatsapp.net";
     const OTHER: &str = "5521888888888@s.whatsapp.net";
 
-    struct MockLink {
-        calls: Mutex<Vec<String>>,
-        blocked: Mutex<Vec<(String, Option<i64>)>>,
-        privacy: Mutex<Vec<(String, String)>>,
-        /// T28: when set, the read-back after a SET reports `last=all`
-        /// no matter what was asked (server ignored the change).
-        diverge_readback: Mutex<bool>,
-        /// T28: when set, every privacy fetch fails.
-        fail_fetch: Mutex<bool>,
-    }
-
-    impl MockLink {
-        fn new() -> Self {
-            Self {
-                calls: Mutex::new(Vec::new()),
-                blocked: Mutex::new(Vec::new()),
-                privacy: Mutex::new(Vec::new()),
-                diverge_readback: Mutex::new(false),
-                fail_fetch: Mutex::new(false),
-            }
-        }
-        fn calls(&self) -> Vec<String> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl LinkDriver for MockLink {
-        async fn start(
-            &self,
-            _paths: &crate::backend::accounts::AccountPaths,
-            _key: &crate::backend::keystore::DbKey,
-            _mode: Option<crate::backend::messages::PairMode>,
-            _events: mpsc::UnboundedSender<crate::backend::messages::DomainEvent>,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        async fn fetch_history(
-            &self,
-            _chat: String,
-            _oldest_msg_id: String,
-            _from_me: bool,
-            _ts_ms: i64,
-            _count: i32,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        async fn logout(&self) -> Result<(), String> {
-            Ok(())
-        }
-        async fn stop(&self) {}
-        async fn block_user(&self, jid: String) -> Result<(), String> {
-            self.calls.lock().unwrap().push("block".to_string());
-            self.blocked
-                .lock()
-                .unwrap()
-                .push((jid, Some(1_700_000_000_000)));
-            Ok(())
-        }
-        async fn unblock_user(&self, jid: String) -> Result<(), String> {
-            self.calls.lock().unwrap().push("unblock".to_string());
-            self.blocked.lock().unwrap().retain(|(j, _)| j != &jid);
-            Ok(())
-        }
-        async fn get_blocklist(&self) -> Result<Vec<(String, Option<i64>)>, String> {
-            self.calls.lock().unwrap().push("get_blocklist".to_string());
-            Ok(self.blocked.lock().unwrap().clone())
-        }
-        async fn fetch_privacy_settings(&self) -> Result<Vec<(String, String)>, String> {
-            self.calls.lock().unwrap().push("fetch_privacy".to_string());
-            if *self.fail_fetch.lock().unwrap() {
-                return Err("fetch down".to_string());
-            }
-            if *self.diverge_readback.lock().unwrap() {
-                return Ok(vec![("last".to_string(), "all".to_string())]);
-            }
-            Ok(self.privacy.lock().unwrap().clone())
-        }
-        async fn set_privacy_setting(&self, category: String, value: String) -> Result<(), String> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("set_privacy:{category}={value}"));
-            // The mock server applies the change so the T28 read-back
-            // observes it (unless `diverge_readback` overrides fetch).
-            let mut privacy = self.privacy.lock().unwrap();
-            if let Some(row) = privacy.iter_mut().find(|(c, _)| c == &category) {
-                row.1 = value;
-            } else {
-                privacy.push((category, value));
-            }
-            Ok(())
-        }
-    }
+    use crate::backend::fake_link::FakeLink as MockLink;
 
     fn temp_store() -> (tempfile::TempDir, Option<SharedDb>) {
         let dir = tempfile::tempdir().unwrap();

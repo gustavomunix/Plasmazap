@@ -4,7 +4,7 @@
 // proof in tests/tst_ChatSwitch.qml (same stub recipe as
 // tst_ChatMedia). The qmltestrunner run needs the dev shell (Qt +
 // Kirigami import paths); without a qmltestrunner on PATH the
-// behavioural test skips with a note and the text pins still stand.
+// behavioural test FAILS without a runner (T61 honest harness).
 
 fn block_after(qml: &str, marker: &str, len: usize) -> String {
     let start = qml
@@ -185,10 +185,7 @@ fn chat_switch_reuses_page_qml() {
     let output = match cmd.output() {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!(
-                "PERF-2: {runner} not on PATH, skipping behavioural chat-switch test (run inside `nix develop`)"
-            );
-            return;
+            panic!("qml harness: {runner} not on PATH — QML tests must fail, not skip (run inside `nix develop`)")
         }
         Err(e) => panic!("PERF-2: cannot run {runner}: {e}"),
     };

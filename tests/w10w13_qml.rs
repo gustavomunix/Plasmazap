@@ -2,7 +2,7 @@
 // WhatsNative W10-W13 QML behavioural proofs (Tasks 41-47): each test
 // runs its tst_*.qml under qmltestrunner against tests/stub. Without
 // a qmltestrunner on PATH (plain `cargo test` outside the dev shell)
-// the test skips with a note; any run that starts must pass.
+// the test FAILS (T61 honest harness — never a silent skip).
 
 fn run_qml_test(label: &str, input: &str) {
     use std::process::Command;
@@ -20,8 +20,7 @@ fn run_qml_test(label: &str, input: &str) {
     let output = match cmd.output() {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("w10w13: {runner} not on PATH, skipping {label} (run inside `nix develop`)");
-            return;
+            panic!("qml harness: {runner} not on PATH — QML tests must fail, not skip (run inside `nix develop`)")
         }
         Err(e) => panic!("w10w13: cannot run {runner}: {e}"),
     };

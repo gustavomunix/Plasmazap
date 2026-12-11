@@ -111,3 +111,48 @@ fn locked_auth_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");
     assert!(ready.contains("relockAllChats"), "T60: section switch must auto-relock");
 }
+
+#[test]
+fn orphan_avatar_qml() {
+    run_qml_test("tst_Avatar.qml", "tst_Avatar.qml");
+}
+
+#[test]
+fn orphan_chat_time_qml() {
+    run_qml_test("tst_ChatTime.qml", "tst_ChatTime.qml");
+}
+
+#[test]
+fn orphan_chat_delegate_date_qml() {
+    run_qml_test("tst_ChatDelegateDate.qml", "tst_ChatDelegateDate.qml");
+}
+
+#[test]
+fn orphan_chat_media_qml() {
+    run_qml_test("tst_ChatMedia.qml", "tst_ChatMedia.qml");
+}
+
+#[test]
+fn orphan_message_background_qml() {
+    run_qml_test("tst_MessageBackground.qml", "tst_MessageBackground.qml");
+}
+
+#[test]
+fn orphan_labels_qml() {
+    run_qml_test("tst_Labels.qml", "tst_Labels.qml");
+}
+
+#[test]
+fn honest_harness_pins() {
+    for f in ["labs_wave1_qml.rs", "l2_chat_qml.rs", "w10w13_qml.rs", "w14w16_qml.rs"] {
+        let src = std::fs::read_to_string(format!("{}/tests/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert!(
+            src.contains("must fail, not skip") && !src.contains("skipping behavioural") && !src.contains("not on PATH, skipping"),
+            "T61: {f} must fail (not skip) without qmltestrunner"
+        );
+    }
+    let fake = include_str!("../src/backend/fake_link.rs");
+    assert!(fake.contains("pub struct FakeLink"), "T61: shared FakeLink must exist");
+    let privacy = include_str!("../src/backend/privacy.rs");
+    assert!(privacy.contains("fake_link::FakeLink"), "T61: privacy pilot must use the shared FakeLink");
+}
