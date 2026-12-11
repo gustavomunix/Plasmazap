@@ -132,6 +132,7 @@ pub struct ChatRowView {
     pub kind: String,
     pub last_ts: i64,
     pub unread: i64,
+    pub unread_marked: bool,
     pub pinned_ts: i64,
     pub muted_until: i64,
     pub archived: bool,
@@ -168,6 +169,7 @@ impl From<&ChatRow> for ChatRowView {
             kind: r.kind.clone(),
             last_ts: r.last_ts,
             unread: r.unread,
+            unread_marked: r.unread_marked,
             pinned_ts: r.pinned_ts,
             muted_until: r.muted_until,
             archived: r.archived,
@@ -628,7 +630,7 @@ fn list_chats_with_label(
 ) -> Vec<ChatRow> {
     let sql = format!(
         "SELECT {CHAT_COLS} FROM chats
-         WHERE jid IN (SELECT chat FROM chat_labels WHERE label = ?1)
+         WHERE archived = 0 AND jid IN (SELECT chat FROM chat_labels WHERE label = ?1)
          ORDER BY (pinned_ts > 0) DESC, pinned_ts DESC, last_ts DESC
          LIMIT ?2 OFFSET ?3"
     );
@@ -658,6 +660,7 @@ fn list_chats_with_label(
                 mute_seen: r.get(20)?,
                 archive_seen: r.get(21)?,
                 unread_seen: r.get(22)?,
+                unread_marked: r.get(23)?,
             })
         })
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
@@ -1024,6 +1027,7 @@ impl ChatListState {
                         mute_seen: r.get(20)?,
                         archive_seen: r.get(21)?,
                         unread_seen: r.get(22)?,
+                        unread_marked: r.get(23)?,
                     })
                 })
             })
@@ -1035,14 +1039,21 @@ impl ChatListState {
     /// filter wins over the chip filter, mirroring `window()`; the
     /// chip predicates mirror `store::chats::list_chats` exactly.
     fn matches_filters(&self, conn: &Connection, row: &ChatRowView) -> bool {
+        // V9: label and chip filters exclude archived (canonical side
+        // is checked via canon_jid by the caller path; `archived` here
+        // is the view row's stored flag).
         let base = if !self.label_filter.is_empty() {
-            crate::store::labels::chat_label_ids(conn, &row.canon_jid).contains(&self.label_filter)
+            !row.archived
+                && crate::store::labels::chat_label_ids(conn, &row.canon_jid)
+                    .contains(&self.label_filter)
         } else {
             match self.filter {
-                ChatFilter::All => true,
-                ChatFilter::Unread => row.unread > 0,
-                ChatFilter::Favorites => row.favorite,
-                ChatFilter::Groups => matches!(row.kind.as_str(), "group" | "community"),
+                ChatFilter::All => !row.archived,
+                ChatFilter::Unread => !row.archived && (row.unread > 0 || row.unread_marked),
+                ChatFilter::Favorites => !row.archived && row.favorite,
+                ChatFilter::Groups => {
+                    !row.archived && matches!(row.kind.as_str(), "group" | "community")
+                }
                 ChatFilter::Archived => row.archived,
             }
         };

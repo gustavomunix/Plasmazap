@@ -6,10 +6,11 @@ use rusqlite::Connection;
 use super::StoreError;
 use super::schema::{
     V2_SCHEMA, V3_DELTA, V4_DELTA, V5_DELTA, V6_DELTA, V7A_DELTA, V7B_DELTA, V7C_DELTA, V8_DELTA,
+    V9_DELTA,
 };
 
 /// Current schema version stamped in `PRAGMA user_version`.
-pub const CURRENT_VERSION: i64 = 10;
+pub const CURRENT_VERSION: i64 = 11;
 
 /// Bring `conn` from any older version up to [`CURRENT_VERSION`], idempotently.
 pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
@@ -67,7 +68,12 @@ pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
     }
     if version <= 9 {
         conn.execute_batch(&format!(
-            "BEGIN;\n{V8_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
+            "BEGIN;\n{V8_DELTA}\nPRAGMA user_version = 10;\nCOMMIT;"
+        ))?;
+    }
+    if version <= 10 {
+        conn.execute_batch(&format!(
+            "BEGIN;\n{V9_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
         ))?;
     }
     Ok(())
@@ -123,6 +129,7 @@ mod tests {
             let conn = open_app_db(&path, KEY).unwrap();
             conn.execute_batch(super::super::schema::V2_SCHEMA).unwrap();
             conn.execute_batch(super::super::schema::V3_DELTA).unwrap();
+            conn.execute_batch(super::super::schema::V5_DELTA).unwrap();
             conn.execute_batch(super::super::schema::V6_DELTA).unwrap();
             conn.execute("INSERT INTO chats(jid) VALUES ('c@s.whatsapp.net')", [])
                 .unwrap();
@@ -166,7 +173,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         assert_eq!(version, CURRENT_VERSION);
         for table in ["chats", "contacts"] {
             let n: i64 = conn

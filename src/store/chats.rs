@@ -34,6 +34,9 @@ pub struct ChatRow {
     pub archive_seen: bool,
     /// Live read state seen (V7c): snapshots must not resurrect `unread`.
     pub unread_seen: bool,
+    /// Manual mark-unread (V9): counts as one unread without inflating
+    /// the counter; cleared by a read.
+    pub unread_marked: bool,
 }
 
 /// JID user part (before `@`); the LID∼PN signal used for store-boundary dedup.
@@ -196,8 +199,9 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
         "INSERT INTO chats(jid, kind, name, avatar_id, last_msg_key, last_ts,
             unread, unread_mention, pinned_ts, muted_until, archived, locked,
             favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts,
-            read_boundary_ts, read_boundary_ids, mute_seen, archive_seen, unread_seen)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+            read_boundary_ts, read_boundary_ids, mute_seen, archive_seen, unread_seen,
+            unread_marked)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
          ON CONFLICT(jid) DO UPDATE SET
            kind = excluded.kind, name = excluded.name, avatar_id = excluded.avatar_id,
            last_msg_key = excluded.last_msg_key,
@@ -217,7 +221,8 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
            read_boundary_ids = COALESCE(excluded.read_boundary_ids, read_boundary_ids),
            mute_seen = mute_seen OR excluded.mute_seen,
            archive_seen = archive_seen OR excluded.archive_seen,
-           unread_seen = unread_seen OR excluded.unread_seen",
+           unread_seen = unread_seen OR excluded.unread_seen,
+           unread_marked = unread_marked OR excluded.unread_marked",
         rusqlite::params![
             jid,
             chat.kind,
@@ -242,6 +247,7 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
             chat.mute_seen,
             chat.archive_seen,
             chat.unread_seen,
+            chat.unread_marked,
         ],
     );
     if let Err(e) = r {
@@ -603,6 +609,7 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
             mute_seen: canon_row.as_ref().is_some_and(|c| c.mute_seen) || a.mute_seen,
             archive_seen: canon_row.as_ref().is_some_and(|c| c.archive_seen) || a.archive_seen,
             unread_seen: canon_row.as_ref().is_some_and(|c| c.unread_seen) || a.unread_seen,
+            unread_marked: canon_row.as_ref().is_some_and(|c| c.unread_marked) || a.unread_marked,
         };
         // The merge wrote through: drop the alias row (its messages moved
         // first, so no `ON DELETE CASCADE` loss).
@@ -622,8 +629,9 @@ fn upsert_merged_chat(conn: &Connection, chat: &ChatRow) -> Result<(), rusqlite:
         "INSERT INTO chats(jid, kind, name, avatar_id, last_msg_key, last_ts,
             unread, unread_mention, pinned_ts, muted_until, archived, locked,
             favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts,
-            read_boundary_ts, read_boundary_ids, mute_seen, archive_seen, unread_seen)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+            read_boundary_ts, read_boundary_ids, mute_seen, archive_seen, unread_seen,
+            unread_marked)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
          ON CONFLICT(jid) DO UPDATE SET
            kind = excluded.kind, name = excluded.name, avatar_id = excluded.avatar_id,
            last_msg_key = excluded.last_msg_key, last_ts = excluded.last_ts,
@@ -636,7 +644,8 @@ fn upsert_merged_chat(conn: &Connection, chat: &ChatRow) -> Result<(), rusqlite:
            read_boundary_ts = excluded.read_boundary_ts,
            read_boundary_ids = excluded.read_boundary_ids,
            mute_seen = excluded.mute_seen, archive_seen = excluded.archive_seen,
-           unread_seen = excluded.unread_seen",
+           unread_seen = excluded.unread_seen,
+           unread_marked = excluded.unread_marked",
         rusqlite::params![
             chat.jid,
             chat.kind,
@@ -661,6 +670,7 @@ fn upsert_merged_chat(conn: &Connection, chat: &ChatRow) -> Result<(), rusqlite:
             chat.mute_seen,
             chat.archive_seen,
             chat.unread_seen,
+            chat.unread_marked,
         ],
     );
     if let Err(e) = &r {
@@ -809,7 +819,8 @@ pub enum ChatFilter {
 pub const CHAT_COLS: &str = "jid, kind, name, avatar_id, last_msg_key, last_ts,
     unread, unread_mention, pinned_ts, muted_until, archived, locked,
     favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts,
-    read_boundary_ts, read_boundary_ids, mute_seen, archive_seen, unread_seen";
+    read_boundary_ts, read_boundary_ids, mute_seen, archive_seen, unread_seen,
+    unread_marked";
 
 fn row_to_chat(r: &rusqlite::Row<'_>) -> Result<ChatRow, rusqlite::Error> {
     Ok(ChatRow {
@@ -836,17 +847,19 @@ fn row_to_chat(r: &rusqlite::Row<'_>) -> Result<ChatRow, rusqlite::Error> {
         mute_seen: r.get(20)?,
         archive_seen: r.get(21)?,
         unread_seen: r.get(22)?,
+        unread_marked: r.get(23)?,
     })
 }
 
 /// Newest-relevant-first chat window for the list model (pinned first,
 /// then by recency). Storage errors yield an empty window and a warning.
 pub fn list_chats(conn: &Connection, filter: ChatFilter, limit: i64, offset: i64) -> Vec<ChatRow> {
+    // V9 (Task 9i): archived chats surface only in Archived.
     let predicate = match filter {
-        ChatFilter::All => "1 = 1",
-        ChatFilter::Unread => "unread > 0",
-        ChatFilter::Favorites => "favorite = 1",
-        ChatFilter::Groups => "kind IN ('group', 'community')",
+        ChatFilter::All => "archived = 0",
+        ChatFilter::Unread => "archived = 0 AND (unread > 0 OR unread_marked = 1)",
+        ChatFilter::Favorites => "archived = 0 AND favorite = 1",
+        ChatFilter::Groups => "archived = 0 AND kind IN ('group', 'community')",
         ChatFilter::Archived => "archived = 1",
     };
     let sql = format!(
@@ -1027,7 +1040,7 @@ pub fn advance_read_state(
     let unread = count_uncovered_inbound(conn, &canon, new_boundary, &ids);
     match conn.execute(
         "UPDATE chats SET read_boundary_ts = ?1, read_boundary_ids = ?2,
-           unread = ?3, unread_seen = 1 WHERE jid = ?4",
+           unread = ?3, unread_seen = 1, unread_marked = 0 WHERE jid = ?4",
         rusqlite::params![new_boundary, encode_read_ids(&ids), unread, canon],
     ) {
         Ok(n) => n > 0,
@@ -1061,7 +1074,7 @@ pub fn set_chat_read(conn: &Connection, jid: &str, read: bool) -> bool {
     let jid = resolve_canonical(conn, jid);
     if !read {
         match conn.execute(
-            "UPDATE chats SET unread = max(unread, 1) WHERE jid = ?2",
+            "UPDATE chats SET unread_marked = 1 WHERE jid = ?2",
             rusqlite::params![0, jid],
         ) {
             Ok(n) => n > 0,
@@ -1078,7 +1091,7 @@ pub fn set_chat_read(conn: &Connection, jid: &str, read: bool) -> bool {
             .unwrap_or(0);
         advance_read_state(conn, &jid, last_ts, &[]);
         match conn.execute(
-            "UPDATE chats SET unread = 0, unread_mention = 0, unread_seen = 1 WHERE jid = ?1",
+            "UPDATE chats SET unread = 0, unread_mention = 0, unread_seen = 1, unread_marked = 0 WHERE jid = ?1",
             [&jid],
         ) {
             Ok(n) => n > 0,
@@ -1088,6 +1101,32 @@ pub fn set_chat_read(conn: &Connection, jid: &str, read: bool) -> bool {
             }
         }
     }
+}
+
+/// Atomically replace a chat's composer draft (V9, Task 9iv): one
+/// UPDATE on the existing row, canonicalised like every writer.
+/// Returns whether a row moved.
+pub fn set_draft(conn: &Connection, jid: &str, draft: &str) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    match conn.execute(
+        "UPDATE chats SET draft = ?1 WHERE jid = ?2",
+        rusqlite::params![draft, jid],
+    ) {
+        Ok(n) => n > 0,
+        Err(e) => {
+            log::warn!("set_draft failed: {e}");
+            false
+        }
+    }
+}
+
+/// The chat's composer draft, or empty when unknown (V9, Task 9iv).
+pub fn get_draft(conn: &Connection, jid: &str) -> String {
+    let canon = resolve_canonical(conn, jid);
+    conn.query_row("SELECT draft FROM chats WHERE jid = ?1", [&canon], |r| {
+        r.get(0)
+    })
+    .unwrap_or_default()
 }
 
 /// Delete a chat row; its messages follow (`ON DELETE CASCADE`). Returns
@@ -1202,9 +1241,11 @@ pub fn notify_flags(conn: &Connection, jid: &str, now_secs: i64) -> (bool, bool)
 /// Global unread sum across every chat row, ignoring list filters: the tray
 /// badge (P1-2) must not drop when the user filters the list.
 pub fn total_unread(conn: &Connection) -> i64 {
-    match conn.query_row("SELECT COALESCE(SUM(unread), 0) FROM chats", [], |r| {
-        r.get(0)
-    }) {
+    match conn.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN unread > 0 THEN unread WHEN unread_marked = 1 THEN 1 ELSE 0 END), 0) FROM chats",
+        [],
+        |r| r.get(0),
+    ) {
         Ok(total) => total,
         Err(e) => {
             log::warn!("total_unread failed: {e}");
@@ -1731,10 +1772,13 @@ mod tests {
         assert!(set_chat_read(&conn, "a@s.whatsapp.net", true));
         assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread"), 0);
         assert!(set_chat_read(&conn, "a@s.whatsapp.net", false));
-        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread"), 1);
-        // Re-delivery never inflates: still exactly one.
+        // V9: marking unread sets the flag, never inflates the counter.
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread"), 0);
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread_marked"), 1);
+        // Re-delivery converges: still marked, counter still zero.
         assert!(set_chat_read(&conn, "a@s.whatsapp.net", false));
-        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread"), 1);
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread"), 0);
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread_marked"), 1);
     }
 
     #[test]
@@ -2052,5 +2096,73 @@ mod tests {
         );
         assert_eq!(flag(&conn, jid, "muted_until"), 1_900_000_000);
         assert_eq!(flag(&conn, jid, "archived"), 1);
+    }
+
+    /// V9 (Task 9i): archived chats appear only in the Archived filter —
+    /// All/Unread/Favorites/Groups all carry `archived = 0` at the store.
+    #[test]
+    fn archived_chats_only_in_archived_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let seed = |jid: &str, archived: bool, unread: i64, kind: &str, favorite: bool| {
+            upsert_chat(
+                &conn,
+                &ChatRow {
+                    jid: jid.to_string(),
+                    kind: kind.to_string(),
+                    unread,
+                    favorite,
+                    ..ChatRow::default()
+                },
+            );
+            if archived {
+                assert!(set_archived(&conn, jid, true));
+            }
+        };
+        seed("live@s.whatsapp.net", false, 2, "dm", true);
+        seed("arch@s.whatsapp.net", true, 5, "group", true);
+        let jids = |f: ChatFilter| {
+            list_chats(&conn, f, 10, 0)
+                .iter()
+                .map(|c| c.jid.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(jids(ChatFilter::All), ["live@s.whatsapp.net"]);
+        assert_eq!(jids(ChatFilter::Unread), ["live@s.whatsapp.net"]);
+        assert_eq!(jids(ChatFilter::Favorites), ["live@s.whatsapp.net"]);
+        assert!(jids(ChatFilter::Groups).is_empty());
+        assert_eq!(jids(ChatFilter::Archived), ["arch@s.whatsapp.net"]);
+    }
+
+    /// V9 (Task 9iii): manual mark-unread is a flag, not `unread = 1`;
+    /// the Unread filter and badge count it, a read clears it.
+    #[test]
+    fn unread_marked_is_separate_from_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(&conn, &action_row("a@s.whatsapp.net"));
+        assert!(set_chat_read(&conn, "a@s.whatsapp.net", true));
+        assert!(set_chat_read(&conn, "a@s.whatsapp.net", false));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread"), 0);
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread_marked"), 1);
+        assert_eq!(list_chats(&conn, ChatFilter::Unread, 10, 0).len(), 1);
+        assert_eq!(total_unread(&conn), 1);
+        assert!(set_chat_read(&conn, "a@s.whatsapp.net", true));
+        assert_eq!(flag(&conn, "a@s.whatsapp.net", "unread_marked"), 0);
+        assert_eq!(total_unread(&conn), 0);
+    }
+
+    /// V9 (Task 9iv): draft round-trips atomically through the store.
+    #[test]
+    fn draft_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_chat(&conn, &action_row("a@s.whatsapp.net"));
+        assert_eq!(get_draft(&conn, "a@s.whatsapp.net"), "");
+        assert!(set_draft(&conn, "a@s.whatsapp.net", "hello draft"));
+        assert_eq!(get_draft(&conn, "a@s.whatsapp.net"), "hello draft");
+        assert!(set_draft(&conn, "a@s.whatsapp.net", ""));
+        assert_eq!(get_draft(&conn, "a@s.whatsapp.net"), "");
+        assert!(!set_draft(&conn, "ghost@s.whatsapp.net", "x"));
     }
 }

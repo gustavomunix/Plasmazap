@@ -300,6 +300,23 @@ pub fn list_active_senders(conn: &Connection, now_ms: i64) -> Vec<SenderSummary>
     out
 }
 
+/// Mark exactly the given segment ids seen (V9, Task 9v): status seen
+/// is per segment, never per sender. Returns how many rows flipped.
+pub fn mark_seen(conn: &Connection, status_ids: &[String]) -> usize {
+    ensure_status_columns(conn);
+    let mut flipped = 0usize;
+    for id in status_ids {
+        match conn.execute(
+            "UPDATE statuses SET seen = 1 WHERE status_id = ?1 AND seen = 0",
+            [id.as_str()],
+        ) {
+            Ok(n) => flipped += n,
+            Err(e) => log::warn!("mark_seen failed: {e}"),
+        }
+    }
+    flipped
+}
+
 /// Mark every stored status of `sender_jid` seen. True when the write landed.
 pub fn mark_sender_seen(conn: &Connection, sender_jid: &str) -> bool {
     ensure_status_columns(conn);
@@ -502,5 +519,23 @@ mod tests {
         ));
         let stored = get_status(&conn, "s1").expect("row still stored");
         assert_eq!(stored.recipients.len(), 2);
+    }
+
+    /// V9 (Task 9v): seen is marked per segment id, not per sender —
+    /// marking 1 of 3 segments leaves the sender with 2 unseen.
+    #[test]
+    fn mark_seen_by_segment_ids_only() {
+        let conn = open();
+        for id in ["s1", "s2", "s3"] {
+            assert!(upsert_status(&conn, &row(id, "a@s.whatsapp.net", NOW_MS)));
+        }
+        assert_eq!(mark_seen(&conn, &["s2".to_string()]), 1);
+        assert!(get_status(&conn, "s2").unwrap().seen);
+        assert!(!get_status(&conn, "s1").unwrap().seen);
+        let senders = list_active_senders(&conn, NOW_MS);
+        assert_eq!(senders.len(), 1);
+        assert_eq!(senders[0].unseen, 2);
+        // Re-marking is a no-op count.
+        assert_eq!(mark_seen(&conn, &["s2".to_string()]), 0);
     }
 }

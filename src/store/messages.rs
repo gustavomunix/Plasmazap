@@ -388,6 +388,10 @@ pub const MESSAGE_COLS_M: &str = "m.chat, m.id, m.sender, m.from_me, m.ts, m.ser
     m.kind, m.body, m.content_blob, m.quoted_chat, m.quoted_id, m.edited_ts,
     m.revoked, m.status, m.starred, m.view_once, m.expires_at, m.media_id";
 
+pub fn row_to_message_pub(r: &rusqlite::Row<'_>) -> Result<MessageRow, rusqlite::Error> {
+    row_to_message(r)
+}
+
 fn row_to_message(r: &rusqlite::Row<'_>) -> Result<MessageRow, rusqlite::Error> {
     Ok(MessageRow {
         chat: r.get(0)?,
@@ -913,6 +917,50 @@ pub fn reactions_for_many(
         }
     }
     out
+}
+
+/// Pin age cap (V9, Task 9ii): pins older than 30 days expire.
+pub const PIN_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Pin (`pinned_ts = now_ts`) or unpin (`pinned_ts = 0`) one message row
+/// (V9, Task 9ii; WN `pinned_messages`). Idempotent; returns target exists.
+pub fn set_message_pinned(
+    conn: &Connection,
+    chat: &str,
+    msg_id: &str,
+    pinned: bool,
+    now_ts: i64,
+) -> bool {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    let ts = if pinned { now_ts } else { 0 };
+    match conn.execute(
+        "UPDATE messages SET pinned_ts = ?3 WHERE chat = ?1 AND id = ?2",
+        rusqlite::params![canon, msg_id, ts],
+    ) {
+        Ok(n) => n > 0,
+        Err(e) => {
+            log::warn!("set_message_pinned failed: {e}");
+            false
+        }
+    }
+}
+
+/// Pinned messages across every chat, newest pin first, capped at
+/// `limit` (V9, Task 9ii): pins at or past the 30-day cap at `now_ts`
+/// are expired and never list.
+pub fn pinned_messages(conn: &Connection, limit: i64, now_ts: i64) -> Vec<MessageRow> {
+    let cutoff = now_ts - PIN_MAX_AGE_SECS;
+    let sql = format!(
+        "SELECT {MESSAGE_COLS} FROM messages
+         WHERE pinned_ts > 0 AND pinned_ts >= ?2
+         ORDER BY pinned_ts DESC, ts DESC LIMIT ?1"
+    );
+    conn.prepare_cached(&sql)
+        .and_then(|mut q| {
+            q.query_map(rusqlite::params![limit, cutoff], row_to_message)?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default()
 }
 
 /// Star or unstar one message row (Task 19). Idempotent; returns target exists.
@@ -2056,6 +2104,43 @@ mod tests {
             .collect();
         assert_eq!(after, ["m1", "m2", "m3"]);
         assert_eq!(search_messages(&conn, "body").len(), 3);
+    }
+
+    /// V9 (Task 9ii): message pins carry a timestamp with a 30-day cap.
+    #[test]
+    fn message_pin_timestamp_and_30d_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert!(upsert_message(&conn, &msg("m1")));
+        assert!(upsert_message(&conn, &msg("m2")));
+        let now = 1_800_000_000i64;
+        assert!(set_message_pinned(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            true,
+            now
+        ));
+        assert!(set_message_pinned(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m2",
+            true,
+            now - 31 * 86_400
+        ));
+        let pinned = pinned_messages(&conn, 10, now);
+        assert_eq!(
+            pinned.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m1"]
+        );
+        assert!(set_message_pinned(
+            &conn,
+            "chat1@s.whatsapp.net",
+            "m1",
+            false,
+            now
+        ));
+        assert!(pinned_messages(&conn, 10, now).is_empty());
     }
 
     /// V8 (Task 8): connections open with `synchronous=FULL` (pragma 2).

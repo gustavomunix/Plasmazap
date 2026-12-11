@@ -380,6 +380,18 @@ END;
 INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
 ";
 
+/// V9 delta (Task 9): list-store primitives — manual unread marker
+/// flag, per-message pin timestamp (30-day cap enforced on read in
+/// `messages::pinned_messages`), business collection grouping, and a
+/// `calls(started)` index for history windows.
+pub const V9_DELTA: &str = "
+ALTER TABLE chats ADD COLUMN unread_marked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN pinned_ts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE catalog_products ADD COLUMN collection TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_calls_started ON calls(started DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages(pinned_ts DESC) WHERE pinned_ts > 0;
+";
+
 /// Every table `V2_SCHEMA` must create (checked by `schema_v1_creates_all_tables`).
 pub const V2_TABLES: &[&str] = &[
     "account",

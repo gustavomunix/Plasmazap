@@ -26,6 +26,8 @@ pub struct CatalogProductRow {
     pub title: String,
     pub price_text: String,
     pub image_url: Option<String>,
+    /// Owning collection name (V9, Task 9vii); empty = ungrouped.
+    pub collection: String,
 }
 
 /// Insert or refresh one cached profile (keyed by canonical JID, like
@@ -71,14 +73,22 @@ pub fn upsert_products(conn: &Connection, jid: &str, products: &[CatalogProductR
             continue;
         }
         if let Err(e) = conn.execute(
-            "INSERT INTO catalog_products(id, jid, title, price_text, image_url)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO catalog_products(id, jid, title, price_text, image_url, collection)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET
                jid = excluded.jid,
                title = excluded.title,
                price_text = excluded.price_text,
-               image_url = excluded.image_url",
-            rusqlite::params![p.id, canon, p.title, p.price_text, p.image_url],
+               image_url = excluded.image_url,
+               collection = excluded.collection",
+            rusqlite::params![
+                p.id,
+                canon,
+                p.title,
+                p.price_text,
+                p.image_url,
+                p.collection
+            ],
         ) {
             log::warn!("upsert_products failed: {e}");
         }
@@ -89,7 +99,7 @@ pub fn upsert_products(conn: &Connection, jid: &str, products: &[CatalogProductR
 pub fn get_products(conn: &Connection, jid: &str) -> Vec<CatalogProductRow> {
     let canon = super::chats::resolve_canonical(conn, jid);
     let mut stmt = match conn.prepare(
-        "SELECT id, jid, title, price_text, image_url FROM catalog_products
+        "SELECT id, jid, title, price_text, image_url, collection FROM catalog_products
          WHERE jid = ?1 ORDER BY rowid",
     ) {
         Ok(s) => s,
@@ -102,10 +112,71 @@ pub fn get_products(conn: &Connection, jid: &str) -> Vec<CatalogProductRow> {
             title: r.get(2)?,
             price_text: r.get(3)?,
             image_url: r.get(4)?,
+            collection: r.get(5)?,
         })
     });
     match rows {
         Ok(list) => list.flatten().collect(),
         Err(_) => Vec::new(),
+    }
+}
+
+/// Products grouped by collection (V9, Task 9vii): collections are
+/// preserved as fetched, never flattened into one list. Order is
+/// first-appearance (rowid) for both groups and members; the flat
+/// `get_products` view remains for ungrouped callers.
+pub fn get_products_grouped(conn: &Connection, jid: &str) -> Vec<(String, Vec<CatalogProductRow>)> {
+    let mut out: Vec<(String, Vec<CatalogProductRow>)> = Vec::new();
+    for product in get_products(conn, jid) {
+        match out.iter_mut().find(|(name, _)| name == &product.collection) {
+            Some((_, members)) => members.push(product),
+            None => out.push((product.collection.clone(), vec![product])),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    /// V9 (Task 9vii): collections round-trip grouped, not flattened.
+    #[test]
+    fn collections_round_trip_grouped() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let prod = |id: &str, collection: &str| CatalogProductRow {
+            id: id.to_string(),
+            jid: "biz@s.whatsapp.net".to_string(),
+            title: id.to_string(),
+            price_text: "1".to_string(),
+            image_url: None,
+            collection: collection.to_string(),
+        };
+        upsert_products(
+            &conn,
+            "biz@s.whatsapp.net",
+            &[
+                prod("p1", "Verão"),
+                prod("p2", "Verão"),
+                prod("p3", "Inverno"),
+            ],
+        );
+        let grouped = get_products_grouped(&conn, "biz@s.whatsapp.net");
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].0, "Verão");
+        assert_eq!(
+            grouped[0]
+                .1
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["p1", "p2"]
+        );
+        assert_eq!(grouped[1].0, "Inverno");
+        assert_eq!(grouped[1].1[0].collection, "Inverno");
+        assert_eq!(get_products(&conn, "biz@s.whatsapp.net").len(), 3);
     }
 }

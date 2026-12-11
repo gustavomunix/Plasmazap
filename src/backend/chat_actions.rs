@@ -429,7 +429,12 @@ mod tests {
         execute(&deps, "a@s.whatsapp.net", ChatAction::MarkRead(false))
             .await
             .unwrap();
-        assert_eq!(flag(&db.lock().unwrap(), "a@s.whatsapp.net", "unread"), 1);
+        // V9: mark-unread sets the flag, not the counter.
+        assert_eq!(flag(&db.lock().unwrap(), "a@s.whatsapp.net", "unread"), 0);
+        assert_eq!(
+            flag(&db.lock().unwrap(), "a@s.whatsapp.net", "unread_marked"),
+            1
+        );
     }
 
     #[tokio::test]

@@ -189,6 +189,7 @@ fn product_row(jid: &str, p: &Product) -> CatalogProductRow {
         price_text: price
             .map(|pr| format_price_text(pr.amount_1000, pr.currency.as_deref()))
             .unwrap_or_default(),
+        collection: String::new(),
         image_url: p.images.first().and_then(|i| {
             i.request_image_url
                 .clone()
@@ -543,6 +544,7 @@ mod tests {
                 title: "Widget".into(),
                 price_text: "USD 12.99".into(),
                 image_url: Some("https://example.invalid/p1.jpg".into()),
+                collection: String::new(),
             }])
         }
         async fn fetch_collections(&self, jid: &str) -> Result<Vec<CatalogProductRow>, String> {
@@ -552,6 +554,7 @@ mod tests {
                 title: "Gadget".into(),
                 price_text: "EUR 3.50".into(),
                 image_url: None,
+                collection: String::new(),
             }])
         }
         async fn fetch_order(

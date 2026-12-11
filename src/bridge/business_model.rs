@@ -497,6 +497,7 @@ mod tests {
                 title: "Widget".into(),
                 price_text: "USD 12.99".into(),
                 image_url: Some("https://example.invalid/p1.jpg".into()),
+                collection: String::new(),
             }],
         );
         let mut s = BusinessState::new();

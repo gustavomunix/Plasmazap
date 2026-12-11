@@ -214,6 +214,56 @@ pub fn get_media(conn: &rusqlite::Connection, id: &str) -> Option<MediaRow> {
     .ok()
 }
 
+/// Media index row by content hash (V9, Task 9vii dedup): identical
+/// plaintext under a second id reuses the first cached index row.
+/// `None` when the hash was never indexed.
+pub fn media_by_sha(conn: &rusqlite::Connection, sha256: &[u8]) -> Option<MediaRow> {
+    conn.prepare_cached(
+        "SELECT id, mime, size, sha256, enc_sha256, direct_path, media_key,
+            local_path, thumb_blob, duration, width, height, waveform, state
+         FROM media WHERE sha256 = ?1 LIMIT 1",
+    )
+    .and_then(|mut q| q.query_row([sha256], row_to_media))
+    .ok()
+}
+
+/// Messages carrying media in one chat, newest first (V9, Task 9viii):
+/// the gallery query. `kinds` empty means any media kind; otherwise
+/// only those message kinds (`image`, `video`, …) are returned.
+pub fn messages_with_media(
+    conn: &rusqlite::Connection,
+    chat: &str,
+    kinds: &[&str],
+    limit: i64,
+) -> Vec<crate::store::messages::MessageRow> {
+    let canon = crate::store::chats::resolve_canonical(conn, chat);
+    let kind_clause = if kinds.is_empty() {
+        String::new()
+    } else {
+        let marks = kinds.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        format!(" AND kind IN ({marks})")
+    };
+    let sql = format!(
+        "SELECT {} FROM messages
+         WHERE chat = ? AND media_id IS NOT NULL{kind_clause}
+         ORDER BY ts DESC, arrival_id DESC LIMIT ?",
+        crate::store::messages::MESSAGE_COLS,
+    );
+    let params: Vec<&dyn rusqlite::ToSql> = std::iter::once(&canon as &dyn rusqlite::ToSql)
+        .chain(kinds.iter().map(|k| k as &dyn rusqlite::ToSql))
+        .chain(std::iter::once(&limit as &dyn rusqlite::ToSql))
+        .collect();
+    conn.prepare(&sql)
+        .and_then(|mut q| {
+            q.query_map(
+                params.as_slice(),
+                crate::store::messages::row_to_message_pub,
+            )?
+            .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default()
+}
+
 /// Media index rows for a whole window in one query (F2a item 4), keyed by
 /// media id. Unknown ids are simply absent.
 pub fn get_media_many(
@@ -558,5 +608,45 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "tmp leftovers: {leftovers:?}");
+    }
+    /// V9 (Task 9vii/viii): sha dedup lookup and per-chat media queries.
+    #[test]
+    fn media_by_sha_and_messages_with_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        insert_media(
+            &conn,
+            &MediaRow {
+                id: "mid1".into(),
+                sha256: Some(vec![1, 2, 3]),
+                ..MediaRow::default()
+            },
+        );
+        let found = media_by_sha(&conn, &[1, 2, 3]).expect("sha hits");
+        assert_eq!(found.id, "mid1");
+        assert!(media_by_sha(&conn, &[9, 9]).is_none());
+        for (id, kind, media) in [
+            ("m1", "image", Some("mid1")),
+            ("m2", "video", Some("mid1")),
+            ("m3", "text", None),
+        ] {
+            let m = crate::store::messages::MessageRow {
+                chat: "c@s.whatsapp.net".to_string(),
+                id: id.to_string(),
+                sender: "s@s.whatsapp.net".to_string(),
+                kind: kind.to_string(),
+                media_id: media.map(str::to_string),
+                ts: 10,
+                ..crate::store::messages::MessageRow::default()
+            };
+            assert!(crate::store::messages::upsert_message(&conn, &m));
+        }
+        let images = messages_with_media(&conn, "c@s.whatsapp.net", &["image"], 10);
+        assert_eq!(
+            images.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m1"]
+        );
+        let any = messages_with_media(&conn, "c@s.whatsapp.net", &[], 10);
+        assert_eq!(any.len(), 2);
     }
 }
