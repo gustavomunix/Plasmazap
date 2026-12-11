@@ -5,6 +5,7 @@
 // show one column and a pushed chat page with the standard Kirigami back
 // button. Esc/Alt+Left pop the chat in narrow shells; switching section
 // returns to that section's list.
+import QtCore as CoreQt
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -32,6 +33,83 @@ Kirigami.Page {
     property string currentSection: "chats"
     // The pushed list page, so the rail badge can follow its unread total.
     property var listPage: null
+
+    // T42 responsive breakpoints (D11 desktop-first, task §42):
+    // 0 mobile <600 (single column, bottom-bar rail), 1 tablet
+    // <1024 (icon rail), 2 desktop (labelled rail).
+    readonly property int shellBreakpoint: ready.width < 600 ? 0 : (ready.width < 1024 ? 1 : 2)
+
+    // T42 section preservation: section -> {chatJid, chatName,
+    // chatAvatarUrl, chatIsGroup, scrollY} restored on return, so
+    // switching sections never pops the conversation to depth 0.
+    property var sectionState: ({})
+
+    // T42 persistence: last section survives restarts (chat restore
+    // across restarts stays in-session via sectionState above).
+    CoreQt.Settings {
+        id: shellStore
+        category: "Shell"
+        property string lastSection: "chats"
+        property string lastChatJid: ""
+    }
+
+    // QSettings can be inert (bare test runner: no org/app name);
+    // every access goes through these guards so the shell never throws.
+    function storedSection() {
+        try { return ready.shellStore.lastSection || "chats"; } catch (e) { return "chats"; }
+    }
+    function persistSection(section) {
+        try { ready.shellStore.lastSection = section; } catch (e) {}
+    }
+    function persistChat(jid) {
+        try { ready.shellStore.lastChatJid = jid; } catch (e) {}
+    }
+
+    function saveSectionState() {
+        const top = contentRow.currentItem;
+        if (top && top.isChatPage === true && top.chatJid !== undefined && top.chatJid !== "") {
+            const tl = ready.findByObjectName(top, "timeline");
+            ready.sectionState[ready.currentSection] = {
+                "chatJid": top.chatJid,
+                "chatName": top.chatName ?? "",
+                "chatAvatarUrl": top.chatAvatarUrl ?? "",
+                "chatIsGroup": top.chatIsGroup ?? false,
+                "scrollY": tl ? tl.contentY : 0
+            };
+        }
+    }
+
+    function restoreSectionState(section) {
+        const saved = ready.sectionState[section];
+        if (!saved || !saved.chatJid)
+            return;
+        ready.openChat(saved.chatJid, saved.chatName, saved.chatAvatarUrl, saved.chatIsGroup, 0);
+        Qt.callLater(() => {
+            const tl = ready.findByObjectName(contentRow.currentItem, "timeline");
+            if (tl && saved.scrollY)
+                tl.contentY = saved.scrollY;
+        });
+    }
+
+    function findByObjectName(item, name) {
+        if (!item)
+            return null;
+        if (item.objectName === name)
+            return item;
+        let kids = (item.children || []).concat(item.data || []);
+        if (item.contentItem)
+            kids.push(item.contentItem);
+        if (item.header)
+            kids.push(item.header);
+        if (item.footer)
+            kids.push(item.footer);
+        for (let i = 0; i < kids.length; i++) {
+            const f = ready.findByObjectName(kids[i], name);
+            if (f)
+                return f;
+        }
+        return null;
+    }
 
     // This page draws its own chrome (rail + columns): no global toolbar.
     // (Kirigami reserves `globalToolBarStyle: None` for exactly this case.)
@@ -107,7 +185,7 @@ Kirigami.Page {
     // Narrow shells drop the rail labels (NeoChat SpaceDrawer idiom):
     // below ~1080 px (at the default grid unit) the rail is icon-only,
     // 3 grid units wide, with tooltips and the More expander.
-    readonly property bool compactRail: ready.width < Kirigami.Units.gridUnit * 60
+    readonly property bool compactRail: ready.shellBreakpoint < 2
 
     // Starred keeps the list column alive (Kaidan openChatView idiom):
     // pop the right pane back to the list, then push Starred beside it.
@@ -126,6 +204,11 @@ Kirigami.Page {
     }
 
     function selectSection(section) {
+        // T42: remember the open conversation before leaving, persist
+        // the destination, and restore on return to a list section.
+        if (section !== ready.currentSection)
+            ready.saveSectionState();
+        ready.persistSection(section);
         // Starred is a right-pane view over the live list, not a section
         // that replaces it (the star button must never empty the chats).
         // Set the section after: showStarred falls back to "chats" when it
@@ -146,6 +229,7 @@ Kirigami.Page {
             ready.listPage = pushContent(chatListComp, props);
             if (ready.isPhysicallyWide())
                 pushContent(emptyChatComp);
+            ready.restoreSectionState(section);
         } else if (section === "updates") {
             pushContent(updatesComp);
         } else if (section === "communities") {
@@ -180,6 +264,7 @@ Kirigami.Page {
     // initial property; `Component.onCompleted` in ChatPage re-runs the
     // open, so the value is read correctly regardless of creation order.
     function openChat(jid, name, avatarUrl, isGroup, unread) {
+        ready.persistChat(jid ?? "");
         if (ready.listSections.indexOf(ready.currentSection) === -1)
             ready.currentSection = "chats";
         // PERF-2: reuse the open ChatPage on a chat switch instead of
@@ -396,6 +481,7 @@ Kirigami.Page {
             return;
         contentRow.pop();
         ready.adaptToWidth();
+        ready.applyRailAnchors();
     }
 
     // Kaidan showProperPageForNarrorWindow idiom: in narrow shells the empty
@@ -640,7 +726,12 @@ Kirigami.Page {
         }
     }
 
-    Component.onCompleted: ready.selectSection("chats")
+    Component.onCompleted: {
+        const known = ["chats", "updates", "channels", "communities", "calls", "media", "settings", "bots", "business", "scheduled", "blocklist", "locked", "archived", "starred"];
+        const savedSection = ready.storedSection();
+        ready.selectSection(known.indexOf(savedSection) !== -1 ? savedSection : "chats");
+        ready.applyRailAnchors();
+    }
 
     Connections {
         target: contentRow
@@ -649,6 +740,34 @@ Kirigami.Page {
         }
         function onWidthChanged() {
             ready.adaptToWidth();
+        }
+        function onCurrentItemChanged() {
+            ready.applyRailAnchors();
+        }
+    }
+
+    onShellBreakpointChanged: ready.applyRailAnchors()
+
+    // T42 mobile: bottom-bar rail (horizontal, hidden while a chat
+    // is open); tablet/desktop: left rail + separator as before.
+    function applyRailAnchors() {
+        const shell = rail.parent;
+        const mobile = ready.shellBreakpoint === 0;
+        rail.horizontal = mobile;
+        rail.visible = !(mobile && ready.chatOpen);
+        if (mobile) {
+            rail.anchors.left = shell.left; rail.anchors.right = shell.right;
+            rail.anchors.bottom = shell.bottom; rail.anchors.top = undefined;
+            railSeparator.anchors.left = shell.left; railSeparator.anchors.right = shell.right;
+            railSeparator.anchors.bottom = rail.top; railSeparator.anchors.top = undefined;
+            contentRow.anchors.left = shell.left; contentRow.anchors.bottom = railSeparator.top;
+        } else {
+            rail.anchors.left = shell.left; rail.anchors.top = shell.top; rail.anchors.bottom = shell.bottom;
+            rail.anchors.right = undefined;
+            railSeparator.anchors.left = rail.right; railSeparator.anchors.top = shell.top; railSeparator.anchors.bottom = shell.bottom;
+            railSeparator.anchors.right = undefined;
+            contentRow.anchors.left = railSeparator.right; contentRow.anchors.right = shell.right;
+            contentRow.anchors.top = shell.top; contentRow.anchors.bottom = shell.bottom;
         }
     }
 
@@ -694,6 +813,121 @@ Kirigami.Page {
             event.accepted = true;
         }
     }
+    // T42 global shortcut layer (single WindowShortcut context;
+    // Esc stays the ordered first chain link above/below via popupOpen).
+    function focusListSearch() {
+        if (ready.listSections.indexOf(ready.currentSection) === -1)
+            ready.selectSection("chats");
+        const field = ready.findByObjectName(ready.listPage, "searchField");
+        if (field)
+            field.forceActiveFocus();
+    }
+
+    function scrollCurrent(delta) {
+        const tl = ready.findByObjectName(contentRow.currentItem, "timeline");
+        const target = tl || ready.listPage;
+        if (target && target.contentY !== undefined)
+            target.contentY = Math.max(0, target.contentY + delta * (target.height || 400));
+    }
+
+    Shortcut {
+        sequences: ["Ctrl+K", "Ctrl+Shift+F"]
+        context: Qt.WindowShortcut
+        onActivated: ready.focusListSearch()
+    }
+    Shortcut {
+        sequences: ["Ctrl+,"]
+        context: Qt.WindowShortcut
+        onActivated: ready.selectSection("settings")
+    }
+    Shortcut {
+        sequences: ["Ctrl+/"]
+        context: Qt.WindowShortcut
+        onActivated: shortcutsDialog.open()
+    }
+    Shortcut {
+        sequences: ["Ctrl+Shift+S"]
+        context: Qt.WindowShortcut
+        onActivated: ready.showStarred()
+    }
+    Shortcut {
+        sequences: ["Ctrl+Shift+P"]
+        context: Qt.WindowShortcut
+        onActivated: {
+            if (ready.listSections.indexOf(ready.currentSection) === -1)
+                ready.selectSection("chats");
+            const m = ready.findByObjectName(ready.listPage, "chatModel");
+            if (m && typeof m.requestChatFilter === "function")
+                m.requestChatFilter(5);
+        }
+    }
+    Shortcut {
+        sequences: ["Ctrl+1"]
+        context: Qt.WindowShortcut
+        onActivated: ready.selectSection("chats")
+    }
+    Shortcut {
+        sequences: ["Ctrl+2"]
+        context: Qt.WindowShortcut
+        onActivated: ready.selectSection("updates")
+    }
+    Shortcut {
+        sequences: ["Ctrl+3"]
+        context: Qt.WindowShortcut
+        onActivated: ready.selectSection("communities")
+    }
+    Shortcut {
+        sequences: ["Ctrl+4"]
+        context: Qt.WindowShortcut
+        onActivated: ready.selectSection("calls")
+    }
+    Shortcut {
+        sequences: ["Ctrl+5"]
+        context: Qt.WindowShortcut
+        onActivated: ready.selectSection("media")
+    }
+    Shortcut {
+        sequences: ["Ctrl+Q"]
+        context: Qt.WindowShortcut
+        onActivated: { if (ready.Window.window) ready.Window.window.close(); }
+    }
+    Shortcut {
+        sequences: ["PgUp"]
+        context: Qt.WindowShortcut
+        onActivated: ready.scrollCurrent(-0.8)
+    }
+    Shortcut {
+        sequences: ["PgDown"]
+        context: Qt.WindowShortcut
+        onActivated: ready.scrollCurrent(0.8)
+    }
+
+    Kirigami.Dialog {
+        id: shortcutsDialog
+        objectName: "shortcutsDialog"
+        title: i18nc("@title", "Keyboard shortcuts")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        maximumWidth: preferredWidth
+        standardButtons: Kirigami.Dialog.Ok
+
+        QQC2.Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            text: [
+                i18nc("@info", "Ctrl+K — Search chats"),
+                i18nc("@info", "Ctrl+1…5 — Go to section"),
+                i18nc("@info", "Ctrl+, — Settings"),
+                i18nc("@info", "Ctrl+Shift+S — Starred messages"),
+                i18nc("@info", "Ctrl+Shift+P — Pinned chats"),
+                i18nc("@info", "PgUp / PgDn — Scroll"),
+                i18nc("@info", "Esc — Close conversation"),
+                i18nc("@info", "Ctrl+Q — Quit")
+            ].join("\n")
+        }
+    }
+
     Shortcut {
         sequences: ["Escape", "Alt+Left"]
         context: Qt.WindowShortcut
@@ -831,6 +1065,8 @@ Kirigami.Page {
                 }
                 labelled: !ready.compactRail
                 unreadCount: ready.listPage ? ready.listPage.unreadChats : 0
+                callsBadge: ready.listPage ? ready.listPage.missedCalls : 0
+                updatesBadge: ready.listPage ? ready.listPage.unreadMentions : 0
                 currentSection: ready.currentSection
                 profileName: AppController.phoneNumber
                 profileAvatarUrl: AppController.selfAvatarUrl

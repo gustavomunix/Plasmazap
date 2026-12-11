@@ -80,3 +80,42 @@ fn ready_shell_notification_and_e2ee_wiring() {
         "T41: Notifier must expose messageClicked for the open-chat handler"
     );
 }
+
+/// T42: global shortcuts, per-destination badges, preservation,
+/// breakpoints (Main.qml drops the fixed 1024 minimum).
+#[test]
+fn shell_shortcuts_qml() {
+    run_qml_test("tst_ShellShortcuts.qml", "tst_ShellShortcuts.qml");
+}
+
+#[test]
+fn shell_main_minimum_width_not_fixed_1024() {
+    let main = include_str!("../src/qml/Main.qml");
+    assert!(
+        !main.contains("minimumWidth: 1024"),
+        "T42: Main.qml must drop the fixed 1024 minimum width (breakpoints)"
+    );
+    let rail = include_str!("../src/qml/nav/NavRail.qml");
+    for needle in [
+        "Accessible.name: entry.entryLabel",
+        "More sections",
+        "Open settings",
+    ] {
+        assert!(
+            rail.contains(needle),
+            "T42: NavRail icon buttons must be named (`{needle}`)"
+        );
+    }
+    let ready = include_str!("../src/qml/ReadyPage.qml");
+    for needle in [
+        "Ctrl+K",
+        "shellBreakpoint",
+        "sectionState",
+        "shortcutsDialog",
+    ] {
+        assert!(
+            ready.contains(needle),
+            "T42: ReadyPage must contain `{needle}`"
+        );
+    }
+}

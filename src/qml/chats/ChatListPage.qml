@@ -75,6 +75,10 @@ Kirigami.ScrollablePage {
     // undefined guard keeps page-only smoke warning-free until that
     // qproperty lands; it is a no-op afterwards (an int is never undefined).
     property int unreadChats: chatModel.unread_chats === undefined ? 0 : chatModel.unread_chats
+    // T42 per-destination badges (missed calls / mentions) for the
+    // shell rail; guarded like unreadChats for stub loads.
+    property int missedCalls: chatModel.missed_calls === undefined ? 0 : chatModel.missed_calls
+    property int unreadMentions: chatModel.unread_mentions === undefined ? 0 : chatModel.unread_mentions
     // History-sync progress (0-100); -1 while idle so the empty state falls
     // back to the static string. Fed by the backend SyncProgress delta path.
     property int syncProgress: -1

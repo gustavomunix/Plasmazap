@@ -1415,6 +1415,9 @@ pub mod qobject {
         /// the tray).
         #[qproperty(i32, unread_chats)]
         #[qproperty(i32, missed_calls)]
+        /// T42: unread mentions (DestinationBadges.mentions) for the
+        /// per-destination rail badges.
+        #[qproperty(i32, unread_mentions)]
         /// Active search text (labs-patterns T2, `setSearchText`):
         /// `""` when no search runs. Mirrors `chat_filter`.
         #[qproperty(QString, search_text)]
@@ -1633,6 +1636,7 @@ pub struct ChatListModelRust {
     total_unread: i32,
     unread_chats: i32,
     missed_calls: i32,
+    unread_mentions: i32,
     search_text: QString,
     state: ChatListState,
     /// Lazily-opened, reused handle: `open_p1` (key KDF + migrations) runs
@@ -1649,6 +1653,7 @@ impl Default for ChatListModelRust {
             total_unread: 0,
             unread_chats: 0,
             missed_calls: 0,
+            unread_mentions: 0,
             search_text: QString::default(),
             state: ChatListState::new(),
             db: CachedConn::new(),
@@ -1775,9 +1780,11 @@ impl qobject::ChatListModel {
         let filter = self.as_mut().rust_mut().state.filter();
         self.as_mut().set_chat_filter(filter_to_int(filter));
         self.as_mut().set_unread_chats(unread_chats(conn));
-        self.as_mut().set_missed_calls(
-            i32::try_from(unread_by_destination(conn).calls_missed).unwrap_or(i32::MAX),
-        );
+        let badges = unread_by_destination(conn);
+        self.as_mut()
+            .set_missed_calls(i32::try_from(badges.calls_missed).unwrap_or(i32::MAX));
+        self.as_mut()
+            .set_unread_mentions(i32::try_from(badges.mentions).unwrap_or(i32::MAX));
         let search = self.as_mut().rust_mut().state.search_text().to_string();
         self.as_mut().set_search_text(QString::from(&search));
     }

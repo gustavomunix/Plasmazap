@@ -20,6 +20,11 @@ Kirigami.Page {
     property string currentSection: "chats"
     property int unreadCount: 0
     property int archivedCount: 0
+    // T42 per-destination badges (ChatListModel destination totals).
+    property int callsBadge: 0
+    property int updatesBadge: 0
+    // Mobile bottom-bar mode (T42): horizontal icon row, no footer.
+    property bool horizontal: false
     // Wide shells show labels; narrower shells are icon-only
     // with tooltips (plan Task 11 adaptive widths).
     property bool labelled: true
@@ -28,11 +33,11 @@ Kirigami.Page {
     property string profileAvatarUrl: ""
     property bool moreExpanded: false
 
-    implicitWidth: Kirigami.Units.gridUnit * (labelled ? 11 : 3)
+    implicitWidth: horizontal ? Kirigami.Units.gridUnit * 20 : Kirigami.Units.gridUnit * (labelled ? 11 : 3)
     // Kirigami.Page pads by a full gridUnit on each side, which ate most of
     // the icon-only rail; keep a small, even inset instead.
     padding: Kirigami.Units.smallSpacing
-    implicitHeight: layout.implicitHeight
+    implicitHeight: horizontal ? Kirigami.Units.gridUnit * 3.5 : layout.implicitHeight
 
     Accessible.name: i18nc("@info:accessibility", "Sections")
 
@@ -78,14 +83,14 @@ Kirigami.Page {
             // Chats unread pill at the right edge (same MessageCounter as
             // the chat rows: filled accent, "99+" above 99, hidden at 0).
             Elements.MessageCounter {
-                visible: rail.labelled && entry.showCount && entry.section === "chats" && entry.count > 0
+                visible: rail.labelled && entry.showCount && entry.count > 0
                 count: entry.count
                 maxCount: 99
                 Accessible.name: i18nc("@info:accessibility", "%1 unread chats", entry.count)
             }
             // Other entries keep the neutral text count.
             QQC2.Label {
-                visible: rail.labelled && entry.showCount && entry.count > 0 && entry.section !== "chats"
+                visible: rail.labelled && entry.showCount && entry.count > 0 && entry.section !== "chats" && entry.section !== "calls" && entry.section !== "updates"
                 font.weight: Font.Medium
                 color: Kirigami.Theme.textColor
                 text: entry.count > 99 ? i18nc("@info", "99+") : String(entry.count)
@@ -102,7 +107,7 @@ Kirigami.Page {
             anchors.right: parent.right
             anchors.topMargin: Kirigami.Units.smallSpacing / 2
             anchors.rightMargin: Kirigami.Units.smallSpacing / 2
-            visible: !rail.labelled && entry.showCount && entry.section === "chats" && entry.count > 0
+            visible: !rail.labelled && entry.showCount && entry.count > 0
             count: entry.count
             maxCount: 99
             width: Math.max(implicitWidth, Kirigami.Units.gridUnit)
@@ -121,6 +126,7 @@ Kirigami.Page {
         id: layout
         anchors.fill: parent
         spacing: Kirigami.Units.smallSpacing
+        visible: !rail.horizontal
 
         RailEntry {
             section: "chats"
@@ -133,6 +139,8 @@ Kirigami.Page {
             section: "updates"
             entryIcon: "news-subscribe"
             entryLabel: i18nc("@action:button", "Updates")
+            count: rail.updatesBadge
+            showCount: true
         }
         RailEntry {
             section: "channels"
@@ -148,6 +156,8 @@ Kirigami.Page {
             section: "calls"
             entryIcon: "call-start"
             entryLabel: i18nc("@action:button", "Calls")
+            count: rail.callsBadge
+            showCount: true
         }
         RailEntry {
             section: "media"
@@ -309,6 +319,30 @@ Kirigami.Page {
                     name: rail.profileName !== "" ? rail.profileName : i18nc("@info", "You")
                 }
             }
+        }
+    }
+
+    // T42 mobile bottom bar: the primary destinations in one row.
+    RowLayout {
+        anchors.fill: parent
+        spacing: Kirigami.Units.smallSpacing
+        visible: rail.horizontal
+
+        RailEntry { section: "chats"; entryIcon: "dialog-messages"; entryLabel: i18nc("@action:button", "Chats"); count: rail.unreadCount; showCount: true }
+        RailEntry { section: "updates"; entryIcon: "news-subscribe"; entryLabel: i18nc("@action:button", "Updates"); count: rail.updatesBadge; showCount: true }
+        RailEntry { section: "communities"; entryIcon: "system-users"; entryLabel: i18nc("@action:button", "Communities") }
+        RailEntry { section: "calls"; entryIcon: "call-start"; entryLabel: i18nc("@action:button", "Calls"); count: rail.callsBadge; showCount: true }
+        RailEntry { section: "media"; entryIcon: "folder-pictures"; entryLabel: i18nc("@action:button", "Media") }
+
+        QQC2.ToolButton {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
+            icon.name: "settings-configure"
+            display: QQC2.AbstractButton.IconOnly
+            QQC2.ToolTip.text: i18nc("@action:button", "Settings")
+            QQC2.ToolTip.visible: hovered
+            Accessible.name: i18nc("@info:accessibility", "Open settings")
+            onClicked: rail.sectionSelected("settings")
         }
     }
 }

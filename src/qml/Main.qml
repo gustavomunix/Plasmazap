@@ -24,7 +24,9 @@ Kirigami.ApplicationWindow {
     visible: false
 
     // Three-column shell (rail + list + conversation), §4.
-    minimumWidth: 1024
+    // T42 breakpoints: no fixed desktop minimum; ReadyPage adapts
+    // (mobile single-column below 600px, tablet rail below 1024px).
+    minimumWidth: Kirigami.Units.gridUnit * 20
     minimumHeight: 640
 
     // Replaced synchronously in Component.onCompleted (applyState), so this

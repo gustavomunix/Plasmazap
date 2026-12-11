@@ -8,6 +8,8 @@ ListModel {
     property int chat_filter: 0
     property int total_unread: 0
     property int unread_chats: 0
+    property int missed_calls: 0
+    property int unread_mentions: 0
     property string search_text: ""
     property var calls: []
     // Snapshot taken on the first setSearchText (labs-patterns T1):
