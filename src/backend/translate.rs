@@ -107,6 +107,26 @@ pub enum MessageContent {
     Order {
         card: crate::backend::business::OrderCard,
     },
+    /// Display-only business/special projection (W2/T14): header/footer
+    /// text and button *labels* only — never ids, urls or tokens, and no
+    /// actionable commands ride the blob (buttons render disabled).
+    Display {
+        kind: String,
+        body: String,
+        header: Option<String>,
+        footer: Option<String>,
+        buttons: Vec<String>,
+        media_id: Option<String>,
+    },
+    /// Live-location pin (W2/T14): its own kind; a newer update for the
+    /// same message id replaces the pin in place at intake.
+    LiveLocation {
+        lat: f64,
+        lng: f64,
+        name: Option<String>,
+        address: Option<String>,
+        seq: Option<i64>,
+    },
     /// Unknown type: still renders a placeholder row (never drops traffic).
     Unsupported,
 }
@@ -185,7 +205,11 @@ fn unwrap_step<'a>(msg: &'a wa::Message) -> Option<(&'a wa::Message, bool)> {
     {
         return Some((w, false));
     }
-    if let Some(w) = msg.ephemeral_message.as_option().and_then(|w| w.message.as_option()) {
+    if let Some(w) = msg
+        .ephemeral_message
+        .as_option()
+        .and_then(|w| w.message.as_option())
+    {
         return Some((w, false));
     }
     for wrapper in [
@@ -256,9 +280,21 @@ fn context_expiration_of(msg: &wa::Message) -> Option<i64> {
         .extended_text_message
         .as_option()
         .and_then(|m| m.context_info.as_option())
-        .or_else(|| msg.image_message.as_option().and_then(|m| m.context_info.as_option()))
-        .or_else(|| msg.video_message.as_option().and_then(|m| m.context_info.as_option()))
-        .or_else(|| msg.audio_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| {
+            msg.image_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            msg.video_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            msg.audio_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
         .or_else(|| {
             msg.document_message
                 .as_option()
@@ -522,13 +558,15 @@ fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
             address: loc.address.clone(),
         };
     }
-    // Live locations render as the sender's latest static pin.
+    // W2/T14: live locations are their own kind (pin updates replace in
+    // place at intake), no longer collapsed into static location rows.
     if let Some(live) = msg.live_location_message.as_option() {
-        return MessageContent::Location {
+        return MessageContent::LiveLocation {
             lat: live.degrees_latitude.unwrap_or(0.0),
             lng: live.degrees_longitude.unwrap_or(0.0),
             name: live.caption.clone(),
             address: None,
+            seq: live.sequence_number,
         };
     }
     if let Some(card) = msg.contact_message.as_option() {
@@ -551,7 +589,430 @@ fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
     if let Some(card) = crate::backend::business::translate_order(msg) {
         return MessageContent::Order { card };
     }
+    // W2/T14: business/special display-only projections (never Unsupported).
+    if let Some(content) = display_projection(msg) {
+        return content;
+    }
     MessageContent::Unsupported
+}
+
+/// Display-projection bounds (W2/T14, WN `business.rs`): text and button
+/// labels are capped so a hostile payload cannot bloat the row.
+const DISPLAY_TEXT_LIMIT: usize = 16 * 1024;
+const DISPLAY_BUTTON_LIMIT: usize = 20;
+const DISPLAY_LABEL_LIMIT: usize = 512;
+
+fn bounded_display_text(value: Option<&str>) -> String {
+    let value = value.unwrap_or_default();
+    if value.len() <= DISPLAY_TEXT_LIMIT {
+        return value.to_string();
+    }
+    let mut end = DISPLAY_TEXT_LIMIT;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
+}
+
+fn bounded_label(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let mut out = value.to_string();
+    if out.len() > DISPLAY_LABEL_LIMIT {
+        out.truncate(DISPLAY_LABEL_LIMIT);
+        while !out.is_char_boundary(out.len()) {
+            out.pop();
+        }
+        out.push('…');
+    }
+    Some(out)
+}
+
+fn display_content(
+    kind: &str,
+    body: String,
+    header: Option<String>,
+    footer: Option<String>,
+    buttons: Vec<String>,
+    media_id: Option<String>,
+) -> MessageContent {
+    MessageContent::Display {
+        kind: kind.to_string(),
+        body,
+        header,
+        footer,
+        buttons,
+        media_id,
+    }
+}
+
+/// Encode a display projection for `content_blob`: header/footer text and
+/// button labels only (W2/T14) — no ids, urls or tokens ever land here.
+pub fn display_blob(header: Option<&str>, footer: Option<&str>, buttons: &[String]) -> Vec<u8> {
+    serde_json::json!({
+        "header": header,
+        "footer": footer,
+        "buttons": buttons,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn push_label(buttons: &mut Vec<String>, label: Option<String>) {
+    if buttons.len() >= DISPLAY_BUTTON_LIMIT {
+        return;
+    }
+    if let Some(label) = label {
+        buttons.push(label);
+    }
+}
+
+/// The interactive payload of a template, when it wraps one (W2/T14).
+fn template_interactive<'a>(
+    template: &'a wa::message::TemplateMessage,
+) -> Option<&'a wa::message::InteractiveMessage> {
+    match template.format.as_ref() {
+        Some(wa::message::template_message::Format::InteractiveMessageTemplate(inner)) => {
+            Some(inner.as_ref())
+        }
+        _ => None,
+    }
+}
+
+fn hydrated_template<'a>(
+    template: &'a wa::message::TemplateMessage,
+) -> Option<&'a wa::message::template_message::HydratedFourRowTemplate> {
+    template
+        .hydrated_template
+        .as_option()
+        .or_else(|| match template.format.as_ref() {
+            Some(wa::message::template_message::Format::HydratedFourRowTemplate(t)) => {
+                Some(t.as_ref())
+            }
+            _ => None,
+        })
+}
+
+fn interactive_projection(
+    interactive: &wa::message::InteractiveMessage,
+    kind: &str,
+) -> MessageContent {
+    use wa::message::interactive_message::InteractiveMessage as InteractiveKind;
+    let header = interactive.header.as_option().map(|h| {
+        [
+            bounded_display_text(h.title.as_deref()),
+            bounded_display_text(h.subtitle.as_deref()),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+    });
+    let header = header.filter(|s| !s.is_empty());
+    let mut body =
+        bounded_display_text(interactive.body.as_option().and_then(|b| b.text.as_deref()));
+    let footer = interactive
+        .footer
+        .as_option()
+        .map(|f| bounded_display_text(f.text.as_deref()))
+        .filter(|s| !s.is_empty());
+    let mut buttons: Vec<String> = Vec::new();
+    let mut out_kind = kind.to_string();
+    match interactive.interactive_message.as_ref() {
+        Some(InteractiveKind::NativeFlowMessage(flow)) => {
+            out_kind = "nativeflow".to_string();
+            for item in flow.buttons.iter().take(DISPLAY_BUTTON_LIMIT + 1) {
+                // Read only the explicit label from bounded JSON; never
+                // expose ids/urls/tokens or unknown params as a fallback.
+                let label = item
+                    .button_params_json
+                    .as_deref()
+                    .filter(|s| s.len() <= DISPLAY_TEXT_LIMIT)
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .and_then(|v| {
+                        v.get("display_text")
+                            .and_then(|t| t.as_str())
+                            .map(str::to_string)
+                    });
+                push_label(&mut buttons, bounded_label(label.as_deref()));
+            }
+        }
+        Some(InteractiveKind::CarouselMessage(carousel)) => {
+            out_kind = "carousel".to_string();
+            for card in carousel.cards.iter().take(10) {
+                for value in [
+                    card.header.as_option().and_then(|h| h.title.as_deref()),
+                    card.body.as_option().and_then(|b| b.text.as_deref()),
+                    card.footer.as_option().and_then(|f| f.text.as_deref()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if body.len() >= DISPLAY_TEXT_LIMIT {
+                        break;
+                    }
+                    if !body.is_empty() {
+                        body.push('\n');
+                    }
+                    body.push_str(&bounded_display_text(Some(
+                        &value[..value
+                            .len()
+                            .min(DISPLAY_TEXT_LIMIT.saturating_sub(body.len()))],
+                    )));
+                }
+                if body.len() >= DISPLAY_TEXT_LIMIT {
+                    break;
+                }
+            }
+        }
+        Some(_) => {}
+        None => {}
+    }
+    display_content(&out_kind, body, header, footer, buttons, None)
+}
+
+/// Display-only projection for business/special kinds (W2/T14, mirror of
+/// WN `business_content`): template/buttons/list/interactive/nativeflow/
+/// carousel, received product, album, sticker pack, group invite and
+/// payment. Buttons carry labels only and render disabled downstream;
+/// payment is purely informative — no transfer command is ever built.
+fn display_projection(msg: &wa::Message) -> Option<MessageContent> {
+    // Interactive (direct, or wrapped in a template).
+    if let Some(interactive) = msg.interactive_message.as_option() {
+        return Some(interactive_projection(interactive, "interactive"));
+    }
+    if let Some(template) = msg.template_message.as_option() {
+        if let Some(interactive) = template_interactive(template) {
+            return Some(interactive_projection(interactive, "template"));
+        }
+        if let Some(t) = hydrated_template(template) {
+            use wa::hydrated_template_button::HydratedButton;
+            let header = match t.title.as_ref() {
+                Some(wa::message::template_message::hydrated_four_row_template::Title::HydratedTitleText(
+                    title,
+                )) => {
+                    let title = bounded_display_text(Some(title));
+                    if title.is_empty() { None } else { Some(title) }
+                }
+                _ => None,
+            };
+            let mut buttons = Vec::new();
+            for item in t.hydrated_buttons.iter().take(DISPLAY_BUTTON_LIMIT + 1) {
+                let label = match item.hydrated_button.as_ref() {
+                    Some(HydratedButton::QuickReplyButton(b)) => b.display_text.as_deref(),
+                    Some(HydratedButton::UrlButton(b)) => b.display_text.as_deref(),
+                    Some(HydratedButton::CallButton(b)) => b.display_text.as_deref(),
+                    _ => None,
+                };
+                push_label(&mut buttons, bounded_label(label));
+            }
+            let footer = {
+                let f = bounded_display_text(t.hydrated_footer_text.as_deref());
+                if f.is_empty() { None } else { Some(f) }
+            };
+            return Some(display_content(
+                "template",
+                bounded_display_text(t.hydrated_content_text.as_deref()),
+                header,
+                footer,
+                buttons,
+                None,
+            ));
+        }
+        return Some(display_content(
+            "template",
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        ));
+    }
+    if msg.highly_structured_message.is_set() {
+        return Some(display_content(
+            "template",
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        ));
+    }
+    if let Some(buttons) = msg.buttons_message.as_option() {
+        let header = match buttons.header.as_ref() {
+            Some(wa::message::buttons_message::Header::Text(title)) => {
+                let title = bounded_display_text(Some(title));
+                if title.is_empty() { None } else { Some(title) }
+            }
+            _ => None,
+        };
+        let mut labels = Vec::new();
+        for item in buttons.buttons.iter().take(DISPLAY_BUTTON_LIMIT + 1) {
+            let label = item
+                .button_text
+                .as_option()
+                .and_then(|t| t.display_text.as_deref());
+            push_label(&mut labels, bounded_label(label));
+        }
+        let footer = {
+            let f = bounded_display_text(buttons.footer_text.as_deref());
+            if f.is_empty() { None } else { Some(f) }
+        };
+        return Some(display_content(
+            "buttons",
+            bounded_display_text(buttons.content_text.as_deref()),
+            header,
+            footer,
+            labels,
+            None,
+        ));
+    }
+    if let Some(list) = msg.list_message.as_option() {
+        let header = {
+            let t = bounded_display_text(list.title.as_deref());
+            if t.is_empty() { None } else { Some(t) }
+        };
+        let mut labels = Vec::new();
+        for section in list.sections.iter().take(DISPLAY_BUTTON_LIMIT) {
+            for row in section.rows.iter().take(DISPLAY_BUTTON_LIMIT + 1) {
+                let label = [
+                    bounded_display_text(section.title.as_deref()),
+                    bounded_display_text(row.title.as_deref()),
+                    bounded_display_text(row.description.as_deref()),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+                push_label(&mut labels, bounded_label(Some(&label)));
+                if labels.len() >= DISPLAY_BUTTON_LIMIT {
+                    break;
+                }
+            }
+            if labels.len() >= DISPLAY_BUTTON_LIMIT {
+                break;
+            }
+        }
+        if labels.is_empty() {
+            push_label(&mut labels, bounded_label(list.button_text.as_deref()));
+        }
+        let footer = {
+            let f = bounded_display_text(list.footer_text.as_deref());
+            if f.is_empty() { None } else { Some(f) }
+        };
+        return Some(display_content(
+            "list",
+            bounded_display_text(list.description.as_deref()),
+            header,
+            footer,
+            labels,
+            None,
+        ));
+    }
+    if let Some(product) = msg.product_message.as_option() {
+        let snap = product.product.as_option();
+        let title = snap.and_then(|s| s.title.clone()).unwrap_or_default();
+        let body = if !title.is_empty() {
+            title
+        } else {
+            snap.and_then(|s| s.description.clone())
+                .unwrap_or_else(|| bounded_display_text(product.body.as_deref()))
+        };
+        let footer = snap.and_then(|s| {
+            let currency = s.currency_code.as_deref()?;
+            let amount = s.price_amount1000?;
+            Some(format!(
+                "{currency} {}.{:03}",
+                amount / 1000,
+                (amount % 1000).abs()
+            ))
+        });
+        let media_id = snap
+            .and_then(|s| s.product_image.as_option())
+            .and_then(|img| media_id_of(&img.file_sha256));
+        let header = {
+            let d = snap.and_then(|s| s.description.clone());
+            let d = d.filter(|d| !d.is_empty() && Some(d.clone()) != Some(body.clone()));
+            d.map(|d| bounded_display_text(Some(&d)))
+        };
+        return Some(display_content(
+            "product",
+            body,
+            header,
+            footer,
+            Vec::new(),
+            media_id,
+        ));
+    }
+    if let Some(album) = msg.album_message.as_option() {
+        let header = match (album.expected_image_count, album.expected_video_count) {
+            (Some(images), Some(videos)) => Some(format!("{images} images, {videos} videos")),
+            (Some(images), None) => Some(format!("{images} images")),
+            (None, Some(videos)) => Some(format!("{videos} videos")),
+            (None, None) => None,
+        };
+        return Some(display_content(
+            "album",
+            String::new(),
+            header,
+            None,
+            Vec::new(),
+            None,
+        ));
+    }
+    if let Some(pack) = msg.sticker_pack_message.as_option() {
+        let media_id = media_id_of(&pack.file_sha256);
+        let header = {
+            let d = bounded_display_text(pack.pack_description.as_deref());
+            if d.is_empty() { None } else { Some(d) }
+        };
+        return Some(display_content(
+            "sticker_pack",
+            bounded_display_text(pack.name.as_deref()),
+            header,
+            None,
+            Vec::new(),
+            media_id,
+        ));
+    }
+    if let Some(invite) = msg.group_invite_message.as_option() {
+        let body = invite
+            .group_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| bounded_display_text(invite.caption.as_deref()));
+        return Some(display_content(
+            "group_invite",
+            body,
+            None,
+            None,
+            Vec::new(),
+            None,
+        ));
+    }
+    // Payment family: informative kind only — no transfer command exists.
+    if msg.payment_invite_message.is_set()
+        || msg.payment_details_message.is_set()
+        || msg.request_payment_message.is_set()
+        || msg.send_payment_message.is_set()
+    {
+        let body = msg
+            .payment_details_message
+            .as_option()
+            .and_then(|p| p.payee_name.clone())
+            .unwrap_or_default();
+        return Some(display_content(
+            "payment",
+            bounded_display_text(Some(&body)),
+            None,
+            None,
+            Vec::new(),
+            None,
+        ));
+    }
+    None
 }
 
 /// Wire media metadata carried on the row (W2/T12): duration, voice-note
@@ -612,7 +1073,10 @@ pub fn parse_media_meta(blob: Option<&[u8]>) -> MediaMeta {
         })
         .filter(|w| !w.is_empty());
     MediaMeta {
-        seconds: v.get("seconds").and_then(|s| s.as_u64()).and_then(|s| u32::try_from(s).ok()),
+        seconds: v
+            .get("seconds")
+            .and_then(|s| s.as_u64())
+            .and_then(|s| u32::try_from(s).ok()),
         waveform,
         ptt: v.get("ptt").and_then(|p| p.as_bool()).unwrap_or(false),
         animated: v.get("animated").and_then(|a| a.as_bool()).unwrap_or(false),
@@ -766,6 +1230,40 @@ fn content_to_row_parts(
             false,
             Some(crate::backend::business::order_blob(&card)),
         ),
+        MessageContent::Display {
+            kind,
+            body,
+            header,
+            footer,
+            buttons,
+            media_id,
+        } => (
+            kind,
+            body,
+            media_id,
+            false,
+            false,
+            Some(display_blob(header.as_deref(), footer.as_deref(), &buttons)),
+        ),
+        MessageContent::LiveLocation {
+            lat,
+            lng,
+            name,
+            address,
+            ..
+        } => (
+            "live_location".to_string(),
+            name.clone().or(address.clone()).unwrap_or_default(),
+            None,
+            false,
+            false,
+            Some(rich::location_blob(&rich::LocationBlob {
+                lat,
+                lng,
+                name,
+                address,
+            })),
+        ),
         MessageContent::Unsupported => (
             "unsupported".to_string(),
             String::new(),
@@ -859,8 +1357,7 @@ pub fn is_mention_of(msg: &wa::Message, own_jids: &[String]) -> bool {
         .collect();
     mentioned_jids(msg).iter().any(|jid| {
         own_jids.iter().any(|own| own == jid)
-            || own_users
-                .contains(&jid.split('@').next().unwrap_or(jid.as_str()))
+            || own_users.contains(&jid.split('@').next().unwrap_or(jid.as_str()))
     })
 }
 
@@ -1804,7 +2301,10 @@ mod tests {
         msg.ptv_message = MessageField::some(vid);
         let row = inbound_to_row(&inbound(msg, "c@s.whatsapp.net", "a@s.whatsapp.net", "P1"));
         assert_eq!(row.kind, "ptv");
-        assert_eq!(parse_media_meta(row.content_blob.as_deref()).seconds, Some(12));
+        assert_eq!(
+            parse_media_meta(row.content_blob.as_deref()).seconds,
+            Some(12)
+        );
 
         let mut vid = wa::message::VideoMessage::default();
         vid.gif_playback = Some(true);
@@ -2007,15 +2507,16 @@ mod tests {
     fn chat_presence_recording_is_distinct_from_typing() {
         use whatsapp_rust::types::events::ChatPresenceUpdate;
         let mk = |state| {
-            Event::ChatPresence(ChatPresenceUpdate::builder()
-                .source(source("c@g.us", "a@s.whatsapp.net", false))
-                .state(state)
-                .build())
+            Event::ChatPresence(
+                ChatPresenceUpdate::builder()
+                    .source(source("c@g.us", "a@s.whatsapp.net", false))
+                    .state(state)
+                    .build(),
+            )
         };
         let kind_of = |ev: &Event| match event_to_domain(ev) {
             Some(DomainEvent::ChatPresenceChanged {
-                state: Some(state),
-                ..
+                state: Some(state), ..
             }) => {
                 assert_eq!(state.chat, "c@g.us");
                 assert_eq!(state.sender, "a@s.whatsapp.net");
@@ -2024,7 +2525,10 @@ mod tests {
             Some(DomainEvent::ChatPresenceChanged { state: None, .. }) => None,
             other => panic!("expected ChatPresenceChanged, got {other:?}"),
         };
-        assert_eq!(kind_of(&mk(ChatActivity::Typing)), Some(super::super::TypingKind::Text));
+        assert_eq!(
+            kind_of(&mk(ChatActivity::Typing)),
+            Some(super::super::TypingKind::Text)
+        );
         assert_eq!(
             kind_of(&mk(ChatActivity::RecordingAudio)),
             Some(super::super::TypingKind::Audio)
@@ -2072,11 +2576,20 @@ mod tests {
                 "999888777@lid".to_string()
             ]
         );
-        assert!(is_mention_of(&msg, &["5511987654321@s.whatsapp.net".to_string()]));
+        assert!(is_mention_of(
+            &msg,
+            &["5511987654321@s.whatsapp.net".to_string()]
+        ));
         assert!(is_mention_of(&msg, &["5511987654321".to_string()]));
         assert!(is_mention_of(&msg, &["999888777@lid".to_string()]));
-        assert!(!is_mention_of(&msg, &["1100000000000@s.whatsapp.net".to_string()]));
-        assert!(!is_mention_of(&text_msg("sem mencao"), &["5511987654321".to_string()]));
+        assert!(!is_mention_of(
+            &msg,
+            &["1100000000000@s.whatsapp.net".to_string()]
+        ));
+        assert!(!is_mention_of(
+            &text_msg("sem mencao"),
+            &["5511987654321".to_string()]
+        ));
     }
 
     #[test]
@@ -2105,6 +2618,132 @@ mod tests {
             panic!("expected MessageReceived, got {ev:?}");
         };
         assert!(messages[0].is_mention);
+    }
+
+    // W2/T14: display-only projections for business/special kinds.
+    fn row_of(msg: wa::Message, id: &str) -> MessageRow {
+        inbound_to_row(&inbound(msg, "c@s.whatsapp.net", "a@s.whatsapp.net", id))
+    }
+
+    fn blob_text(row: &MessageRow) -> String {
+        String::from_utf8_lossy(row.content_blob.as_deref().unwrap_or(&[])).to_string()
+    }
+
+    #[test]
+    fn hydrated_template_projects_display_only() {
+        let mut tmpl = wa::message::template_message::HydratedFourRowTemplate::default();
+        tmpl.hydrated_content_text = Some("Your order shipped".to_string());
+        tmpl.hydrated_footer_text = Some("track it".to_string());
+        let mut msg = wa::Message::default();
+        let mut template = wa::message::TemplateMessage::default();
+        template.hydrated_template = MessageField::some(tmpl);
+        msg.template_message = MessageField::some(template);
+        let row = row_of(msg, "T1");
+        assert_eq!(row.kind, "template");
+        assert_eq!(row.body, "Your order shipped");
+    }
+
+    #[test]
+    fn nativeflow_labels_only_no_tokens_in_blob() {
+        let mut btn =
+            wa::message::interactive_message::native_flow_message::NativeFlowButton::default();
+        btn.name = Some("quick_reply".to_string());
+        btn.button_params_json = Some(
+            r#"{"display_text":"Yes please","id":"SECRET-ID","url":"https://tok.example/x"}"#
+                .to_string(),
+        );
+        let mut flow = wa::message::InteractiveMessage::default();
+        let mut body = wa::message::interactive_message::Body::default();
+        body.text = Some("Pick one".to_string());
+        flow.body = MessageField::some(body);
+        let mut native = wa::message::interactive_message::NativeFlowMessage::default();
+        native.buttons = vec![btn];
+        flow.interactive_message = Some(
+            wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(Box::new(
+                native,
+            )),
+        );
+        let mut msg = wa::Message::default();
+        msg.interactive_message = MessageField::some(flow);
+        let row = row_of(msg, "N1");
+        assert_eq!(row.kind, "nativeflow");
+        assert_eq!(row.body, "Pick one");
+        let blob = blob_text(&row);
+        assert!(blob.contains("Yes please"), "blob: {blob}");
+        assert!(!blob.contains("SECRET-ID"), "blob leaked id: {blob}");
+        assert!(!blob.contains("tok.example"), "blob leaked url: {blob}");
+    }
+
+    #[test]
+    fn list_rows_project_labels_without_row_ids() {
+        let mut sec = wa::message::list_message::Section::default();
+        sec.title = Some("Sizes".to_string());
+        let mut r = wa::message::list_message::Row::default();
+        r.title = Some("Large".to_string());
+        r.row_id = Some("ROW-SECRET".to_string());
+        sec.rows = vec![r];
+        let mut list = wa::message::ListMessage::default();
+        list.title = Some("Menu".to_string());
+        list.description = Some("Choose".to_string());
+        list.sections = vec![sec];
+        let mut msg = wa::Message::default();
+        msg.list_message = MessageField::some(list);
+        let row = row_of(msg, "L1");
+        assert_eq!(row.kind, "list");
+        assert_eq!(row.body, "Choose");
+        let blob = blob_text(&row);
+        assert!(blob.contains("Large"), "blob: {blob}");
+        assert!(!blob.contains("ROW-SECRET"), "blob leaked row id: {blob}");
+    }
+
+    #[test]
+    fn special_kinds_classify_display_only() {
+        // Product received: card title is the body, price rides the blob.
+        let mut snap = wa::message::product_message::ProductSnapshot::default();
+        snap.title = Some("Shoes".to_string());
+        snap.currency_code = Some("BRL".to_string());
+        snap.price_amount1000 = Some(12_345_000);
+        let mut prod = wa::message::ProductMessage::default();
+        prod.product = MessageField::some(snap);
+        let mut msg = wa::Message::default();
+        msg.product_message = MessageField::some(prod);
+        let row = row_of(msg, "PR1");
+        assert_eq!(row.kind, "product");
+        assert_eq!(row.body, "Shoes");
+        assert!(blob_text(&row).contains("BRL"), "blob: {}", blob_text(&row));
+        // Album, sticker pack, group invite, payment: own kinds, never Unsupported.
+        let mut album = wa::message::AlbumMessage::default();
+        album.expected_image_count = Some(3);
+        let mut msg = wa::Message::default();
+        msg.album_message = MessageField::some(album);
+        assert_eq!(row_of(msg, "A1").kind, "album");
+        let mut pack = wa::message::StickerPackMessage::default();
+        pack.name = Some("Cats".to_string());
+        let mut msg = wa::Message::default();
+        msg.sticker_pack_message = MessageField::some(pack);
+        let row = row_of(msg, "SP1");
+        assert_eq!(row.kind, "sticker_pack");
+        assert_eq!(row.body, "Cats");
+        let mut invite = wa::message::GroupInviteMessage::default();
+        invite.group_name = Some("Club".to_string());
+        invite.invite_code = Some("SECRETCODE".to_string());
+        let mut msg = wa::Message::default();
+        msg.group_invite_message = MessageField::some(invite);
+        let row = row_of(msg, "GI1");
+        assert_eq!(row.kind, "group_invite");
+        assert_eq!(row.body, "Club");
+        assert!(!blob_text(&row).contains("SECRETCODE"));
+        let mut msg = wa::Message::default();
+        msg.payment_invite_message =
+            MessageField::some(wa::message::PaymentInviteMessage::default());
+        assert_eq!(row_of(msg, "PY1").kind, "payment");
+        // Live location is its own kind now.
+        let mut live = wa::message::LiveLocationMessage::default();
+        live.degrees_latitude = Some(-23.5);
+        live.degrees_longitude = Some(-46.6);
+        let mut msg = wa::Message::default();
+        msg.live_location_message = MessageField::some(live);
+        assert_eq!(row_of(msg, "LL1").kind, "live_location");
     }
 
     #[test]
@@ -2809,10 +3448,7 @@ mod tests {
 
     // W2/T11: ephemeral/view-once wrappers unwrap before classification
     // (mirror of WN `classifies_ephemeral_wrapped_text`).
-    fn wrapped(
-        wrap: impl Fn(&mut wa::Message, wa::Message),
-        inner: wa::Message,
-    ) -> wa::Message {
+    fn wrapped(wrap: impl Fn(&mut wa::Message, wa::Message), inner: wa::Message) -> wa::Message {
         let mut msg = wa::Message::default();
         wrap(&mut msg, inner);
         msg

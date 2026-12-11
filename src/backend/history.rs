@@ -63,7 +63,10 @@ impl IntakeHooks {
     }
 
     fn own_jids(&self) -> Vec<String> {
-        self.own_jids.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.own_jids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Attach `app.db`; until then [`IntakeHooks::persist`] reports not
@@ -131,6 +134,10 @@ impl IntakeHooks {
                     // stamped with its `expires_at`.
                     if let Some(secs) = super::translate::ephemeral_secs_of(&m.message) {
                         crate::store::messages::set_ephemeral_secs(conn, &row.chat, Some(secs));
+                    }
+                    // W2/T14: a live-location update replaces its pin.
+                    if update_live_location(conn, &row) {
+                        continue;
                     }
                     let inserted = upsert_message(conn, &row);
                     if !inserted && !message_exists(conn, &row) {
@@ -415,6 +422,32 @@ pub fn intake_group_update(
     out
 }
 
+/// Replace a live-location pin in place (W2/T14): when the row already
+/// exists, a newer update rewrites body/blob/ts instead of inserting a
+/// second pin. `true` when an existing row was updated.
+fn update_live_location(conn: &Connection, row: &MessageRow) -> bool {
+    if row.kind != "live_location" {
+        return false;
+    }
+    let chat = crate::store::chats::resolve_canonical(conn, &row.chat);
+    let sender = crate::store::chats::resolve_canonical(conn, &row.sender);
+    conn.execute(
+        "UPDATE messages SET body = ?1, content_blob = ?2, ts = ?3, server_ts = ?3 \
+         WHERE chat = ?4 AND id = ?5 AND from_me = ?6 AND sender = ?7",
+        rusqlite::params![
+            row.body,
+            row.content_blob,
+            row.ts,
+            chat,
+            row.id,
+            row.from_me as i64,
+            sender,
+        ],
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
 /// Land a row's wire media metadata (W2/T12) on its `media` index row:
 /// duration/waveform columns already exist; only non-null values write,
 /// so a redelivery never erases indexed CDN fields (the stub row created
@@ -430,11 +463,7 @@ fn apply_media_meta(conn: &Connection, row: &MessageRow) {
     let _ = conn.execute(
         "UPDATE media SET duration = COALESCE(?2, duration), \
          waveform = COALESCE(?3, waveform) WHERE id = ?1",
-        rusqlite::params![
-            media_id,
-            meta.seconds.map(i64::from),
-            meta.waveform,
-        ],
+        rusqlite::params![media_id, meta.seconds.map(i64::from), meta.waveform,],
     );
 }
 
@@ -453,7 +482,10 @@ pub fn should_emit_played(view_once: bool) -> bool {
 pub fn persist_receipts(conn: &Connection, marks: &[ReceiptMark]) {
     for m in marks {
         if m.chat == crate::backend::status::STATUS_BROADCAST_JID
-            && matches!(m.kind.as_str(), "read" | "read-self" | "played" | "played-self")
+            && matches!(
+                m.kind.as_str(),
+                "read" | "read-self" | "played" | "played-self"
+            )
         {
             crate::store::status::mark_seen(conn, std::slice::from_ref(&m.msg_id));
             continue;
@@ -583,6 +615,10 @@ pub fn ingest_batch(
         }
         let mut failed = false;
         for row in chunk {
+            // W2/T14: live-location history updates replace pins in place.
+            if update_live_location(conn, row) {
+                continue;
+            }
             match crate::store::messages::try_upsert_message(conn, row) {
                 Ok(true) => {
                     inserted += 1;
@@ -868,7 +904,11 @@ mod tests {
             [i64::MAX],
         )
         .unwrap();
-        let batch = [mention_inbound("g@g.us", "M1", "5511987654321@s.whatsapp.net")];
+        let batch = [mention_inbound(
+            "g@g.us",
+            "M1",
+            "5511987654321@s.whatsapp.net",
+        )];
         assert_eq!(
             IntakeHooks::persist_batch_with_own(
                 &conn,
@@ -986,13 +1026,12 @@ mod tests {
         // The phone says this chat was already read here: seed it through
         // the real read-state path (watermark + seen flag), as a prior
         // read would have left it.
-        conn.execute("INSERT INTO chats(jid) VALUES (?1)", [chat]).unwrap();
-        assert!(crate::store::chats::advance_read_state(
-            &conn,
-            chat,
-            1_700_000_000,
-            &[]
-        ) || crate::store::chats::set_chat_read(&conn, chat, true));
+        conn.execute("INSERT INTO chats(jid) VALUES (?1)", [chat])
+            .unwrap();
+        assert!(
+            crate::store::chats::advance_read_state(&conn, chat, 1_700_000_000, &[])
+                || crate::store::chats::set_chat_read(&conn, chat, true)
+        );
         let mut key = wa::MessageKey::default();
         key.id = Some("OLD1".to_string());
         key.from_me = Some(false);
@@ -1015,9 +1054,56 @@ mod tests {
         let imported = import_history_sync(&conn, &sink, &sync).expect("import lands");
         assert_eq!(imported, 1);
         let unread: i64 = conn
-            .query_row("SELECT unread FROM chats WHERE jid = ?1", [chat], |r| r.get(0))
+            .query_row("SELECT unread FROM chats WHERE jid = ?1", [chat], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(unread, 0);
+    }
+
+    #[test]
+    fn live_location_update_replaces_pin_in_place() {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+        let (_dir, conn) = test_db();
+        let live_inbound = |lat: f64, lng: f64| {
+            let mut live =
+                whatsapp_rust::waproto::whatsapp::message::LiveLocationMessage::default();
+            live.degrees_latitude = Some(lat);
+            live.degrees_longitude = Some(lng);
+            let mut msg = whatsapp_rust::waproto::whatsapp::Message::default();
+            msg.live_location_message = MessageField::some(live);
+            let info = MessageInfo {
+                source: MessageSource {
+                    chat: "c@s.whatsapp.net".parse().unwrap(),
+                    sender: "a@s.whatsapp.net".parse().unwrap(),
+                    is_from_me: false,
+                    is_group: false,
+                    ..Default::default()
+                },
+                id: "LL1".into(),
+                timestamp: Timestamp::from_secs(TS).unwrap(),
+                ..Default::default()
+            };
+            InboundMessage::builder()
+                .message(StdArc::new(msg))
+                .info(StdArc::new(info))
+                .build()
+        };
+        assert_eq!(
+            IntakeHooks::persist_batch(&conn, &[live_inbound(-23.5, -46.6)]),
+            Ok(())
+        );
+        assert_eq!(
+            IntakeHooks::persist_batch(&conn, &[live_inbound(-23.6, -46.7)]),
+            Ok(())
+        );
+        let rows = crate::store::messages::page_messages(&conn, "c@s.whatsapp.net", i64::MAX, 10);
+        let pins: Vec<_> = rows.iter().filter(|r| r.kind == "live_location").collect();
+        assert_eq!(pins.len(), 1, "rows: {rows:?}");
+        let loc = crate::backend::structured::parse_location_blob(pins[0].content_blob.as_deref())
+            .expect("live pin blob");
+        assert!((loc.lat - -23.6).abs() < 1e-9, "lat: {}", loc.lat);
+        assert!((loc.lng - -46.7).abs() < 1e-9, "lng: {}", loc.lng);
     }
 
     fn row_count(conn: &Connection) -> i64 {
