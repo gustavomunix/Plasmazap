@@ -69,11 +69,13 @@ pub enum MessageContent {
         name: Option<String>,
         address: Option<String>,
     },
-    /// Shared contact card(s): first card's display name plus the raw vCard;
-    /// `count` is the total bundled contacts (1 for `contact_message`).
+    /// Shared contact card(s): first card's display name plus every raw
+    /// vCard (T27); `count` is the total bundled contacts (1 for
+    /// `contact_message`).
     Contact {
         display_name: String,
         vcard: Option<String>,
+        vcards: Vec<String>,
         count: usize,
     },
     /// Sealed poll ballot: references the creation message, never renders a
@@ -636,15 +638,23 @@ fn wa_to_content_base(msg: &wa::Message, creation_secret: Option<Vec<u8>>) -> Me
         return MessageContent::Contact {
             display_name: card.display_name.clone().unwrap_or_default(),
             vcard: card.vcard.clone(),
+            vcards: card.vcard.clone().into_iter().collect(),
             count: 1,
         };
     }
     if let Some(arr) = msg.contacts_array_message.as_option()
         && let Some(first) = arr.contacts.first()
     {
+        // T27: keep every bundled card, not only the first.
+        let vcards: Vec<String> = arr
+            .contacts
+            .iter()
+            .filter_map(|c| c.vcard.clone())
+            .collect();
         return MessageContent::Contact {
             display_name: first.display_name.clone().unwrap_or_default(),
             vcard: first.vcard.clone(),
+            vcards,
             count: arr.contacts.len(),
         };
     }
@@ -1253,15 +1263,16 @@ fn content_to_row_parts(
         ),
         MessageContent::Contact {
             display_name,
-            vcard,
-            count,
+            vcard: _,
+            vcards,
+            count: _,
         } => (
             "contact".to_string(),
             display_name,
             None,
             false,
             false,
-            Some(rich::contact_blob(vcard.as_deref(), count)),
+            Some(rich::contact_blob_vcards(&vcards)),
         ),
         // Signal rows: the parent id rides `body` so the store can fold the
         // ballot/response into its table on intake (never rendered).
@@ -3491,6 +3502,7 @@ mod tests {
             MessageContent::Contact {
                 display_name: "Ada".to_string(),
                 vcard: Some("BEGIN:VCARD\nFN:Ada\nEND:VCARD".to_string()),
+                vcards: vec!["BEGIN:VCARD\nFN:Ada\nEND:VCARD".to_string()],
                 count: 1,
             }
         );

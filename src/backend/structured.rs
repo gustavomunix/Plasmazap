@@ -281,29 +281,188 @@ pub fn maps_url(lat: f64, lng: f64) -> String {
     format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=16/{lat}/{lng}")
 }
 
-/// Display name from a vCard: the first `FN:` line, trimmed. `None` when the
-/// card carries no usable name (never fabricates one from phone fields).
-pub fn vcard_display_name(vcard: &str) -> Option<String> {
-    vcard
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("FN:"))
-        .map(str::trim)
-        .find(|name| !name.is_empty())
-        .map(str::to_string)
+/// One parsed vCard (T27): display name (`FN`, else structured `N`)
+/// plus deduped phone numbers. Unknown fields are ignored, never
+/// shown as raw markup.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VCard {
+    pub name: Option<String>,
+    pub phones: Vec<String>,
 }
 
-/// Phone numbers from a vCard: the value after the last `:` of each `TEL`
-/// line (parameters like `TYPE=CELL` stay on the left of the colon).
-pub fn vcard_phones(vcard: &str) -> Vec<String> {
-    vcard
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("TEL"))
-        .filter_map(|line| line.rsplit(':').next())
-        .map(str::trim)
-        .filter(|number| !number.is_empty())
-        .map(str::to_string)
+fn vcard_label(value: Option<&str>) -> Option<String> {
+    let text = value?.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+fn vcard_unescape(value: &str) -> String {
+    let mut chars = value.chars();
+    let mut text = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n' | 'N') => text.push('\n'),
+                Some(other) => text.push(other),
+                None => text.push('\\'),
+            }
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+fn vcard_is_quoted_printable(property: &str) -> bool {
+    property.split(';').skip(1).any(|parameter| {
+        parameter.split_once('=').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("ENCODING")
+                && value
+                    .trim_matches('"')
+                    .eq_ignore_ascii_case("QUOTED-PRINTABLE")
+        })
+    })
+}
+
+fn vcard_decoded_value<'a>(property: &str, value: &'a str) -> std::borrow::Cow<'a, str> {
+    if !vcard_is_quoted_printable(property) {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    let charset = property.split(';').skip(1).find_map(|parameter| {
+        parameter
+            .split_once('=')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("CHARSET"))
+            .map(|(_, value)| value.trim_matches('"'))
+    });
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut input = value.as_bytes();
+    while let Some((&first, rest)) = input.split_first() {
+        if first == b'='
+            && rest.len() >= 2
+            && let (Some(high), Some(low)) = (
+                (rest[0] as char).to_digit(16),
+                (rest[1] as char).to_digit(16),
+            )
+        {
+            bytes.push((high * 16 + low) as u8);
+            input = &rest[2..];
+        } else {
+            // Preserve malformed sequences as readable text.
+            bytes.push(first);
+            input = rest;
+        }
+    }
+    let latin1 = charset.is_some_and(|cs| {
+        cs.eq_ignore_ascii_case("ISO-8859-1") || cs.eq_ignore_ascii_case("latin1")
+    });
+    std::borrow::Cow::Owned(if latin1 {
+        bytes.iter().map(|&b| b as char).collect()
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
+fn vcard_split_name(value: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut escaped = false;
+    for ch in value.chars() {
+        if ch == ';' && !escaped {
+            fields.push(String::new());
+        } else {
+            fields.last_mut().expect("one field exists").push(ch);
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    fields
+        .into_iter()
+        .map(|field| vcard_unescape(&field))
         .collect()
+}
+
+/// Full vCard parse (T27, ported from WN `contacts_text`): unfolding
+/// (incl. quoted-printable soft breaks), QP decoding (UTF-8 default,
+/// ISO-8859-1 when declared), structured `N`, `item1.TEL` groups,
+/// `tel:` URIs, escapes and phone dedupe.
+pub fn parse_vcard(vcard: &str) -> VCard {
+    let mut lines: Vec<String> = Vec::new();
+    for line in vcard.lines() {
+        if let Some(last) = lines.last_mut()
+            && last.ends_with('=')
+            && last
+                .split_once(':')
+                .is_some_and(|(property, _)| vcard_is_quoted_printable(property))
+        {
+            last.pop();
+            last.push_str(line.strip_prefix([' ', '\t']).unwrap_or(line));
+            continue;
+        }
+        if let Some(tail) = line.strip_prefix([' ', '\t'])
+            && let Some(last) = lines.last_mut()
+        {
+            last.push_str(tail);
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    let mut formatted_name = None;
+    let mut structured_name = None;
+    let mut phones: Vec<String> = Vec::new();
+    for line in &lines {
+        let Some((property, value)) = line.split_once(':') else {
+            continue;
+        };
+        let decoded = vcard_decoded_value(property, value);
+        let value = decoded.as_ref();
+        let property = property.split(';').next().unwrap_or_default();
+        let property = property.rsplit('.').next().unwrap_or_default();
+        match property.to_ascii_uppercase().as_str() {
+            "FN" => formatted_name = vcard_label(Some(&vcard_unescape(value))),
+            "N" => {
+                let fields = vcard_split_name(value);
+                structured_name = vcard_label(Some(
+                    &[3, 1, 2, 0, 4]
+                        .into_iter()
+                        .filter_map(|i| fields.get(i))
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ));
+            }
+            "TEL" => {
+                let value = vcard_unescape(value);
+                let value = if value
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tel:"))
+                {
+                    &value[4..]
+                } else {
+                    &value
+                };
+                if let Some(phone) = vcard_label(Some(value))
+                    && !phones.contains(&phone)
+                {
+                    phones.push(phone);
+                }
+            }
+            _ => {}
+        }
+    }
+    VCard {
+        name: formatted_name.or(structured_name),
+        phones,
+    }
+}
+
+/// Display name from a vCard (T27): parsed `FN`, else structured `N`.
+/// `None` when the card carries no usable name (never fabricated).
+pub fn vcard_display_name(vcard: &str) -> Option<String> {
+    parse_vcard(vcard).name
+}
+
+/// Phone numbers from a vCard (T27): parsed, `tel:`-stripped, deduped.
+pub fn vcard_phones(vcard: &str) -> Vec<String> {
+    parse_vcard(vcard).phones
 }
 
 // ---------------------------------------------------------------------------
@@ -765,12 +924,51 @@ pub fn parse_location_blob(blob: Option<&[u8]>) -> Option<LocationBlob> {
 
 /// Encode a contact card for the `contact` row's `content_blob`.
 pub fn contact_blob(vcard: Option<&str>, count: usize) -> Vec<u8> {
-    serde_json::json!({ "vcard": vcard, "count": count })
+    // T27: also carry the full `vcards[]` list (first card here) so
+    // multi-card blobs round-trip; legacy keys stay for old rows.
+    let vcards: Vec<&str> = vcard.into_iter().collect();
+    serde_json::json!({ "vcard": vcard, "count": count, "vcards": vcards })
         .to_string()
         .into_bytes()
 }
 
+/// Encode every bundled card (T27): `vcards[]` with all raw cards,
+/// legacy first-card `vcard` + `count` kept for older readers.
+pub fn contact_blob_vcards(vcards: &[String]) -> Vec<u8> {
+    serde_json::json!({
+        "vcard": vcards.first(),
+        "count": vcards.len(),
+        "vcards": vcards,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Every raw card in a contact blob (T27); falls back to the legacy
+/// single `vcard` for pre-T27 rows. Empty on corrupt/missing blobs.
+pub fn parse_contact_vcards(blob: Option<&[u8]>) -> Vec<String> {
+    let blob = match blob {
+        Some(b) => b,
+        None => return Vec::new(),
+    };
+    let v: serde_json::Value = match serde_json::from_slice(blob) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    if let Some(arr) = v.get("vcards").and_then(serde_json::Value::as_array) {
+        let cards: Vec<String> = arr
+            .iter()
+            .filter_map(|c| c.as_str().map(str::to_string))
+            .collect();
+        if !cards.is_empty() {
+            return cards;
+        }
+    }
+    opt_str(&v, "vcard").into_iter().collect()
+}
+
 /// Decode `(vcard, contact_count)` back; `(None, 0)` on corrupt blobs.
+/// `vcard` is the first card; count prefers the `vcards[]` length.
 pub fn parse_contact_blob(blob: Option<&[u8]>) -> (Option<String>, usize) {
     let blob = match blob {
         Some(b) => b,
@@ -780,11 +978,18 @@ pub fn parse_contact_blob(blob: Option<&[u8]>) -> (Option<String>, usize) {
         Ok(v) => v,
         Err(_) => return (None, 0),
     };
-    let count = v
+    let cards = parse_contact_vcards(Some(blob));
+    // Legacy rows stored only the first card plus the true total in
+    // `count` ("+N more"): never report fewer than that total.
+    let stored = v
         .get("count")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0) as usize;
-    (opt_str(&v, "vcard"), count)
+    let count = stored.max(cards.len());
+    (
+        cards.into_iter().next().or_else(|| opt_str(&v, "vcard")),
+        count,
+    )
 }
 
 /// Lowercase hex of a poll option hash (the addressing the crate's
@@ -899,10 +1104,25 @@ pub fn rich_data_json_for(
             }
         }
         "contact" => {
-            let (vcard, count) = parse_contact_blob(row.content_blob.as_deref());
-            let phones = vcard.as_deref().map(vcard_phones).unwrap_or_default();
+            let (_first, count) = parse_contact_blob(row.content_blob.as_deref());
+            let raws = parse_contact_vcards(row.content_blob.as_deref());
+            let cards: Vec<VCard> = raws.iter().map(|c| parse_vcard(c)).collect();
+            let mut phones: Vec<String> = Vec::new();
+            for card in &cards {
+                for phone in &card.phones {
+                    if !phones.contains(phone) {
+                        phones.push(phone.clone());
+                    }
+                }
+            }
             v["phones"] = serde_json::json!(phones);
             v["count"] = serde_json::json!(count);
+            v["vcards"] = serde_json::json!(
+                cards
+                    .iter()
+                    .map(|c| serde_json::json!({ "name": c.name, "phones": c.phones }))
+                    .collect::<Vec<_>>()
+            );
         }
         _ => {}
     }
@@ -1755,6 +1975,7 @@ mod tests {
             poll_creation_secret(row.content_blob.as_deref()),
             Some(SECRET.to_vec())
         );
+        // (T27 tests appended at end of this module.)
         assert!(
             create_event(
                 &deps,
@@ -1768,5 +1989,89 @@ mod tests {
             .is_err()
         );
         assert_eq!(*link.creates.lock().unwrap(), 1);
+    }
+
+    // -- T27: full vCard parser (WN contacts_text cases adapted) -----------
+
+    #[test]
+    fn vcard_quoted_printable_names_decode() {
+        for (card, expected) in [
+            (
+                "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Jos=C3=A9",
+                "José",
+            ),
+            (
+                "FN;encoding=quoted-printable;charset=utf-8:Jos=C3=\n=A9",
+                "José",
+            ),
+            (
+                "FN;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:Andr=E9",
+                "André",
+            ),
+            (
+                "N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Example;Jos=C3=A9;;;",
+                "José Example",
+            ),
+            ("FN;ENCODING=QUOTED-PRINTABLE:Malformed=ZZ", "Malformed=ZZ"),
+        ] {
+            assert_eq!(
+                parse_vcard(card).name.as_deref(),
+                Some(expected),
+                "card: {card}"
+            );
+        }
+    }
+
+    #[test]
+    fn vcard_folding_item_tel_dedupe_and_escapes() {
+        let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Example\\, Contact\r\nitem1.TEL;waid=559900000001:+55 99 0000-\r\n 0001\r\nTEL;VALUE=uri:tel:+55 99 0000-0001\r\nEND:VCARD";
+        let parsed = parse_vcard(card);
+        assert_eq!(parsed.name.as_deref(), Some("Example, Contact"));
+        assert_eq!(parsed.phones, vec!["+55 99 0000-0001".to_string()]);
+        // Legacy helpers agree on the simple cases.
+        assert_eq!(
+            vcard_display_name(card).as_deref(),
+            Some("Example, Contact")
+        );
+    }
+
+    #[test]
+    fn vcard_multiple_cards_round_trip_in_blob() {
+        let cards = vec![
+            "BEGIN:VCARD\nN:Family\\;Name;Given;;;\nTEL:+559900000001\nEND:VCARD".to_string(),
+            "BEGIN:VCARD\nFN:Second\nTEL:+559900000002\nEND:VCARD".to_string(),
+        ];
+        assert_eq!(
+            parse_vcard(&cards[0]).name.as_deref(),
+            Some("Given Family;Name")
+        );
+        let blob = contact_blob_vcards(&cards);
+        assert_eq!(parse_contact_vcards(Some(&blob)), cards);
+        // Legacy single-card view still works off the multi blob.
+        let (first, count) = parse_contact_blob(Some(&blob));
+        assert_eq!(first.as_deref(), Some(cards[0].as_str()));
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn rich_data_contact_lists_every_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), TEST_KEY).unwrap();
+        let row = rich_row(
+            &conn,
+            "contact",
+            "c2",
+            "Ada",
+            Some(contact_blob_vcards(&[
+                "BEGIN:VCARD\nFN:Ada\nTEL:+1\nEND:VCARD".to_string(),
+                "BEGIN:VCARD\nFN:Bob\nTEL:+2\nEND:VCARD".to_string(),
+            ])),
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json(&conn, &row)).expect("valid json");
+        assert_eq!(v["count"], 2);
+        assert_eq!(v["phones"], serde_json::json!(["+1", "+2"]));
+        assert_eq!(v["vcards"][0]["name"], "Ada");
+        assert_eq!(v["vcards"][1]["phones"], serde_json::json!(["+2"]));
     }
 }
