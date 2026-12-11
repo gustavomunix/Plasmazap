@@ -18,4 +18,4 @@ jobs:
       - name: clippy (-D warnings)
         run: nix develop --command cargo clippy --all-targets -- -D warnings
       - name: offscreen smoke (main + calls/media pages)
-        run: nix develop --command ./tests/smoke.sh calls media
+        run: nix develop --command ./tests/smoke.sh calls/CallsPage media/MediaPage

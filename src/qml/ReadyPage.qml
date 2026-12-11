@@ -1013,8 +1013,8 @@ Kirigami.Page {
         anchors.right: parent.right
         anchors.rightMargin: Kirigami.Units.largeSpacing
         y: Kirigami.Units.gridUnit * 4
-        visible: typeof CallsModel !== "undefined" && CallsModel.call_id !== ""
-        callId: typeof CallsModel !== "undefined" ? CallsModel.call_id : ""
+        visible: typeof CallsModel !== "undefined" && (CallsModel.callId ?? CallsModel.call_id ?? "") !== ""
+        callId: typeof CallsModel !== "undefined" ? (CallsModel.callId ?? CallsModel.call_id ?? "") : ""
         peer: typeof CallsModel !== "undefined" ? CallsModel.peer : ""
         phase: typeof CallsModel !== "undefined" ? CallsModel.phase : ""
         video: typeof CallsModel !== "undefined" ? CallsModel.video : false

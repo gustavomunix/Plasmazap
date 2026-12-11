@@ -121,8 +121,8 @@ Kirigami.ScrollablePage {
 
         QQC2.Label {
             Layout.fillWidth: true
-            visible: CallsModel.error_text !== ""
-            text: CallsModel.error_text
+            visible: (CallsModel.errorText ?? CallsModel.error_text ?? "") !== ""
+            text: CallsModel.errorText ?? CallsModel.error_text ?? ""
             color: Kirigami.Theme.negativeTextColor
             wrapMode: Text.Wrap
         }

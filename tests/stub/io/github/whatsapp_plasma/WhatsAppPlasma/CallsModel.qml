@@ -11,6 +11,10 @@ QtObject {
     property bool muted: false
     property string roster_json: "[]"
     property string error_text: ""
+    // camelCase mirrors (real cxx-qt QML names)
+    property string callId: ""
+    property string errorText: ""
+    property string rosterJson: "[]"
     signal callStateChanged()
     property var calls: []
 
@@ -32,9 +36,11 @@ QtObject {
         calls.push(["joinCallLink", link]);
         if (String(link).indexOf("call.whatsapp.com/") === -1) {
             error_text = "That is not a valid call link.";
+            errorText = error_text;
             return false;
         }
         error_text = "Joining a call by link is not available yet.";
+        errorText = error_text;
         return false;
     }
 }
