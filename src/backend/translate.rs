@@ -2095,6 +2095,24 @@ fn received_from_inbound_with_own(m: &InboundMessage, own_jids: &[String]) -> Re
     }
 }
 
+/// Server logout copy for the retained-account screen (W3/T15): the
+/// crate `LogoutMessage` header/subtext joined, or the WN fallback copy
+/// when the server sent none. The raw stanza is never surfaced.
+fn logout_message_text(message: Option<&whatsapp_rust::types::events::LogoutMessage>) -> String {
+    let parts: Vec<&str> = message
+        .into_iter()
+        .flat_map(|m| [m.header.as_deref(), m.subtext.as_deref()])
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        "This device was unlinked from WhatsApp. Reconnecting cannot restore this link. Your local history is still available.".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// Map a crate event to a domain event; `None` for events P1 ignores.
 /// Extends the P0 `map_event` (now delegated to this function): pairing and
 /// connection lifecycle arms are preserved verbatim.
@@ -2126,8 +2144,13 @@ pub fn event_to_domain_with_own(ev: &Event, own_jids: &[String]) -> Option<Domai
         },
         Event::Connected(_) => DomainEvent::Connected,
         Event::Disconnected(_) => DomainEvent::Disconnected,
-        Event::LoggedOut(_) => DomainEvent::LoggedOut {
+        Event::LoggedOut(lo) => DomainEvent::LoggedOut {
             account_id: String::new(),
+            // W3/T15: carry the failure kind + server copy (never the raw
+            // stanza, which can hold one-time tokens) so the retained
+            // account screen can explain itself (D3).
+            reason: format!("{:?}", lo.reason),
+            message: logout_message_text(lo.logout_message.as_ref()),
         },
         Event::TemporaryBan(ban) => DomainEvent::TemporaryBan {
             message: ban
@@ -2832,7 +2855,10 @@ mod tests {
         assert_eq!(
             event_to_domain(&Event::LoggedOut(Box::new(lo))),
             Some(DomainEvent::LoggedOut {
-                account_id: String::new()
+                account_id: String::new(),
+                reason: "LoggedOut".into(),
+                message: "This device was unlinked from WhatsApp. Reconnecting cannot restore this link. Your local history is still available."
+                    .into(),
             })
         );
     }

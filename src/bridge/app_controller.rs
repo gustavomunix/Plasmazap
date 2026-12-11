@@ -70,7 +70,32 @@ fn sync_percent(done: u64, total: u64) -> i32 {
 
 pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
     match ev {
-        DomainEvent::NeedsOnboarding | DomainEvent::LoggedOut { .. } => {
+        DomainEvent::NeedsOnboarding => {
+            s.state = "onboarding";
+            s.qr = None;
+            s.qr_timeout_secs = 0;
+            s.qr_exhausted = false;
+            s.pair_code.clear();
+            s.phone.clear();
+            s.error.clear();
+            s.banned = false;
+            s.sync_progress = -1;
+        }
+        // W3/T15 (D3): a server logout with copy keeps its own screen
+        // (`logged_out`, message preserved); the explicit-wipe event
+        // carries no copy and is followed by `NeedsOnboarding`, which
+        // owns the reset above.
+        DomainEvent::LoggedOut { message, .. } if !message.is_empty() => {
+            s.state = "logged_out";
+            s.qr = None;
+            s.qr_timeout_secs = 0;
+            s.qr_exhausted = false;
+            s.pair_code.clear();
+            s.error = message.clone();
+            s.banned = false;
+            s.sync_progress = -1;
+        }
+        DomainEvent::LoggedOut { .. } => {
             s.state = "onboarding";
             s.qr = None;
             s.qr_timeout_secs = 0;
@@ -857,6 +882,8 @@ mod tests {
             &mut s,
             &DomainEvent::LoggedOut {
                 account_id: "a".into(),
+                reason: "explicit_logout".into(),
+                message: String::new(),
             },
         );
         assert_eq!(s.state, "onboarding");
@@ -965,6 +992,8 @@ mod tests {
             &mut s,
             &DomainEvent::LoggedOut {
                 account_id: "a".into(),
+                reason: "explicit_logout".into(),
+                message: String::new(),
             },
         );
         assert!(!s.banned);

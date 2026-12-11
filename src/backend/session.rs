@@ -1409,7 +1409,10 @@ mod tests {
         assert_eq!(
             map_event(&Event::LoggedOut(Box::new(lo))),
             Some(DomainEvent::LoggedOut {
-                account_id: String::new()
+                account_id: String::new(),
+                reason: "LoggedOut".into(),
+                message: "This device was unlinked from WhatsApp. Reconnecting cannot restore this link. Your local history is still available."
+                    .into(),
             })
         );
     }

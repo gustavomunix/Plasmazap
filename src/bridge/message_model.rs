@@ -3789,7 +3789,9 @@ mod tests {
         assert!(!backlog_must_hold(
             true,
             &[DomainEvent::LoggedOut {
-                account_id: "test".into()
+                account_id: "test".into(),
+                reason: "LoggedOut".into(),
+                message: "unlinked".into(),
             }]
         ));
         // The state sequence the held backlog drains through.

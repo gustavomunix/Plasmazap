@@ -742,8 +742,14 @@ pub enum DomainEvent {
     Connecting,
     Connected,
     Disconnected,
+    /// Server-side logout (W3/T15, D3): non-destructive — history and key
+    /// are retained, the entry stays unpaired with `message` persisted,
+    /// and re-pairing restores the account. `reason` is the crate failure
+    /// kind name (no stanza secrets); `message` is the server copy.
     LoggedOut {
         account_id: String,
+        reason: String,
+        message: String,
     },
     TemporaryBan {
         message: String,

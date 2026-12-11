@@ -57,6 +57,12 @@ pub struct AccountEntry {
     pub pn: Option<String>,
     pub paired: bool,
     pub created_unix: u64,
+    /// Server logout copy retained across restarts (W3/T15, D3): `Some`
+    /// marks the entry unpaired-but-retained after a server `LoggedOut`
+    /// (history and key survive; only the explicit voluntary logout
+    /// wipes). Absent in registries written before W3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logout_message: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -250,6 +256,7 @@ mod tests {
             pn: None,
             paired: false,
             created_unix: 1,
+            logout_message: None,
         }
     }
 

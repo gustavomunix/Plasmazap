@@ -1244,6 +1244,21 @@ impl Actor {
     }
 
     async fn startup(&mut self) {
+        // W3/T15 (D3): a retained server-logged-out account replays its
+        // `LoggedOut` (message persisted) instead of plain onboarding, so
+        // the offline screen survives restarts. History stays readable:
+        // nothing is wiped and the link simply never starts.
+        if let Some(entry) = self.active_entry()
+            && !entry.paired
+            && let Some(message) = entry.logout_message.clone()
+        {
+            self.emit(DomainEvent::LoggedOut {
+                account_id: entry.id.clone(),
+                reason: "LoggedOut".into(),
+                message,
+            });
+            return;
+        }
         let Some(id) = self
             .active_entry()
             .filter(|a| a.paired)
@@ -1379,6 +1394,7 @@ impl Actor {
                     pn: None,
                     paired: false,
                     created_unix,
+                    logout_message: None,
                 });
                 self.reg.active = Some(id.clone());
                 self.save();
@@ -1409,11 +1425,15 @@ impl Actor {
                 if let Some(a) = self.reg.accounts.iter_mut().find(|a| a.id == id) {
                     a.paired = true;
                     a.pn = pn.clone();
+                    // Re-pairing a retained account clears the logout mark (D3).
+                    a.logout_message = None;
                 }
                 self.save();
                 self.emit(DomainEvent::Paired { account_id: id, pn });
             }
-            DomainEvent::LoggedOut { .. } => self.wipe_active().await,
+            DomainEvent::LoggedOut {
+                reason, message, ..
+            } => self.retain_logged_out(reason, message).await,
             DomainEvent::MessageReceived { messages } => self.intake_messages(messages).await,
             DomainEvent::ReceiptChanged { receipts } => self.intake_receipts(receipts),
             DomainEvent::ContactChanged {
@@ -2502,6 +2522,35 @@ impl Actor {
         self.wipe_active().await;
     }
 
+    /// Server-sent logout (W3/T15, D3): stop the link but retain entry,
+    /// directory, key and history. The entry is marked unpaired with the
+    /// logout message persisted; re-pairing reuses the same account.
+    /// Only [`logout`](Self::logout) (explicit, confirmed) wipes.
+    async fn retain_logged_out(&mut self, reason: String, message: String) {
+        self.deps.link.stop().await;
+        self.link_rx = None;
+        let Some(id) = self.reg.active.clone() else {
+            self.emit(DomainEvent::LoggedOut {
+                account_id: String::new(),
+                reason,
+                message,
+            });
+            return;
+        };
+        if let Some(a) = self.reg.accounts.iter_mut().find(|a| a.id == id) {
+            a.paired = false;
+            a.logout_message = Some(message.clone());
+        }
+        self.save();
+        self.emit(DomainEvent::LoggedOut {
+            account_id: id,
+            reason,
+            message,
+        });
+    }
+
+    /// Explicit voluntary logout only (W3/T15, D3): delete directory and
+    /// key for the active account, then fall back to onboarding.
     async fn wipe_active(&mut self) {
         self.deps.link.stop().await;
         self.link_rx = None;
@@ -2517,7 +2566,11 @@ impl Actor {
         if let Err(e) = self.deps.keys.delete(&id).await {
             log::warn!("could not delete account key: {e}");
         }
-        self.emit(DomainEvent::LoggedOut { account_id: id });
+        self.emit(DomainEvent::LoggedOut {
+            account_id: id,
+            reason: "explicit_logout".into(),
+            message: String::new(),
+        });
         self.emit(DomainEvent::NeedsOnboarding);
     }
 }
@@ -3127,6 +3180,7 @@ mod tests {
                     pn: None,
                     paired: *paired,
                     created_unix: 1,
+                    logout_message: None,
                 }
             })
             .collect();
@@ -4443,7 +4497,9 @@ mod tests {
             events[n - 2..],
             [
                 DomainEvent::LoggedOut {
-                    account_id: "a".into()
+                    account_id: "a".into(),
+                    reason: "explicit_logout".into(),
+                    message: String::new(),
                 },
                 DomainEvent::NeedsOnboarding
             ]
@@ -4537,8 +4593,14 @@ mod tests {
         h.shutdown().await;
     }
 
+    /// W3/T15 (D3): a server-sent `LoggedOut` is non-destructive — the
+    /// account entry is retained unpaired with the logout message
+    /// persisted, `app.db` and the key survive, and no `NeedsOnboarding`
+    /// is emitted (the bridge shows its own `logged_out` screen).
+    /// Only the explicit voluntary logout wipes (see
+    /// `logout_wipes_only_that_account`).
     #[tokio::test]
-    async fn server_logged_out_wipes_account() {
+    async fn server_logged_out_retains_history_and_entry() {
         let _registry = crate::store::active_db::lock_registry_for_test().await;
         let root = tempfile::tempdir().unwrap();
         seed(root.path(), &[("a", true), ("b", true)], "a");
@@ -4547,9 +4609,39 @@ mod tests {
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
         h.link.inject(DomainEvent::LoggedOut {
             account_id: String::new(),
+            reason: "LoggedOut".into(),
+            message: "This device was unlinked.".into(),
         });
-        // Four events now: DatabaseReady + Connecting precede the wipe pair.
-        assert_wiped_only_a(h, 4).await;
+        let events = h.wait_events(3).await;
+        assert_eq!(
+            events[2],
+            DomainEvent::LoggedOut {
+                account_id: "a".into(),
+                reason: "LoggedOut".into(),
+                message: "This device was unlinked.".into(),
+            },
+            "{events:?}"
+        );
+        assert!(
+            !events.contains(&DomainEvent::NeedsOnboarding),
+            "server logout must not fall back to onboarding: {events:?}"
+        );
+        assert!(h.keys.get("a").await.unwrap().is_some());
+        let root = h.shutdown().await;
+        assert!(account_paths(root.path(), "a").app_db.exists());
+        assert!(account_paths(root.path(), "b").dir.exists());
+        let reg = registry(root.path());
+        assert_eq!(reg.active.as_deref(), Some("a"));
+        let a = reg
+            .accounts
+            .iter()
+            .find(|e| e.id == "a")
+            .expect("entry retained");
+        assert!(!a.paired, "retained entry is unpaired");
+        assert_eq!(
+            a.logout_message.as_deref(),
+            Some("This device was unlinked.")
+        );
     }
 
     #[tokio::test]
@@ -5372,6 +5464,7 @@ mod tests {
                     pn: Some("5511000000000".into()),
                     paired: true,
                     created_unix: 1,
+                    logout_message: None,
                 }],
             },
         )
