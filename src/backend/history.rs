@@ -99,6 +99,12 @@ impl IntakeHooks {
                     crate::store::status::revoke_status(conn, &target_id);
                 }
                 super::translate::IntakeOutcome::Insert(row) => {
+                    // W2/T11: a timer advertised on the wire lands on the
+                    // chat row before the insert, so this very row is
+                    // stamped with its `expires_at`.
+                    if let Some(secs) = super::translate::ephemeral_secs_of(&m.message) {
+                        crate::store::messages::set_ephemeral_secs(conn, &row.chat, Some(secs));
+                    }
                     if !upsert_message(conn, &row) && !message_exists(conn, &row) {
                         failed = true;
                         break;
@@ -334,6 +340,13 @@ pub fn intake_group_update(
     }
     if let Some(add_mode) = &parts.add_mode {
         out.applied |= groups::set_add_mode(conn, chat, add_mode);
+    }
+    // W2/T11: the Ephemeral group action is the timer's source of truth;
+    // recording it here (including 0 = off) is what lets the store stamp
+    // `expires_at` on later inserts and the sweep purge on time.
+    if let Some(secs) = parts.ephemeral_secs {
+        crate::store::messages::set_ephemeral_secs(conn, chat, Some(secs));
+        out.applied = true;
     }
     for (member, role) in &parts.upsert_members {
         out.applied |= groups::upsert_participant(conn, chat, member, role);
@@ -634,6 +647,50 @@ mod tests {
             status: "delivered".to_string(),
             ..MessageRow::default()
         }
+    }
+
+    #[test]
+    fn group_ephemeral_timer_populates_chat_and_expires_rows() {
+        let (_dir, conn) = test_db();
+        let mut parts = super::super::GroupUpdateParts::default();
+        parts.ephemeral_secs = Some(604_800);
+        let outcome = intake_group_update(&conn, "123@g.us", &parts);
+        assert!(outcome.applied);
+        let secs: Option<i64> = conn
+            .query_row(
+                "SELECT ephemeral_secs FROM chats WHERE jid = '123@g.us'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(secs, Some(604_800));
+        // The real path stamps expires_at = ts + ephemeral_secs.
+        let mut msg = row("123@g.us", "M1", 1_000);
+        msg.kind = "text".to_string();
+        assert!(crate::store::messages::upsert_message(&conn, &msg));
+        let expires: Option<i64> = conn
+            .query_row(
+                "SELECT expires_at FROM messages WHERE chat = '123@g.us' AND id = 'M1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expires, Some(1_000 + 604_800));
+        // Timer off (0) records the chat value but stamps no expiry.
+        let mut off = super::super::GroupUpdateParts::default();
+        off.ephemeral_secs = Some(0);
+        intake_group_update(&conn, "123@g.us", &off);
+        let mut msg2 = row("123@g.us", "M2", 1_000);
+        msg2.kind = "text".to_string();
+        assert!(crate::store::messages::upsert_message(&conn, &msg2));
+        let expires2: Option<i64> = conn
+            .query_row(
+                "SELECT expires_at FROM messages WHERE chat = '123@g.us' AND id = 'M2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expires2, None);
     }
 
     fn row_count(conn: &Connection) -> i64 {

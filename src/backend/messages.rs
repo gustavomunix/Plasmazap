@@ -589,6 +589,10 @@ pub struct GroupUpdateParts {
     pub approval: Option<String>,
     /// Member-add mode (`"admin_add"`/`"all_member_add"`), when changed.
     pub add_mode: Option<String>,
+    /// Disappearing-messages timer in seconds (`0` = off), when an
+    /// `Ephemeral` group action changed it (W2/T11). Applied to
+    /// `chats.ephemeral_secs` by the history intake.
+    pub ephemeral_secs: Option<i64>,
     /// Members to insert or refresh: `(member JID, role)`.
     pub upsert_members: Vec<(String, String)>,
     /// Members to drop.

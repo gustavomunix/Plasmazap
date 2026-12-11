@@ -163,8 +163,146 @@ fn protocol_target(pm: &wa::message::ProtocolMessage) -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+/// One unwrap step (W2/T11): the next inner message plus whether this
+/// layer is a view-once wrapper. Mirrors the WN `normalized_message`
+/// carrier list (spike T02: the crate's `MessageExt::get_base_message`
+/// descends the same wrappers, so intake only maps — no ported
+/// materialize). `edited_message` is deliberately not descended here:
+/// protocol-message edits keep their in-place application semantics.
+fn unwrap_step<'a>(msg: &'a wa::Message) -> Option<(&'a wa::Message, bool)> {
+    if let Some(w) = msg
+        .device_sent_message
+        .as_option()
+        .and_then(|w| w.message.as_option())
+    {
+        return Some((w, false));
+    }
+    if let Some(w) = msg.ephemeral_message.as_option().and_then(|w| w.message.as_option()) {
+        return Some((w, false));
+    }
+    for wrapper in [
+        &msg.view_once_message,
+        &msg.view_once_message_v2,
+        &msg.view_once_message_v2_extension,
+    ] {
+        if let Some(w) = wrapper.as_option().and_then(|w| w.message.as_option()) {
+            return Some((w, true));
+        }
+    }
+    for wrapper in [
+        &msg.document_with_caption_message,
+        &msg.group_mentioned_message,
+        &msg.associated_child_message,
+        &msg.poll_creation_message_v4,
+    ] {
+        if let Some(w) = wrapper.as_option().and_then(|w| w.message.as_option()) {
+            return Some((w, false));
+        }
+    }
+    None
+}
+
+/// Descend every wrapper layer (bounded at 32, like WN) and report whether
+/// any layer was a view-once carrier.
+fn unwrap_with_flags<'a>(mut base: &'a wa::Message) -> (&'a wa::Message, bool) {
+    let mut view_once = false;
+    for _ in 0..32 {
+        match unwrap_step(base) {
+            Some((inner, is_view_once)) => {
+                view_once |= is_view_once;
+                base = inner;
+            }
+            None => break,
+        }
+    }
+    (base, view_once)
+}
+
+/// The unwrapped base message (W2/T11): ephemeral/view-once/document-with-
+/// caption/group-mentioned/associated-child/device-sent carriers removed.
+pub fn unwrap_message(msg: &wa::Message) -> &wa::Message {
+    unwrap_with_flags(msg).0
+}
+
+/// Disappearing-timer duration advertised on `msg` (W2/T11): the first
+/// `ContextInfo.expiration` found walking the wrapper chain outward-in
+/// (spike T02: the timer lives in the context info, not on the ephemeral
+/// wrapper). `None` when no layer advertises one.
+pub fn ephemeral_secs_of(msg: &wa::Message) -> Option<i64> {
+    let mut layer = msg;
+    for _ in 0..32 {
+        if let Some(secs) = context_expiration_of(layer) {
+            return Some(secs);
+        }
+        match unwrap_step(layer) {
+            Some((inner, _)) => layer = inner,
+            None => return None,
+        }
+    }
+    None
+}
+
+/// `ContextInfo.expiration` of one layer's payload, when it carries one.
+fn context_expiration_of(msg: &wa::Message) -> Option<i64> {
+    let ctx = msg
+        .extended_text_message
+        .as_option()
+        .and_then(|m| m.context_info.as_option())
+        .or_else(|| msg.image_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.video_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.audio_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| {
+            msg.document_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            msg.sticker_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })?;
+    ctx.expiration.map(i64::from)
+}
+
+/// Re-mark an inner classification as view-once (W2/T11): text/media keep
+/// their kind/body/media id under the open-once placeholder; richer
+/// kinds (poll/event/…) keep their own rendering.
+fn as_view_once(content: MessageContent) -> MessageContent {
+    match content {
+        MessageContent::Text { body } => MessageContent::ViewOnce {
+            kind: "text".to_string(),
+            body,
+            media_id: None,
+        },
+        MessageContent::Media {
+            media_id,
+            kind,
+            caption,
+            ..
+        } => MessageContent::ViewOnce {
+            kind,
+            body: caption.unwrap_or_default(),
+            media_id,
+        },
+        other => other,
+    }
+}
+
 /// Classify a decrypted `wa::Message` (field reads only, never copied code).
+/// Wrappers unwrap first (W2/T11); a view-once carrier re-marks the inner
+/// classification as open-once.
 pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
+    let (base, view_once) = unwrap_with_flags(msg);
+    let content = wa_to_content_base(base);
+    if view_once {
+        as_view_once(content)
+    } else {
+        content
+    }
+}
+
+/// Classification of an already-unwrapped payload.
+fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
     if let Some(pm) = msg.protocol_message.as_option() {
         match pm.r#type {
             Some(wa::message::protocol_message::Type::Revoke) => {
@@ -521,7 +659,7 @@ fn edit_replacement(content: &MessageContent) -> Option<(String, String)> {
 /// context info only (text replies; the only quote shape the timeline
 /// renders). Media-quote stanzas keep no quoted preview in v1.
 pub fn quote_of(msg: &wa::Message) -> Option<QuoteRef> {
-    let ctx = msg
+    let ctx = unwrap_message(msg)
         .extended_text_message
         .as_option()?
         .context_info
@@ -616,8 +754,17 @@ fn history_conversation_to_chat(conv: &wa::Conversation) -> ChatRow {
             .or_else(|| conv.name.clone())
             .or_else(|| conv.username.clone())
     };
+    // W2/T11: the chat timer's source of truth on the history path — the
+    // last advertised `ContextInfo.expiration` across the conversation's
+    // messages (0/off never advertises, so absence keeps any stored timer).
+    let ephemeral_secs = conv
+        .messages
+        .iter()
+        .filter_map(|m| ephemeral_secs_of(m.message.as_option()?.message.as_option()?))
+        .last();
     ChatRow {
         jid: conv.id.clone(),
+        ephemeral_secs,
         kind: if is_group {
             "group".to_string()
         } else {
@@ -962,7 +1109,9 @@ pub fn group_update_parts(g: &GroupUpdate) -> super::GroupUpdateParts {
         A::Unlocked => parts.locked = Some(false),
         A::Announce => parts.announce = Some(true),
         A::NotAnnounce => parts.announce = Some(false),
-        A::Ephemeral { .. } => {}
+        A::Ephemeral { expiration, .. } => {
+            parts.ephemeral_secs = Some(i64::from(*expiration));
+        }
         A::MembershipApprovalMode { enabled, .. } => {
             parts.approval = Some(if *enabled {
                 "on".to_string()
@@ -2322,6 +2471,91 @@ mod tests {
             .participants(vec![member("222@s.whatsapp.net")])
             .maybe_reason(None)
             .build()
+    }
+
+    // W2/T11: ephemeral/view-once wrappers unwrap before classification
+    // (mirror of WN `classifies_ephemeral_wrapped_text`).
+    fn wrapped(
+        wrap: impl Fn(&mut wa::Message, wa::Message),
+        inner: wa::Message,
+    ) -> wa::Message {
+        let mut msg = wa::Message::default();
+        wrap(&mut msg, inner);
+        msg
+    }
+
+    fn future_proof(inner: wa::Message) -> wa::message::FutureProofMessage {
+        let mut fp = wa::message::FutureProofMessage::default();
+        fp.message = MessageField::from_box(Box::new(inner));
+        fp
+    }
+
+    #[test]
+    fn ephemeral_wrapped_text_classifies_as_text() {
+        let msg = wrapped(
+            |m, inner| m.ephemeral_message = MessageField::some(future_proof(inner)),
+            text_msg("secret"),
+        );
+        assert_eq!(
+            wa_to_content(&msg),
+            MessageContent::Text {
+                body: "secret".to_string()
+            }
+        );
+        // Nested wrappers (ephemeral around view-once image) also descend.
+        let mut img = ImageMessage::default();
+        img.file_sha256 = Some(vec![0xab]);
+        let mut inner_img = wa::Message::default();
+        inner_img.image_message = MessageField::some(img);
+        let msg = wrapped(
+            |m, inner| m.ephemeral_message = MessageField::some(future_proof(inner)),
+            wrapped(
+                |m, inner| m.view_once_message_v2 = MessageField::some(future_proof(inner)),
+                inner_img,
+            ),
+        );
+        match wa_to_content(&msg) {
+            MessageContent::ViewOnce { kind, media_id, .. } => {
+                assert_eq!(kind, "image");
+                assert_eq!(media_id.as_deref(), Some("ab"));
+            }
+            other => panic!("expected ViewOnce image, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ephemeral_timer_reads_context_expiration() {
+        let mut ext = ExtendedTextMessage::default();
+        ext.text = Some("timed".to_string());
+        let mut ctx = wa::ContextInfo::default();
+        ctx.expiration = Some(604_800);
+        ext.context_info = MessageField::some(ctx);
+        let mut inner = wa::Message::default();
+        inner.extended_text_message = MessageField::some(ext);
+        let msg = wrapped(
+            |m, inner| m.ephemeral_message = MessageField::some(future_proof(inner)),
+            inner,
+        );
+        assert_eq!(ephemeral_secs_of(&msg), Some(604_800));
+        assert_eq!(ephemeral_secs_of(&text_msg("plain")), None);
+    }
+
+    #[test]
+    fn group_ephemeral_action_carries_timer() {
+        let parts = group_update_parts(&group_update(
+            GroupNotificationAction::ephemeral()
+                .expiration(604_800)
+                .maybe_trigger(None)
+                .build(),
+        ));
+        assert_eq!(parts.ephemeral_secs, Some(604_800));
+        let parts = group_update_parts(&group_update(
+            GroupNotificationAction::ephemeral()
+                .expiration(0)
+                .maybe_trigger(None)
+                .build(),
+        ));
+        assert_eq!(parts.ephemeral_secs, Some(0));
     }
 
     #[test]
