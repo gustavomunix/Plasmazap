@@ -304,6 +304,48 @@ pub trait LinkDriver: Send + Sync {
     async fn join_group(&self, _code: String) -> Result<String, String> {
         Err("groups need a live link".to_string())
     }
+    /// T26 structured commands. Defaults keep fakes offline-capable;
+    /// `WaLink` drives `client.polls()` / `client.events()` (session.rs).
+    /// Secrets travel only between backend layers, never into logs.
+    async fn poll_vote(
+        &self,
+        _chat: String,
+        _poll_id: String,
+        _creator: String,
+        _secret: Vec<u8>,
+        _option: String,
+    ) -> Result<(), String> {
+        Err("polls need a live link".to_string())
+    }
+    async fn event_respond(
+        &self,
+        _chat: String,
+        _event_id: String,
+        _creator: String,
+        _secret: Vec<u8>,
+        _response: String,
+        _extra_guests: Option<i32>,
+    ) -> Result<(), String> {
+        Err("events need a live link".to_string())
+    }
+    /// Create a poll: returns `(server_id, creation_secret)`.
+    async fn create_poll(
+        &self,
+        _chat: String,
+        _question: String,
+        _options: Vec<String>,
+        _selectable: u32,
+    ) -> Result<(String, Vec<u8>), String> {
+        Err("polls need a live link".to_string())
+    }
+    /// Create an event: returns `(server_id, creation_secret)`.
+    async fn create_event(
+        &self,
+        _chat: String,
+        _draft: crate::backend::structured::EventDraft,
+    ) -> Result<(String, Vec<u8>), String> {
+        Err("events need a live link".to_string())
+    }
     /// One outgoing label/quick-reply mutation (Task 31): create/rename/
     /// recolor/delete a label, apply a chat-label diff, set/delete a quick
     /// reply. The default keeps fakes offline-capable; `WaLink` drives

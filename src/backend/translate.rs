@@ -1230,6 +1230,7 @@ fn content_to_row_parts(
                 join_link,
                 message_secret: message_secret
                     .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                ..Default::default()
             })),
         ),
         MessageContent::Location {

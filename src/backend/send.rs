@@ -206,6 +206,16 @@ pub trait SendLink: Send + Sync {
     async fn subscribe_presence(&self, chat: &str) -> Result<(), SendError>;
     /// Typing in (`true`) / out (`false`) for `chat`.
     async fn set_typing(&self, chat: &str, typing: bool) -> Result<(), SendError>;
+    /// Send a static location pin (T26). Default refuses so fakes that
+    /// never exercise it stay offline-capable; `ClientLink` builds the
+    /// `LocationMessage` proto (WN `send_location` shape).
+    async fn send_location_message(
+        &self,
+        _chat: &str,
+        _loc: &crate::backend::structured::LocationBlob,
+    ) -> Result<String, SendError> {
+        Err(SendError::Link("location needs a live link".to_string()))
+    }
 }
 
 /// Offline [`SendLink`]: every call fails as [`SendError::Link`]. The actor
@@ -365,6 +375,31 @@ impl SendLink for ClientLink {
             chatstate.send_paused(&jid).await
         }
         .map_err(|e| SendError::Link(e.to_string()))
+    }
+
+    /// T26: static location pin — `LocationMessage` proto mirroring WN
+    /// `send_location` (ops.rs:482); non-finite coords refused here too.
+    async fn send_location_message(
+        &self,
+        chat: &str,
+        loc: &crate::backend::structured::LocationBlob,
+    ) -> Result<String, SendError> {
+        if !loc.lat.is_finite() || !loc.lng.is_finite() {
+            return Err(SendError::Link("invalid coordinates".to_string()));
+        }
+        let to = Self::parse_jid(chat)?;
+        let mut proto = wa::message::LocationMessage::default();
+        proto.degrees_latitude = Some(loc.lat);
+        proto.degrees_longitude = Some(loc.lng);
+        proto.name = loc.name.clone();
+        proto.address = loc.address.clone();
+        let mut msg = wa::Message::default();
+        msg.location_message = whatsapp_rust::waproto::protobuf::MessageField::some(proto);
+        self.client
+            .send_message(to, msg)
+            .await
+            .map(|r| r.message_id.to_string())
+            .map_err(|e| SendError::Link(e.to_string()))
     }
 }
 
@@ -631,6 +666,103 @@ pub async fn send_text(
                     // server accepted the message, but reporting success
                     // over a lost row would hide it: mark the pending row
                     // failed (retryable) and surface the storage error.
+                    mark_pending_failed(deps, &canonical, &local_id);
+                    let err = SendError::Storage(e.to_string());
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: Some(err.code()),
+                    }));
+                    Err(err)
+                }
+            }
+        }
+        Err(e) => {
+            mark_pending_failed(deps, &canonical, &local_id);
+            deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                req_id,
+                error: Some(e.code()),
+            }));
+            Err(e)
+        }
+    }
+}
+
+/// Queue a static location send (T26): optimistic `pending` row
+/// (`kind = location`, coords in the blob), then the link; adopts the
+/// server id like [`send_text`]. Non-finite coordinates are refused
+/// before any row/link (WN `send_location` guard).
+pub async fn send_location(
+    deps: &SendDeps,
+    req_id: u64,
+    chat: &str,
+    loc: &crate::backend::structured::LocationBlob,
+) -> Result<(), SendError> {
+    if !loc.lat.is_finite() || !loc.lng.is_finite() {
+        let err = SendError::Link("invalid coordinates".to_string());
+        deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+            req_id,
+            error: Some(err.code()),
+        }));
+        return Err(err);
+    }
+    if chat.is_empty() || chat.parse::<Jid>().is_err() {
+        let err = SendError::InvalidChat(chat.to_string());
+        deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+            req_id,
+            error: Some(err.code()),
+        }));
+        return Err(err);
+    }
+    let local_id = format!("pending-{req_id}");
+    let now = now_secs();
+    let body = loc
+        .name
+        .clone()
+        .or_else(|| loc.address.clone())
+        .unwrap_or_default();
+    let canonical = {
+        let conn = lock_db(deps);
+        let canonical = resolve_canonical(&conn, chat);
+        upsert_message(
+            &conn,
+            &MessageRow {
+                chat: canonical.clone(),
+                id: local_id.clone(),
+                sender: deps.own_id.clone(),
+                from_me: true,
+                ts: now,
+                server_ts: now,
+                kind: "location".to_string(),
+                body,
+                content_blob: Some(crate::backend::structured::location_blob(loc)),
+                status: STATUS_PENDING.to_string(),
+                ..MessageRow::default()
+            },
+        );
+        canonical
+    };
+    match deps.link.send_location_message(chat, loc).await {
+        Ok(server_id) => {
+            let conn = lock_db(deps);
+            match adopt_server_id(&conn, &canonical, &local_id, &server_id) {
+                Ok(_) => {
+                    drop(conn);
+                    deps.sink
+                        .emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                            chat: canonical.clone(),
+                            rows: 1,
+                        }));
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::ChatUpserted {
+                        jid: canonical,
+                    }));
+                    deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                        req_id,
+                        error: None,
+                    }));
+                    Ok(())
+                }
+                Err(e) => {
+                    drop(conn);
                     mark_pending_failed(deps, &canonical, &local_id);
                     let err = SendError::Storage(e.to_string());
                     deps.sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
@@ -935,6 +1067,12 @@ mod tests {
         },
         Subscribe(String),
         Typing(String, bool),
+        SendLocation {
+            chat: String,
+            lat: f64,
+            lng: f64,
+            name: Option<String>,
+        },
     }
 
     struct FakeLink {
@@ -1047,6 +1185,26 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(Call::Typing(chat.to_string(), typing));
             Ok(())
+        }
+
+        async fn send_location_message(
+            &self,
+            chat: &str,
+            loc: &crate::backend::structured::LocationBlob,
+        ) -> Result<String, SendError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Call::SendLocation {
+                    chat: chat.to_string(),
+                    lat: loc.lat,
+                    lng: loc.lng,
+                    name: loc.name.clone(),
+                });
+            if let Some(e) = self.fail.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                return Err(SendError::Link(e));
+            }
+            Ok("SERVERID1".to_string())
         }
     }
 
@@ -1173,6 +1331,46 @@ mod tests {
             req_id: 7,
             error: None,
         })));
+    }
+
+    /// T26: a static location send emits `LocationMessage` coordinates
+    /// through the link and adopts the server id onto a `location` row;
+    /// non-finite coordinates are refused before any link call.
+    #[tokio::test]
+    async fn send_location_emits_location_message() {
+        let h = harness();
+        let loc = crate::backend::structured::LocationBlob {
+            lat: -23.5614,
+            lng: -46.6559,
+            name: Some("MASP".to_string()),
+            address: None,
+        };
+        send_location(&h.deps, 9, "peer@s.whatsapp.net", &loc)
+            .await
+            .expect("location send");
+        assert_eq!(
+            h.link.calls(),
+            [Call::SendLocation {
+                chat: "peer@s.whatsapp.net".to_string(),
+                lat: -23.5614,
+                lng: -46.6559,
+                name: Some("MASP".to_string()),
+            }]
+        );
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "SERVERID1").as_deref(),
+            Some(STATUS_SENT)
+        );
+        let bad = crate::backend::structured::LocationBlob {
+            lat: f64::NAN,
+            ..loc.clone()
+        };
+        assert!(
+            send_location(&h.deps, 10, "peer@s.whatsapp.net", &bad)
+                .await
+                .is_err()
+        );
+        assert_eq!(h.link.calls().len(), 1, "bad coords never reach the link");
     }
 
     #[tokio::test]

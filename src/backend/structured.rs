@@ -253,6 +253,11 @@ pub struct EventDraft {
     pub end_ms: Option<i64>,
     pub location_name: Option<String>,
     pub join_link: Option<String>,
+    /// Location coordinates (T26); both set = a location pin rides.
+    pub lat: Option<f64>,
+    pub lng: Option<f64>,
+    pub scheduled_call: Option<bool>,
+    pub extra_guests_allowed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -413,6 +418,11 @@ pub struct EventBlob {
     pub join_link: Option<String>,
     /// Creation secret (hex) so sealed RSVPs open at intake (T25).
     pub message_secret: Option<String>,
+    /// Location coordinates + call/guest flags (T26 extension).
+    pub lat: Option<f64>,
+    pub lng: Option<f64>,
+    pub scheduled_call: Option<bool>,
+    pub extra_guests_allowed: Option<bool>,
 }
 
 /// Encode [`EventBlob`] for the `event` row's `content_blob`.
@@ -424,6 +434,10 @@ pub fn event_blob(details: &EventBlob) -> Vec<u8> {
         "location_name": details.location_name,
         "join_link": details.join_link,
         "message_secret": details.message_secret,
+        "lat": details.lat,
+        "lng": details.lng,
+        "scheduled_call": details.scheduled_call,
+        "extra_guests_allowed": details.extra_guests_allowed,
     })
     .to_string()
     .into_bytes()
@@ -451,12 +465,268 @@ pub fn parse_event_blob(blob: Option<&[u8]>) -> EventBlob {
         location_name: opt_str(&v, "location_name"),
         join_link: opt_str(&v, "join_link"),
         message_secret: opt_str(&v, "message_secret"),
+        lat: v.get("lat").and_then(serde_json::Value::as_f64),
+        lng: v.get("lng").and_then(serde_json::Value::as_f64),
+        scheduled_call: v.get("scheduled_call").and_then(serde_json::Value::as_bool),
+        extra_guests_allowed: v
+            .get("extra_guests_allowed")
+            .and_then(serde_json::Value::as_bool),
     }
 }
 
 /// The creation secret stored in an [`EventBlob`] blob, if any (T25).
 pub fn event_creation_secret(blob: Option<&[u8]>) -> Option<Vec<u8>> {
     hex_to_bytes(parse_event_blob(blob).message_secret.as_deref()?)
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing structured commands (T26)
+// ---------------------------------------------------------------------------
+
+/// Owned inputs for the structured commands (vote/RSVP/create).
+#[derive(Clone)]
+pub struct StructuredDeps {
+    pub db: crate::backend::messages::history::SharedDb,
+    pub link: std::sync::Arc<dyn crate::backend::actor::LinkDriver>,
+    pub own_id: String,
+}
+
+fn structured_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Cast a single-choice vote (T26; multi-choice is not enabled here):
+/// validate the option against the stored poll, record the ballot
+/// optimistically, then send — a link failure rolls the ballot back
+/// to the previous one (or drops it when there was none).
+pub async fn vote_poll(
+    deps: &StructuredDeps,
+    chat: &str,
+    poll_id: &str,
+    option: &str,
+) -> Result<(), String> {
+    let (canonical, creator, secret, previous) = {
+        let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
+        let canonical = crate::store::chats::resolve_canonical(&conn, chat);
+        let parent = crate::store::messages::message_by_id(&conn, &canonical, poll_id)
+            .ok_or_else(|| "unknown poll".to_string())?;
+        let options = parse_poll_options(parent.content_blob.as_deref());
+        if !options.iter().any(|o| o == option) {
+            return Err("unknown poll option".to_string());
+        }
+        let secret = poll_creation_secret(parent.content_blob.as_deref())
+            .ok_or_else(|| "poll creation secret unavailable".to_string())?;
+        let previous =
+            crate::store::messages::poll_vote_of(&conn, &canonical, poll_id, &deps.own_id);
+        crate::store::messages::record_poll_vote(
+            &conn,
+            &canonical,
+            poll_id,
+            &deps.own_id,
+            &option_hash_hex(option),
+            structured_now(),
+        );
+        (canonical, parent.sender.clone(), secret, previous)
+    };
+    match deps
+        .link
+        .poll_vote(
+            canonical.clone(),
+            poll_id.to_string(),
+            creator,
+            secret,
+            option.to_string(),
+        )
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
+            match &previous {
+                Some(prev) => {
+                    crate::store::messages::record_poll_vote(
+                        &conn,
+                        &canonical,
+                        poll_id,
+                        &deps.own_id,
+                        prev,
+                        structured_now(),
+                    );
+                }
+                None => {
+                    crate::store::messages::delete_poll_vote(
+                        &conn,
+                        &canonical,
+                        poll_id,
+                        &deps.own_id,
+                    );
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+/// RSVP to an event (T26): same optimistic-then-rollback shape as
+/// [`vote_poll`]. An unknown response word is refused before the link.
+pub async fn respond_event(
+    deps: &StructuredDeps,
+    chat: &str,
+    event_id: &str,
+    response: &str,
+    extra_guests: Option<i32>,
+) -> Result<(), String> {
+    event_response_type_of(response)?;
+    let (canonical, creator, secret, previous) = {
+        let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
+        let canonical = crate::store::chats::resolve_canonical(&conn, chat);
+        let parent = crate::store::messages::message_by_id(&conn, &canonical, event_id)
+            .ok_or_else(|| "unknown event".to_string())?;
+        let secret = event_creation_secret(parent.content_blob.as_deref())
+            .ok_or_else(|| "event creation secret unavailable".to_string())?;
+        let previous =
+            crate::store::messages::event_response_of(&conn, &canonical, event_id, &deps.own_id);
+        crate::store::messages::record_event_response(
+            &conn,
+            &canonical,
+            event_id,
+            &deps.own_id,
+            response,
+            structured_now(),
+        );
+        (canonical, parent.sender.clone(), secret, previous)
+    };
+    match deps
+        .link
+        .event_respond(
+            canonical.clone(),
+            event_id.to_string(),
+            creator,
+            secret,
+            response.to_string(),
+            extra_guests,
+        )
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
+            match &previous {
+                Some(prev) => {
+                    crate::store::messages::record_event_response(
+                        &conn,
+                        &canonical,
+                        event_id,
+                        &deps.own_id,
+                        prev,
+                        structured_now(),
+                    );
+                }
+                None => {
+                    crate::store::messages::delete_event_response(
+                        &conn,
+                        &canonical,
+                        event_id,
+                        &deps.own_id,
+                    );
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Create a poll (T26): [`validate_poll`] runs before any link call;
+/// on success the row is stored with its creation secret blob so
+/// later ballots open at intake (T25).
+pub async fn create_poll(
+    deps: &StructuredDeps,
+    chat: &str,
+    draft: &PollDraft,
+) -> Result<String, String> {
+    validate_poll(draft).map_err(|e| format!("invalid poll draft: {e:?}"))?;
+    let (id, secret) = deps
+        .link
+        .create_poll(
+            chat.to_string(),
+            draft.question.clone(),
+            draft.options.clone(),
+            draft.selectable_count,
+        )
+        .await?;
+    let now = structured_now();
+    {
+        let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
+        let canonical = crate::store::chats::resolve_canonical(&conn, chat);
+        crate::store::messages::upsert_message(
+            &conn,
+            &crate::store::messages::MessageRow {
+                chat: canonical,
+                id: id.clone(),
+                sender: deps.own_id.clone(),
+                from_me: true,
+                ts: now,
+                server_ts: now,
+                kind: "poll".to_string(),
+                body: draft.question.clone(),
+                content_blob: Some(poll_blob_with_secret(&draft.options, &secret)),
+                status: "sent".to_string(),
+                ..Default::default()
+            },
+        );
+    }
+    Ok(id)
+}
+
+/// Create an event (T26): [`validate_event`] before any link call;
+/// the stored blob carries the creation secret plus the extended
+/// location/call/guest fields.
+pub async fn create_event(
+    deps: &StructuredDeps,
+    chat: &str,
+    draft: &EventDraft,
+) -> Result<String, String> {
+    validate_event(draft).map_err(|e| format!("invalid event draft: {e:?}"))?;
+    let (id, secret) = deps
+        .link
+        .create_event(chat.to_string(), draft.clone())
+        .await?;
+    let now = structured_now();
+    {
+        let conn = deps.db.lock().unwrap_or_else(|e| e.into_inner());
+        let canonical = crate::store::chats::resolve_canonical(&conn, chat);
+        crate::store::messages::upsert_message(
+            &conn,
+            &crate::store::messages::MessageRow {
+                chat: canonical,
+                id: id.clone(),
+                sender: deps.own_id.clone(),
+                from_me: true,
+                ts: now,
+                server_ts: now,
+                kind: "event".to_string(),
+                body: draft.name.clone(),
+                content_blob: Some(event_blob(&EventBlob {
+                    description: draft.description.clone(),
+                    start_ms: draft.start_ms,
+                    end_ms: draft.end_ms,
+                    location_name: draft.location_name.clone(),
+                    join_link: draft.join_link.clone(),
+                    message_secret: Some(bytes_to_hex(&secret)),
+                    lat: draft.lat,
+                    lng: draft.lng,
+                    scheduled_call: draft.scheduled_call,
+                    extra_guests_allowed: draft.extra_guests_allowed,
+                })),
+                status: "sent".to_string(),
+                ..Default::default()
+            },
+        );
+    }
+    Ok(id)
 }
 
 /// Stored details of a `location` row (coords plus the place label, since
@@ -605,6 +875,10 @@ pub fn rich_data_json_for(
             v["endMs"] = serde_json::json!(d.end_ms);
             v["locationName"] = serde_json::json!(d.location_name);
             v["joinLink"] = serde_json::json!(d.join_link);
+            v["lat"] = serde_json::json!(d.lat);
+            v["lng"] = serde_json::json!(d.lng);
+            v["scheduledCall"] = serde_json::json!(d.scheduled_call);
+            v["extraGuestsAllowed"] = serde_json::json!(d.extra_guests_allowed);
             v["going"] = serde_json::json!(get("going"));
             v["maybe"] = serde_json::json!(get("maybe"));
             v["declined"] = serde_json::json!(get("declined"));
@@ -642,6 +916,7 @@ pub fn rich_data_json_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     const SECRET: [u8; 32] = [7u8; 32];
 
@@ -881,6 +1156,10 @@ mod tests {
             location_name: Some("Club".into()),
             join_link: None,
             message_secret: None,
+            lat: None,
+            lng: None,
+            scheduled_call: None,
+            extra_guests_allowed: None,
         };
         assert_eq!(parse_event_blob(Some(&event_blob(&details))), details);
         assert_eq!(parse_event_blob(Some(b"nope")), EventBlob::default());
@@ -1194,5 +1473,300 @@ mod tests {
             serde_json::from_str(&rich_data_json(&conn, &poll)).expect("valid json");
         assert_eq!(v["counts"], serde_json::json!([0, 1]));
         assert_eq!(v["total"], 1);
+    }
+
+    // -- T26: vote / RSVP / create commands -------------------------------
+
+    #[derive(Default)]
+    struct FakeStructuredLink {
+        votes: std::sync::Mutex<Vec<(String, String, String, Vec<u8>, String)>>,
+        rsvps: std::sync::Mutex<Vec<(String, String, String, String)>>,
+        creates: std::sync::Mutex<usize>,
+        fail: std::sync::Mutex<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::actor::LinkDriver for FakeStructuredLink {
+        async fn start(
+            &self,
+            _p: &crate::backend::accounts::AccountPaths,
+            _k: &crate::backend::keystore::DbKey,
+            _m: Option<crate::backend::messages::PairMode>,
+            _e: tokio::sync::mpsc::UnboundedSender<crate::backend::messages::DomainEvent>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn fetch_history(
+            &self,
+            _c: String,
+            _o: String,
+            _f: bool,
+            _t: i64,
+            _n: i32,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn logout(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn stop(&self) {}
+        async fn poll_vote(
+            &self,
+            chat: String,
+            poll_id: String,
+            creator: String,
+            secret: Vec<u8>,
+            option: String,
+        ) -> Result<(), String> {
+            self.votes
+                .lock()
+                .unwrap()
+                .push((chat, poll_id, creator, secret, option));
+            if *self.fail.lock().unwrap() {
+                return Err("link down".to_string());
+            }
+            Ok(())
+        }
+        async fn event_respond(
+            &self,
+            chat: String,
+            event_id: String,
+            _creator: String,
+            _secret: Vec<u8>,
+            response: String,
+            _extra: Option<i32>,
+        ) -> Result<(), String> {
+            self.rsvps
+                .lock()
+                .unwrap()
+                .push((chat, event_id, response.clone(), response));
+            if *self.fail.lock().unwrap() {
+                return Err("link down".to_string());
+            }
+            Ok(())
+        }
+        async fn create_poll(
+            &self,
+            _chat: String,
+            _q: String,
+            _o: Vec<String>,
+            _s: u32,
+        ) -> Result<(String, Vec<u8>), String> {
+            *self.creates.lock().unwrap() += 1;
+            Ok(("NEWPOLL".to_string(), SECRET.to_vec()))
+        }
+        async fn create_event(
+            &self,
+            _chat: String,
+            _d: EventDraft,
+        ) -> Result<(String, Vec<u8>), String> {
+            *self.creates.lock().unwrap() += 1;
+            Ok(("NEWEVT".to_string(), SECRET.to_vec()))
+        }
+    }
+
+    fn structured_deps(
+        link: std::sync::Arc<FakeStructuredLink>,
+    ) -> (tempfile::TempDir, StructuredDeps, rusqlite::Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let db: crate::backend::messages::history::SharedDb = std::sync::Arc::new(
+            std::sync::Mutex::new(crate::store::open_p1(&path, TEST_KEY).unwrap()),
+        );
+        let conn = crate::store::open_p1(&path, TEST_KEY).unwrap();
+        let deps = StructuredDeps {
+            db,
+            link: link as std::sync::Arc<dyn crate::backend::actor::LinkDriver>,
+            own_id: "me@s.whatsapp.net".to_string(),
+        };
+        (dir, deps, conn)
+    }
+
+    fn seed_poll(conn: &rusqlite::Connection) {
+        crate::store::messages::upsert_message(
+            conn,
+            &crate::store::messages::MessageRow {
+                chat: "c@s.whatsapp.net".to_string(),
+                id: "POLL1".to_string(),
+                sender: "chef@s.whatsapp.net".to_string(),
+                ts: 1,
+                kind: "poll".to_string(),
+                body: "Lunch?".to_string(),
+                content_blob: Some(poll_blob_with_secret(
+                    &["Sushi".to_string(), "Pizza".to_string()],
+                    &SECRET,
+                )),
+                status: "sent".to_string(),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn seed_event(conn: &rusqlite::Connection) {
+        crate::store::messages::upsert_message(
+            conn,
+            &crate::store::messages::MessageRow {
+                chat: "c@s.whatsapp.net".to_string(),
+                id: "EV1".to_string(),
+                sender: "chef@s.whatsapp.net".to_string(),
+                ts: 1,
+                kind: "event".to_string(),
+                body: "Launch".to_string(),
+                content_blob: Some(event_blob(&EventBlob {
+                    message_secret: Some(bytes_to_hex(&SECRET)),
+                    ..Default::default()
+                })),
+                status: "sent".to_string(),
+                ..Default::default()
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn vote_poll_records_hash_and_calls_link_once() {
+        let link = Arc::new(FakeStructuredLink::default());
+        let (_dir, deps, conn) = structured_deps(link.clone());
+        seed_poll(&conn);
+        vote_poll(&deps, "c@s.whatsapp.net", "POLL1", "Pizza")
+            .await
+            .expect("vote");
+        let votes = link.votes.lock().unwrap();
+        assert_eq!(votes.len(), 1);
+        assert_eq!(votes[0].4, "Pizza");
+        assert_eq!(votes[0].3, SECRET.to_vec());
+        drop(votes);
+        assert_eq!(
+            crate::store::messages::poll_vote_of(
+                &conn,
+                "c@s.whatsapp.net",
+                "POLL1",
+                "me@s.whatsapp.net"
+            ),
+            Some(option_hash_hex("Pizza"))
+        );
+    }
+
+    #[tokio::test]
+    async fn vote_poll_unknown_option_never_calls_link() {
+        let link = Arc::new(FakeStructuredLink::default());
+        let (_dir, deps, conn) = structured_deps(link.clone());
+        seed_poll(&conn);
+        assert!(
+            vote_poll(&deps, "c@s.whatsapp.net", "POLL1", "Burger")
+                .await
+                .is_err()
+        );
+        assert!(link.votes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn vote_poll_link_failure_rolls_back_to_previous_ballot() {
+        let link = Arc::new(FakeStructuredLink::default());
+        let (_dir, deps, conn) = structured_deps(link.clone());
+        seed_poll(&conn);
+        crate::store::messages::record_poll_vote(
+            &conn,
+            "c@s.whatsapp.net",
+            "POLL1",
+            "me@s.whatsapp.net",
+            &option_hash_hex("Sushi"),
+            1,
+        );
+        *link.fail.lock().unwrap() = true;
+        assert!(
+            vote_poll(&deps, "c@s.whatsapp.net", "POLL1", "Pizza")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            crate::store::messages::poll_vote_of(
+                &conn,
+                "c@s.whatsapp.net",
+                "POLL1",
+                "me@s.whatsapp.net"
+            ),
+            Some(option_hash_hex("Sushi"))
+        );
+    }
+
+    #[tokio::test]
+    async fn respond_event_records_then_rolls_back_on_failure() {
+        let link = Arc::new(FakeStructuredLink::default());
+        let (_dir, deps, conn) = structured_deps(link.clone());
+        seed_event(&conn);
+        respond_event(&deps, "c@s.whatsapp.net", "EV1", "going", None)
+            .await
+            .expect("rsvp");
+        assert_eq!(
+            crate::store::messages::event_response_of(
+                &conn,
+                "c@s.whatsapp.net",
+                "EV1",
+                "me@s.whatsapp.net"
+            ),
+            Some("going".to_string())
+        );
+        *link.fail.lock().unwrap() = true;
+        assert!(
+            respond_event(&deps, "c@s.whatsapp.net", "EV1", "maybe", None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            crate::store::messages::event_response_of(
+                &conn,
+                "c@s.whatsapp.net",
+                "EV1",
+                "me@s.whatsapp.net"
+            ),
+            Some("going".to_string())
+        );
+        assert!(
+            respond_event(&deps, "c@s.whatsapp.net", "EV1", "bogus", None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn create_poll_validates_before_link_and_stores_secret() {
+        let link = Arc::new(FakeStructuredLink::default());
+        let (_dir, deps, conn) = structured_deps(link.clone());
+        let bad = PollDraft {
+            question: " ".to_string(),
+            options: vec!["A".to_string()],
+            selectable_count: 1,
+        };
+        assert!(create_poll(&deps, "c@s.whatsapp.net", &bad).await.is_err());
+        assert_eq!(*link.creates.lock().unwrap(), 0);
+        let good = PollDraft {
+            question: "Lunch?".to_string(),
+            options: vec!["Sushi".to_string(), "Pizza".to_string()],
+            selectable_count: 1,
+        };
+        let id = create_poll(&deps, "c@s.whatsapp.net", &good)
+            .await
+            .expect("create");
+        assert_eq!(id, "NEWPOLL");
+        let row = crate::store::messages::message_by_id(&conn, "c@s.whatsapp.net", "NEWPOLL")
+            .expect("stored poll row");
+        assert_eq!(row.kind, "poll");
+        assert_eq!(
+            poll_creation_secret(row.content_blob.as_deref()),
+            Some(SECRET.to_vec())
+        );
+        assert!(
+            create_event(
+                &deps,
+                "c@s.whatsapp.net",
+                &EventDraft {
+                    name: "  ".to_string(),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(*link.creates.lock().unwrap(), 1);
     }
 }

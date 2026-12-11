@@ -563,6 +563,35 @@ pub fn poll_vote_of(conn: &Connection, chat: &str, poll_id: &str, voter: &str) -
     .unwrap_or(None)
 }
 
+/// Drop one voter's ballot row (T26 rollback of a failed vote send).
+pub fn delete_poll_vote(conn: &Connection, chat: &str, poll_id: &str, voter: &str) -> bool {
+    let chat = super::chats::resolve_canonical(conn, chat);
+    let voter = super::chats::resolve_canonical(conn, voter);
+    conn.execute(
+        "DELETE FROM poll_votes WHERE chat = ?1 AND poll_id = ?2 AND voter = ?3",
+        rusqlite::params![chat, poll_id, voter],
+    )
+    .unwrap_or(0)
+        == 1
+}
+
+/// Drop one participant's RSVP row (T26 rollback).
+pub fn delete_event_response(
+    conn: &Connection,
+    chat: &str,
+    event_id: &str,
+    participant: &str,
+) -> bool {
+    let chat = super::chats::resolve_canonical(conn, chat);
+    let participant = super::chats::resolve_canonical(conn, participant);
+    conn.execute(
+        "DELETE FROM event_responses WHERE chat = ?1 AND event_id = ?2 AND participant = ?3",
+        rusqlite::params![chat, event_id, participant],
+    )
+    .unwrap_or(0)
+        == 1
+}
+
 /// One participant's stored RSVP word (`None` = no row).
 pub fn event_response_of(
     conn: &Connection,
@@ -570,6 +599,8 @@ pub fn event_response_of(
     event_id: &str,
     participant: &str,
 ) -> Option<String> {
+    let chat = super::chats::resolve_canonical(conn, chat);
+    let participant = super::chats::resolve_canonical(conn, participant);
     conn.query_row(
         "SELECT response FROM event_responses \
          WHERE chat = ?1 AND event_id = ?2 AND participant = ?3",

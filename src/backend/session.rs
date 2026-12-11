@@ -848,6 +848,157 @@ impl LinkDriver for WaLink {
             .map_err(|e| e.to_string())
     }
 
+    /// T26: single-choice poll vote over `Polls::vote_raw` (spike S1).
+    async fn poll_vote(
+        &self,
+        chat: String,
+        poll_id: String,
+        creator: String,
+        secret: Vec<u8>,
+        option: String,
+    ) -> Result<(), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let chat_jid = chat
+            .parse::<whatsapp_rust::Jid>()
+            .map_err(|e| e.to_string())?;
+        let creator_jid = creator
+            .parse::<whatsapp_rust::Jid>()
+            .map_err(|e| e.to_string())?;
+        client
+            .polls()
+            .vote_raw(chat_jid, &poll_id, &creator_jid, &secret, &[option])
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// T26: event RSVP over `Events::respond_raw` (spike S1).
+    async fn event_respond(
+        &self,
+        chat: String,
+        event_id: String,
+        creator: String,
+        secret: Vec<u8>,
+        response: String,
+        extra_guests: Option<i32>,
+    ) -> Result<(), String> {
+        use whatsapp_rust::waproto::whatsapp::message::event_response_message::EventResponseType;
+        let kind = match response.as_str() {
+            "going" => EventResponseType::Going,
+            "maybe" => EventResponseType::Maybe,
+            "declined" | "not_going" => EventResponseType::NotGoing,
+            other => return Err(format!("unknown event response: {other}")),
+        };
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let chat_jid = chat
+            .parse::<whatsapp_rust::Jid>()
+            .map_err(|e| e.to_string())?;
+        let creator_jid = creator
+            .parse::<whatsapp_rust::Jid>()
+            .map_err(|e| e.to_string())?;
+        client
+            .events()
+            .respond_raw(
+                chat_jid,
+                &event_id,
+                &creator_jid,
+                &secret,
+                kind,
+                extra_guests,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// T26: poll creation over `Polls::create`; returns the server id
+    /// and the creation secret (kept only in the encrypted store blob).
+    async fn create_poll(
+        &self,
+        chat: String,
+        question: String,
+        options: Vec<String>,
+        selectable: u32,
+    ) -> Result<(String, Vec<u8>), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let chat_jid = chat
+            .parse::<whatsapp_rust::Jid>()
+            .map_err(|e| e.to_string())?;
+        let created = client
+            .polls()
+            .create(chat_jid, &question, &options, selectable)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            created.send_result().message_id.to_string(),
+            created.secret().as_bytes().to_vec(),
+        ))
+    }
+
+    /// T26: event creation over `Events::create` (spike S1).
+    async fn create_event(
+        &self,
+        chat: String,
+        draft: super::structured::EventDraft,
+    ) -> Result<(String, Vec<u8>), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        let chat_jid = chat
+            .parse::<whatsapp_rust::Jid>()
+            .map_err(|e| e.to_string())?;
+        let location = match (draft.lat, draft.lng) {
+            (Some(lat), Some(lng)) => {
+                let mut loc = whatsapp_rust::waproto::whatsapp::message::LocationMessage::default();
+                loc.degrees_latitude = Some(lat);
+                loc.degrees_longitude = Some(lng);
+                loc.name = draft.location_name.clone();
+                Some(loc)
+            }
+            _ => None,
+        };
+        let builder = whatsapp_rust::EventCreationParams::builder()
+            .name(draft.name)
+            .maybe_description(draft.description)
+            .maybe_start_time(draft.start_ms)
+            .maybe_end_time(draft.end_ms)
+            .maybe_join_link(draft.join_link)
+            .maybe_location(location)
+            .maybe_is_scheduled_call(draft.scheduled_call)
+            .maybe_extra_guests_allowed(draft.extra_guests_allowed);
+        let created = client
+            .events()
+            .create(chat_jid, builder.build())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            created.send_result().message_id.to_string(),
+            created.secret().as_bytes().to_vec(),
+        ))
+    }
+
     /// Phone-number JID for a `@lid` JID from the crate's LID∼PN cache
     /// (`Client::get_lid_pn_entry`), or `None` when unmapped. Called once
     /// per unknown-mapping LID; hits are recorded in the store's `jid_alias`.
