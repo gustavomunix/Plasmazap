@@ -29,6 +29,14 @@ pub enum MessageContent {
         media_id: Option<String>,
         kind: String,
         caption: Option<String>,
+        /// Wire duration in seconds (audio/video), when advertised.
+        seconds: Option<u32>,
+        /// Voice-note waveform bytes, when advertised (W2/T12).
+        waveform: Option<Vec<u8>>,
+        /// Voice note (`audio.ptt`), distinct from an audio file (W2/T12).
+        ptt: bool,
+        /// GIF playback (`video.gifPlayback`) (W2/T12).
+        animated: bool,
     },
     /// Incoming reaction (`reaction_message.key` names the target; an empty
     /// `text` removes the reactor's reaction). Never a row: applied to the
@@ -359,6 +367,31 @@ fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
             media_id,
             kind: "image".to_string(),
             caption: img.caption.clone(),
+            seconds: None,
+            waveform: None,
+            ptt: false,
+            animated: false,
+        };
+    }
+    // W2/T12 (D8): a received PTV is its own kind — receiving/playing it
+    // lands now; recording/sending PTV is a later wave.
+    if let Some(ptv) = msg.ptv_message.as_option() {
+        let media_id = media_id_of(&ptv.file_sha256);
+        if ptv.view_once.unwrap_or(false) {
+            return MessageContent::ViewOnce {
+                kind: "ptv".to_string(),
+                body: ptv.caption.clone().unwrap_or_default(),
+                media_id,
+            };
+        }
+        return MessageContent::Media {
+            media_id,
+            kind: "ptv".to_string(),
+            caption: ptv.caption.clone(),
+            seconds: ptv.seconds,
+            waveform: None,
+            ptt: false,
+            animated: ptv.gif_playback.unwrap_or(false),
         };
     }
     if let Some(vid) = msg.video_message.as_option() {
@@ -374,6 +407,10 @@ fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
             media_id,
             kind: "video".to_string(),
             caption: vid.caption.clone(),
+            seconds: vid.seconds,
+            waveform: None,
+            ptt: false,
+            animated: vid.gif_playback.unwrap_or(false),
         };
     }
     if let Some(doc) = msg.document_message.as_option() {
@@ -381,21 +418,30 @@ fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
             media_id: media_id_of(&doc.file_sha256),
             kind: "document".to_string(),
             caption: doc.title.clone(),
+            seconds: None,
+            waveform: None,
+            ptt: false,
+            animated: false,
         };
     }
     if let Some(aud) = msg.audio_message.as_option() {
         let media_id = media_id_of(&aud.file_sha256);
+        let ptt = aud.ptt.unwrap_or(false);
         if aud.view_once.unwrap_or(false) {
             return MessageContent::ViewOnce {
-                kind: "audio".to_string(),
+                kind: if ptt { "ptt" } else { "audio" }.to_string(),
                 body: String::new(),
                 media_id,
             };
         }
         return MessageContent::Media {
             media_id,
-            kind: "audio".to_string(),
+            kind: if ptt { "ptt" } else { "audio" }.to_string(),
             caption: None,
+            seconds: aud.seconds,
+            waveform: aud.waveform.clone(),
+            ptt,
+            animated: false,
         };
     }
     if let Some(st) = msg.sticker_message.as_option() {
@@ -403,6 +449,10 @@ fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
             media_id: media_id_of(&st.file_sha256),
             kind: "sticker".to_string(),
             caption: None,
+            seconds: None,
+            waveform: None,
+            ptt: false,
+            animated: false,
         };
     }
     if let Some(re) = msg.reaction_message.as_option() {
@@ -504,6 +554,71 @@ fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
     MessageContent::Unsupported
 }
 
+/// Wire media metadata carried on the row (W2/T12): duration, voice-note
+/// waveform, voice-note flag and GIF flag. Encoded into `content_blob`
+/// only when something is set, so plain media rows keep a `None` blob.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaMeta {
+    pub seconds: Option<u32>,
+    pub waveform: Option<Vec<u8>>,
+    pub ptt: bool,
+    pub animated: bool,
+}
+
+impl MediaMeta {
+    fn is_empty(&self) -> bool {
+        self.seconds.is_none() && self.waveform.is_none() && !self.ptt && !self.animated
+    }
+}
+
+/// Defensive cap on stored waveform bytes (wire sends 64-point waves).
+const MAX_WAVEFORM_BYTES: usize = 1024;
+
+/// Encode [`MediaMeta`] for a media row's `content_blob`.
+pub fn media_meta_blob(meta: &MediaMeta) -> Vec<u8> {
+    let waveform: Vec<u64> = meta
+        .waveform
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .take(MAX_WAVEFORM_BYTES)
+        .map(|b| u64::from(*b))
+        .collect();
+    serde_json::json!({
+        "seconds": meta.seconds,
+        "waveform": waveform,
+        "ptt": meta.ptt,
+        "animated": meta.animated,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Decode [`MediaMeta`] from a media row's blob; default when absent/corrupt.
+pub fn parse_media_meta(blob: Option<&[u8]>) -> MediaMeta {
+    let Some(blob) = blob else {
+        return MediaMeta::default();
+    };
+    let v: serde_json::Value = serde_json::from_slice(blob).unwrap_or(serde_json::Value::Null);
+    let waveform = v
+        .get("waveform")
+        .and_then(|w| w.as_array())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            w.iter()
+                .take(MAX_WAVEFORM_BYTES)
+                .filter_map(|n| u8::try_from(n.as_u64()?).ok())
+                .collect::<Vec<u8>>()
+        })
+        .filter(|w| !w.is_empty());
+    MediaMeta {
+        seconds: v.get("seconds").and_then(|s| s.as_u64()).and_then(|s| u32::try_from(s).ok()),
+        waveform,
+        ptt: v.get("ptt").and_then(|p| p.as_bool()).unwrap_or(false),
+        animated: v.get("animated").and_then(|a| a.as_bool()).unwrap_or(false),
+    }
+}
+
 /// Row kind/body/media/revoked/view-once/blob for one classified payload
 /// (shared by the live and history-sync intake paths so both render the
 /// same rows).
@@ -517,14 +632,33 @@ fn content_to_row_parts(
             media_id,
             kind,
             caption,
-        } => (
-            kind,
-            caption.unwrap_or_default(),
-            media_id,
-            false,
-            false,
-            None,
-        ),
+            seconds,
+            waveform,
+            ptt,
+            animated,
+        } => {
+            // W2/T12: metadata rides the blob (history intake also lands
+            // duration/waveform on the `media` table columns).
+            let meta = MediaMeta {
+                seconds,
+                waveform,
+                ptt,
+                animated,
+            };
+            let blob = if meta.is_empty() {
+                None
+            } else {
+                Some(media_meta_blob(&meta))
+            };
+            (
+                kind,
+                caption.unwrap_or_default(),
+                media_id,
+                false,
+                false,
+                blob,
+            )
+        }
         MessageContent::Reaction { text, .. } => {
             ("reaction".to_string(), text, None, false, false, None)
         }
@@ -1533,8 +1667,59 @@ mod tests {
                 media_id: Some("abcd".to_string()),
                 kind: "image".to_string(),
                 caption: Some("beach".to_string()),
+                seconds: None,
+                waveform: None,
+                ptt: false,
+                animated: false,
             }
         );
+    }
+
+    // W2/T12: voice metadata, PTV kind and GIF flag on intake.
+    #[test]
+    fn ptt_waveform_and_seconds_round_trip() {
+        let mut aud = wa::message::AudioMessage::default();
+        aud.file_sha256 = Some(vec![0x11]);
+        aud.ptt = Some(true);
+        aud.seconds = Some(7);
+        aud.waveform = Some(vec![9u8; 64]);
+        let mut msg = wa::Message::default();
+        msg.audio_message = MessageField::some(aud);
+        let row = inbound_to_row(&inbound(msg, "c@s.whatsapp.net", "a@s.whatsapp.net", "V1"));
+        assert_eq!(row.kind, "ptt");
+        let meta = parse_media_meta(row.content_blob.as_deref());
+        assert_eq!(meta.seconds, Some(7));
+        assert_eq!(meta.waveform.as_deref(), Some(vec![9u8; 64].as_slice()));
+        assert!(meta.ptt);
+        assert!(!meta.animated);
+        // Plain audio files stay a distinct kind from voice notes.
+        let mut aud = wa::message::AudioMessage::default();
+        aud.ptt = Some(false);
+        let mut msg = wa::Message::default();
+        msg.audio_message = MessageField::some(aud);
+        let row = inbound_to_row(&inbound(msg, "c@s.whatsapp.net", "a@s.whatsapp.net", "V2"));
+        assert_eq!(row.kind, "audio");
+        assert!(!parse_media_meta(row.content_blob.as_deref()).ptt);
+    }
+
+    #[test]
+    fn ptv_classifies_as_own_kind_and_gif_sets_animated() {
+        let mut vid = wa::message::VideoMessage::default();
+        vid.file_sha256 = Some(vec![0x22]);
+        vid.seconds = Some(12);
+        let mut msg = wa::Message::default();
+        msg.ptv_message = MessageField::some(vid);
+        let row = inbound_to_row(&inbound(msg, "c@s.whatsapp.net", "a@s.whatsapp.net", "P1"));
+        assert_eq!(row.kind, "ptv");
+        assert_eq!(parse_media_meta(row.content_blob.as_deref()).seconds, Some(12));
+
+        let mut vid = wa::message::VideoMessage::default();
+        vid.gif_playback = Some(true);
+        let mut msg = wa::Message::default();
+        msg.video_message = MessageField::some(vid);
+        let row = inbound_to_row(&inbound(msg, "c@s.whatsapp.net", "a@s.whatsapp.net", "G1"));
+        assert_eq!(row.kind, "video");
+        assert!(parse_media_meta(row.content_blob.as_deref()).animated);
     }
 
     #[test]

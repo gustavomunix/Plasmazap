@@ -109,6 +109,7 @@ impl IntakeHooks {
                         failed = true;
                         break;
                     }
+                    apply_media_meta(conn, &row);
                     // Inbound senders only: own messages carry our own push name,
                     // which must never fill the peer's chat name or contact row.
                     // The DM chat fill is idempotent (only empty names change);
@@ -375,6 +376,29 @@ pub fn intake_group_update(
     out
 }
 
+/// Land a row's wire media metadata (W2/T12) on its `media` index row:
+/// duration/waveform columns already exist; only non-null values write,
+/// so a redelivery never erases indexed CDN fields (the stub row created
+/// by `upsert_message` is the update target).
+fn apply_media_meta(conn: &Connection, row: &MessageRow) {
+    let Some(media_id) = row.media_id.as_deref() else {
+        return;
+    };
+    let meta = super::translate::parse_media_meta(row.content_blob.as_deref());
+    if meta.seconds.is_none() && meta.waveform.is_none() {
+        return;
+    }
+    let _ = conn.execute(
+        "UPDATE media SET duration = COALESCE(?2, duration), \
+         waveform = COALESCE(?3, waveform) WHERE id = ?1",
+        rusqlite::params![
+            media_id,
+            meta.seconds.map(i64::from),
+            meta.waveform,
+        ],
+    );
+}
+
 /// Idempotent receipt intake.
 pub fn persist_receipts(conn: &Connection, marks: &[ReceiptMark]) {
     for m in marks {
@@ -488,7 +512,10 @@ pub fn ingest_batch(
         let mut failed = false;
         for row in chunk {
             match crate::store::messages::try_upsert_message(conn, row) {
-                Ok(true) => inserted += 1,
+                Ok(true) => {
+                    inserted += 1;
+                    apply_media_meta(conn, row);
+                }
                 Ok(false) => {}
                 Err(_) => {
                     failed = true;
@@ -691,6 +718,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(expires2, None);
+    }
+
+    #[test]
+    fn ptt_intake_persists_duration_and_waveform_to_media() {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+        let (_dir, conn) = test_db();
+        let mut aud = whatsapp_rust::waproto::whatsapp::message::AudioMessage::default();
+        aud.file_sha256 = Some(vec![0x42u8; 4]);
+        aud.ptt = Some(true);
+        aud.seconds = Some(9);
+        aud.waveform = Some(vec![3u8; 64]);
+        let mut msg = whatsapp_rust::waproto::whatsapp::Message::default();
+        msg.audio_message = MessageField::some(aud);
+        let info = MessageInfo {
+            source: MessageSource {
+                chat: "c@s.whatsapp.net".parse().unwrap(),
+                sender: "c@s.whatsapp.net".parse().unwrap(),
+                is_from_me: false,
+                is_group: false,
+                ..Default::default()
+            },
+            id: "V9".into(),
+            timestamp: Timestamp::from_secs(TS).unwrap(),
+            ..Default::default()
+        };
+        let batch = [InboundMessage::builder()
+            .message(StdArc::new(msg))
+            .info(StdArc::new(info))
+            .build()];
+        assert_eq!(IntakeHooks::persist_batch(&conn, &batch), Ok(()));
+        let media_id = "42424242";
+        let (duration, waveform_len): (Option<i64>, Option<usize>) = conn
+            .query_row(
+                "SELECT duration, waveform FROM media WHERE id = ?1",
+                [media_id],
+                |r| Ok((r.get(0)?, r.get::<_, Option<Vec<u8>>>(1)?.map(|w| w.len()))),
+            )
+            .unwrap();
+        assert_eq!(duration, Some(9));
+        assert_eq!(waveform_len, Some(64));
     }
 
     fn row_count(conn: &Connection) -> i64 {
