@@ -1630,6 +1630,30 @@ pub fn search_in_chat(conn: &Connection, chat: &str, query: &str) -> Vec<String>
         .collect()
 }
 
+/// T46 remainder: per-reactor reaction detail JSON
+/// (`[{reactor, emoji, ts}]`, oldest first) for the who-reacted
+/// sheet. The store keeps one row per reactor, so this is a read.
+pub fn reactions_detail_json(conn: &Connection, chat: &str, msg_id: &str) -> String {
+    let rows: Vec<serde_json::Value> = messages::reactions_detail(conn, chat, msg_id)
+        .into_iter()
+        .map(|(reactor, emoji, ts)| serde_json::json!({"reactor": reactor, "emoji": emoji, "ts": ts}))
+        .collect();
+    serde_json::Value::Array(rows).to_string()
+}
+
+/// T46 remainder: event guest list JSON
+/// (`[{participant, response, ts}]`, oldest first) over the same
+/// `event_responses` rows the RSVP counts aggregate.
+pub fn event_guests_json(conn: &Connection, chat: &str, event_id: &str) -> String {
+    let rows: Vec<serde_json::Value> = messages::event_guests(conn, chat, event_id)
+        .into_iter()
+        .map(|(participant, response, ts)| {
+            serde_json::json!({"participant": participant, "response": response, "ts": ts})
+        })
+        .collect();
+    serde_json::Value::Array(rows).to_string()
+}
+
 /// T39: view-once payload JSON for the viewer, read WITHOUT consuming
 /// the row (the consume lands when the viewer closes). `None` once the
 /// row was opened (body/media cleared) or is not view-once.
@@ -2042,6 +2066,24 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "jumpToId"]
         fn jump_to_id(self: Pin<&mut MessageModel>, msg_id: &QString) -> i32;
+        /// T46 remainder: per-reactor reaction detail JSON for the
+        /// who-reacted sheet (`[]` without an open database).
+        #[qinvokable]
+        #[cxx_name = "reactionDetail"]
+        fn reaction_detail(
+            self: Pin<&mut MessageModel>,
+            chat_jid: &QString,
+            msg_id: &QString,
+        ) -> QString;
+        /// T46 remainder: event guest list JSON for the RSVP sheet
+        /// (`[]` without an open database).
+        #[qinvokable]
+        #[cxx_name = "eventGuests"]
+        fn event_guests(
+            self: Pin<&mut MessageModel>,
+            chat_jid: &QString,
+            event_msg_id: &QString,
+        ) -> QString;
         #[qinvokable]
         #[cxx_name = "retryMessage"]
         fn retry_message(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
@@ -2939,6 +2981,38 @@ impl qobject::MessageModel {
         let conn: &Connection = unsafe { &*ptr };
         let ids = search_in_chat(conn, &chat_jid.to_string(), &query.to_string());
         QString::from(serde_json::json!(ids).to_string().as_str())
+    }
+
+    fn reaction_detail(
+        mut self: Pin<&mut Self>,
+        chat_jid: &QString,
+        msg_id: &QString,
+    ) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        // SAFETY: same cached-handle contract as other invokables.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(
+            reactions_detail_json(conn, &chat_jid.to_string(), &msg_id.to_string()).as_str(),
+        )
+    }
+
+    fn event_guests(
+        mut self: Pin<&mut Self>,
+        chat_jid: &QString,
+        event_msg_id: &QString,
+    ) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        // SAFETY: same cached-handle contract as other invokables.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(
+            event_guests_json(conn, &chat_jid.to_string(), &event_msg_id.to_string()).as_str(),
+        )
     }
 
     fn jump_to_id(mut self: Pin<&mut Self>, msg_id: &QString) -> i32 {
@@ -4762,6 +4836,42 @@ mod tests {
         // After consume: no payload (opened state).
         assert!(messages::consume_view_once(&conn, CHAT, "vo1").is_some());
         assert!(view_once_payload_json(&conn, CHAT, "vo1").is_none());
+    }
+
+    #[test]
+    fn t46_remainder_detail_and_guests_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::chats::upsert_chat(
+            &conn,
+            &crate::store::chats::ChatRow {
+                jid: CHAT.into(),
+                ..Default::default()
+            },
+        );
+        assert!(messages::upsert_message(&conn, &msg("h1", 5)));
+        messages::set_reaction(&conn, CHAT, "h1", "a@s.whatsapp.net", "👍", 110);
+        messages::set_reaction(&conn, CHAT, "h1", "b@s.whatsapp.net", "❤️", 111);
+        let raw = reactions_detail_json(&conn, CHAT, "h1");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2);
+        assert_eq!(v[0]["reactor"], "a@s.whatsapp.net");
+        assert_eq!(v[0]["emoji"], "👍");
+        assert_eq!(v[1]["reactor"], "b@s.whatsapp.net");
+        assert!(messages::record_event_response(
+            &conn,
+            CHAT,
+            "h1",
+            "a@s.whatsapp.net",
+            "going",
+            10
+        ));
+        let raw = event_guests_json(&conn, CHAT, "h1");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["participant"], "a@s.whatsapp.net");
+        assert_eq!(v[0]["response"], "going");
+        assert_eq!(event_guests_json(&conn, CHAT, "nope"), "[]");
     }
 
     #[test]

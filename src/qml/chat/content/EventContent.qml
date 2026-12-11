@@ -36,6 +36,10 @@ ColumnLayout {
         : (root.hasCoords ? "https://www.openstreetmap.org/?mlat=" + root.latitude + "&mlon=" + root.longitude + "#map=16/" + root.latitude + "/" + root.longitude : "")
 
     signal respondRequested(string response)
+    // T46 remainder: open the per-guest RSVP list (store rows).
+    signal guestsRequested()
+
+    readonly property int totalResponses: root.goingCount + root.maybeCount + root.declinedCount
 
     function dateLabel(ms) {
         if (ms < 0)
@@ -160,5 +164,16 @@ ColumnLayout {
                 onClicked: root.respondRequested(modelData.response)
             }
         }
+    }
+
+    // T46 remainder: per-guest list over the event_responses rows.
+    QQC2.Button {
+        objectName: "eventGuestsButton"
+        Layout.fillWidth: true
+        visible: root.totalResponses > 0
+        icon.name: "users"
+        text: i18nc("@action:button", "View guests")
+        Accessible.name: i18nc("@info:accessibility", "View event guests and their responses")
+        onClicked: root.guestsRequested()
     }
 }

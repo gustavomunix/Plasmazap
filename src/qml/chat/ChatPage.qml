@@ -138,6 +138,56 @@ Kirigami.ScrollablePage {
         return idx;
     }
 
+    // T46 remainder: display-name resolution for detail/guest
+    // sheets (contactInfo JSON, JID user-part fallback).
+    function displayNameForJid(jid) {
+        if (typeof chatListModel.contactInfo === "function") {
+            try {
+                const info = JSON.parse(chatListModel.contactInfo(jid) || "null");
+                if (info && info.displayName && info.displayName !== jid)
+                    return info.displayName;
+            } catch (e) {}
+        }
+        const at = String(jid).indexOf("@");
+        return at > 0 ? String(jid).slice(0, at) : String(jid);
+    }
+
+    property var _reactionRows: []
+
+    function openReactionDetail(msgId) {
+        let rows = [];
+        if (typeof timelineModel.reactionDetail === "function") {
+            try {
+                rows = JSON.parse(timelineModel.reactionDetail(page.chatJid, msgId) || "[]");
+            } catch (e) {
+                rows = [];
+            }
+        }
+        page._reactionRows = rows.map(r => ({
+            "name": page.displayNameForJid(r.reactor ?? ""),
+            "emoji": r.emoji ?? ""
+        }));
+        reactionDetailDialog.open();
+    }
+
+    property var _guestRows: []
+
+    function openGuestList(eventMsgId) {
+        let rows = [];
+        if (typeof timelineModel.eventGuests === "function") {
+            try {
+                rows = JSON.parse(timelineModel.eventGuests(page.chatJid, eventMsgId) || "[]");
+            } catch (e) {
+                rows = [];
+            }
+        }
+        page._guestRows = rows.map(r => ({
+            "name": page.displayNameForJid(r.participant ?? ""),
+            "response": r.response ?? ""
+        }));
+        guestListDialog.open();
+    }
+
     // T42 restante: in-conversation search (Ctrl+F / header button).
     // The bridge FTS query returns matching ids scoped to this chat;
     // next/prev cycle through them via jumpToMessage. Matches are
@@ -597,6 +647,8 @@ Kirigami.ScrollablePage {
     function resetChatState() {
         page._forwardMsgId = "";
         forwardDialog.close();
+        reactionDetailDialog.close();
+        guestListDialog.close();
         forwardList.currentIndex = -1;
         headerMenu.close();
         mediaViewer.visible = false;
@@ -692,6 +744,8 @@ Kirigami.ScrollablePage {
             onRateRequested: (percent) => timelineModel.setAudioRate(percent)
             onPollVoteRequested: (msgId, index) => timelineModel.votePoll(page.chatJid, msgId, String(index))
             onEventRespondRequested: (msgId, response) => timelineModel.respondEvent(page.chatJid, msgId, response, 0)
+            onReactionDetailRequested: (msgId) => page.openReactionDetail(msgId)
+            onGuestsRequested: (msgId) => page.openGuestList(msgId)
             onForwardRequested: (msgId) => {
                 page._forwardMsgId = msgId;
                 forwardDialog.open();
@@ -1101,6 +1155,106 @@ Kirigami.ScrollablePage {
                 color: Kirigami.Theme.disabledTextColor
                 visible: forwardList.count === 0
                 text: i18nc("@info", "No chats yet")
+            }
+        }
+    }
+
+    // T46 remainder: who-reacted sheet over the store's per-reactor
+    // rows (opened from the bubble reaction pill).
+    Kirigami.Dialog {
+        id: reactionDetailDialog
+        objectName: "reactionDetailDialog"
+        title: i18nc("@title", "Reactions")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 20
+        maximumWidth: preferredWidth
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            ListView {
+                id: reactionDetailListView
+                objectName: "reactionDetailList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(count * Kirigami.Units.gridUnit * 3, Kirigami.Units.gridUnit * 12)
+                clip: true
+                model: page._reactionRows
+                header: QQC2.Label {
+                    visible: reactionDetailListView.count === 0
+                    text: i18nc("@info", "No reactions")
+                    color: Kirigami.Theme.disabledTextColor
+                }
+
+                delegate: QQC2.ItemDelegate {
+                    required property var modelData
+                    width: reactionDetailListView.width
+                    Accessible.name: i18nc("@info:accessibility", "%1 reacted %2", modelData.name, modelData.emoji)
+
+                    contentItem: RowLayout {
+                        spacing: Kirigami.Units.smallSpacing
+
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: modelData.name
+                        }
+                        QQC2.Label {
+                            text: modelData.emoji
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // T46 remainder: event guest list over event_responses rows.
+    Kirigami.Dialog {
+        id: guestListDialog
+        objectName: "guestListDialog"
+        title: i18nc("@title", "Guests")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 20
+        maximumWidth: preferredWidth
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            ListView {
+                id: guestListView
+                objectName: "guestList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(count * Kirigami.Units.gridUnit * 3, Kirigami.Units.gridUnit * 12)
+                clip: true
+                model: page._guestRows
+                header: QQC2.Label {
+                    visible: guestListView.count === 0
+                    text: i18nc("@info", "No responses yet")
+                    color: Kirigami.Theme.disabledTextColor
+                }
+
+                delegate: QQC2.ItemDelegate {
+                    required property var modelData
+                    width: guestListView.width
+                    Accessible.name: i18nc("@info:accessibility", "%1: %2", modelData.name, modelData.response)
+
+                    contentItem: RowLayout {
+                        spacing: Kirigami.Units.smallSpacing
+
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: modelData.name
+                        }
+                        QQC2.Label {
+                            text: modelData.response
+                            color: Kirigami.Theme.disabledTextColor
+                        }
+                    }
+                }
             }
         }
     }

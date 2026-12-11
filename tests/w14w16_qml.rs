@@ -73,6 +73,25 @@ fn group_subtitle_wiring() {
     );
 }
 
+/// T46 remainder: reaction-detail sheet + event guest list over
+/// store rows (per-reactor reactions, event_responses).
+#[test]
+fn reaction_guests_qml() {
+    run_qml_test("tst_ReactionGuests.qml", "tst_ReactionGuests.qml");
+}
+
+#[test]
+fn reaction_guests_wiring() {
+    let bridge = include_str!("../src/bridge/message_model.rs");
+    for needle in ["reactionDetail", "eventGuests", "reactions_detail_json", "event_guests_json"] {
+        assert!(bridge.contains(needle), "T46: bridge must contain `{needle}`");
+    }
+    let chat = include_str!("../src/qml/chat/ChatPage.qml");
+    for needle in ["reactionDetailDialog", "guestListDialog", "openReactionDetail", "openGuestList"] {
+        assert!(chat.contains(needle), "T46: ChatPage must contain `{needle}`");
+    }
+}
+
 #[test]
 fn in_chat_search_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");

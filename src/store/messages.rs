@@ -679,6 +679,32 @@ pub fn try_record_event_response(
     )? == 1)
 }
 
+/// Per-participant RSVP rows for one event (T46 remainder):
+/// `(participant, response, ts)` oldest first — the guest list
+/// reads the same `event_responses` table the counts aggregate.
+pub fn event_guests(
+    conn: &Connection,
+    chat: &str,
+    event_id: &str,
+) -> Vec<(String, String, i64)> {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    conn.prepare_cached(
+        "SELECT participant, response, ts FROM event_responses
+         WHERE chat = ?1 AND event_id = ?2 ORDER BY ts ASC",
+    )
+    .and_then(|mut q| {
+        q.query_map(rusqlite::params![canon, event_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+    })
+    .unwrap_or_default()
+}
+
 /// `(response, count)` per response string for one event.
 pub fn event_response_counts(conn: &Connection, chat: &str, event_id: &str) -> Vec<(String, i64)> {
     match conn.prepare_cached(
@@ -996,6 +1022,32 @@ pub fn reactions_for_canon(
     .and_then(|mut q| {
         q.query_map(rusqlite::params![chat_canon, msg_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+    })
+    .unwrap_or_default()
+}
+
+/// Per-reactor reaction detail for one message (T46 remainder):
+/// `(reactor, emoji, ts)` oldest first — the store keeps one row per
+/// reactor, so the "who reacted" sheet needs no new schema.
+pub fn reactions_detail(
+    conn: &Connection,
+    chat: &str,
+    msg_id: &str,
+) -> Vec<(String, String, i64)> {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    conn.prepare_cached(
+        "SELECT reactor, emoji, ts FROM reactions
+         WHERE chat = ?1 AND msg_id = ?2 ORDER BY ts ASC",
+    )
+    .and_then(|mut q| {
+        q.query_map(rusqlite::params![canon, msg_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()
     })
@@ -1580,6 +1632,35 @@ mod tests {
         );
         let agg = reactions_for(&conn, "chat1@s.whatsapp.net", "m1");
         assert_eq!(agg, vec![("❤️".to_string(), 2)]);
+    }
+
+    #[test]
+    fn reactions_detail_and_event_guests_list_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed_text(&conn, "m1", "hello", 100);
+        set_reaction(&conn, "chat1@s.whatsapp.net", "m1", "b@s.whatsapp.net", "❤️", 112);
+        set_reaction(&conn, "chat1@s.whatsapp.net", "m1", "a@s.whatsapp.net", "👍", 110);
+        let detail = reactions_detail(&conn, "chat1@s.whatsapp.net", "m1");
+        assert_eq!(
+            detail,
+            vec![
+                ("a@s.whatsapp.net".to_string(), "👍".to_string(), 110),
+                ("b@s.whatsapp.net".to_string(), "❤️".to_string(), 112),
+            ]
+        );
+        assert!(reactions_detail(&conn, "chat1@s.whatsapp.net", "nope").is_empty());
+        assert!(record_event_response(&conn, "chat1@s.whatsapp.net", "ev1", "a@s.whatsapp.net", "going", 10));
+        assert!(record_event_response(&conn, "chat1@s.whatsapp.net", "ev1", "b@s.whatsapp.net", "declined", 11));
+        let guests = event_guests(&conn, "chat1@s.whatsapp.net", "ev1");
+        assert_eq!(
+            guests,
+            vec![
+                ("a@s.whatsapp.net".to_string(), "going".to_string(), 10),
+                ("b@s.whatsapp.net".to_string(), "declined".to_string(), 11),
+            ]
+        );
+        assert!(event_guests(&conn, "chat1@s.whatsapp.net", "nope").is_empty());
     }
 
     #[test]

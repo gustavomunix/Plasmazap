@@ -34,6 +34,10 @@ Item {
     signal deleteRequested(string msgId)
     signal reactRequested(string msgId, string emoji)
     signal revokeRequested(string msgId)
+    // T46 remainder: reaction pill tap -> per-reactor detail sheet;
+    // event guests tap -> RSVP list sheet (both over store rows).
+    signal reactionDetailRequested(string msgId)
+    signal guestsRequested(string msgId)
     // Task 11 transfers run behind these: tap the download affordance to
     // fetch, tap cached media to open the viewer / external app.
     // `caption` is the message body (empty for stickers/voice notes).
@@ -468,6 +472,7 @@ Item {
                         longitude: message.richData.lng ?? 0
                         mapsUrl: message.richData.mapsUrl ?? ""
                         onRespondRequested: (response) => message.eventRespondRequested(message.msgId, response)
+                        onGuestsRequested: message.guestsRequested(message.msgId)
                     }
 
                     Rich.LocationContent {
@@ -667,6 +672,15 @@ Item {
                                 text: String(modelData)
                             }
                         }
+                    }
+
+                    // T46 remainder: tap the pill for who reacted.
+                    MouseArea {
+                        objectName: "reactionPillArea"
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        Accessible.name: i18nc("@info:accessibility", "See who reacted")
+                        onClicked: message.reactionDetailRequested(message.msgId)
                     }
                 }
             }

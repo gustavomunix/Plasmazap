@@ -83,6 +83,22 @@ ListModel {
         return -1;
     }
     function markChatRead(jid) { calls.push(["markChatRead", jid]); }
+    // Closure (T46 remainder): canned per-reactor detail + guest
+    // rows mirroring the real bridge JSON shapes.
+    function reactionDetail(chatJid, msgId) {
+        calls.push(["reactionDetail", chatJid, msgId]);
+        return JSON.stringify([
+            { reactor: "111@s.whatsapp.net", emoji: "👍", ts: 1700000000 },
+            { reactor: "222@s.whatsapp.net", emoji: "❤️", ts: 1700000100 }
+        ]);
+    }
+    function eventGuests(chatJid, eventMsgId) {
+        calls.push(["eventGuests", chatJid, eventMsgId]);
+        return JSON.stringify([
+            { participant: "111@s.whatsapp.net", response: "going", ts: 1700000000 },
+            { participant: "333@s.whatsapp.net", response: "declined", ts: 1700000200 }
+        ]);
+    }
     // T42 restante: FTS-shaped substring search over the stub rows,
     // returning the JSON id array the real bridge produces.
     function searchInChat(chatJid, query) {
