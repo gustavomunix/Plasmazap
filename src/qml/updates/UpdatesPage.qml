@@ -133,7 +133,11 @@ Kirigami.ScrollablePage {
             "seen": st.seen,
             "senderJid": sender.senderJid,
             "senderName": sender.senderName,
-            "avatarUrl": sender.avatarUrl
+            "avatarUrl": sender.avatarUrl,
+            // T53: viewer reply/revoke/text-style inputs.
+            "isOwn": sender.isOwn ?? false,
+            "backgroundArgb": st.backgroundArgb ?? 0,
+            "font": st.font ?? 0
         }));
         const viewer = storyViewerComp.createObject(page, {
             "items": items,

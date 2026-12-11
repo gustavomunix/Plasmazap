@@ -249,6 +249,38 @@ fn onboarding_logged_out_wiring() {
     );
 }
 
+/// T53: story viewer reply/segment-seen and audience picker.
+#[test]
+fn story_viewer_qml() {
+    run_qml_test("tst_StoryViewer.qml", "tst_StoryViewer.qml");
+}
+
+#[test]
+fn story_viewer_wiring() {
+    let viewer = include_str!("../src/qml/updates/StoryViewer.qml");
+    for needle in [
+        "effectiveDurationMs",
+        "advanceIfElapsed",
+        "markSeenSegment",
+        "sendStatusReply",
+        "revokeSegmentButton",
+        "statusReplyField",
+        "textStatusBackground",
+    ] {
+        assert!(viewer.contains(needle), "T53: StoryViewer must contain `{needle}`");
+    }
+    let bridge = include_str!("../src/bridge/status_model.rs");
+    assert!(bridge.contains("audienceInfo"), "T53: bridge must expose audienceInfo");
+    let composer = include_str!("../src/qml/updates/StatusComposer.qml");
+    for needle in ["refreshAudience", "privacyOptions", "audienceNoticeText", "privacyCombo"] {
+        assert!(composer.contains(needle), "T53: StatusComposer must contain `{needle}`");
+    }
+    let updates = include_str!("../src/qml/updates/UpdatesPage.qml");
+    for needle in ["backgroundArgb", "\"isOwn\""] {
+        assert!(updates.contains(needle), "T53: UpdatesPage must pass `{needle}` to the viewer");
+    }
+}
+
 #[test]
 fn in_chat_search_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");

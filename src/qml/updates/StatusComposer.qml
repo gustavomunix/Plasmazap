@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Status composer (Task 24): Kirigami.Dialog with a text mode (body,
-// protocol background swatches, protocol font picker, preview canvas)
-// and a media mode (file dialog, caption). Posting goes through
-// StatusModel.postText / postImage / postVideo; a picked file first
-// rides uploadMediaForStatus into the media cache and the resulting
-// media id lands in uploaded_media_id, which the poll below turns into
-// the post. Privacy is gated to "contacts" for now: the restricted
-// audience modes (denylist/allowlist) resolve against the persisted
-// audience list, which no UI can edit yet — offering them would post
-// to an empty or stale audience silently (Task 24 review).
+// Status composer (Task 24, audience picker T53): Kirigami.Dialog with
+// a text mode (body, protocol background swatches, protocol font
+// picker, preview canvas) and a media mode (file dialog, caption).
+// Posting goes through StatusModel.postText / postImage / postVideo;
+// a picked file first rides uploadMediaForStatus into the media cache
+// and the resulting media id lands in uploaded_media_id, which the
+// poll below turns into the post. Audience follows the server-setting
+// model (D5): the persisted phone audience (audienceInfo) unlocks its
+// own mode here (except/only); contacts is always available and an
+// empty/mismatched restricted list stays unselectable (fail-closed
+// backend resolve_recipients never widens anyone).
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -56,13 +57,57 @@ Kirigami.Dialog {
     ]
     // Preview-only generic families (the phone renders the real fonts).
     readonly property var fontFamilies: ["Sans Serif", "Sans Serif", "Cursive", "Sans Serif", "Serif", "Serif", "Sans Serif", "Monospace"]
-    // Gated to "contacts" until an audience picker can edit the
-    // persisted list (see header comment): denylist/allowlist stay
-    // unselectable rather than posting to nobody.
-    readonly property var privacyValues: ["contacts"]
-    readonly property var privacyLabels: [
-        i18nc("@option", "My contacts")
-    ]
+    // T53/D5: persisted server audience (mode + count, never JIDs).
+    property string _audienceMode: "contacts"
+    property int _audienceCount: 0
+
+    function refreshAudience() {
+        composer._audienceMode = "contacts";
+        composer._audienceCount = 0;
+        if (composer.statusModel && typeof composer.statusModel.audienceInfo === "function") {
+            try {
+                const info = JSON.parse(composer.statusModel.audienceInfo() || "{}");
+                composer._audienceMode = info.mode ?? "contacts";
+                composer._audienceCount = info.count ?? 0;
+            } catch (e) {}
+        }
+    }
+
+    // Guarded i18n for the imperative audience helpers (bare
+    // qmltestrunner has no ki18n context; bindings may warn, calls
+    // must not throw).
+    function locOpt(fmt) {
+        return typeof i18nc === "function" ? i18nc("@option", fmt) : fmt;
+    }
+
+    function locInfo(fmt, arg) {
+        if (typeof i18nc === "function")
+            return arg === undefined ? i18nc("@info", fmt) : i18nc("@info", fmt, arg);
+        return arg === undefined ? fmt : fmt.replace("%1", arg);
+    }
+
+    // Contacts always; the persisted restricted mode joins only
+    // with a non-empty list for that same mode (fail-closed).
+    function privacyOptions() {
+        const opts = [{ value: "contacts", label: composer.locOpt("My contacts") }];
+        if (composer._audienceMode === "denylist" && composer._audienceCount > 0)
+            opts.push({ value: "denylist", label: composer.locOpt("My contacts except…") });
+        else if (composer._audienceMode === "allowlist" && composer._audienceCount > 0)
+            opts.push({ value: "allowlist", label: composer.locOpt("Only share with…") });
+        return opts;
+    }
+
+    function privacyOptionValues() {
+        return composer.privacyOptions().map(o => o.value);
+    }
+
+    function audienceNoticeText() {
+        if (composer._audienceMode === "denylist" && composer._audienceCount > 0)
+            return composer.locInfo("Sharing with your contacts except the %1 people on your denylist (set on your phone).", composer._audienceCount);
+        if (composer._audienceMode === "allowlist" && composer._audienceCount > 0)
+            return composer.locInfo("Sharing only with the %1 people on your allowlist (set on your phone).", composer._audienceCount);
+        return composer.locInfo("New statuses are visible to your contacts. Restricted audiences set on your phone appear here when you pick them.");
+    }
 
     readonly property bool canPost: composer.mode === "text" ? bodyField.text.trim() !== "" : composer.mediaPath !== "" && !composer.awaitingUpload
 
@@ -71,6 +116,7 @@ Kirigami.Dialog {
     preferredWidth: Kirigami.Units.gridUnit * 26
     maximumWidth: preferredWidth
     closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+    onOpened: composer.refreshAudience()
     onClosed: {
         // Abandon a still-pending upload on both sides so a late
         // completion cannot settle a later, unrelated post.
@@ -85,7 +131,8 @@ Kirigami.Dialog {
     }
 
     function privacyValue() {
-        return composer.privacyValues[privacyCombo.currentIndex] ?? "contacts";
+        const opt = composer.privacyOptions()[privacyCombo.currentIndex];
+        return opt ? opt.value : "contacts";
     }
 
     function postTextNow() {
@@ -403,9 +450,11 @@ Kirigami.Dialog {
 
             QQC2.ComboBox {
                 id: privacyCombo
+                objectName: "privacyCombo"
 
                 Layout.fillWidth: true
-                model: composer.privacyLabels
+                model: composer.privacyOptions()
+                textRole: "label"
                 Accessible.name: i18nc("@info:accessibility", "Status privacy")
             }
         }
@@ -415,7 +464,7 @@ Kirigami.Dialog {
             wrapMode: Text.Wrap
             font: Kirigami.Theme.smallFont
             color: Kirigami.Theme.disabledTextColor
-            text: i18nc("@info", "Restricted audiences are not available yet: new statuses are visible to your contacts.")
+            text: composer.audienceNoticeText()
         }
 
         Kirigami.Separator {

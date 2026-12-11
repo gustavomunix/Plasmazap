@@ -273,6 +273,13 @@ impl StatusListState {
     }
 }
 
+/// T53: persisted audience snapshot for the composer picker
+/// (server-setting model, D5): mode + member count only, never JIDs.
+pub fn audience_info_json(conn: &Connection) -> String {
+    let (mode, users) = crate::store::status::audience(conn);
+    serde_json::json!({ "mode": mode, "count": users.len() }).to_string()
+}
+
 /// How long a status-media upload may stay pending before it is
 /// abandoned as failed (the actor early-returns without any delta
 /// when no account/db is ready, which would otherwise hang forever).
@@ -427,6 +434,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "sendersJson"]
         fn senders_json(self: &StatusModel) -> QString;
+        /// T53: persisted server audience as JSON
+        /// (`{"mode": ..., "count": n}`) for the composer picker.
+        #[qinvokable]
+        #[cxx_name = "audienceInfo"]
+        fn audience_info(self: Pin<&mut StatusModel>) -> QString;
         /// Task 24: import a picked local file into the media cache
         /// (`Command::UploadMedia`); completion lands in
         /// `uploadedMediaId` / `uploadPending`.
@@ -765,6 +777,16 @@ impl qobject::StatusModel {
 
     fn senders_json(&self) -> QString {
         QString::from(self.rust().state.senders_json().as_str())
+    }
+
+    fn audience_info(mut self: Pin<&mut Self>) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("{\"mode\":\"contacts\",\"count\":0}");
+        };
+        // SAFETY: same cached-handle contract as `mark_seen`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(audience_info_json(conn).as_str())
     }
 
     /// Task 24: import a picked file into the media cache so the
@@ -1140,6 +1162,22 @@ mod tests {
             .collect();
         assert_eq!(seen.iter().filter(|s| **s).count(), 1);
         assert_eq!(apply_mark_seen_segment(&conn, "s2"), 0);
+    }
+
+    #[test]
+    fn t53_audience_info_json_defaults_and_persisted() {
+        let conn = open();
+        let v: serde_json::Value = serde_json::from_str(&audience_info_json(&conn)).unwrap();
+        assert_eq!(v["mode"], "contacts");
+        assert_eq!(v["count"], 0);
+        assert!(crate::store::status::set_audience(
+            &conn,
+            "denylist",
+            &["111@s.whatsapp.net".to_string(), "222@s.whatsapp.net".to_string()],
+        ));
+        let v: serde_json::Value = serde_json::from_str(&audience_info_json(&conn)).unwrap();
+        assert_eq!(v["mode"], "denylist");
+        assert_eq!(v["count"], 2);
     }
 
     #[test]
