@@ -15,6 +15,7 @@ ColumnLayout {
     property double latitude: 0
     property double longitude: 0
     property string mapsUrl: ""
+    property bool liveLocation: false
 
     spacing: Kirigami.Units.smallSpacing
 
@@ -51,8 +52,25 @@ ColumnLayout {
             QQC2.Label {
                 Layout.fillWidth: true
                 font: Kirigami.Theme.smallFont
-                color: Kirigami.Theme.disabledTextColor
+                color: root.mapsUrl !== "" ? Kirigami.Theme.linkColor : Kirigami.Theme.disabledTextColor
                 text: i18nc("@info", "%1, %2", root.latitude.toFixed(5), root.longitude.toFixed(5))
+                Accessible.name: i18nc("@info:accessibility", "Open location in maps")
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    enabled: root.mapsUrl !== ""
+                    onClicked: Qt.openUrlExternally(root.mapsUrl)
+                }
+            }
+
+            QQC2.Label {
+                objectName: "liveLocationLabel"
+                Layout.fillWidth: true
+                visible: root.liveLocation
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.highlightColor
+                text: i18nc("@info", "Live location")
             }
         }
     }

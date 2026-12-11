@@ -101,6 +101,7 @@ Item {
     }
     // A view-once row renders the open-once placeholder instead of its
     // inner content (media branches and text alike).
+    readonly property bool isBusinessKind: ["interactive", "template", "nativeflow", "carousel", "buttons", "list", "product", "payment"].indexOf(message.kind) !== -1
     readonly property bool isViewOnce: message.richData.viewOnce === true
     readonly property bool viewOnceOpened: message.richData.opened === true
     // Task 34 order-card roles; "" until the backend provides them.
@@ -403,6 +404,7 @@ Item {
                         mediaUrl: message.mediaUrl
                         thumbnail: message.mediaThumbnail
                         mediaProgress: message.mediaProgress
+                        packName: message.richData.pack ?? message.richData.stickerPackName ?? ""
                         onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
                         onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl, message.body)
                     }
@@ -419,7 +421,14 @@ Item {
                         options: message.richData.options ?? []
                         counts: message.richData.counts ?? []
                         totalVotes: message.richData.total ?? 0
-                        myVote: message.richData.myVote ?? -1
+                        // Bridge `myVote` is an index array (multi
+                        // ballots included): first pick highlights,
+                        // >1 entries mark the poll multi-choice.
+                        myVote: {
+                            const mv = message.richData.myVote ?? -1;
+                            return Array.isArray(mv) ? (mv.length > 0 ? mv[0] : -1) : mv;
+                        }
+                        multiChoice: Array.isArray(message.richData.myVote) && message.richData.myVote.length > 1
                         onVoteRequested: (index) => message.pollVoteRequested(message.msgId, index)
                     }
 
@@ -436,6 +445,9 @@ Item {
                         maybeCount: message.richData.maybe ?? 0
                         declinedCount: message.richData.declined ?? 0
                         myResponse: message.richData.myResponse ?? ""
+                        latitude: message.richData.lat ?? 0
+                        longitude: message.richData.lng ?? 0
+                        mapsUrl: message.richData.mapsUrl ?? ""
                         onRespondRequested: (response) => message.eventRespondRequested(message.msgId, response)
                     }
 
@@ -447,6 +459,7 @@ Item {
                         latitude: message.richData.lat ?? 0
                         longitude: message.richData.lng ?? 0
                         mapsUrl: message.richData.mapsUrl ?? ""
+                        liveLocation: message.richData.live === true
                     }
 
                     Rich.ContactCardContent {
@@ -454,7 +467,22 @@ Item {
                         visible: !message.locked && !message.isViewOnce && message.kind === "contact"
                         displayName: message.body
                         phones: message.richData.phones ?? []
+                        vcards: message.richData.vcards ?? []
                         extraCount: Math.max(0, (message.richData.count ?? 1) - 1)
+                    }
+
+                    // T46 business display-only branch (template/
+                    // buttons/list/interactive/nativeflow/carousel/
+                    // product/payment kinds from the W2 projection).
+                    Rich.BusinessContent {
+                        Layout.fillWidth: true
+                        visible: !message.locked && !message.isViewOnce && message.isBusinessKind
+                        header: message.richData.header ?? ""
+                        body: message.body
+                        footer: message.richData.footer ?? ""
+                        buttons: message.richData.buttons ?? []
+                        productName: message.kind === "product" ? message.body : ""
+                        isPayment: message.kind === "payment"
                     }
 
                     // Task 34 order card (kind `order`): fields ride the
@@ -497,6 +525,8 @@ Item {
                             if (message.isViewOnce)
                                 return false;
                             if (["poll", "event", "location", "contact", "order"].indexOf(message.kind) !== -1)
+                                return false;
+                            if (message.isBusinessKind)
                                 return false;
                             // Image/video/document/sticker branches render
                             // the body themselves (caption / file name).

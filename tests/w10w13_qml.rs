@@ -139,3 +139,33 @@ fn chat_typing_qml() {
 fn message_bubble_qml() {
     run_qml_test("tst_MessageBubble.qml", "tst_MessageBubble.qml");
 }
+
+/// T46: live poll/event/sticker/business/location primitives.
+#[test]
+fn rich_content_qml() {
+    run_qml_test("tst_RichContent.qml", "tst_RichContent.qml");
+}
+
+/// T46 text pins: RSVP buttons enabled in source (their delegates
+/// cannot render under a bare qmltestrunner — i18nc is absent), and
+/// ChatPage routes vote/RSVP into the bridge invokables.
+#[test]
+fn rich_content_wiring() {
+    let event = include_str!("../src/qml/chat/content/EventContent.qml");
+    assert!(
+        !event.contains("enabled: false"),
+        "T46: EventContent RSVP buttons must be enabled (bridge respondEvent landed)"
+    );
+    let chatpage = include_str!("../src/qml/chat/ChatPage.qml");
+    for needle in ["votePoll(", "respondEvent("] {
+        assert!(
+            chatpage.contains(needle),
+            "T46: ChatPage must route `{needle}`"
+        );
+    }
+    let structured = include_str!("../src/backend/structured.rs");
+    assert!(
+        structured.contains(r#"v["buttons"]"#) && structured.contains("header"),
+        "T46: richData must expose business header/buttons from the display blob"
+    );
+}

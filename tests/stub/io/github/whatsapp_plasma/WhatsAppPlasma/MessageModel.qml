@@ -67,6 +67,8 @@ ListModel {
     function editMessage(a, b, c) { calls.push(["editMessage", a, b, c]); }
     function unlockChat(jid) { calls.push(["unlockChat", jid]); }
     function loadOlder() { calls.push(["loadOlder"]); }
+    function votePoll(chatJid, pollId, option) { calls.push(["votePoll", chatJid, pollId, option]); return true; }
+    function respondEvent(chatJid, eventId, response, extraGuests) { calls.push(["respondEvent", chatJid, eventId, response, extraGuests]); return true; }
     function jumpToId(msgId) {
         calls.push(["jumpToId", msgId]);
         for (let i = 0; i < count; i++) {

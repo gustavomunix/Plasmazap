@@ -15,6 +15,9 @@ ColumnLayout {
     property var phones: []
     // Further bundled contacts beyond the first (`richData.count - 1`).
     property int extraCount: 0
+    // Bundled cards (`richData.vcards`: [{name, phones}]); when set
+    // each card renders its own name + phone lines (T46 multi-vCard).
+    property var vcards: []
 
     spacing: Kirigami.Units.smallSpacing
 
@@ -41,7 +44,40 @@ ColumnLayout {
             }
 
             Repeater {
-                model: root.phones
+                model: root.vcards.length > 0 ? root.vcards : []
+
+                delegate: ColumnLayout {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
+                        font.weight: Font.Medium
+                        visible: String(modelData.name ?? "") !== ""
+                        text: String(modelData.name ?? "")
+                    }
+
+                    Repeater {
+                        model: modelData.phones ?? []
+
+                        delegate: QQC2.Label {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
+                            font: Kirigami.Theme.smallFont
+                            color: Kirigami.Theme.disabledTextColor
+                            text: String(modelData)
+                        }
+                    }
+                }
+            }
+
+            Repeater {
+                model: root.vcards.length > 0 ? [] : root.phones
 
                 delegate: QQC2.Label {
                     required property var modelData

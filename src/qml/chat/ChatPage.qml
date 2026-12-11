@@ -527,6 +527,8 @@ Kirigami.ScrollablePage {
                 composer.editingBody = body;
             }
             onReactRequested: (msgId, emoji) => timelineModel.reactToMessage(page.chatJid, msgId, emoji)
+            onPollVoteRequested: (msgId, index) => timelineModel.votePoll(page.chatJid, msgId, String(index))
+            onEventRespondRequested: (msgId, response) => timelineModel.respondEvent(page.chatJid, msgId, response, 0)
             onForwardRequested: (msgId) => {
                 page._forwardMsgId = msgId;
                 forwardDialog.open();

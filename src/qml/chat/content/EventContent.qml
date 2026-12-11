@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Event card (WhatsApp event idiom on Kaidan bubble structure): name,
 // date range, location and join link from the `richData` model role,
-// plus Going/Maybe/Declined RSVP buttons. Respond sends are scoped
-// out (M-I4 backlog: no session wrapper/command exists yet), so the
-// buttons stay honestly disabled with a "Not available yet" tooltip
-// instead of dead clicks; `respondRequested` remains for the send lot.
+// plus Going/Maybe/Declined RSVP buttons. T46: RSVP is live
+// (`respondRequested` -> bridge RespondEvent with our counts/response
+// from the store), and coordinates open the map externally.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -26,6 +25,15 @@ ColumnLayout {
     property int declinedCount: 0
     // Our own latest response ("going", "maybe", "declined", "").
     property string myResponse: ""
+    // Event coordinates (`richData.lat`/`lng`, 0 when unset) and the
+    // backend-built maps link.
+    property double latitude: 0
+    property double longitude: 0
+    property string mapsUrl: ""
+
+    readonly property bool hasCoords: root.latitude !== 0 || root.longitude !== 0
+    readonly property string effectiveMapsUrl: root.mapsUrl !== "" ? root.mapsUrl
+        : (root.hasCoords ? "https://www.openstreetmap.org/?mlat=" + root.latitude + "&mlon=" + root.longitude + "#map=16/" + root.latitude + "/" + root.longitude : "")
 
     signal respondRequested(string response)
 
@@ -103,6 +111,34 @@ ColumnLayout {
     }
 
     RowLayout {
+        objectName: "eventCoords"
+        Layout.fillWidth: true
+        spacing: Kirigami.Units.smallSpacing
+        visible: root.hasCoords
+
+        Kirigami.Icon {
+            implicitWidth: Kirigami.Units.iconSizes.small
+            implicitHeight: Kirigami.Units.iconSizes.small
+            source: "mark-location"
+        }
+
+        QQC2.Label {
+            Layout.fillWidth: true
+            elide: Text.ElideRight
+            font: Kirigami.Theme.smallFont
+            color: Kirigami.Theme.linkColor
+            text: i18nc("@info", "%1, %2", root.latitude.toFixed(5), root.longitude.toFixed(5))
+            Accessible.name: i18nc("@info:accessibility", "Open event location in maps")
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: Qt.openUrlExternally(root.effectiveMapsUrl)
+            }
+        }
+    }
+
+    RowLayout {
         Layout.fillWidth: true
         spacing: Kirigami.Units.smallSpacing
 
@@ -119,11 +155,8 @@ ColumnLayout {
                 Layout.fillWidth: true
                 checkable: true
                 checked: root.myResponse === modelData.response
-                enabled: false
                 text: modelData.count > 0 ? i18nc("@action:button", "%1 (%2)", modelData.label, modelData.count) : modelData.label
                 Accessible.name: modelData.label
-                QQC2.ToolTip.text: i18nc("@info:tooltip", "Not available yet")
-                QQC2.ToolTip.visible: hovered
                 onClicked: root.respondRequested(modelData.response)
             }
         }

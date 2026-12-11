@@ -2,10 +2,10 @@
 // Poll bubble (WhatsApp poll idiom on Kaidan bubble structure): the
 // question plus one row per option with a tally bar behind it.
 // Totals come from the `richData` model role (`options`, `counts`,
-// `total`). Vote sends are scoped out (M-I4 backlog: no session
-// wrapper/command exists yet), so the option rows stay honestly
-// disabled with a "Not available yet" tooltip instead of dead clicks;
-// `voteRequested` remains for the send lot.
+// `total`). T46: single-choice votes are live (`voteRequested` ->
+// bridge VotePoll, optimistic highlight until the store delta lands
+// with `myVote`); multi-choice ballots stay honestly disabled with a
+// notice until ballot sync supports casting them here.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -21,9 +21,19 @@ ColumnLayout {
     property var counts: []
     // All ballots cast, sealed ones included (`richData.total`).
     property int totalVotes: 0
-    // Index of our own latest ballot, -1 while we never voted. The vote
-    // send lot owns our identity, so this stays -1 until it lands.
+    // Index of our own latest ballot, -1 while we never voted.
     property int myVote: -1
+    // Multi-choice poll (`richData.myVote` array with >1 entries, or a
+    // delegate-computed flag): voting stays disabled with a notice.
+    property bool multiChoice: false
+    // Optimistic pick while the vote round-trips; -1 = none pending.
+    property int _pendingVote: -1
+    readonly property int highlightedVote: root._pendingVote >= 0 ? root._pendingVote : root.myVote
+
+    onMyVoteChanged: {
+        if (root.myVote === root._pendingVote)
+            root._pendingVote = -1;
+    }
 
     signal voteRequested(int index)
 
@@ -49,11 +59,14 @@ ColumnLayout {
 
             Layout.fillWidth: true
             text: " "
-            enabled: false
-            Accessible.name: root.myVote === index ? i18nc("@info:accessibility", "Voted for %1", String(modelData)) : i18nc("@info:accessibility", "Vote for %1", String(modelData))
-            QQC2.ToolTip.text: i18nc("@info:tooltip", "Not available yet")
-            QQC2.ToolTip.visible: hovered
-            onClicked: root.voteRequested(index)
+            enabled: !root.multiChoice
+            Accessible.name: root.highlightedVote === index ? i18nc("@info:accessibility", "Voted for %1", String(modelData)) : i18nc("@info:accessibility", "Vote for %1", String(modelData))
+            QQC2.ToolTip.text: root.multiChoice ? i18nc("@info:tooltip", "Multi-choice polls can't be voted on here yet") : ""
+            QQC2.ToolTip.visible: hovered && root.multiChoice
+            onClicked: {
+                root._pendingVote = index;
+                root.voteRequested(index);
+            }
 
             background: Rectangle {
                 radius: Kirigami.Units.smallSpacing
@@ -69,8 +82,8 @@ ColumnLayout {
                     }
                     height: parent.height
                     radius: parent.radius
-                    color: root.myVote === index ? Kirigami.Theme.highlightColor : Kirigami.Theme.hoverColor
-                    opacity: root.myVote === index ? 0.35 : 1.0
+                    color: root.highlightedVote === index ? Kirigami.Theme.highlightColor : Kirigami.Theme.hoverColor
+                    opacity: root.highlightedVote === index ? 0.35 : 1.0
                 }
             }
 
@@ -78,7 +91,7 @@ ColumnLayout {
                 spacing: Kirigami.Units.smallSpacing
 
                 QQC2.Label {
-                    visible: root.myVote === index
+                    visible: root.highlightedVote === index
                     font.weight: Font.Bold
                     color: Kirigami.Theme.highlightColor
                     text: "✓"
@@ -100,6 +113,15 @@ ColumnLayout {
                 }
             }
         }
+    }
+
+    QQC2.Label {
+        objectName: "pollMultiNotice"
+        Layout.fillWidth: true
+        visible: root.multiChoice
+        font: Kirigami.Theme.smallFont
+        color: Kirigami.Theme.disabledTextColor
+        text: i18nc("@info", "Multi-choice polls can't be voted on here yet")
     }
 
     QQC2.Label {

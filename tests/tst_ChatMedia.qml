@@ -392,16 +392,19 @@ TestCase {
         }
     }
 
-    // M-I4 scoped-out sends: poll vote buttons are honestly disabled
-    // instead of dead clicks (identical enabled:false + tooltip on the
-    // event RSVP buttons; see limitation note below).
+    // T46: poll vote buttons are live (bridge VotePoll landed);
+    // multi-choice stays honestly disabled (see tst_RichContent).
     function test_poll_and_event_controls_disabled() {
         const p = pollComponent.createObject(null, { question: "Q?", options: ["x", "y"], counts: [1, 0], totalVotes: 1 });
         verify(p !== null, "PollContent failed to instantiate");
         const pollBtns = plainButtons(p);
         verify(pollBtns.length === 2, "poll must render one button per option, got: " + pollBtns.length);
         for (let i = 0; i < pollBtns.length; i++)
-            verify(pollBtns[i].enabled === false, "poll vote buttons must be disabled (scoped out)");
+            verify(pollBtns[i].enabled === true, "single-choice poll votes must be enabled (T46)");
+        let voted = null;
+        p.voteRequested.connect(function(i) { voted = i; });
+        pollBtns[1].clicked();
+        compare(voted, 1);
         p.destroy();
         // EventContent's RSVP Repeater model calls i18nc() while the
         // model array is built; bare qmltestrunner has no ki18n context
