@@ -338,6 +338,15 @@ struct Actor {
     /// Account key bytes for the encrypted media cache (P2-1), kept from
     /// `prepare` so transfer tasks never re-read the keystore.
     file_key: Option<[u8; 32]>,
+    /// Account whose key the latest `prepare` minted (W3/T16): a minted
+    /// key whose database then fails to open is deleted by the pairing
+    /// cleanup instead of leaking as an orphan secret. A pre-existing
+    /// key is never recorded here — deleting the real key would seal
+    /// existing history forever.
+    fresh_key: Option<String>,
+    /// Pairing mode of the latest `StartPairing` (W3/T16): `Retry` after
+    /// the link died mid-pairing re-runs the same mode honestly.
+    last_pair_mode: Option<PairMode>,
     /// Last `dropped_full` count surfaced; increases become `Error{Internal}`.
     last_dropped: u64,
     /// Groups already covered by the one-time group-info fetch (missing
@@ -384,6 +393,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
         link_rx: None,
         db: None,
         file_key: None,
+        fresh_key: None,
+        last_pair_mode: None,
         last_dropped: 0,
         fetched_groups: Arc::new(Mutex::new(HashSet::new())),
         looked_up_lids: Arc::new(Mutex::new(HashSet::new())),
@@ -421,7 +432,19 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                     actor.run_subscribe_presence(chat).await;
                 }
                 Some(Command::Retry) => {
-                    if actor.link_rx.is_none() {
+                    // W3/T16: the link died mid-pairing (start refused or
+                    // the receiver closed) — re-run pairing with the same
+                    // mode instead of a silent no-op. A paired account
+                    // (or no pairing attempted) keeps the resume path.
+                    let pairing_dead = actor.link_rx.is_none()
+                        && actor.last_pair_mode.is_some()
+                        && actor
+                            .active_entry()
+                            .is_some_and(|entry| !entry.paired);
+                    if pairing_dead {
+                        let mode = actor.last_pair_mode.clone().expect("checked above");
+                        actor.start_pairing(mode).await;
+                    } else if actor.link_rx.is_none() {
                         actor.startup().await;
                     }
                 }
@@ -1290,6 +1313,7 @@ impl Actor {
     /// names are backfilled once here, so they gain names without re-pairing.
     /// Also retains the key bytes for the P2-1 encrypted media cache.
     async fn prepare(&mut self, paths: &AccountPaths, id: &str) -> Option<(DbKey, SharedDb)> {
+        self.fresh_key = None;
         // M-C4 (F5a): never mint over existing data. A lost keystore entry
         // with non-empty `app.db`/`whatsapp.db` on disk means the account
         // already holds history sealed under the lost key; minting a new
@@ -1307,7 +1331,13 @@ impl Actor {
                     return None;
                 }
                 match get_or_create_key(self.deps.keys.as_ref(), id).await {
-                    Ok(k) => k,
+                    Ok(k) => {
+                        // W3/T16: remember the mint so a later failure in
+                        // this `prepare` can delete the orphan instead of
+                        // leaking it (only ever a just-minted key).
+                        self.fresh_key = Some(id.to_string());
+                        k
+                    }
                     Err(e) => {
                         self.error(ErrorCode::Keystore, e.to_string());
                         return None;
@@ -1352,6 +1382,7 @@ impl Actor {
     }
 
     async fn start_pairing(&mut self, mode: PairMode) {
+        self.last_pair_mode = Some(mode.clone());
         // A paired active entry resumes instead of spawning an orphan second
         // entry (P0 Important): the failure that dropped the link (e.g. the
         // keystore down at relaunch) leaves the account itself intact, so the
@@ -1405,6 +1436,13 @@ impl Actor {
         let Some((key, db)) = self.prepare(&paths, &id).await else {
             if created && let Err(e) = remove_account(&self.deps.root, &mut self.reg, &id) {
                 log::warn!("could not remove account after failure: {e}");
+            }
+            // W3/T16: a key minted by the failed `prepare` has no database
+            // sealing anything — delete it instead of leaking the secret.
+            if self.fresh_key.as_deref() == Some(id.as_str())
+                && let Err(e) = self.deps.keys.delete(&id).await
+            {
+                log::warn!("could not delete orphaned account key: {e}");
             }
             return;
         };
@@ -2863,6 +2901,8 @@ mod tests {
         resync_started: Mutex<usize>,
         lid_calls: Mutex<Vec<String>>,
         status_link: Mutex<Option<Arc<dyn crate::backend::status::StatusLink>>>,
+        /// W3/T16: when set, `start` records the attempt then fails.
+        fail_start: Mutex<bool>,
     }
 
     #[async_trait]
@@ -2875,6 +2915,9 @@ mod tests {
             events: mpsc::UnboundedSender<DomainEvent>,
         ) -> Result<(), String> {
             self.starts.lock().unwrap().push(mode);
+            if *self.fail_start.lock().unwrap() {
+                return Err("link start refused (fake)".to_string());
+            }
             *self.tx.lock().unwrap() = Some(events);
             Ok(())
         }
@@ -4489,6 +4532,70 @@ mod tests {
         find_files(root.path(), "app.db", &mut found);
         assert!(found.is_empty(), "{found:?}");
         assert!(registry(root.path()).accounts.is_empty());
+    }
+
+    /// W3/T16: a key minted by a `prepare` that then fails to open the
+    /// database must not leak forever — the failure cleanup deletes it
+    /// (the reused entry itself is retained for a later retry).
+    #[tokio::test]
+    async fn prepare_failure_after_mint_deletes_orphan_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", false)], "a");
+        let dir = account_paths(root.path(), "a").dir;
+        // Read-only account dir: the key mints, `open_p1` cannot create.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        until(|| {
+            h.sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, DomainEvent::Error { .. }))
+        })
+        .await;
+        // Give the cleanup (right after the error) a beat to land, then
+        // restore writability for shutdown bookkeeping.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            h.keys.get("a").await.unwrap(),
+            None,
+            "minted key must be deleted when prepare fails after minting"
+        );
+        let reg = registry(h.root.path());
+        assert_eq!(reg.accounts.len(), 1, "reused entry is retained");
+        h.shutdown().await;
+    }
+
+    /// W3/T16: when the link dies during pairing, `Retry` re-emits
+    /// `StartPairing` with the same mode exactly once more (honest
+    /// retry, not a silent no-op or a bare onboarding).
+    #[tokio::test]
+    async fn retry_after_pairing_link_failure_restarts_pairing_once() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::default());
+        h.wait_events(1).await;
+        *h.link.fail_start.lock().unwrap() = true;
+        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        until(|| h.link.starts.lock().unwrap().len() == 1).await;
+        until(|| {
+            h.sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, DomainEvent::Error { .. }))
+        })
+        .await;
+        *h.link.fail_start.lock().unwrap() = false;
+        h.tx.send(Command::Retry).unwrap();
+        until(|| h.link.starts.lock().unwrap().len() == 2).await;
+        assert_eq!(
+            *h.link.starts.lock().unwrap(),
+            vec![Some(PairMode::Qr), Some(PairMode::Qr)]
+        );
+        h.shutdown().await;
     }
 
     async fn assert_wiped_only_a(h: Harness, n: usize) {
