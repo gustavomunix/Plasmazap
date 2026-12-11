@@ -580,11 +580,31 @@ impl LinkDriver for WaLink {
                 let to: whatsapp_rust::Jid = to_chat
                     .parse()
                     .map_err(|e| format!("invalid dest chat JID: {e}"))?;
-                client
-                    .send_text(&to, call.body)
-                    .await
-                    .map(|r| Some(r.message_id.to_string()))
-                    .map_err(|e| e.to_string())
+                // T22: media forwards relay the existing CDN blob through
+                // `Client::forward_message` (prepare_for_forward sets the
+                // forwarded markers); text forwards resend the body.
+                if let Some(fm) = &call.forward_media {
+                    let msg = crate::backend::send::build_media_message(
+                        &fm.kind,
+                        &fm.mime,
+                        call.body.clone(),
+                        None,
+                        false,
+                        &fm.uploaded,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    client
+                        .forward_message(&to, &msg)
+                        .await
+                        .map(|r| Some(r.message_id.to_string()))
+                        .map_err(|e| e.to_string())
+                } else {
+                    client
+                        .send_text(&to, call.body)
+                        .await
+                        .map(|r| Some(r.message_id.to_string()))
+                        .map_err(|e| e.to_string())
+                }
             }
             MsgOp::Star { starred } => {
                 let actions = client.chat_actions();

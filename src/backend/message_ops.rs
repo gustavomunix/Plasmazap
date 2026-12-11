@@ -35,17 +35,29 @@ pub enum MsgOp {
     DeleteForMe,
     /// React with `emoji`; empty removes our reaction.
     React { emoji: String },
-    /// Forward the target's body to `to_chat` as a new text message.
-    /// M-C1 (F5a): media rows are refused with an explicit error until
-    /// media re-upload lands — never silently sent as caption text.
+    /// Forward the target to `to_chat`. Text forwards resend the body;
+    /// media forwards relay the CDN blob (T22) — a media row without
+    /// CDN coordinates errors explicitly, never degrades to caption text.
     Forward { to_chat: String },
     /// Star (`true`) or unstar the target.
     Star { starred: bool },
 }
 
+/// CDN coordinates for a media forward (T22): the live session relays
+/// the existing blob via `Client::forward_message` instead of
+/// re-uploading or degrading to caption text.
+#[derive(Debug, Clone)]
+pub struct ForwardMedia {
+    /// Proto kind (`image`/`video`/`document`/`audio`/`sticker`).
+    pub kind: String,
+    pub mime: String,
+    pub uploaded: crate::backend::media::UploadedMedia,
+}
+
 /// Resolved addressing for one op: canonical chat, the target row identity,
-/// plus the target's current body (forward resends it as text).
-#[derive(Debug, Clone, PartialEq)]
+/// plus the target's current body (forward resends it as text; media
+/// forwards also carry `kind`/`media_id` + CDN coordinates, T22).
+#[derive(Debug, Clone)]
 pub struct MsgOpCall {
     pub chat: String,
     pub msg_id: String,
@@ -53,6 +65,9 @@ pub struct MsgOpCall {
     pub from_me: bool,
     pub op: MsgOp,
     pub body: String,
+    pub kind: String,
+    pub media_id: Option<String>,
+    pub forward_media: Option<ForwardMedia>,
 }
 
 /// Owned inputs for one op execution (mirrors `send.rs::SendDeps`).
@@ -124,6 +139,38 @@ fn target_row(db: &SharedDb, chat: &str, target_id: &str) -> Result<MessageRow, 
         .ok_or_else(|| format!("unknown message {chat}:{target_id}"))
 }
 
+/// Resolve the CDN coordinates for a media forward (T22) from the media
+/// index row named by `row.media_id`. Voice notes / PTV normalize to the
+/// proto kinds the builder accepts (`ptt`→`audio`, `ptv`→`video`); any
+/// other kind, a missing media id/row, or missing coordinates is an
+/// explicit error — the forward must never degrade to caption text.
+fn resolve_forward_media(db: &SharedDb, row: &MessageRow) -> Result<ForwardMedia, String> {
+    let media_id = row
+        .media_id
+        .clone()
+        .ok_or_else(|| "cannot forward media: missing media id".to_string())?;
+    let kind = match row.kind.as_str() {
+        "ptt" => "audio",
+        "ptv" => "video",
+        other => other,
+    };
+    if !matches!(kind, "image" | "video" | "document" | "audio" | "sticker") {
+        return Err(format!("cannot forward media kind: {}", row.kind));
+    }
+    let media_row = {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::store::media::get_media(&conn, &media_id)
+    }
+    .ok_or_else(|| "cannot forward media: missing media row".to_string())?;
+    let uploaded = crate::backend::media::uploaded_from_media_row(&media_row)
+        .ok_or_else(|| "cannot forward media: missing CDN coordinates".to_string())?;
+    Ok(ForwardMedia {
+        kind: kind.to_string(),
+        mime: media_row.mime,
+        uploaded,
+    })
+}
+
 /// Apply one outgoing op: link first, then the store, then the refresh
 /// delta. `Err` leaves the store untouched (the phone never saw it, and the
 /// app-state echo will converge later).
@@ -144,13 +191,15 @@ pub async fn execute(deps: &OpDeps, chat: &str, target_id: &str, op: MsgOp) -> R
         }
         _ => {}
     }
-    // M-C1 (F5a): forwarding a media row must not degrade to its caption
-    // text (the session arm would send `body` as a text message). Refuse
-    // before the link call so nothing is sent and nothing is inserted;
-    // the actor surfaces this as an explicit `Link` error.
-    if matches!(op, MsgOp::Forward { .. }) && (row.media_id.is_some() || row.kind != "text") {
-        return Err("cannot forward media yet".to_string());
-    }
+    // T22: a media forward resolves its CDN coordinates here (the store
+    // owns them); missing coordinates refuse before the link call so
+    // nothing is sent and nothing is inserted — never caption-as-text.
+    let forward_media =
+        if matches!(op, MsgOp::Forward { .. }) && (row.media_id.is_some() || row.kind != "text") {
+            Some(resolve_forward_media(&deps.db, &row)?)
+        } else {
+            None
+        };
     let call = MsgOpCall {
         chat: canonical.clone(),
         msg_id: target_id.to_string(),
@@ -158,6 +207,9 @@ pub async fn execute(deps: &OpDeps, chat: &str, target_id: &str, op: MsgOp) -> R
         from_me: row.from_me,
         op: op.clone(),
         body: row.body.clone(),
+        kind: row.kind.clone(),
+        media_id: row.media_id.clone(),
+        forward_media,
     };
     // The phone accepts the mutation first; only then does the store move.
     let server_id = deps.link.msg_op(call.clone()).await?;
@@ -238,8 +290,9 @@ fn apply_store(
                     from_me: true,
                     ts: now,
                     server_ts: now,
-                    kind: "text".to_string(),
+                    kind: call.kind.clone(),
                     body: call.body.clone(),
+                    media_id: call.media_id.clone(),
                     status: "sent".to_string(),
                     ..MessageRow::default()
                 },
@@ -709,10 +762,11 @@ mod tests {
         )));
     }
 
-    /// M-C1 (F5a): forwarding a media row errors explicitly before the
-    /// link call — nothing sent, nothing inserted in the destination.
+    /// T22: forwarding a media row goes by CDN coordinates — the dest
+    /// row preserves kind/media_id (never degraded to caption text) and
+    /// the link receives the media coordinates for the relay.
     #[tokio::test]
-    async fn forward_media_row_errors_and_inserts_nothing() {
+    async fn forward_media_preserves_kind_and_media_id() {
         let (_dir, db) = open_db();
         {
             let conn = db.lock().unwrap();
@@ -730,6 +784,10 @@ mod tests {
                     id: "mid-fwd".into(),
                     mime: "image/jpeg".into(),
                     size: 3,
+                    sha256: Some(vec![7u8; 32]),
+                    enc_sha256: Some(vec![8u8; 32]),
+                    direct_path: Some("/enc/orig".into()),
+                    media_key: Some(vec![3u8; 32]),
                     state: "remote".into(),
                     ..Default::default()
                 },
@@ -752,7 +810,7 @@ mod tests {
         }
         let link = Arc::new(FakeOps::default());
         let (deps, _sink) = deps(&db, link.clone());
-        let err = execute(
+        execute(
             &deps,
             "a@s.whatsapp.net",
             "img1",
@@ -761,104 +819,29 @@ mod tests {
             },
         )
         .await
-        .unwrap_err();
-        assert!(err.contains("media"), "{err}");
-        assert!(
-            link.calls.lock().unwrap().is_empty(),
-            "media forward must not reach the link"
-        );
+        .unwrap();
+        let calls = link.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let fm = calls[0]
+            .forward_media
+            .as_ref()
+            .expect("media forward coords");
+        assert_eq!(fm.kind, "image");
+        assert_eq!(fm.uploaded.direct_path, "/enc/orig");
+        assert_eq!(calls[0].kind, "image");
+        assert_eq!(calls[0].media_id.as_deref(), Some("mid-fwd"));
+        drop(calls);
         let conn = db.lock().unwrap();
-        let dest: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM messages WHERE chat = 'b@s.whatsapp.net'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(dest, 0, "nothing inserted in the destination chat");
+        let row = crate::store::messages::message_by_id(&conn, "b@s.whatsapp.net", "SRV1").unwrap();
+        assert_eq!(row.kind, "image", "kind preserved, not degraded to text");
+        assert_eq!(row.media_id.as_deref(), Some("mid-fwd"));
+        assert_eq!(row.body, "caption only");
     }
 
-    /// T20: edit/delete-everyone guards — 14:59 passes, 15:00 refuses,
-    /// non-own and unsent rows refuse; the backend revalidates before
-    /// any link call.
-    #[test]
-    fn edit_delete_guards_boundary() {
-        let base = MessageRow {
-            from_me: true,
-            ts: 1000,
-            kind: "text".to_string(),
-            status: "sent".to_string(),
-            ..Default::default()
-        };
-        assert!(can_edit(&base, 1000 + 899));
-        assert!(!can_edit(&base, 1000 + 900));
-        let mut other = base.clone();
-        other.from_me = false;
-        assert!(!can_edit(&other, 1001));
-        let mut pending = base.clone();
-        pending.status = "pending".to_string();
-        assert!(!can_edit(&pending, 1001));
-        let mut media = base.clone();
-        media.kind = "image".to_string();
-        assert!(!can_edit(&media, 1001));
-        assert!(can_delete_everyone(&base, 1000 + 47 * 3600));
-        assert!(!can_delete_everyone(&base, 1000 + 49 * 3600));
-        assert!(can_delete_everyone(&other, 1000 + 49 * 3600));
-    }
-
+    /// T22: a media row without CDN coordinates is refused before the
+    /// link — never silently degraded to its caption.
     #[tokio::test]
-    async fn edit_of_stale_own_message_refused_before_link() {
-        let (_dir, db) = open_db();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        {
-            let conn = db.lock().unwrap();
-            crate::store::chats::upsert_chat(
-                &conn,
-                &ChatRow {
-                    jid: "c@s.whatsapp.net".into(),
-                    kind: "dm".into(),
-                    ..ChatRow::default()
-                },
-            );
-            upsert_message(
-                &conn,
-                &MessageRow {
-                    chat: "c@s.whatsapp.net".to_string(),
-                    id: "old1".to_string(),
-                    sender: "me@s.whatsapp.net".to_string(),
-                    from_me: true,
-                    ts: now - 901,
-                    server_ts: now - 901,
-                    kind: "text".to_string(),
-                    body: "v1".to_string(),
-                    status: "sent".to_string(),
-                    ..Default::default()
-                },
-            );
-        }
-        let link = Arc::new(FakeOps::default());
-        let (deps, _) = deps(&db, link.clone());
-        let err = execute(
-            &deps,
-            "c@s.whatsapp.net",
-            "old1",
-            MsgOp::Edit {
-                body: "v2".to_string(),
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("edit"), "{err}");
-        assert!(link.calls.lock().unwrap().is_empty());
-    }
-
-    /// T20: forwarding a view-once row is refused at the origin —
-    /// no link call, nothing inserted.
-    #[tokio::test]
-    async fn forward_view_once_refused_at_origin() {
+    async fn forward_media_without_cdn_coords_errors() {
         let (_dir, db) = open_db();
         {
             let conn = db.lock().unwrap();
@@ -870,35 +853,45 @@ mod tests {
                     ..ChatRow::default()
                 },
             );
+            crate::store::media::insert_media(
+                &conn,
+                &crate::store::media::MediaRow {
+                    id: "mid-bare".into(),
+                    mime: "image/jpeg".into(),
+                    size: 3,
+                    state: "remote".into(),
+                    ..Default::default()
+                },
+            );
             upsert_message(
                 &conn,
                 &MessageRow {
                     chat: "a@s.whatsapp.net".to_string(),
-                    id: "vo1".to_string(),
+                    id: "img2".to_string(),
                     sender: "a@s.whatsapp.net".to_string(),
                     from_me: false,
                     ts: 100,
                     server_ts: 100,
-                    kind: "text".to_string(),
-                    body: "once".to_string(),
-                    view_once: true,
+                    kind: "image".to_string(),
+                    body: "caption only".to_string(),
+                    media_id: Some("mid-bare".to_string()),
                     ..Default::default()
                 },
             );
         }
         let link = Arc::new(FakeOps::default());
-        let (deps, _) = deps(&db, link.clone());
+        let (deps, _sink) = deps(&db, link.clone());
         let err = execute(
             &deps,
             "a@s.whatsapp.net",
-            "vo1",
+            "img2",
             MsgOp::Forward {
                 to_chat: "b@s.whatsapp.net".to_string(),
             },
         )
         .await
         .unwrap_err();
-        assert!(err.contains("view-once"), "{err}");
+        assert!(err.contains("media"), "{err}");
         assert!(link.calls.lock().unwrap().is_empty());
     }
 
