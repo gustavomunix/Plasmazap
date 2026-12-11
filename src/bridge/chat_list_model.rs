@@ -604,6 +604,149 @@ pub fn set_contact_saved_name(conn: &Connection, jid: &str, name: &str) -> bool 
     true
 }
 
+/// T55: generic settings_kv access for local bridge prefs
+/// (notify/auto-download/keep-archived ride the same table the
+/// backend policies already read).
+pub fn kv_get(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM settings_kv WHERE key = ?1", [key], |r| {
+        r.get(0)
+    })
+    .ok()
+}
+
+pub fn kv_set(conn: &Connection, key: &str, value: &str) -> bool {
+    conn.execute(
+        "INSERT INTO settings_kv(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![key, value],
+    )
+    .is_ok()
+}
+
+/// T55: notification prefs JSON (defaults on; see notifier.rs).
+pub fn notify_prefs_json(conn: &Connection) -> String {
+    let flag = |key: &str, default: bool| {
+        kv_get(conn, &format!("notify.{key}"))
+            .map(|v| v == "1")
+            .unwrap_or(default)
+    };
+    serde_json::json!({
+        "enabled": flag("enabled", true),
+        "preview": flag("preview", true),
+        "sound": flag("sound", true),
+        "mentionsOnly": flag("mentions_only", false),
+        "calls": flag("calls", true),
+    })
+    .to_string()
+}
+
+/// T55: persist one notification pref (`enabled|preview|sound|
+/// mentions_only|calls`); unknown keys refuse.
+pub fn set_notify_pref(conn: &Connection, key: &str, enabled: bool) -> bool {
+    if !matches!(key, "enabled" | "preview" | "sound" | "mentions_only" | "calls") {
+        return false;
+    }
+    kv_set(conn, &format!("notify.{key}"), if enabled { "1" } else { "0" })
+}
+
+/// T55: measured storage for one account layout: db (+wal/shm)
+/// bytes, media cache bytes + file count.
+pub fn storage_usage_in(db_path: &std::path::Path) -> (u64, u64, u64) {
+    let len = |suffix: &str| {
+        let mut owned = db_path.as_os_str().to_os_string();
+        owned.push(suffix);
+        std::fs::metadata(std::path::PathBuf::from(owned))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    let db_bytes = len("") + len("-wal") + len("-shm");
+    let media_dir = db_path
+        .parent()
+        .map(|parent| parent.join("media"))
+        .unwrap_or_default();
+    let (mut media_bytes, mut media_files) = (0u64, 0u64);
+    if let Ok(entries) = std::fs::read_dir(&media_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                media_bytes += meta.len();
+                media_files += 1;
+            }
+        }
+    }
+    (db_bytes, media_bytes, media_files)
+}
+
+/// T55: usage JSON for StoragePage (epoch = the db path itself:
+/// the page echoes it back on clear, refusing cross-account races).
+pub fn storage_usage_json(db_path: &std::path::Path) -> String {
+    let (db_bytes, media_bytes, media_files) = storage_usage_in(db_path);
+    serde_json::json!({
+        "dbBytes": db_bytes,
+        "mediaBytes": media_bytes,
+        "mediaFiles": media_files,
+        "dbPath": db_path.to_string_lossy(),
+    })
+    .to_string()
+}
+
+/// T55: clear the media cache files (history rows stay). Refuses
+/// when the expected db path no longer matches the active one
+/// (account switched since the page loaded).
+pub fn clear_media_cache_in(
+    media_dir: &std::path::Path,
+    expected_db: &str,
+    active_db: Option<&std::path::Path>,
+) -> Option<u64> {
+    if active_db.map(|p| p.to_string_lossy().into_owned()) != Some(expected_db.to_string()) {
+        return None;
+    }
+    let mut cleared = 0u64;
+    if let Ok(entries) = std::fs::read_dir(media_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                let len = meta.len();
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    cleared += len;
+                }
+            }
+        }
+    }
+    Some(cleared)
+}
+
+/// T55: auto-download policy JSON (backend policy keys).
+pub fn auto_download_json(conn: &Connection) -> String {
+    let policy = crate::backend::media::auto_download_policy(conn);
+    let mode = match policy.mode {
+        crate::backend::media::AutoDownloadMode::Never => "never",
+        crate::backend::media::AutoDownloadMode::Always => "always",
+        crate::backend::media::AutoDownloadMode::Auto => "auto",
+    };
+    serde_json::json!({ "mode": mode, "maxBytes": policy.max_bytes }).to_string()
+}
+
+/// T55: persist the auto-download mode + cap (policy keys).
+pub fn set_auto_download(conn: &Connection, mode: &str, max_bytes: i64) -> bool {
+    if !matches!(mode, "auto" | "always" | "never") {
+        return false;
+    }
+    kv_set(conn, "media.auto_download_mode", mode)
+        && kv_set(conn, "media.auto_download_max_bytes", &max_bytes.to_string())
+}
+
+/// T55: keep-archived inverse of the persisted unarchive flag.
+pub fn keep_archived(conn: &Connection) -> bool {
+    kv_get(conn, "unarchive_chats").as_deref() != Some("true")
+}
+
+pub fn set_keep_archived(conn: &Connection, keep: bool) -> bool {
+    kv_set(conn, "unarchive_chats", if keep { "false" } else { "true" })
+}
+
 /// T54: GUI-only member label (WN `member_label_dialog`): persisted
 /// in the existing `settings_kv` table under
 /// `member_label:<group>:<member>` (no schema change; empty clears).
@@ -1736,6 +1879,47 @@ pub mod qobject {
             jid: &QString,
             name: &QString,
         ) -> bool;
+        /// T55: notification prefs JSON (see [`super::notify_prefs_json`]).
+        #[qinvokable]
+        #[cxx_name = "notifyPrefs"]
+        fn notify_prefs(self: Pin<&mut ChatListModel>) -> QString;
+        /// T55: persist one notification pref (local kv write).
+        #[qinvokable]
+        #[cxx_name = "setNotifyPref"]
+        fn set_notify_pref(
+            self: Pin<&mut ChatListModel>,
+            key: &QString,
+            enabled: bool,
+        ) -> bool;
+        /// T55: measured storage usage JSON for the active account.
+        #[qinvokable]
+        #[cxx_name = "storageUsage"]
+        fn storage_usage(self: Pin<&mut ChatListModel>) -> QString;
+        /// T55: clear the media cache (epoch-guarded by db path);
+        /// bytes cleared, or -1 when the epoch moved.
+        #[qinvokable]
+        #[cxx_name = "clearMediaCache"]
+        fn clear_media_cache(self: Pin<&mut ChatListModel>, db_path: &QString) -> i64;
+        /// T55: auto-download policy JSON.
+        #[qinvokable]
+        #[cxx_name = "autoDownload"]
+        fn auto_download(self: Pin<&mut ChatListModel>) -> QString;
+        /// T55: persist auto-download mode + cap (local kv writes).
+        #[qinvokable]
+        #[cxx_name = "setAutoDownload"]
+        fn set_auto_download(
+            self: Pin<&mut ChatListModel>,
+            mode: &QString,
+            max_bytes: i64,
+        ) -> bool;
+        /// T55: keep-archived read (kv inverse flag).
+        #[qinvokable]
+        #[cxx_name = "keepArchived"]
+        fn keep_archived(self: Pin<&mut ChatListModel>) -> bool;
+        /// T55: persist keep-archived (kv inverse flag).
+        #[qinvokable]
+        #[cxx_name = "setKeepArchived"]
+        fn set_keep_archived(self: Pin<&mut ChatListModel>, keep: bool) -> bool;
         /// T48: per-chat composer draft read (`""` without a database).
         #[qinvokable]
         #[cxx_name = "getChatDraft"]
@@ -2500,6 +2684,100 @@ impl qobject::ChatListModel {
         // SAFETY: same cached-handle contract as `contact_info`.
         let conn: &Connection = unsafe { &*ptr };
         set_contact_saved_name(conn, &jid.to_string(), &name.to_string())
+    }
+
+    fn notify_prefs(mut self: Pin<&mut Self>) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("{}");
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&notify_prefs_json(conn))
+    }
+
+    fn set_notify_pref(
+        mut self: Pin<&mut Self>,
+        key: &QString,
+        enabled: bool,
+    ) -> bool {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return false;
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        set_notify_pref(conn, &key.to_string(), enabled)
+    }
+
+    fn storage_usage(mut self: Pin<&mut Self>) -> QString {
+        self.as_mut().flush_backlog();
+        let Some((db_path, _key)) = crate::store::active_db::active_db() else {
+            return QString::from("{}");
+        };
+        QString::from(&storage_usage_json(&db_path))
+    }
+
+    fn clear_media_cache(mut self: Pin<&mut Self>, db_path: &QString) -> i64 {
+        self.as_mut().flush_backlog();
+        let active = crate::store::active_db::active_db();
+        let expected = db_path.to_string();
+        let media_dir = std::path::Path::new(&expected)
+            .parent()
+            .map(|parent| parent.join("media"))
+            .unwrap_or_default();
+        match clear_media_cache_in(
+            &media_dir,
+            &expected,
+            active.as_ref().map(|pair| pair.0.as_path()),
+        ) {
+            Some(cleared) => i64::try_from(cleared).unwrap_or(i64::MAX),
+            None => -1,
+        }
+    }
+
+    fn auto_download(mut self: Pin<&mut Self>) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("{}");
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&auto_download_json(conn))
+    }
+
+    fn set_auto_download(
+        mut self: Pin<&mut Self>,
+        mode: &QString,
+        max_bytes: i64,
+    ) -> bool {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return false;
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        set_auto_download(conn, &mode.to_string(), max_bytes)
+    }
+
+    fn keep_archived(mut self: Pin<&mut Self>) -> bool {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return true;
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        keep_archived(conn)
+    }
+
+    fn set_keep_archived(mut self: Pin<&mut Self>, keep: bool) -> bool {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return false;
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        set_keep_archived(conn, keep)
     }
 
     fn create_label(mut self: Pin<&mut Self>, name: &QString, color: &QString) -> bool {
@@ -3932,6 +4210,52 @@ mod tests {
         assert_eq!(v[0]["label"], "Driver");
         assert!(set_member_label(&conn, "123@g.us", "a@s.whatsapp.net", "  "));
         assert_eq!(member_label(&conn, "123@g.us", "a@s.whatsapp.net"), "");
+    }
+
+    #[test]
+    fn t55_settings_kv_prefs_and_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        // Notify prefs default on; writes round-trip; bad keys refuse.
+        let v: serde_json::Value = serde_json::from_str(&notify_prefs_json(&conn)).unwrap();
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["mentionsOnly"], false);
+        assert!(set_notify_pref(&conn, "preview", false));
+        assert!(!set_notify_pref(&conn, "bogus", true));
+        let v: serde_json::Value = serde_json::from_str(&notify_prefs_json(&conn)).unwrap();
+        assert_eq!(v["preview"], false);
+        // Auto-download + keep-archived round-trips.
+        assert!(set_auto_download(&conn, "never", 42));
+        let v: serde_json::Value = serde_json::from_str(&auto_download_json(&conn)).unwrap();
+        assert_eq!(v["mode"], "never");
+        assert_eq!(v["maxBytes"], 42);
+        assert!(!set_auto_download(&conn, "bogus", 0));
+        assert!(keep_archived(&conn));
+        assert!(set_keep_archived(&conn, false));
+        assert!(!keep_archived(&conn));
+        // Storage measures db + media files; clear is epoch-guarded
+        // and keeps the directory + rows.
+        let db_path = dir.path().join("app.db");
+        let media_dir = dir.path().join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::write(media_dir.join("a.jpg"), b"1234").unwrap();
+        std::fs::write(media_dir.join("b.ogg"), b"123456").unwrap();
+        let (db_bytes, media_bytes, media_files) = storage_usage_in(&db_path);
+        assert!(db_bytes > 0);
+        assert_eq!((media_bytes, media_files), (10, 2));
+        let wrong = dir.path().join("other.db");
+        assert!(clear_media_cache_in(
+            &media_dir,
+            wrong.to_string_lossy().as_ref(),
+            Some(&db_path)
+        )
+        .is_none());
+        assert_eq!(
+            clear_media_cache_in(&media_dir, db_path.to_string_lossy().as_ref(), Some(&db_path)),
+            Some(10)
+        );
+        assert!(media_dir.exists());
+        assert_eq!(storage_usage_in(&db_path).1, 0);
     }
 
     #[test]

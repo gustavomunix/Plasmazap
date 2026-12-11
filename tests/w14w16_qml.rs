@@ -321,6 +321,40 @@ fn info_groups_wiring() {
     }
 }
 
+/// T55: real notifications/storage settings, privacy rows, about/help.
+#[test]
+fn settings_real_qml() {
+    run_qml_test("tst_SettingsReal.qml", "tst_SettingsReal.qml");
+}
+
+#[test]
+fn settings_real_wiring() {
+    let notifications = include_str!("../src/qml/settings/NotificationsPage.qml");
+    for needle in ["notifyMasterSwitch", "notifyPreviewSwitch", "notifySoundSwitch", "notifyMentionsSwitch", "notifyCallsSwitch", "notifyPrefs", "setNotifyPref"] {
+        assert!(notifications.contains(needle), "T55: NotificationsPage must contain `{needle}`");
+    }
+    let storage = include_str!("../src/qml/settings/StoragePage.qml");
+    for needle in ["storageUsage", "clearMediaCache", "clearCacheDialog", "storageMediaValue"] {
+        assert!(storage.contains(needle), "T55: StoragePage must contain `{needle}`");
+    }
+    let privacy = include_str!("../src/qml/settings/PrivacyPage.qml");
+    for needle in ["settingAvailable", "validValues", "Unavailable", "End-to-end encryption"] {
+        assert!(privacy.contains(needle), "T55: PrivacyPage must contain `{needle}`");
+    }
+    let general = include_str!("../src/qml/settings/GeneralPage.qml");
+    for needle in ["autoDownloadCombo", "setAutoDownload", "keepArchivedSwitch", "enterSendsSwitch"] {
+        assert!(general.contains(needle), "T55: GeneralPage must contain `{needle}`");
+    }
+    let bridge = include_str!("../src/bridge/chat_list_model.rs");
+    for needle in ["notifyPrefs", "setNotifyPref", "storageUsage", "clearMediaCache", "setAutoDownload", "setKeepArchived"] {
+        assert!(bridge.contains(needle), "T55: bridge must contain `{needle}`");
+    }
+    let notifier = include_str!("../src/bridge/notifier.rs");
+    assert!(notifier.contains("notify_prefs"), "T55: notifier must consume notify prefs");
+    let ready = include_str!("../src/qml/ReadyPage.qml");
+    assert!(ready.contains("helpSettingsComp"), "T55: ReadyPage must route the Help page");
+}
+
 #[test]
 fn in_chat_search_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");

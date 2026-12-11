@@ -62,6 +62,12 @@ FormCard.FormCardPage {
             Accessible.name: i18nc("@info:accessibility", "Storage settings")
         }
         SettingsRow {
+            pageName: "help"
+            text: i18nc("@action:button", "Help")
+            icon.name: "help-contents"
+            Accessible.name: i18nc("@info:accessibility", "Help and troubleshooting")
+        }
+        SettingsRow {
             pageName: "about"
             text: i18nc("@action:button", "About")
             icon.name: "help-about"

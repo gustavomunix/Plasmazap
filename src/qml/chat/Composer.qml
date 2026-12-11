@@ -138,9 +138,27 @@ ColumnLayout {
         photosDialog.close();
     }
 
+    // T55: Enter-sends preference shared with General settings
+    // (QSettings "Shell/enterSends", default on; guarded for bare
+    // test runners where Settings can be inert).
+    CoreQt.Settings {
+        id: composerStore
+        category: "Shell"
+        property bool enterSends: true
+    }
+
+    function enterSendsEnabled() {
+        try {
+            return composerStore.enterSends !== false;
+        } catch (e) {
+            return true;
+        }
+    }
+
     function handleReturn(event) {
-        // T48: Ctrl+Enter inserts a newline (it used to send).
-        if (event.modifiers & Qt.ControlModifier) {
+        // T48/T55: Ctrl+Enter (or Enter with enter-sends off) inserts
+        // a newline instead of sending.
+        if ((event.modifiers & Qt.ControlModifier) || !composer.enterSendsEnabled()) {
             event.accepted = true;
             const pos = field.cursorPosition;
             field.insert(pos, "\n");

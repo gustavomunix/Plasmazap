@@ -59,6 +59,50 @@ pub struct NotificationPayload {
     pub tag: String,
     pub msg_id: String,
     pub sender: String,
+    /// T55: honor the sound preference at the shell (low urgency).
+    pub sound: bool,
+}
+
+/// T55: global notification preferences persisted in `settings_kv`
+/// (`notify.enabled|preview|sound|mentions_only|calls` = "1"/"0";
+/// absent reads the defaults below).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotifyPrefs {
+    pub enabled: bool,
+    pub preview: bool,
+    pub sound: bool,
+    pub mentions_only: bool,
+    pub calls: bool,
+}
+
+impl Default for NotifyPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preview: true,
+            sound: true,
+            mentions_only: false,
+            calls: true,
+        }
+    }
+}
+
+fn kv_flag(conn: &Connection, key: &str, default: bool) -> bool {
+    conn.query_row("SELECT value FROM settings_kv WHERE key = ?1", [key], |r| {
+        r.get::<_, String>(0)
+    })
+    .map(|v| v == "1")
+    .unwrap_or(default)
+}
+
+pub fn notify_prefs(conn: &Connection) -> NotifyPrefs {
+    NotifyPrefs {
+        enabled: kv_flag(conn, "notify.enabled", true),
+        preview: kv_flag(conn, "notify.preview", true),
+        sound: kv_flag(conn, "notify.sound", true),
+        mentions_only: kv_flag(conn, "notify.mentions_only", false),
+        calls: kv_flag(conn, "notify.calls", true),
+    }
 }
 
 /// Map one inbound message to a notification, or `None` when it must stay
@@ -72,6 +116,14 @@ pub fn notification_for_message(
     now_secs: i64,
 ) -> Option<NotificationPayload> {
     if msg.from_me {
+        return None;
+    }
+    // T55: global prefs gate before any per-chat work.
+    let prefs = notify_prefs(conn);
+    if !prefs.enabled {
+        return None;
+    }
+    if prefs.mentions_only && !msg.is_mention {
         return None;
     }
     let (muted, locked) = chats::notify_flags(conn, &msg.chat, now_secs);
@@ -100,7 +152,10 @@ pub fn notification_for_message(
         chat_name
     };
     let preview = names::one_line_preview(&msg.body);
-    let mut body = if preview.trim().is_empty() {
+    // T55: preview off replaces content with the chat name only.
+    let mut body = if !prefs.preview {
+        title.clone()
+    } else if preview.trim().is_empty() {
         names::media_label(&msg.kind)
             .map(str::to_owned)
             .unwrap_or_else(|| names::UNSUPPORTED_LABEL.to_owned())
@@ -120,6 +175,7 @@ pub fn notification_for_message(
         tag: msg.chat.clone(),
         msg_id: msg.msg_id.clone(),
         sender: msg.sender.clone(),
+        sound: prefs.sound,
     })
 }
 
@@ -156,6 +212,7 @@ pub mod qobject {
             chat_jid: QString,
             title: QString,
             body: QString,
+            sound: bool,
         );
     }
 
@@ -261,6 +318,7 @@ impl qobject::NotifierBridge {
                 QString::from(&payload.chat),
                 QString::from(&payload.title),
                 QString::from(&payload.body),
+                payload.sound,
             );
         }
     }
@@ -435,6 +493,65 @@ mod tests {
         assert_eq!(payload.title, "Alice");
         assert_eq!(payload.body, "hi ho");
         assert!(!payload.muted && !payload.locked);
+    }
+
+    #[test]
+    fn t55_notify_prefs_gate_preview_and_sound() {
+        let (_dir, conn) = notify_db();
+        dm_chat(&conn, "peer@s.whatsapp.net", "Alice");
+        // Defaults: everything on, mentions not required.
+        let prefs = super::notify_prefs(&conn);
+        assert!(prefs.enabled && prefs.preview && prefs.sound && !prefs.mentions_only && prefs.calls);
+        let set_kv = |key: &str, value: &str| {
+            conn.execute(
+                "INSERT INTO settings_kv(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![key, value],
+            )
+            .unwrap();
+        };
+        // Master off: nothing fires.
+        set_kv("notify.enabled", "0");
+        assert!(super::notification_for_message(
+            &conn,
+            &inbound("peer@s.whatsapp.net", "hi"),
+            1_700_000_001
+        )
+        .is_none());
+        set_kv("notify.enabled", "1");
+        // Mentions-only: plain message silent, mention fires.
+        set_kv("notify.mentions_only", "1");
+        assert!(super::notification_for_message(
+            &conn,
+            &inbound("peer@s.whatsapp.net", "hi"),
+            1_700_000_001
+        )
+        .is_none());
+        let mut mention = inbound("peer@s.whatsapp.net", "hi @me");
+        mention.is_mention = true;
+        assert!(super::notification_for_message(&conn, &mention, 1_700_000_001).is_some());
+        set_kv("notify.mentions_only", "0");
+        // Preview off: body carries no message content.
+        set_kv("notify.preview", "0");
+        let payload = super::notification_for_message(
+            &conn,
+            &inbound("peer@s.whatsapp.net", "secret body text"),
+            1_700_000_001,
+        )
+        .expect("preview-off still notifies");
+        assert_eq!(payload.body, "Alice");
+        assert!(payload.sound);
+        // Sound off rides the payload for the shell.
+        set_kv("notify.preview", "1");
+        set_kv("notify.sound", "0");
+        let payload = super::notification_for_message(
+            &conn,
+            &inbound("peer@s.whatsapp.net", "hi"),
+            1_700_000_001,
+        )
+        .expect("sound-off still notifies");
+        assert!(!payload.sound);
+        assert_eq!(payload.body, "hi");
     }
 
     #[test]

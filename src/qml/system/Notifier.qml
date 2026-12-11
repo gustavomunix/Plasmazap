@@ -53,13 +53,18 @@ Item {
     }
 
     /// Fires a message notification unless suppressed. Returns true when sent.
-    function notifyMessage(chatJid, title, body, muted, locked, isMention) {
+    /// `sound` (T55 pref from the bridge): off lowers urgency so
+    /// servers stay silent; undefined keeps the event default.
+    function notifyMessage(chatJid, title, body, muted, locked, isMention, sound) {
         if (!shouldNotify(chatJid, muted, locked, isMention))
             return false;
-        const n = messageTemplate.createObject(notifier, {
-            "title": title,
-            "text": body
-        });
+        const props = { "title": title, "text": body };
+        if (sound === false) {
+            try {
+                props.urgency = KNotif.Notification.LowUrgency;
+            } catch (e) {}
+        }
+        const n = messageTemplate.createObject(notifier, props);
         if (!n)
             return false;
         n.chatJid = chatJid;

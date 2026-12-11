@@ -6,6 +6,7 @@ import QtQuick
 
 QtObject {
     property string state: "ready"
+    property string version: "9.9.9-test"
     property bool banned: false
     property string errorText: ""
     property int syncProgress: -1

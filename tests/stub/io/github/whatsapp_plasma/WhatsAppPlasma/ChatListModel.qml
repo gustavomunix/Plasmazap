@@ -92,4 +92,17 @@ ListModel {
     function fetchInviteLink(jid) { calls.push(["fetchInviteLink", jid]); }
     function joinGroup(code) { calls.push(["joinGroup", code]); }
     function createGroup(subject, participants) { calls.push(["createGroup", subject, participants]); }
+    // T55: settings-real canned reads + recording writes.
+    property var notifyJson: ({ enabled: true, preview: true, sound: true, mentionsOnly: false, calls: true })
+    function notifyPrefs() { calls.push(["notifyPrefs"]); return JSON.stringify(notifyJson); }
+    function setNotifyPref(key, value) { calls.push(["setNotifyPref", key, value]); notifyJson[key] = value; return true; }
+    function storageUsage() {
+        calls.push(["storageUsage"]);
+        return JSON.stringify({ dbBytes: 2048, mediaBytes: 6144, mediaFiles: 3, dbPath: "/tmp/app.db" });
+    }
+    function clearMediaCache(dbPath) { calls.push(["clearMediaCache", dbPath]); return 6144; }
+    function autoDownload() { calls.push(["autoDownload"]); return JSON.stringify({ mode: "auto", maxBytes: 0 }); }
+    function setAutoDownload(mode, maxBytes) { calls.push(["setAutoDownload", mode, maxBytes]); return true; }
+    function keepArchived() { calls.push(["keepArchived"]); return true; }
+    function setKeepArchived(keep) { calls.push(["setKeepArchived", keep]); return true; }
 }

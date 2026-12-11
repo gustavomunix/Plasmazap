@@ -455,6 +455,8 @@ pub mod qobject {
         #[qproperty(QString, self_name, READ, WRITE = write_self_name, NOTIFY)]
         #[qproperty(QString, self_about, READ, WRITE = write_self_about, NOTIFY)]
         #[qproperty(QString, self_status_text)]
+        /// T55: package version for the About page.
+        #[qproperty(QString, version)]
         type AppController = super::AppControllerRust;
 
         #[qinvokable]
@@ -545,6 +547,7 @@ pub struct AppControllerRust {
     self_name: QString,
     self_about: QString,
     self_status_text: QString,
+    version: QString,
     ctl: ControllerState,
     /// Coalescing gate + parked-event backlog (M-I16, shared shape
     /// with the list models): a burst of hub events queues once and
@@ -581,6 +584,7 @@ impl Default for AppControllerRust {
             self_name: QString::default(),
             self_about: QString::default(),
             self_status_text: QString::default(),
+            version: QString::from(env!("CARGO_PKG_VERSION")),
             ctl,
             gate: Arc::new(Mutex::new(SinkGate::new())),
             backlog: Arc::new(Mutex::new(Vec::new())),

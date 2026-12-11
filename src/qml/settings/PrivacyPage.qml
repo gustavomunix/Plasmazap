@@ -9,6 +9,7 @@
 // value only moves when the model's settingsChanged lands.
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import org.kde.kirigamiaddons.formcard as FormCard
 import io.github.whatsapp_plasma.WhatsAppPlasma
@@ -54,14 +55,11 @@ FormCard.FormCardPage {
         nativePrivacyModel.refreshSettings();
     }
 
-    // One privacy row: `wireValue` is the cached wire value for
-    // `category` ("" while unfetched, shown as no selection).
-    // Display is driven imperatively by sync() only: activation
-    // sends the picked value but immediately restores the cached
-    // index, so a rejected/failed write (no settingsChanged ever
-    // lands) cannot leave an unaccepted value on screen. The
-    // selection only moves when the delta lands and sync() runs.
-    component PrivacyCombo: FormCard.FormComboBoxDelegate {
+    // One privacy row (T55): values come from the backend's
+    // crate-proved valid list per category; a category the server
+    // has not sent yet renders its unavailable state instead of an
+    // empty combo (honest unknown, D4).
+    component PrivacyCombo: ColumnLayout {
         id: combo
 
         required property string category
@@ -69,29 +67,95 @@ FormCard.FormCardPage {
         // passed in explicitly: inline components do not reliably
         // see the outer page's ids (probed, Task 30).
         required property var backendModel
+        property string text: ""
+        property string description: ""
         property string wireValue: ""
+
+        readonly property bool available: combo.backendModel && typeof combo.backendModel.settingAvailable === "function"
+            ? combo.backendModel.settingAvailable(combo.category) : true
+        readonly property int count: innerCombo.count
+        readonly property var valueList: {
+            if (combo.backendModel && typeof combo.backendModel.validValues === "function") {
+                const values = combo.backendModel.validValues(combo.category) || [];
+                if (values.length > 0)
+                    return values.map(v => ({ display: combo.labelFor(v), value: v }));
+            }
+            return [
+                { display: combo.labelFor("all"), value: "all" },
+                { display: combo.labelFor("contacts"), value: "contacts" },
+                { display: combo.labelFor("none"), value: "none" }
+            ];
+        }
+
+        function labelFor(v) {
+            const labels = {
+                "all": "Everyone",
+                "contacts": "My contacts",
+                "contact_blacklist": "My contacts except…",
+                "none": "Nobody",
+                "match_last_seen": "Same as last seen",
+                "known": "Known",
+                "off": "Off",
+                "on_standard": "Standard"
+            };
+            const label = labels[v] ?? v;
+            return typeof i18nc === "function" ? i18nc("@item:inlistbox", label) : label;
+        }
 
         function sync() {
             combo.wireValue = combo.backendModel.setting(combo.category);
-            combo.currentIndex = combo.indexOf(combo.wireValue);
+            innerCombo.currentIndex = combo.indexOf(combo.wireValue);
         }
 
         // Kaidan FormComboBoxDelegate.qml: its indexOfValue does
         // not work with an array-based model, so find the entry
         // here; non-array models keep the inherited lookup.
         function indexOf(value) {
-            if (Array.isArray(combo.model))
-                return combo.model.findIndex(entry => entry.value === value);
-            return combo.indexOfValue(value);
+            if (Array.isArray(innerCombo.model))
+                return innerCombo.model.findIndex(entry => entry.value === value);
+            return innerCombo.indexOfValue(value);
         }
 
-        textRole: "display"
-        valueRole: "value"
-        Accessible.name: text
-        onActivated: {
-            if (currentValue !== wireValue)
-                combo.backendModel.setSetting(category, currentValue);
-            currentIndex = indexOf(wireValue);
+        spacing: 0
+
+        FormCard.FormComboBoxDelegate {
+            id: innerCombo
+            Layout.fillWidth: true
+            visible: combo.available
+            text: combo.text
+            description: combo.description
+            model: combo.valueList
+            textRole: "display"
+            valueRole: "value"
+            Accessible.name: combo.text
+            onActivated: {
+                if (currentValue !== combo.wireValue)
+                    combo.backendModel.setSetting(combo.category, currentValue);
+                currentIndex = combo.indexOf(combo.wireValue);
+            }
+        }
+
+        QQC2.Label {
+            objectName: combo.category + "Unavailable"
+            Layout.fillWidth: true
+            visible: !combo.available
+            wrapMode: Text.Wrap
+            color: Kirigami.Theme.disabledTextColor
+            font: Kirigami.Theme.smallFont
+            text: i18nc("@info", "Not available yet — this setting syncs from your phone.")
+            Accessible.name: i18nc("@info:accessibility", "Setting not available yet")
+        }
+    }
+
+    FormCard.FormHeader {
+        title: i18nc("@title:group", "Encryption")
+    }
+
+    FormCard.FormCard {
+        FormCard.FormTextDelegate {
+            text: i18nc("@label", "End-to-end encryption")
+            description: i18nc("@info", "Messages are encrypted on your devices. Verify a contact with their security code in their contact info.")
+            icon.name: "lock-symbolic"
         }
     }
 
@@ -107,12 +171,6 @@ FormCard.FormCardPage {
             category: "last"
             text: i18nc("@label", "Last seen")
             description: i18nc("@info", "Who can see when you were last active")
-            model: [
-                { display: i18nc("@item:inlistbox", "Everyone"), value: "all" },
-                { display: i18nc("@item:inlistbox", "My contacts"), value: "contacts" },
-                { display: i18nc("@item:inlistbox", "My contacts except…"), value: "contact_blacklist" },
-                { display: i18nc("@item:inlistbox", "Nobody"), value: "none" }
-            ]
         }
 
         PrivacyCombo {
@@ -122,10 +180,6 @@ FormCard.FormCardPage {
             category: "online"
             text: i18nc("@label", "Online")
             description: i18nc("@info", "Who can see when you are online")
-            model: [
-                { display: i18nc("@item:inlistbox", "Everyone"), value: "all" },
-                { display: i18nc("@item:inlistbox", "Same as last seen"), value: "match_last_seen" }
-            ]
         }
     }
 
@@ -141,12 +195,6 @@ FormCard.FormCardPage {
             category: "profile"
             text: i18nc("@label", "Profile photo")
             description: i18nc("@info", "Who can see your profile photo")
-            model: [
-                { display: i18nc("@item:inlistbox", "Everyone"), value: "all" },
-                { display: i18nc("@item:inlistbox", "My contacts"), value: "contacts" },
-                { display: i18nc("@item:inlistbox", "My contacts except…"), value: "contact_blacklist" },
-                { display: i18nc("@item:inlistbox", "Nobody"), value: "none" }
-            ]
         }
 
         // The pinned crate documents this category as the
@@ -160,12 +208,6 @@ FormCard.FormCardPage {
             category: "status"
             text: i18nc("@label", "About and status")
             description: i18nc("@info", "Who can see your about and status text")
-            model: [
-                { display: i18nc("@item:inlistbox", "Everyone"), value: "all" },
-                { display: i18nc("@item:inlistbox", "My contacts"), value: "contacts" },
-                { display: i18nc("@item:inlistbox", "My contacts except…"), value: "contact_blacklist" },
-                { display: i18nc("@item:inlistbox", "Nobody"), value: "none" }
-            ]
         }
     }
 
@@ -181,12 +223,6 @@ FormCard.FormCardPage {
             category: "groupadd"
             text: i18nc("@label", "Groups")
             description: i18nc("@info", "Who can add you to groups")
-            model: [
-                { display: i18nc("@item:inlistbox", "Everyone"), value: "all" },
-                { display: i18nc("@item:inlistbox", "My contacts"), value: "contacts" },
-                { display: i18nc("@item:inlistbox", "My contacts except…"), value: "contact_blacklist" },
-                { display: i18nc("@item:inlistbox", "Nobody"), value: "none" }
-            ]
         }
 
         PrivacyCombo {
@@ -196,10 +232,6 @@ FormCard.FormCardPage {
             category: "readreceipts"
             text: i18nc("@label", "Read receipts")
             description: i18nc("@info", "Send read receipts in chats you participate in")
-            model: [
-                { display: i18nc("@item:inlistbox", "Everyone"), value: "all" },
-                { display: i18nc("@item:inlistbox", "Nobody"), value: "none" }
-            ]
         }
     }
 

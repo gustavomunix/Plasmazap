@@ -806,7 +806,8 @@ Kirigami.Page {
             "notifications": notificationsSettingsComp,
             "privacy": privacySettingsComp,
             "storage": storageSettingsComp,
-            "about": aboutSettingsComp
+            "about": aboutSettingsComp,
+            "help": helpSettingsComp
         };
         if (comps[name] !== undefined)
             pushContent(comps[name]);
@@ -848,6 +849,12 @@ Kirigami.Page {
     Component {
         id: aboutSettingsComp
         Settings.AboutPage {
+        }
+    }
+
+    Component {
+        id: helpSettingsComp
+        Settings.HelpPage {
         }
     }
 
@@ -1116,8 +1123,8 @@ Kirigami.Page {
     // so the loop is closed in this file.
     Connections {
         target: NotifierBridge
-        function onMessageArrived(chatJid, title, body) {
-            notifier.notifyMessage(chatJid, title, body, false, false, false);
+        function onMessageArrived(chatJid, title, body, sound) {
+            notifier.notifyMessage(chatJid, title, body, false, false, false, sound);
         }
     }
 
