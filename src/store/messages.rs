@@ -1373,7 +1373,11 @@ pub fn search_hits(
 
 /// T56: global media gallery rows (newest first, view-once excluded,
 /// locked chats excluded).
-pub fn global_media_messages(conn: &Connection, filter: MediaFilter, limit: i64) -> Vec<MessageRow> {
+pub fn global_media_messages(
+    conn: &Connection,
+    filter: MediaFilter,
+    limit: i64,
+) -> Vec<MessageRow> {
     let pred = filter.kind_predicate();
     let sql = format!(
         "SELECT {MESSAGE_COLS_M} FROM messages m JOIN chats c ON c.jid = m.chat
@@ -1636,7 +1640,10 @@ mod tests {
         let hits = search_hits(&conn, "noon", None, false, 50);
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|h| h.snippet.contains("noon")));
-        assert!(hits.iter().all(|h| !h.sender.is_empty() || h.chat.contains("chat1")));
+        assert!(
+            hits.iter()
+                .all(|h| !h.sender.is_empty() || h.chat.contains("chat1"))
+        );
         let media_only = search_hits(&conn, "noon", None, true, 50);
         assert_eq!(media_only.len(), 1);
         assert_eq!(media_only[0].id, "m2");
@@ -1647,9 +1654,16 @@ mod tests {
         assert_eq!(docs[0].id, "m3");
         let all_media = global_media_messages(&conn, MediaFilter::All, 50);
         assert_eq!(all_media.len(), 2);
-        assert_eq!(extract_links("see https://a.b/c and http://x.y/z."), ["https://a.b/c", "http://x.y/z"]);
+        assert_eq!(
+            extract_links("see https://a.b/c and http://x.y/z."),
+            ["https://a.b/c", "http://x.y/z"]
+        );
         // Locked chat never leaks into global hits.
-        conn.execute("UPDATE chats SET locked = 1 WHERE jid = 'chat1@s.whatsapp.net'", []).unwrap();
+        conn.execute(
+            "UPDATE chats SET locked = 1 WHERE jid = 'chat1@s.whatsapp.net'",
+            [],
+        )
+        .unwrap();
         assert!(search_hits(&conn, "noon", None, false, 50).is_empty());
         assert!(global_media_messages(&conn, MediaFilter::All, 50).is_empty());
     }

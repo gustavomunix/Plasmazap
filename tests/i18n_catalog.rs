@@ -5,7 +5,9 @@
 
 fn block_with<'a>(po: &'a str, msgid: &str) -> &'a str {
     let needle = format!("msgid \"{msgid}\"");
-    let start = po.find(&needle).unwrap_or_else(|| panic!("msgid {msgid} missing"));
+    let start = po
+        .find(&needle)
+        .unwrap_or_else(|| panic!("msgid {msgid} missing"));
     let rest = &po[start..];
     let end = rest[4..].find("\n\n").map(|i| i + 4).unwrap_or(rest.len());
     &rest[..end]
@@ -20,7 +22,11 @@ fn t58_pt_br_catalog_translates_titles_and_preserves_placeholders() {
         pot.contains("msgid_plural \"%1 unread chats\""),
         "T58: POT must include the named plural for unread chats"
     );
-    for (msgid, expect) in [("Chats", "Conversas"), ("Calls", "Chamadas"), ("Settings", "Configurações")] {
+    for (msgid, expect) in [
+        ("Chats", "Conversas"),
+        ("Calls", "Chamadas"),
+        ("Settings", "Configurações"),
+    ] {
         let block = block_with(po, msgid);
         assert!(
             block.contains(&format!("msgstr \"{expect}\"")),
@@ -29,7 +35,10 @@ fn t58_pt_br_catalog_translates_titles_and_preserves_placeholders() {
     }
     // Placeholder preservation on a translated plural-carrying string.
     let block = block_with(po, "%1 unread chat");
-    assert!(block.contains("%1"), "T58: %1 placeholder must survive in {block}");
+    assert!(
+        block.contains("%1"),
+        "T58: %1 placeholder must survive in {block}"
+    );
     assert!(
         block.contains("conversa"),
         "T58: unread-chat plural must be translated, block:\n{block}"

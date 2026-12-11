@@ -507,13 +507,20 @@ pub fn os_authenticate_unlock() -> bool {
         return false;
     }
     let out = std::process::Command::new("kdialog")
-        .args(["--title", "Plasmazap", "--password", "Enter your password to unlock this chat"])
+        .args([
+            "--title",
+            "Plasmazap",
+            "--password",
+            "Enter your password to unlock this chat",
+        ])
         .output();
     let Ok(out) = out else { return false };
     if !out.status.success() {
         return false;
     }
-    let password = String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string();
+    let password = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches('\n')
+        .to_string();
     let ok = verify_os_password(&password, &user);
     ok
 }
@@ -3386,14 +3393,29 @@ mod tests {
 
     #[test]
     fn t62_community_collapse_hides_child_search_expands() {
-        let collapsed: std::collections::HashSet<String> = ["comm@g.us".to_string()].into_iter().collect();
+        let collapsed: std::collections::HashSet<String> =
+            ["comm@g.us".to_string()].into_iter().collect();
         // Collapsed + no search: child hidden.
-        assert!(!ChatListState::community_child_visible("comm@g.us", &collapsed, false));
+        assert!(!ChatListState::community_child_visible(
+            "comm@g.us",
+            &collapsed,
+            false
+        ));
         // Search active: expanded (child visible even though collapsed).
-        assert!(ChatListState::community_child_visible("comm@g.us", &collapsed, true));
+        assert!(ChatListState::community_child_visible(
+            "comm@g.us",
+            &collapsed,
+            true
+        ));
         // Not collapsed / no parent: always visible.
-        assert!(ChatListState::community_child_visible("comm@g.us", &std::collections::HashSet::new(), false));
-        assert!(ChatListState::community_child_visible("", &collapsed, false));
+        assert!(ChatListState::community_child_visible(
+            "comm@g.us",
+            &std::collections::HashSet::new(),
+            false
+        ));
+        assert!(ChatListState::community_child_visible(
+            "", &collapsed, false
+        ));
     }
 
     #[test]

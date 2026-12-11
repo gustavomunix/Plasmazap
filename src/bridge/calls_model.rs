@@ -269,7 +269,9 @@ impl qobject::CallsModel {
             return QString::from("[]");
         };
         match crate::store::open_p1(&path, &key) {
-            Ok(conn) => QString::from(call_history_json(&conn, missed_only, i64::from(limit)).as_str()),
+            Ok(conn) => {
+                QString::from(call_history_json(&conn, missed_only, i64::from(limit)).as_str())
+            }
             Err(_) => QString::from("[]"),
         }
     }
@@ -316,13 +318,18 @@ pub fn call_history_json(conn: &rusqlite::Connection, missed_only: bool, limit: 
         crate::store::calls::CallFilter::All
     };
     let rows = crate::store::calls::list_calls(conn, filter, limit.clamp(1, 500), 0);
-    serde_json::json!(rows.iter().map(|r| serde_json::json!({
-        "id": r.id, "peer": r.peer,
-        "peerName": crate::store::names::resolve_sender_name(conn, &r.peer),
-        "video": r.video, "direction": r.direction, "outcome": r.outcome,
-        "started": r.started, "duration": r.duration,
-        "durationLabel": format_call_duration(r.duration),
-    })).collect::<Vec<_>>()).to_string()
+    serde_json::json!(
+        rows.iter()
+            .map(|r| serde_json::json!({
+                "id": r.id, "peer": r.peer,
+                "peerName": crate::store::names::resolve_sender_name(conn, &r.peer),
+                "video": r.video, "direction": r.direction, "outcome": r.outcome,
+                "started": r.started, "duration": r.duration,
+                "durationLabel": format_call_duration(r.duration),
+            }))
+            .collect::<Vec<_>>()
+    )
+    .to_string()
 }
 
 #[cfg(test)]
@@ -391,24 +398,41 @@ mod tests {
 
     #[test]
     fn t57_call_link_duration_and_history() {
-        assert_eq!(parse_call_link("https://call.whatsapp.com/video/AbC123"), Some("AbC123".into()));
+        assert_eq!(
+            parse_call_link("https://call.whatsapp.com/video/AbC123"),
+            Some("AbC123".into())
+        );
         assert_eq!(parse_call_link("not a link"), None);
         assert_eq!(parse_call_link("https://call.whatsapp.com/"), None);
         assert_eq!(format_call_duration(65), "1:05");
         assert_eq!(format_call_duration(3661), "1:01:01");
         assert_eq!(format_call_duration(-5), "0:00");
         let dir = tempfile::tempdir().unwrap();
-        let conn = crate::store::open_p1(&dir.path().join("app.db"), "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff").unwrap();
+        let conn = crate::store::open_p1(
+            &dir.path().join("app.db"),
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        )
+        .unwrap();
         for (id, dirn, outcome, dur) in [("c1", "in", "completed", 65), ("c2", "in", "missed", 0)] {
-            assert!(crate::store::calls::record_call(&conn, &crate::store::calls::CallRow {
-                id: id.into(), peer: "peer@s.whatsapp.net".into(), group: None,
-                video: false, direction: dirn.into(), outcome: outcome.into(),
-                started: 1700000000, duration: dur,
-            }));
+            assert!(crate::store::calls::record_call(
+                &conn,
+                &crate::store::calls::CallRow {
+                    id: id.into(),
+                    peer: "peer@s.whatsapp.net".into(),
+                    group: None,
+                    video: false,
+                    direction: dirn.into(),
+                    outcome: outcome.into(),
+                    started: 1700000000,
+                    duration: dur,
+                }
+            ));
         }
-        let all: serde_json::Value = serde_json::from_str(&call_history_json(&conn, false, 50)).unwrap();
+        let all: serde_json::Value =
+            serde_json::from_str(&call_history_json(&conn, false, 50)).unwrap();
         assert_eq!(all.as_array().unwrap().len(), 2);
-        let missed: serde_json::Value = serde_json::from_str(&call_history_json(&conn, true, 50)).unwrap();
+        let missed: serde_json::Value =
+            serde_json::from_str(&call_history_json(&conn, true, 50)).unwrap();
         assert_eq!(missed.as_array().unwrap().len(), 1);
         assert_eq!(missed[0]["id"], "c2");
         assert_eq!(all[1]["durationLabel"], "1:05");

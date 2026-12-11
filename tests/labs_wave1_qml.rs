@@ -21,7 +21,9 @@ fn run_qml_test(label: &str, input: &str) {
     let output = match cmd.output() {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            panic!("qml harness: {runner} not on PATH — QML tests must fail, not skip (run inside `nix develop`)")
+            panic!(
+                "qml harness: {runner} not on PATH — QML tests must fail, not skip (run inside `nix develop`)"
+            )
         }
         Err(e) => panic!("labs-wave1: cannot run {runner}: {e}"),
     };

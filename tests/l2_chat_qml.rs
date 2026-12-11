@@ -185,7 +185,9 @@ fn chat_switch_reuses_page_qml() {
     let output = match cmd.output() {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            panic!("qml harness: {runner} not on PATH — QML tests must fail, not skip (run inside `nix develop`)")
+            panic!(
+                "qml harness: {runner} not on PATH — QML tests must fail, not skip (run inside `nix develop`)"
+            )
         }
         Err(e) => panic!("PERF-2: cannot run {runner}: {e}"),
     };

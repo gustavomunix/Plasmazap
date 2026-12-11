@@ -1350,7 +1350,11 @@ mod tests {
             children.iter().map(|c| c.jid.as_str()).collect::<Vec<_>>(),
             ["g2@g.us", "g1@g.us"]
         );
-        assert!(children.iter().all(|c| c.parent_community.as_deref() == Some("comm@g.us")));
+        assert!(
+            children
+                .iter()
+                .all(|c| c.parent_community.as_deref() == Some("comm@g.us"))
+        );
         assert!(community_children(&conn, "solo@g.us").is_empty());
     }
 

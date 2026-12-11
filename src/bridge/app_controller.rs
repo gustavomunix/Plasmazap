@@ -1674,7 +1674,10 @@ mod tests {
         assert_eq!(font_pixel_size_for_zoom(50, 13), 11);
         for (mode, fg, bg) in BUBBLE_TOKEN_PAIRS {
             let ratio = wcag_contrast_ratio(fg, bg);
-            assert!(ratio >= 4.5, "T59: {mode} contrast {ratio:.2} must be >= 4.5");
+            assert!(
+                ratio >= 4.5,
+                "T59: {mode} contrast {ratio:.2} must be >= 4.5"
+            );
         }
         assert!((wcag_contrast_ratio((0, 0, 0), (255, 255, 255)) - 21.0).abs() < 0.01);
     }

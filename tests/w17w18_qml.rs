@@ -71,21 +71,39 @@ fn calls_qml() {
 #[test]
 fn calls_wiring() {
     let page = include_str!("../src/qml/calls/CallsPage.qml");
-    assert!(page.contains("callHistory") && page.contains("setMissedOnly"), "T57: CallsPage must filter All/Missed via callHistory");
+    assert!(
+        page.contains("callHistory") && page.contains("setMissedOnly"),
+        "T57: CallsPage must filter All/Missed via callHistory"
+    );
     let card = include_str!("../src/qml/calls/CallCard.qml");
-    assert!(card.contains("clampToParent") && card.contains("drag.target"), "T57: CallCard must drag+clamp");
+    assert!(
+        card.contains("clampToParent") && card.contains("drag.target"),
+        "T57: CallCard must drag+clamp"
+    );
     let chat = include_str!("../src/qml/chat/ChatPage.qml");
-    assert!(chat.contains("placeCall") && chat.contains("onCallBackRequested"), "T57: ChatPage call buttons + call-back wiring");
+    assert!(
+        chat.contains("placeCall") && chat.contains("onCallBackRequested"),
+        "T57: ChatPage call buttons + call-back wiring"
+    );
 }
 
 #[test]
 fn i18n_wiring() {
     let general = include_str!("../src/qml/settings/GeneralPage.qml");
-    assert!(general.contains("languageCombo") && general.contains("requestLanguage"), "T58: GeneralPage must offer the language selector");
+    assert!(
+        general.contains("languageCombo") && general.contains("requestLanguage"),
+        "T58: GeneralPage must offer the language selector"
+    );
     let cmake = include_str!("../CMakeLists.txt");
-    assert!(cmake.contains("pt_BR.po") && cmake.contains("whatsapp-plasma.mo"), "T58: CMake must compile+install the pt_BR catalog");
+    assert!(
+        cmake.contains("pt_BR.po") && cmake.contains("whatsapp-plasma.mo"),
+        "T58: CMake must compile+install the pt_BR catalog"
+    );
     let nav = include_str!("../src/qml/nav/NavRail.qml");
-    assert!(nav.contains("i18ncp"), "T58: unread badges must use named plurals (i18ncp)");
+    assert!(
+        nav.contains("i18ncp"),
+        "T58: unread badges must use named plurals (i18ncp)"
+    );
 }
 
 #[test]
@@ -96,20 +114,35 @@ fn appearance_qml() {
 #[test]
 fn appearance_wiring() {
     let page = include_str!("../src/qml/settings/AppearancePage.qml");
-    assert!(page.contains("fontZoomSlider") && page.contains("applyFontZoomPercent"), "T59: AppearancePage must expose the zoom slider");
+    assert!(
+        page.contains("fontZoomSlider") && page.contains("applyFontZoomPercent"),
+        "T59: AppearancePage must expose the zoom slider"
+    );
     let tray = include_str!("../src/cpp/tray.cpp");
-    assert!(tray.contains("wap_tray_set_connection_c") && tray.contains("NeedsAttention"), "T59: tray must support connection states");
+    assert!(
+        tray.contains("wap_tray_set_connection_c") && tray.contains("NeedsAttention"),
+        "T59: tray must support connection states"
+    );
 }
 
 #[test]
 fn locked_auth_wiring() {
     let list = include_str!("../src/bridge/chat_list_model.rs");
-    assert!(list.contains("os_authenticate_unlock") && list.contains("unlock_with_proof"), "T60: unlock must require OS proof");
+    assert!(
+        list.contains("os_authenticate_unlock") && list.contains("unlock_with_proof"),
+        "T60: unlock must require OS proof"
+    );
     assert!(list.contains("relock_all"), "T60: auto-relock must exist");
     let page = include_str!("../src/qml/chats/ChatListPage.qml");
-    assert!(page.contains("if (chatModel.unlockChat(jid))"), "T60: persistent unlock must gate on auth success");
+    assert!(
+        page.contains("if (chatModel.unlockChat(jid))"),
+        "T60: persistent unlock must gate on auth success"
+    );
     let ready = include_str!("../src/qml/ReadyPage.qml");
-    assert!(ready.contains("relockAllChats"), "T60: section switch must auto-relock");
+    assert!(
+        ready.contains("relockAllChats"),
+        "T60: section switch must auto-relock"
+    );
 }
 
 #[test]
@@ -144,15 +177,29 @@ fn orphan_labels_qml() {
 
 #[test]
 fn honest_harness_pins() {
-    for f in ["labs_wave1_qml.rs", "l2_chat_qml.rs", "w10w13_qml.rs", "w14w16_qml.rs"] {
-        let src = std::fs::read_to_string(format!("{}/tests/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    for f in [
+        "labs_wave1_qml.rs",
+        "l2_chat_qml.rs",
+        "w10w13_qml.rs",
+        "w14w16_qml.rs",
+    ] {
+        let src =
+            std::fs::read_to_string(format!("{}/tests/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
         assert!(
-            src.contains("must fail, not skip") && !src.contains("skipping behavioural") && !src.contains("not on PATH, skipping"),
+            src.contains("must fail, not skip")
+                && !src.contains("skipping behavioural")
+                && !src.contains("not on PATH, skipping"),
             "T61: {f} must fail (not skip) without qmltestrunner"
         );
     }
     let fake = include_str!("../src/backend/fake_link.rs");
-    assert!(fake.contains("pub struct FakeLink"), "T61: shared FakeLink must exist");
+    assert!(
+        fake.contains("pub struct FakeLink"),
+        "T61: shared FakeLink must exist"
+    );
     let privacy = include_str!("../src/backend/privacy.rs");
-    assert!(privacy.contains("fake_link::FakeLink"), "T61: privacy pilot must use the shared FakeLink");
+    assert!(
+        privacy.contains("fake_link::FakeLink"),
+        "T61: privacy pilot must use the shared FakeLink"
+    );
 }

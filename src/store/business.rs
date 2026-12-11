@@ -220,14 +220,35 @@ mod tests {
             &conn,
             "biz@s.whatsapp.net",
             &[
-                CatalogProductRow { id: "p1".into(), jid: "biz@s.whatsapp.net".into(), title: "Velho".into(), price_text: "9".into(), image_url: None, collection: String::new() },
-                CatalogProductRow { id: String::new(), jid: "biz@s.whatsapp.net".into(), title: "Sem id".into(), price_text: "0".into(), image_url: None, collection: String::new() },
+                CatalogProductRow {
+                    id: "p1".into(),
+                    jid: "biz@s.whatsapp.net".into(),
+                    title: "Velho".into(),
+                    price_text: "9".into(),
+                    image_url: None,
+                    collection: String::new(),
+                },
+                CatalogProductRow {
+                    id: String::new(),
+                    jid: "biz@s.whatsapp.net".into(),
+                    title: "Sem id".into(),
+                    price_text: "0".into(),
+                    image_url: None,
+                    collection: String::new(),
+                },
             ],
         );
         upsert_products(
             &conn,
             "biz@s.whatsapp.net",
-            &[CatalogProductRow { id: "p1".into(), jid: "biz@s.whatsapp.net".into(), title: "Novo".into(), price_text: "10".into(), image_url: Some("file:///tmp/p.jpg".into()), collection: "Promo".into() }],
+            &[CatalogProductRow {
+                id: "p1".into(),
+                jid: "biz@s.whatsapp.net".into(),
+                title: "Novo".into(),
+                price_text: "10".into(),
+                image_url: Some("file:///tmp/p.jpg".into()),
+                collection: "Promo".into(),
+            }],
         );
         let products = get_products(&conn, "biz@s.whatsapp.net");
         assert_eq!(products.len(), 1);

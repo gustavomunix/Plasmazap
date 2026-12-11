@@ -99,11 +99,26 @@ mod tests {
     #[test]
     #[test]
     fn t59_tray_connection_mapping() {
-        assert_eq!(tray_connection_for("ready", false), TrayConnection::Connected);
-        assert_eq!(tray_connection_for("ready", true), TrayConnection::NeedsAttention);
-        assert_eq!(tray_connection_for("offline", true), TrayConnection::Offline);
-        assert_eq!(tray_connection_for("onboarding", false), TrayConnection::Offline);
-        assert_eq!(tray_connection_for("logged_out", false), TrayConnection::Offline);
+        assert_eq!(
+            tray_connection_for("ready", false),
+            TrayConnection::Connected
+        );
+        assert_eq!(
+            tray_connection_for("ready", true),
+            TrayConnection::NeedsAttention
+        );
+        assert_eq!(
+            tray_connection_for("offline", true),
+            TrayConnection::Offline
+        );
+        assert_eq!(
+            tray_connection_for("onboarding", false),
+            TrayConnection::Offline
+        );
+        assert_eq!(
+            tray_connection_for("logged_out", false),
+            TrayConnection::Offline
+        );
         set_connection(TrayConnection::Offline);
     }
 
