@@ -145,6 +145,9 @@ pub const ROLE_IS_ADMIN: i32 = 282;
 pub const ROLE_GROUP_ANNOUNCE: i32 = 283;
 /// T37: group metadata locked flag (Task 29; distinct from chat lock).
 pub const ROLE_GROUP_LOCKED: i32 = 284;
+/// T43: parent community JID ("" for non-community chats) for the
+/// indented community rows in the roster.
+pub const ROLE_PARENT_COMMUNITY: i32 = 285;
 
 /// Plain-data chat row for the model (store order: pinned first, then recency).
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +192,8 @@ pub struct ChatRowView {
     pub label_names: Vec<String>,
     /// Palette-index texts parallel to `label_names` (Task 31).
     pub label_colors: Vec<String>,
+    /// Parent community JID from the store row ("" when none).
+    pub parent_community: String,
     /// Canonical JID resolved at enrich time (M-I12): `plan_upsert`
     /// matches held rows by string compare on this instead of
     /// re-resolving every held row per delta.
@@ -228,6 +233,7 @@ impl From<&ChatRow> for ChatRowView {
             avatar_url: String::new(),
             label_names: Vec::new(),
             label_colors: Vec::new(),
+            parent_community: r.parent_community.clone().unwrap_or_default(),
             canon_jid: r.jid.clone(),
         }
     }
@@ -1084,6 +1090,11 @@ impl ChatListState {
             ROLE_IS_ADMIN => Cell::Bool(matches!(r.self_role.as_str(), "admin" | "superadmin")),
             ROLE_GROUP_ANNOUNCE => Cell::Bool(r.group_announce),
             ROLE_GROUP_LOCKED => Cell::Bool(r.group_locked),
+            ROLE_PARENT_COMMUNITY => Cell::Text(if hidden {
+                String::new()
+            } else {
+                r.parent_community.clone()
+            }),
             _ => Cell::Text(String::new()),
         }
     }
@@ -2400,6 +2411,7 @@ impl qobject::ChatListModel {
         h.insert(ROLE_IS_ADMIN, QByteArray::from("isAdmin"));
         h.insert(ROLE_GROUP_ANNOUNCE, QByteArray::from("groupAnnounce"));
         h.insert(ROLE_GROUP_LOCKED, QByteArray::from("groupLocked"));
+        h.insert(ROLE_PARENT_COMMUNITY, QByteArray::from("parentCommunity"));
         h
     }
 }

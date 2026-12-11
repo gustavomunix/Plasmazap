@@ -111,6 +111,58 @@ QQC2.ItemDelegate {
         }
     }
 
+    // T43 guarded i18n (bare qmltestrunner has no ki18n context).
+    function loc(fmt, arg) {
+        if (typeof i18nc === "function")
+            return arg === undefined ? i18nc("@info", fmt) : i18nc("@info", fmt, arg);
+        return arg === undefined ? fmt : fmt.replace("%1", arg);
+    }
+
+    // T43 rich preview roles (Task 37 bridge): kind precedence is
+    // typing > draft > message; previewText carries the bridge label
+    // (`(You) …`, `Voice m:ss`, media glyphs); draft is trimmed here.
+    readonly property string previewKind: delegate.isLocked ? "" : (delegate.model.previewKind ?? "")
+    readonly property string draftText: delegate.isLocked ? "" : (delegate.model.draft ?? "")
+    readonly property string previewBody: delegate.model.previewText ?? delegate.lastPreview
+    readonly property string lastStatus: delegate.isLocked ? "" : (delegate.model.lastMessageStatus ?? "")
+    readonly property bool isChannel: delegate.isLocked ? false : (delegate.model.isChannel ?? false)
+    readonly property int unreadMention: delegate.isLocked ? 0 : (delegate.model.unreadMention ?? 0)
+    readonly property string parentCommunity: delegate.model.parentCommunity ?? ""
+
+    function previewLine() {
+        if (delegate.isLocked)
+            return delegate.loc("Unlock to view this chat");
+        if (delegate.previewKind === "typing")
+            return delegate.loc("typing…");
+        if (delegate.previewKind === "recording")
+            return delegate.loc("recording audio…");
+        const draft = delegate.draftText.trim();
+        if (delegate.previewKind === "draft" && draft !== "")
+            return delegate.loc("Draft: %1", draft);
+        if (delegate.previewBody !== "")
+            return delegate.previewBody;
+        return delegate.loc("No messages yet");
+    }
+
+    readonly property bool previewIsTyping: delegate.previewKind === "typing" || delegate.previewKind === "recording"
+    readonly property bool previewIsDraft: delegate.previewKind === "draft" && delegate.draftText.trim() !== ""
+
+    // T43 ticks from the real last-message status (Task 37 role).
+    function tickIcon(status) {
+        return status === "failed" ? "dialog-error-symbolic" : "emblem-ok-symbolic";
+    }
+    function tickLabel(status) {
+        switch (status) {
+        case "read": return delegate.loc("Read");
+        case "played": return delegate.loc("Listened");
+        case "delivered": return delegate.loc("Delivered");
+        case "server_ack": return delegate.loc("Received by server");
+        case "failed": return delegate.loc("Send failed");
+        case "pending": return delegate.loc("Sending");
+        default: return delegate.loc("Sent");
+        }
+    }
+
     // Label dot colour: the wire carries only a palette index (0..21,
     // no RGB), so the dot cycles Theme roles instead of hardcoding the
     // WhatsApp palette (repo rule: colours come from Kirigami.Theme).
@@ -132,6 +184,13 @@ QQC2.ItemDelegate {
 
     contentItem: RowLayout {
         spacing: Kirigami.Units.largeSpacing
+
+        // T43 community child rows indent under their parent.
+        Item {
+            Layout.preferredWidth: Kirigami.Units.largeSpacing
+            Layout.preferredHeight: 1
+            visible: delegate.parentCommunity !== ""
+        }
 
         // Round picture (Kaidan RosterItemDelegate row size:
         // font-relative gridUnit*2.5 so it tracks large-text settings):
@@ -170,6 +229,14 @@ QQC2.ItemDelegate {
                     Layout.preferredHeight: nameLabel.height
                     visible: delegate.isGroup
                     Accessible.name: i18nc("@info:accessibility", "Group chat")
+                }
+
+                Kirigami.Icon {
+                    source: "news-subscribe"
+                    Layout.preferredWidth: nameLabel.height
+                    Layout.preferredHeight: nameLabel.height
+                    visible: delegate.isChannel
+                    Accessible.name: delegate.loc("Channel")
                 }
 
                 Kirigami.Heading {
@@ -212,15 +279,19 @@ QQC2.ItemDelegate {
                     Layout.alignment: Qt.AlignVCenter
                     Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
                     Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
-                    source: "emblem-ok-symbolic"
-                    visible: delegate.lastIsOwn && delegate.lastPreview !== "" && !delegate.isLocked
-                    Accessible.name: i18nc("@info:accessibility", "Sent")
+                    source: delegate.tickIcon(delegate.lastStatus)
+                    color: (delegate.lastStatus === "read" || delegate.lastStatus === "played") ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor
+                    visible: delegate.lastIsOwn && delegate.lastPreview !== "" && !delegate.isLocked && !delegate.previewIsTyping
+                    Accessible.name: delegate.tickLabel(delegate.lastStatus)
                 }
 
                 // Preview prefix (Kaidan RosterItemDelegate idiom: "You:" for
                 // own messages, "<sender>:" for group peers).
+                // Prefix only on the fallback path: previewText already
+                // carries `(You) …` / sender prefixes from the bridge.
                 QQC2.Label {
-                    visible: text !== ""
+                    visible: text !== "" && !delegate.previewIsTyping && !delegate.previewIsDraft
+                             && (delegate.model.previewText === undefined || delegate.model.previewText === "")
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     Layout.maximumWidth: Kirigami.Units.gridUnit * 6
@@ -244,16 +315,26 @@ QQC2.ItemDelegate {
                     elide: Text.ElideRight
                     maximumLineCount: 1
                     wrapMode: Text.NoWrap
-                    color: delegate.lastPreview !== "" ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
-                    font.weight: delegate.lastPreview !== "" && delegate.unreadCount > 0 ? Font.Normal : Font.Light
-                    font.italic: delegate.lastPreview === ""
-                    text: {
-                        if (delegate.isLocked)
-                            return i18nc("@info", "Unlock to view this chat");
-                        if (delegate.lastPreview !== "")
-                            return delegate.lastPreview;
-                        return i18nc("@info", "No messages yet");
+                    color: {
+                        if (delegate.previewIsTyping)
+                            return Kirigami.Theme.positiveTextColor;
+                        if (delegate.previewIsDraft)
+                            return Kirigami.Theme.negativeTextColor;
+                        return delegate.lastPreview !== "" ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor;
                     }
+                    font.weight: delegate.lastPreview !== "" && delegate.unreadCount > 0 ? Font.Normal : Font.Light
+                    font.italic: delegate.lastPreview === "" && !delegate.previewIsTyping
+                    text: delegate.previewLine()
+                }
+
+                // T43 mention seal (@) for unread mentions.
+                QQC2.Label {
+                    Layout.alignment: Qt.AlignVCenter
+                    visible: delegate.unreadMention > 0 && !delegate.isLocked
+                    font.weight: Font.Bold
+                    color: Kirigami.Theme.highlightColor
+                    text: "@"
+                    Accessible.name: delegate.loc("%1 unread mentions", delegate.unreadMention)
                 }
 
                 Kirigami.Icon {

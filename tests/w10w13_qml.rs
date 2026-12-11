@@ -119,3 +119,10 @@ fn shell_main_minimum_width_not_fixed_1024() {
         );
     }
 }
+
+/// T43: visible filter chips, debounced search, keyboard nav,
+/// rich previews, empty-state actions.
+#[test]
+fn chat_list_chips_qml() {
+    run_qml_test("tst_ChatListChips.qml", "tst_ChatListChips.qml");
+}

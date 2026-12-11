@@ -126,6 +126,7 @@ TestCase {
         const env = makePage();
 
         env.field.text = "ana";
+        wait(220); // T43: 150ms search debounce
         wait(80);
         verify(env.roster.count === 1, "search 'ana' must leave only Ana, roster count = " + env.roster.count);
         const first = env.roster.itemAtIndex(0);
@@ -136,6 +137,7 @@ TestCase {
             "page must drive setSearchText('ana'), calls = " + JSON.stringify(env.model.calls));
 
         env.field.text = "";
+        wait(220); // T43: 150ms search debounce
         wait(80);
         verify(env.roster.count === 2, "clearing search must restore the full list, got " + env.roster.count);
         env.win.destroy();
@@ -146,10 +148,12 @@ TestCase {
     function test_escape_clears_search() {
         const env = makePage();
         env.field.text = "ana";
+        wait(220); // T43: 150ms search debounce
         wait(80);
         verify(env.roster.count === 1, "precondition: search must filter, got " + env.roster.count);
         env.field.forceActiveFocus();
         keyClick(Qt.Key_Escape);
+        wait(220); // T43: 150ms search debounce
         wait(80);
         compare(env.field.text, "", "Esc must clear the search field");
         verify(env.roster.count === 2, "Esc must restore the full list, got " + env.roster.count);

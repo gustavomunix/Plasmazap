@@ -29,6 +29,7 @@ ListModel {
     function unlockChat(jid) { calls.push(["unlockChat", jid]); }
     function markChatRead(jid, read) { calls.push(["markChatRead", jid, read]); }
     function requestChatFilter(filter) { calls.push(["requestChatFilter", filter]); chat_filter = filter; }
+    function setLabelFilter(labelId) { calls.push(["setLabelFilter", labelId]); }
     // Plain-JS copy of a ListModel element: get() wrappers point into
     // model storage and die on clear(), so snapshots must copy roles.
     function plainRow(el) {

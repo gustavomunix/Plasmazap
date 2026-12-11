@@ -124,8 +124,53 @@ Kirigami.ScrollablePage {
         case 2: return i18nc("@option:check", "Favorites");
         case 3: return i18nc("@option:check", "Groups");
         case 4: return i18nc("@option:check", "Archived");
+        case 5: return i18nc("@option:check", "Pinned");
         default: return i18nc("@option:check", "All");
         }
+    }
+
+    function chipLabel(filter) {
+        if (filter === 1 && page.unreadChats > 0)
+            return i18nc("@option:check", "Unread (%1)", page.unreadChats);
+        return page.filterLabel(filter);
+    }
+
+    // T43: 150ms debounce — fast typing collapses into one reload.
+    Timer {
+        id: searchDebounce
+        interval: 150
+        repeat: false
+        onTriggered: {
+            if (typeof chatModel.setSearchText === "function")
+                chatModel.setSearchText(page.searchText);
+        }
+    }
+
+    function clearSearch() {
+        const field = page.findByObjectName(page, "searchField");
+        if (field)
+            field.clear();
+        else
+            page.searchText = "";
+        searchDebounce.stop();
+        if (typeof chatModel.setSearchText === "function")
+            chatModel.setSearchText("");
+    }
+
+    function findByObjectName(item, name) {
+        if (!item)
+            return null;
+        if (item.objectName === name)
+            return item;
+        let kids = (item.children || []).concat(item.data || []);
+        if (item.contentItem) kids.push(item.contentItem);
+        if (item.header) kids.push(item.header);
+        if (item.footer) kids.push(item.footer);
+        for (let i = 0; i < kids.length; i++) {
+            const f = page.findByObjectName(kids[i], name);
+            if (f) return f;
+        }
+        return null;
     }
 
     Component.onCompleted: {
@@ -144,7 +189,10 @@ Kirigami.ScrollablePage {
         rightPadding: Kirigami.Units.smallSpacing * 3
         topPadding: Kirigami.Units.smallSpacing
         bottomPadding: Kirigami.Units.smallSpacing
-        contentItem: RowLayout {
+        contentItem: ColumnLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            RowLayout {
             spacing: Kirigami.Units.smallSpacing
 
             QQC2.ToolButton {
@@ -170,8 +218,7 @@ Kirigami.ScrollablePage {
                 // against stubs without the invokable.
                 onTextChanged: {
                     page.searchText = text;
-                    if (typeof chatModel.setSearchText === "function")
-                        chatModel.setSearchText(text);
+                    searchDebounce.restart();
                 }
                 Keys.onEscapePressed: {
                     clear();
@@ -220,6 +267,33 @@ Kirigami.ScrollablePage {
                 QQC2.ToolTip.text: i18nc("@action:button", "New chat")
                 QQC2.ToolTip.visible: hovered
                 onClicked: newChatDialog.open()
+            }
+            }
+
+            // T43 visible filter chips (All/Unread(n)/Favorites/
+            // Groups/Pinned); labels/locked stay in the ⋯/filter menus.
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                visible: page.listMode === "all"
+
+                Repeater {
+                    model: [0, 1, 2, 3, 5]
+
+                    delegate: QQC2.Button {
+                        required property int modelData
+                        objectName: "filterChip" + modelData
+                        Layout.fillWidth: true
+                        checkable: true
+                        checked: chatModel.chat_filter === modelData && page.activeLabelId === ""
+                        text: page.chipLabel(modelData)
+                        Accessible.name: page.chipLabel(modelData)
+                        onClicked: {
+                            page.setActiveLabelFilter("");
+                            chatModel.requestChatFilter(modelData);
+                        }
+                    }
+                }
             }
         }
     }
@@ -354,19 +428,81 @@ Kirigami.ScrollablePage {
         objectName: "roster"
         model: chatModel
         currentIndex: -1
+        // T43 keyboard nav: Up/Down move + ensureVisible, Return opens
+        // the highlighted conversation through chatSelected.
+        Keys.onDownPressed: (event) => {
+            roster.currentIndex = Math.min(roster.count - 1, roster.currentIndex + 1);
+            if (roster.currentIndex >= 0)
+                roster.positionViewAtIndex(roster.currentIndex, ListView.Contain);
+            event.accepted = true;
+        }
+        Keys.onUpPressed: (event) => {
+            roster.currentIndex = Math.max(0, roster.currentIndex - 1);
+            if (roster.currentIndex >= 0)
+                roster.positionViewAtIndex(roster.currentIndex, ListView.Contain);
+            event.accepted = true;
+        }
+        Keys.onReturnPressed: (event) => {
+            const item = roster.currentItem;
+            if (item && item.chatOpened !== undefined)
+                item.clicked();
+            event.accepted = true;
+        }
+        Keys.onEnterPressed: (event) => {
+            const item = roster.currentItem;
+            if (item && item.chatOpened !== undefined)
+                item.clicked();
+            event.accepted = true;
+        }
         // The row keeps its state in required properties, so delegates can
         // be pooled; buffer a screenful each way to avoid re-creating rows
         // while scrolling.
         reuseItems: true
         cacheBuffer: Kirigami.Units.gridUnit * 20
 
-        Kirigami.PlaceholderMessage {
+        ColumnLayout {
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 2
-            icon.name: "dialog-messages"
-            text: page.listMode === "archived" ? i18nc("@info", "No archived chats") : page.listMode === "locked" ? i18nc("@info", "No locked chats") : i18nc("@info", "No chats here yet")
-            explanation: page.syncProgress >= 0 ? i18nc("@info", "Syncing chats… %1%", page.syncProgress) : i18nc("@info", "Chats will appear once history syncs.")
+            spacing: Kirigami.Units.largeSpacing
             visible: roster.count === 0
+
+            Kirigami.PlaceholderMessage {
+                Layout.fillWidth: true
+                icon.name: "dialog-messages"
+                text: page.listMode === "archived" ? i18nc("@info", "No archived chats") : page.listMode === "locked" ? i18nc("@info", "No locked chats") : i18nc("@info", "No chats here yet")
+                explanation: page.syncProgress >= 0 ? i18nc("@info", "Syncing chats… %1%", page.syncProgress) : i18nc("@info", "Chats will appear once history syncs.")
+            }
+
+            // T43 empty-state actions.
+            RowLayout {
+                Layout.alignment: Qt.AlignHCenter
+                spacing: Kirigami.Units.smallSpacing
+
+                QQC2.Button {
+                    objectName: "emptyClearSearch"
+                    visible: page.searchText !== ""
+                    text: i18nc("@action:button", "Clear search")
+                    Accessible.name: i18nc("@info:accessibility", "Clear search")
+                    onClicked: page.clearSearch()
+                }
+                QQC2.Button {
+                    objectName: "emptyShowAll"
+                    visible: chatModel.chat_filter !== 0 || page.activeLabelId !== ""
+                    text: i18nc("@action:button", "Show all")
+                    Accessible.name: i18nc("@info:accessibility", "Show all chats")
+                    onClicked: {
+                        page.setActiveLabelFilter("");
+                        chatModel.requestChatFilter(page.listMode === "archived" ? 4 : 0);
+                    }
+                }
+                QQC2.Button {
+                    objectName: "emptyNewChat"
+                    visible: page.listMode === "all"
+                    text: i18nc("@action:button", "New chat")
+                    Accessible.name: i18nc("@info:accessibility", "Start a new chat")
+                    onClicked: newChatDialog.open()
+                }
+            }
         }
 
         delegate: ChatDelegate {
