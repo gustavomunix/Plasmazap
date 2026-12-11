@@ -3213,46 +3213,47 @@ mod tests {
     fn open_loads_newest_first_head_window() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
-        let mut s = open_with(&conn, 25);
-        assert_eq!(s.rows().len(), 20);
-        assert_eq!(s.rows()[0].ts, 25);
-        assert_eq!(s.rows()[19].ts, 6);
+        // T44: PAGE_SIZE is 50 — seed past one full window.
+        let mut s = open_with(&conn, 75);
+        assert_eq!(s.rows().len(), 50);
+        assert_eq!(s.rows()[0].ts, 75);
+        assert_eq!(s.rows()[49].ts, 26);
         assert!(s.rows().windows(2).all(|w| w[0].ts > w[1].ts));
         assert!(s.has_more());
         let plan = s.plan_older(&conn);
-        assert_eq!(plan.len(), 5);
+        assert_eq!(plan.len(), 25);
         assert_eq!(
             s.commit_older(plan),
             Some(ModelOp::BeginInsertRows {
-                first: 20,
-                last: 24
+                first: 50,
+                last: 74
             })
         );
-        assert_eq!(s.rows().len(), 25);
-        assert_eq!(s.rows()[0].ts, 25);
-        assert_eq!(s.rows()[24].ts, 1);
+        assert_eq!(s.rows().len(), 75);
+        assert_eq!(s.rows()[0].ts, 75);
+        assert_eq!(s.rows()[74].ts, 1);
     }
 
     #[test]
     fn load_older_appends_without_duplicates() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
-        let mut s = open_with(&conn, 30);
-        assert_eq!(s.rows().len(), 20);
-        assert_eq!(s.rows()[0].ts, 30);
+        let mut s = open_with(&conn, 80);
+        assert_eq!(s.rows().len(), 50);
+        assert_eq!(s.rows()[0].ts, 80);
         assert!(s.has_more());
         let plan = s.plan_older(&conn);
-        assert_eq!(plan.len(), 10);
+        assert_eq!(plan.len(), 30);
         assert_eq!(
             s.commit_older(plan),
             Some(ModelOp::BeginInsertRows {
-                first: 20,
-                last: 29
+                first: 50,
+                last: 79
             })
         );
-        assert_eq!(s.rows().len(), 30);
+        assert_eq!(s.rows().len(), 80);
         let ids: HashSet<&str> = s.rows().iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids.len(), 30);
+        assert_eq!(ids.len(), 80);
         // Exhausted: empty plan clears `has_more`, never duplicates.
         assert!(s.plan_older(&conn).is_empty());
         assert_eq!(s.commit_older(Vec::new()), None);
@@ -4435,13 +4436,13 @@ mod tests {
         s.open(&conn, CHAT);
         assert_eq!(s.rows().len(), 20);
         assert_eq!(test_query_count(), 21);
-        // Twice the stored rows, same window shape and senders: identical
-        // cost. A per-row N+1 would double it.
-        let (_d40, conn40) = fixture(40);
+        // Twice the stored rows (past the PAGE_SIZE 50 window), same
+        // senders: identical cost. A per-row N+1 would double it.
+        let (_d40, conn40) = fixture(80);
         test_reset_query_count();
         let mut s40 = MessageState::new();
         s40.open(&conn40, CHAT);
-        assert_eq!(s40.rows().len(), 20);
+        assert_eq!(s40.rows().len(), 50);
         assert_eq!(test_query_count(), 21);
     }
 
@@ -4484,7 +4485,7 @@ mod tests {
     fn load_window_matches_sync_open() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
-        seed(&conn, 25);
+        seed(&conn, 75);
         conn.execute("UPDATE chats SET unread = 3 WHERE jid = ?1", [CHAT])
             .unwrap();
         let mut s = MessageState::new();
@@ -4624,7 +4625,7 @@ mod tests {
         let path = dir.path().join("app.db");
         {
             let conn = crate::store::open_p1(&path, KEY).unwrap();
-            seed(&conn, 25);
+            seed(&conn, 75);
         }
         let thread_path = path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4635,9 +4636,9 @@ mod tests {
         });
         let window = rx.recv().unwrap();
         handle.join().unwrap();
-        assert_eq!(window.rows.len(), 20);
+        assert_eq!(window.rows.len(), 50);
         assert!(window.has_more);
-        assert_eq!(window.rows[0].id, "m25");
+        assert_eq!(window.rows[0].id, "m75");
         let conn = crate::store::open_p1(&path, KEY).unwrap();
         let mut s = MessageState::new();
         s.open(&conn, CHAT);
