@@ -130,6 +130,50 @@ Item {
         return palette[h % palette.length];
     }
 
+    // T45 guarded i18n (bare qmltestrunner has no ki18n context).
+    function loc(fmt, arg) {
+        if (typeof i18nc === "function")
+            return arg === undefined ? i18nc("@info:accessibility", fmt) : i18nc("@info:accessibility", fmt, arg);
+        return arg === undefined ? fmt : fmt.replace("%1", arg);
+    }
+
+    // T45 tick roles from the bridge (Task 39): explicit icon/label
+    // per status, with a QML fallback map when roles are absent.
+    readonly property string tickIconRole: message.model.tickIcon ?? ""
+    readonly property string tickLabelRole: message.model.tickLabel ?? ""
+    readonly property bool serverAck: message.model.serverAck ?? false
+    readonly property bool played: message.model.played ?? false
+
+    // Breeze names verified against the shipped icon theme:
+    // clock / checkmark / mail-sent / emblem-ok / dialog-ok / error.
+    function tickIconName(status) {
+        switch (status) {
+        case "pending": return "clock-symbolic";
+        case "failed": return "dialog-error";
+        case "read":
+        case "played": return "dialog-ok-symbolic";
+        case "delivered": return "emblem-ok-symbolic";
+        case "server_ack": return "mail-sent-symbolic";
+        default: return "checkmark-symbolic";
+        }
+    }
+
+    function tickAccessibleName() {
+        if (message.tickLabelRole !== "")
+            return message.tickLabelRole;
+        switch (message.status) {
+        case "pending": return message.loc("Sending");
+        case "server_ack": return message.loc("Received by server");
+        case "delivered": return message.loc("Delivered");
+        case "read": return message.loc("Read");
+        case "played": return message.loc("Listened");
+        case "failed": return message.loc("Send failed");
+        default: return message.loc("Sent");
+        }
+    }
+
+    readonly property bool isSystemRow: message.kind === "system"
+
     // Width comes from the timeline; height follows the wrapped content.
     height: column.implicitHeight
 
@@ -199,9 +243,40 @@ Item {
             text: message.dateLabel
         }
 
+        // T45 system rows: centered pill, never a bubble.
+        RowLayout {
+            objectName: "systemRow"
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+            visible: message.isSystemRow
+
+            Kirigami.Separator {
+                Layout.fillWidth: true
+            }
+            Rectangle {
+                radius: height / 2
+                color: Kirigami.Theme.alternateBackgroundColor
+                implicitWidth: systemLabel.implicitWidth + Kirigami.Units.largeSpacing * 2
+                implicitHeight: systemLabel.implicitHeight + Kirigami.Units.smallSpacing
+
+                QQC2.Label {
+                    id: systemLabel
+                    anchors.centerIn: parent
+                    font: Kirigami.Theme.smallFont
+                    color: Kirigami.Theme.disabledTextColor
+                    text: message.body
+                    Accessible.name: message.body
+                }
+            }
+            Kirigami.Separator {
+                Layout.fillWidth: true
+            }
+        }
+
         RowLayout {
             Layout.fillWidth: true
             spacing: 0
+            visible: !message.isSystemRow
 
             Item {
                 Layout.fillWidth: true
@@ -239,6 +314,7 @@ Item {
                     anchors.fill: parent
                     isOwn: message.fromMe
                     showTail: message.groupBegin
+                    visible: !message.isSystemRow
                 }
 
                 MouseArea {
@@ -262,7 +338,7 @@ Item {
 
                     QQC2.Label {
                         Layout.fillWidth: true
-                        visible: !message.fromMe && message.senderDisplay !== ""
+                        visible: !message.fromMe && message.isGroupChat && message.groupBegin && message.senderDisplay !== "" && !message.locked
                         elide: Text.ElideRight
                         font.weight: Font.Medium
                         color: message.senderColor(message.senderDisplay)
@@ -403,8 +479,14 @@ Item {
                         onOpenRequested: message.viewOnceOpenRequested(message.msgId)
                     }
 
-                    QQC2.Label {
+                    RowLayout {
                         Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
+
+                    QQC2.Label {
+                        id: bodyLabel
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignTop
                         wrapMode: Text.Wrap
                         visible: {
                             if (message.locked || message.kind === "revoked")
@@ -436,7 +518,7 @@ Item {
                     }
 
                     RowLayout {
-                        Layout.alignment: Qt.AlignRight
+                        Layout.alignment: Qt.AlignBottom
                         spacing: Kirigami.Units.smallSpacing
 
                         // Starred marker (Breeze `rating` emblem, verified in
@@ -475,16 +557,41 @@ Item {
                             onClicked: message.retryRequested(message.msgId)
                         }
 
-                        // WA double-tick read model on Kaidan's delivery icon:
-                        // ✓ sent, ✓✓ delivered, blue ✓✓ read.
-                        QQC2.Label {
-                            visible: message.fromMe
-                            font: Kirigami.Theme.smallFont
-                            color: message.ticks >= 4 ? Kirigami.Theme.highlightColor : Kirigami.Theme.disabledTextColor
-                            text: message.ticks >= 3 ? "✓✓" : (message.ticks >= 1 ? "✓" : (message.status === "failed" ? "!" : "…"))
-                            Accessible.name: message.status === "failed" ? i18nc("@info:accessibility", "Send failed") : i18nc("@info:accessibility", "Delivery status: %1", message.status)
+                        // T45 view-once consumed seal.
+                        Kirigami.Icon {
+                            objectName: "viewOnceSeal"
+                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                            source: "object-locked"
+                            visible: message.isViewOnce && message.viewOnceOpened && !message.locked
+                            Accessible.name: message.loc("Opened")
+                        }
+
+                        // T45 listened seal (played voice notes).
+                        Kirigami.Icon {
+                            objectName: "listenedSeal"
+                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                            source: "audio-input-microphone"
+                            visible: message.played && message.kind === "audio" && !message.locked
+                            Accessible.name: message.loc("Listened")
+                        }
+
+                        // T45 ticks: Kirigami.Icon per status role
+                        // (pending/failed and sent/server_ack distinct),
+                        // blue for read/played via the highlight token.
+                        Kirigami.Icon {
+                            objectName: "tickIcon"
+                            Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                            Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
+                            visible: message.fromMe && !message.locked
+                            source: message.tickIconName(message.status)
+                            color: (message.status === "read" || message.status === "played") ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor
+                            Accessible.name: message.tickAccessibleName()
                         }
                     }
+                    }
+
                 }
 
                 // Reactions ride the bubble's bottom edge, WA-style.

@@ -149,7 +149,7 @@ QQC2.ItemDelegate {
 
     // T43 ticks from the real last-message status (Task 37 role).
     function tickIcon(status) {
-        return status === "failed" ? "dialog-error-symbolic" : "emblem-ok-symbolic";
+        return status === "failed" ? "dialog-error" : "emblem-ok-symbolic";
     }
     function tickLabel(status) {
         switch (status) {

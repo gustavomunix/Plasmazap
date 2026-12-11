@@ -133,3 +133,9 @@ fn chat_list_chips_qml() {
 fn chat_typing_qml() {
     run_qml_test("tst_ChatTyping.qml", "tst_ChatTyping.qml");
 }
+
+/// T45: sender-name/meta/tick correctness in message bubbles.
+#[test]
+fn message_bubble_qml() {
+    run_qml_test("tst_MessageBubble.qml", "tst_MessageBubble.qml");
+}

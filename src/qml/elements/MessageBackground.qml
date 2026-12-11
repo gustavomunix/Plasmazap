@@ -28,7 +28,11 @@ Item {
     property bool showTail: true
     property real tailSize: Kirigami.Units.largeSpacing
     property real cornerRadius: Kirigami.Units.largeSpacing
-    property color color: root.isOwn ? Qt.tint(Kirigami.Theme.backgroundColor, Qt.rgba(Kirigami.Theme.positiveTextColor.r, Kirigami.Theme.positiveTextColor.g, Kirigami.Theme.positiveTextColor.b, 0.2)) : Kirigami.Theme.alternateBackgroundColor
+    // T45 named bubble tokens (Theme roles only, no ad-hoc tints
+    // beyond the token definitions themselves).
+    property color ownBubbleColor: Qt.tint(Kirigami.Theme.backgroundColor, Qt.rgba(Kirigami.Theme.positiveTextColor.r, Kirigami.Theme.positiveTextColor.g, Kirigami.Theme.positiveTextColor.b, 0.2))
+    property color otherBubbleColor: Kirigami.Theme.alternateBackgroundColor
+    property color color: root.isOwn ? root.ownBubbleColor : root.otherBubbleColor
 
     Shape {
         id: tailShape
