@@ -162,7 +162,12 @@ fn ensure_voip_facade(
 }
 
 /// T40: snapshot delta for one registry entry (mirrors the actor's).
-fn call_snapshot_delta(info: &super::calls::CallInfo) -> ModelDelta {
+/// T57 correction: carries the parked waiting offer when the caller
+/// knows it (empty otherwise).
+fn call_snapshot_delta(
+    info: &super::calls::CallInfo,
+    waiting: Option<&super::calls::CallInfo>,
+) -> ModelDelta {
     ModelDelta::CallChanged {
         call_id: info.call_id.clone(),
         peer: info.peer.clone(),
@@ -174,6 +179,8 @@ fn call_snapshot_delta(info: &super::calls::CallInfo) -> ModelDelta {
         video: info.kind.is_video(),
         muted: info.muted,
         roster: info.roster.clone(),
+        waiting_call_id: waiting.map(|w| w.call_id.clone()).unwrap_or_default(),
+        waiting_peer: waiting.map(|w| w.peer.clone()).unwrap_or_default(),
         ended: false,
     }
 }
@@ -398,7 +405,10 @@ impl LinkDriver for WaLink {
                                     _ => facade.info(ic.action.call_id()),
                                 }
                             })
-                            .map(|info| call_snapshot_delta(&info))
+                            .map(|info| {
+                                let waiting = facade.waiting_info();
+                                call_snapshot_delta(&info, waiting.as_ref())
+                            })
                     }
                     Event::IdentityChange(ev) => {
                         crate::backend::contacts::on_identity_change(ev, &shared_events)

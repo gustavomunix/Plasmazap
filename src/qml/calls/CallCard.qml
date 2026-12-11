@@ -22,13 +22,31 @@ Item {
     property bool video: false
     property bool muted: false
     property bool collapsed: false
+    // T57 correction: parked call-waiting offer + group roster grid.
+    property string waitingCallId: ""
+    property string waitingPeer: ""
+    property string rosterJson: "[]"
+    property var roster: []
     readonly property bool isLive: card.callId !== ""
+    readonly property bool hasWaiting: card.waitingCallId !== ""
+    readonly property bool isGroup: card.roster.length > 1
 
     signal muteToggled(bool muted)
     signal endRequested()
     signal acceptRequested()
     signal declineRequested()
     signal cameraToggled(bool on)
+    signal waitingAcceptRequested(string waitingCallId)
+    signal waitingDeclineRequested(string waitingCallId)
+
+    onRosterJsonChanged: {
+        try {
+            const parsed = JSON.parse(card.rosterJson || "[]");
+            card.roster = Array.isArray(parsed) ? parsed : [];
+        } catch (e) {
+            card.roster = [];
+        }
+    }
 
     function phaseLabel() {
         switch (card.phase) {
@@ -99,6 +117,78 @@ Item {
                 color: Kirigami.Theme.disabledTextColor
             }
 
+            // T57 correction: call-waiting strip for the parked offer.
+            Rectangle {
+                objectName: "callWaitingStrip"
+                Layout.fillWidth: true
+                visible: !card.collapsed && card.hasWaiting
+                implicitHeight: Kirigami.Units.gridUnit * 2
+                color: Kirigami.Theme.alternateBackgroundColor
+                radius: Kirigami.Units.smallSpacing
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.margins: Kirigami.Units.smallSpacing
+                    spacing: Kirigami.Units.smallSpacing
+
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        text: i18nc("@info", "Another call is waiting")
+                        Accessible.name: i18nc("@info:accessibility", "Call waiting: %1", card.waitingPeer)
+                    }
+
+                    QQC2.ToolButton {
+                        objectName: "callWaitingAcceptButton"
+                        icon.name: "call-start"
+                        text: i18nc("@action:button", "Answer waiting call")
+                        display: QQC2.AbstractButton.IconOnly
+                        Accessible.name: i18nc("@info:accessibility", "Answer waiting call")
+                        onClicked: card.waitingAcceptRequested(card.waitingCallId)
+                    }
+
+                    QQC2.ToolButton {
+                        objectName: "callWaitingDeclineButton"
+                        icon.name: "call-stop"
+                        text: i18nc("@action:button", "Decline waiting call")
+                        display: QQC2.AbstractButton.IconOnly
+                        Accessible.name: i18nc("@info:accessibility", "Decline waiting call")
+                        onClicked: card.waitingDeclineRequested(card.waitingCallId)
+                    }
+                }
+            }
+
+            // T57 correction: group roster grid from roster_json.
+            GridView {
+                id: rosterGrid
+                objectName: "callRosterGrid"
+                Layout.fillWidth: true
+                Layout.preferredHeight: card.isGroup && !card.collapsed ? Kirigami.Units.gridUnit * 6 : 0
+                visible: card.isGroup && !card.collapsed
+                cellWidth: Kirigami.Units.gridUnit * 5
+                cellHeight: Kirigami.Units.gridUnit * 2
+                clip: true
+                model: card.roster
+
+                delegate: Rectangle {
+                    id: rosterCell
+                    required property var modelData
+                    required property int index
+                    width: rosterGrid.cellWidth - Kirigami.Units.smallSpacing
+                    height: rosterGrid.cellHeight - Kirigami.Units.smallSpacing
+                    color: Kirigami.Theme.alternateBackgroundColor
+                    radius: Kirigami.Units.smallSpacing
+
+                    QQC2.Label {
+                        anchors.centerIn: parent
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
+                        elide: Text.ElideRight
+                        text: String(rosterCell.modelData ?? "")
+                    }
+                }
+            }
+
             Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -162,6 +252,28 @@ Item {
                     visible: card.phase === "incoming"
                     Accessible.name: i18nc("@info:accessibility", "Decline call")
                     onClicked: card.declineRequested()
+                }
+
+                QQC2.ToolButton {
+                    objectName: "callScreenShareButton"
+                    icon.name: "monitor-symbolic"
+                    text: i18nc("@action:button", "Share screen")
+                    display: QQC2.AbstractButton.IconOnly
+                    enabled: false
+                    Accessible.name: i18nc("@info:accessibility", "Share screen (not yet supported)")
+                    QQC2.ToolTip.text: i18nc("@info:tooltip", "Screen sharing is not available yet")
+                    QQC2.ToolTip.visible: hovered
+                }
+
+                QQC2.ToolButton {
+                    objectName: "callAddParticipantButton"
+                    icon.name: "list-add-symbolic"
+                    text: i18nc("@action:button", "Add participant")
+                    display: QQC2.AbstractButton.IconOnly
+                    enabled: false
+                    Accessible.name: i18nc("@info:accessibility", "Add participant (not yet supported)")
+                    QQC2.ToolTip.text: i18nc("@info:tooltip", "Adding participants is not available yet")
+                    QQC2.ToolTip.visible: hovered
                 }
 
                 QQC2.ToolButton {

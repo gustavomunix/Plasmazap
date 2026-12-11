@@ -3062,7 +3062,13 @@ impl Actor {
     }
 
     /// T40: snapshot delta for the calls overlay.
-    fn call_delta(info: &super::calls::CallInfo, ended: bool) -> ModelDelta {
+    /// T57 correction: snapshots the parked waiting offer too.
+    fn call_delta(
+        facade: &super::calls::VoipFacade,
+        info: &super::calls::CallInfo,
+        ended: bool,
+    ) -> ModelDelta {
+        let waiting = facade.waiting_info();
         ModelDelta::CallChanged {
             call_id: info.call_id.clone(),
             peer: info.peer.clone(),
@@ -3074,6 +3080,16 @@ impl Actor {
             video: info.kind.is_video(),
             muted: info.muted,
             roster: info.roster.clone(),
+            waiting_call_id: waiting
+                .as_ref()
+                .filter(|_| !ended)
+                .map(|w| w.call_id.clone())
+                .unwrap_or_default(),
+            waiting_peer: waiting
+                .as_ref()
+                .filter(|_| !ended)
+                .map(|w| w.peer.clone())
+                .unwrap_or_default(),
             ended,
         }
     }
@@ -3088,7 +3104,7 @@ impl Actor {
             return;
         };
         match facade.place(&peer, video).await {
-            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&info, false))),
+            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&facade, &info, false))),
             Err(e) => self.error(ErrorCode::Link, e.to_string()),
         }
     }
@@ -3099,7 +3115,7 @@ impl Actor {
             return;
         };
         match facade.accept(&call_id).await {
-            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&info, false))),
+            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&facade, &info, false))),
             Err(e) => self.error(ErrorCode::Link, e.to_string()),
         }
     }
@@ -3110,7 +3126,7 @@ impl Actor {
             return;
         };
         match facade.decline(&call_id).await {
-            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&info, true))),
+            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&facade, &info, true))),
             Err(e) => self.error(ErrorCode::Link, e.to_string()),
         }
     }
@@ -3121,7 +3137,7 @@ impl Actor {
             return;
         };
         match facade.set_muted(&call_id, muted).await {
-            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&info, false))),
+            Ok(info) => self.emit(DomainEvent::Delta(Self::call_delta(&facade, &info, false))),
             Err(e) => self.error(ErrorCode::Link, e.to_string()),
         }
     }
@@ -3165,7 +3181,7 @@ impl Actor {
             );
         }
         match finished {
-            Ok(_) => self.emit(DomainEvent::Delta(Self::call_delta(&info, true))),
+            Ok(_) => self.emit(DomainEvent::Delta(Self::call_delta(&facade, &info, true))),
             Err(e) => self.error(ErrorCode::Link, e.to_string()),
         }
     }

@@ -10,6 +10,10 @@ QtObject {
     property bool video: false
     property bool muted: false
     property string roster_json: "[]"
+    property string waiting_call_id: ""
+    property string waiting_peer: ""
+    property string waitingCallId: ""
+    property string waitingPeer: ""
     property string error_text: ""
     // camelCase mirrors (real cxx-qt QML names)
     property string callId: ""

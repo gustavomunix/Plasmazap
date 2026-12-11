@@ -1028,6 +1028,11 @@ Kirigami.Page {
         phase: typeof CallsModel !== "undefined" ? CallsModel.phase : ""
         video: typeof CallsModel !== "undefined" ? CallsModel.video : false
         muted: typeof CallsModel !== "undefined" ? CallsModel.muted : false
+        rosterJson: typeof CallsModel !== "undefined" ? (CallsModel.rosterJson ?? CallsModel.roster_json ?? "[]") : "[]"
+        waitingCallId: typeof CallsModel !== "undefined" ? (CallsModel.waitingCallId ?? CallsModel.waiting_call_id ?? "") : ""
+        waitingPeer: typeof CallsModel !== "undefined" ? (CallsModel.waitingPeer ?? CallsModel.waiting_peer ?? "") : ""
+        onWaitingAcceptRequested: (waitingId) => CallsModel.acceptCall(waitingId)
+        onWaitingDeclineRequested: (waitingId) => CallsModel.declineCall(waitingId)
         onMuteToggled: (m) => CallsModel.setMuted(callId, m)
         onEndRequested: CallsModel.endCall(callId)
         onAcceptRequested: CallsModel.acceptCall(callId)

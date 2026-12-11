@@ -56,6 +56,9 @@ pub struct CallsState {
     pub video: bool,
     pub muted: bool,
     pub roster: Vec<String>,
+    /// T57 correction: parked call-waiting offer (empty when none).
+    pub waiting_call_id: String,
+    pub waiting_peer: String,
 }
 
 impl CallsState {
@@ -71,6 +74,8 @@ impl CallsState {
         video: bool,
         muted: bool,
         roster: &[String],
+        waiting_call_id: &str,
+        waiting_peer: &str,
         ended: bool,
     ) -> bool {
         if ended {
@@ -84,11 +89,17 @@ impl CallsState {
         self.video = video;
         self.muted = muted;
         self.roster = roster.to_vec();
+        self.waiting_call_id = waiting_call_id.to_string();
+        self.waiting_peer = waiting_peer.to_string();
         became_live && !self.call_id.is_empty()
     }
 
     pub fn is_live(&self) -> bool {
         !self.call_id.is_empty()
+    }
+
+    pub fn has_waiting(&self) -> bool {
+        !self.waiting_call_id.is_empty()
     }
 }
 
@@ -111,6 +122,8 @@ pub mod qobject {
         #[qproperty(bool, video)]
         #[qproperty(bool, muted)]
         #[qproperty(QString, roster_json)]
+        #[qproperty(QString, waiting_call_id)]
+        #[qproperty(QString, waiting_peer)]
         #[qproperty(QString, error_text)]
         type CallsModel = super::CallsModelRust;
 
@@ -157,6 +170,8 @@ pub struct CallsModelRust {
     video: bool,
     muted: bool,
     roster_json: QString,
+    waiting_call_id: QString,
+    waiting_peer: QString,
     error_text: QString,
     state: CallsState,
 }
@@ -170,6 +185,8 @@ impl Default for CallsModelRust {
             video: false,
             muted: false,
             roster_json: QString::from("[]"),
+            waiting_call_id: QString::default(),
+            waiting_peer: QString::default(),
             error_text: QString::default(),
             state: CallsState::default(),
         }
@@ -202,15 +219,24 @@ impl qobject::CallsModel {
             video,
             muted,
             roster,
+            waiting_call_id,
+            waiting_peer,
             ended,
         }) = ev
         else {
             return;
         };
-        self.as_mut()
-            .rust_mut()
-            .state
-            .apply(call_id, peer, phase, *video, *muted, roster, *ended);
+        self.as_mut().rust_mut().state.apply(
+            call_id,
+            peer,
+            phase,
+            *video,
+            *muted,
+            roster,
+            waiting_call_id,
+            waiting_peer,
+            *ended,
+        );
         let s = self.as_ref().rust().state.clone();
         self.as_mut().set_call_id(QString::from(&s.call_id));
         self.as_mut().set_peer(QString::from(&s.peer));
@@ -219,6 +245,10 @@ impl qobject::CallsModel {
         self.as_mut().set_muted(s.muted);
         self.as_mut()
             .set_roster_json(QString::from(&serde_json::json!(s.roster).to_string()));
+        self.as_mut()
+            .set_waiting_call_id(QString::from(&s.waiting_call_id));
+        self.as_mut()
+            .set_waiting_peer(QString::from(&s.waiting_peer));
         self.as_mut().call_state_changed();
     }
 
@@ -355,6 +385,8 @@ mod tests {
             true,
             false,
             &["peer@x".into()],
+            "",
+            "",
             false
         ));
         assert!(s.is_live());
@@ -368,12 +400,14 @@ mod tests {
             true,
             true,
             &["peer@x".into(), "me@x".into()],
+            "",
+            "",
             false
         ));
         assert!(s.muted);
         assert_eq!(s.roster.len(), 2);
         // Ended clears.
-        assert!(!s.apply("c1", "peer@x", "active", true, true, &[], true));
+        assert!(!s.apply("c1", "peer@x", "active", true, true, &[], "", "", true));
         assert!(!s.is_live());
     }
 
@@ -401,6 +435,40 @@ mod tests {
                 muted: true,
             })
         );
+    }
+
+    #[test]
+    fn t57_waiting_snapshot_mirrors_parked_call() {
+        let mut s = CallsState::default();
+        s.apply(
+            "c1",
+            "a@x",
+            "active",
+            false,
+            false,
+            &["a@x".into()],
+            "c2",
+            "b@x",
+            false,
+        );
+        assert_eq!(s.waiting_call_id, "c2");
+        assert_eq!(s.waiting_peer, "b@x");
+        assert!(s.has_waiting());
+        s.apply(
+            "c1",
+            "a@x",
+            "active",
+            false,
+            false,
+            &["a@x".into()],
+            "",
+            "",
+            false,
+        );
+        assert!(!s.has_waiting());
+        s.apply("c1", "a@x", "active", false, false, &[], "c2", "b@x", true);
+        assert!(!s.is_live());
+        assert!(!s.has_waiting(), "ended snapshot must clear waiting");
     }
 
     #[test]

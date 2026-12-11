@@ -872,6 +872,8 @@ pub enum ModelDelta {
         jid: String,
     },
     /// T40: live call snapshot for the calls overlay (`ended` clears it).
+    /// T57 correction: also carries the parked call-waiting offer
+    /// (empty ids when nobody is waiting) for the waiting strip.
     CallChanged {
         call_id: String,
         peer: String,
@@ -879,6 +881,8 @@ pub enum ModelDelta {
         video: bool,
         muted: bool,
         roster: Vec<String>,
+        waiting_call_id: String,
+        waiting_peer: String,
         ended: bool,
     },
 }

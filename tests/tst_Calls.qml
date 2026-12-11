@@ -67,6 +67,42 @@ TestCase {
         win.destroy();
     }
 
+    // T57 correction: waiting strip emits accept/decline with the
+    // waiting id; group roster renders a grid from roster_json;
+    // screen-share/add-participant stay disabled.
+    function test_waiting_strip_roster_and_disabled_actions() {
+        const win = cardComponent.createObject(null);
+        verify(win !== null, "CallCard window failed");
+        wait(80);
+        const events = [];
+        win.card.waitingAcceptRequested.connect(function(id) { events.push(["waccept", id]); });
+        win.card.waitingDeclineRequested.connect(function(id) { events.push(["wdecline", id]); });
+        win.card.rosterJson = JSON.stringify(["a@s.whatsapp.net", "b@s.whatsapp.net", "c@s.whatsapp.net"]);
+        wait(50);
+        verify(win.card.isGroup === true, "3-seat roster must be a group");
+        verify(win.card.roster.length === 3, "roster parsed from roster_json, got: " + win.card.roster.length);
+        const grid = findDeep(win.card, function(it) { return it.objectName === "callRosterGrid"; });
+        verify(grid !== null && grid.visible === true, "roster grid must be visible for groups");
+        verify(grid.count === 3, "roster grid must have 3 cells, got: " + (grid ? grid.count : -1));
+        win.card.waitingCallId = "c2";
+        win.card.waitingPeer = "bob@s.whatsapp.net";
+        wait(50);
+        const strip = findDeep(win.card, function(it) { return it.objectName === "callWaitingStrip"; });
+        verify(strip !== null && strip.visible === true, "waiting strip must show while parked");
+        const waccept = findDeep(win.card, function(it) { return it.objectName === "callWaitingAcceptButton"; });
+        const wdecline = findDeep(win.card, function(it) { return it.objectName === "callWaitingDeclineButton"; });
+        verify(waccept !== null && wdecline !== null, "waiting accept/decline buttons must exist");
+        waccept.clicked();
+        wdecline.clicked();
+        verify(events.length === 2 && events[0][0] === "waccept" && events[0][1] === "c2" && events[1][0] === "wdecline" && events[1][1] === "c2",
+               "waiting buttons must emit once each with waiting id, got: " + JSON.stringify(events));
+        const share = findDeep(win.card, function(it) { return it.objectName === "callScreenShareButton"; });
+        const add = findDeep(win.card, function(it) { return it.objectName === "callAddParticipantButton"; });
+        verify(share !== null && share.enabled === false, "screen-share must be disabled");
+        verify(add !== null && add.enabled === false, "add-participant must be disabled");
+        win.destroy();
+    }
+
     Component {
         id: ringtoneComponent
         Window {

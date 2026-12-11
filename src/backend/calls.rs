@@ -494,6 +494,10 @@ impl FacadeState {
     fn len(&self) -> usize {
         self.stage.is_some() as usize + self.waiting.is_some() as usize
     }
+
+    fn waiting(&self) -> Option<CallInfo> {
+        self.waiting.clone()
+    }
 }
 
 /// WN `refresh_group` rules: a transactionless snapshot cannot replace a
@@ -554,6 +558,12 @@ impl VoipFacade {
     /// Take the event log, leaving it empty.
     pub fn drain_events(&self) -> Vec<CallEvent> {
         std::mem::take(&mut *Self::lock(&self.events))
+    }
+
+    /// T57 correction: snapshot of the parked call-waiting offer, for
+    /// the waiting strip in the call card.
+    pub fn waiting_info(&self) -> Option<CallInfo> {
+        Self::lock(&self.state).waiting()
     }
 
     /// The live call under `call_id` (stage or call-waiting), if held.
@@ -1025,6 +1035,25 @@ mod tests {
         assert_eq!(active.phase, CallPhase::Active);
         assert_eq!(facade.info("c2"), None);
         assert_eq!(link.verbs(), vec!["accept:c1", "decline:c2"]);
+    }
+
+    /// T57 correction: the parked waiting offer is snapshot-able for
+    /// the call-waiting strip (stage stays the active call).
+    #[tokio::test]
+    async fn waiting_snapshot_exposes_parked_offer() {
+        let (_link, facade) = facade();
+        facade.on_offer(OfferInfo::new("c1", "a@s.whatsapp.net", false));
+        facade.accept("c1").await.unwrap();
+        assert_eq!(
+            facade.on_offer(OfferInfo::new("c2", "b@s.whatsapp.net", false)),
+            Admission::Parked
+        );
+        let waiting = facade.waiting_info().expect("parked offer must snapshot");
+        assert_eq!(waiting.call_id, "c2");
+        assert_eq!(waiting.peer, "b@s.whatsapp.net");
+        assert_eq!(waiting.phase, CallPhase::Incoming);
+        facade.decline("c2").await.unwrap();
+        assert!(facade.waiting_info().is_none());
     }
 
     /// T32: ending the ringing call promotes the parked offer to the stage.
