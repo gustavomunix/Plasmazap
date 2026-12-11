@@ -15,6 +15,48 @@ unsafe extern "C" {
         title_len: usize,
     ) -> bool;
     fn wap_tray_set_unread_c(count: i32);
+    fn wap_tray_set_connection_c(state: i32);
+}
+
+/// T59: tray connection state shown by the status-notifier item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayConnection {
+    Connected,
+    Offline,
+    NeedsAttention,
+}
+
+impl TrayConnection {
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Connected => 0,
+            Self::Offline => 1,
+            Self::NeedsAttention => 2,
+        }
+    }
+}
+
+/// T59: map the controller state (+ attention flag) to the tray state.
+/// Offline wins over attention: a disconnected client cannot demand
+/// attention for new activity it cannot receive.
+pub fn tray_connection_for(state: &str, needs_attention: bool) -> TrayConnection {
+    if state == "ready" {
+        if needs_attention {
+            TrayConnection::NeedsAttention
+        } else {
+            TrayConnection::Connected
+        }
+    } else {
+        TrayConnection::Offline
+    }
+}
+
+/// T59: push the connection state to the tray item (no-op pre-install).
+pub fn set_connection(state: TrayConnection) {
+    // SAFETY: plain-int FFI, no pointers cross the boundary.
+    unsafe {
+        wap_tray_set_connection_c(state.code());
+    }
 }
 
 /// Negative counts are meaningless on a badge: clamp to zero before the FFI
@@ -53,6 +95,17 @@ pub fn install_tray(engine: Pin<&mut QQmlApplicationEngine>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[test]
+    fn t59_tray_connection_mapping() {
+        assert_eq!(tray_connection_for("ready", false), TrayConnection::Connected);
+        assert_eq!(tray_connection_for("ready", true), TrayConnection::NeedsAttention);
+        assert_eq!(tray_connection_for("offline", true), TrayConnection::Offline);
+        assert_eq!(tray_connection_for("onboarding", false), TrayConnection::Offline);
+        assert_eq!(tray_connection_for("logged_out", false), TrayConnection::Offline);
+        set_connection(TrayConnection::Offline);
+    }
 
     #[test]
     fn unread_badge_saturates() {

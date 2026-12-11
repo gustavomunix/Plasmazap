@@ -137,6 +137,42 @@ pub fn load_font_zoom_percent(conn: &Connection) -> i32 {
     .unwrap_or(100)
 }
 
+/// T59/W18: effective font pixel size for a zoom percent over a base
+/// size, clamped to the 11–24 range the appearance page promises.
+pub fn font_pixel_size_for_zoom(percent: i32, base_pixel_size: i32) -> i32 {
+    let pct = clamp_font_zoom(percent);
+    let scaled = (i64::from(base_pixel_size.max(1)) * i64::from(pct) + 50) / 100;
+    i32::try_from(scaled).unwrap_or(24).clamp(11, 24)
+}
+
+/// T59: WCAG 2.x contrast ratio between two sRGB colors (1.0–21.0).
+pub fn wcag_contrast_ratio(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> f64 {
+    fn luminance(rgb: (u8, u8, u8)) -> f64 {
+        let channel = |v: u8| {
+            let c = f64::from(v) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(rgb.0) + 0.7152 * channel(rgb.1) + 0.0722 * channel(rgb.2)
+    }
+    let (a, b) = (luminance(fg), luminance(bg));
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// T59: Breeze light/dark bubble token pairs `(mode, text, bubble)`
+/// mirroring `MessageBackground.qml` (own = tint(bg, positive, 0.2),
+/// other = alternateBackground). Text must clear WCAG AA 4.5:1.
+pub const BUBBLE_TOKEN_PAIRS: [(&str, (u8, u8, u8), (u8, u8, u8)); 4] = [
+    ("light-own", (0x23, 0x26, 0x29), (0xd2, 0xe8, 0xd8)),
+    ("light-other", (0x23, 0x26, 0x29), (0xef, 0xf0, 0xf1)),
+    ("dark-own", (0xef, 0xf0, 0xf1), (0x24, 0x41, 0x34)),
+    ("dark-other", (0xef, 0xf0, 0xf1), (0x31, 0x36, 0x3b)),
+];
+
 pub fn store_font_zoom_percent(conn: &Connection, v: i32) -> bool {
     conn.execute(
         "INSERT INTO settings_kv(key, value) VALUES(?1, ?2) \
@@ -712,6 +748,11 @@ impl qobject::AppController {
         };
         if cur_state != c.state {
             self.as_mut().set_state(QString::from(c.state));
+            // T59: tray connection state follows the session state.
+            crate::desktop::tray::set_connection(crate::desktop::tray::tray_connection_for(
+                c.state,
+                c.notice_seq > 0,
+            ));
         }
         if cur_side != side {
             self.as_mut().set_qr_side(side);
@@ -1623,6 +1664,19 @@ mod tests {
         assert_eq!(load_font_zoom_percent(&conn), 200);
         assert!(store_font_zoom_percent(&conn, 1));
         assert_eq!(load_font_zoom_percent(&conn), 50);
+    }
+
+    #[test]
+    fn t59_font_pixel_size_and_bubble_contrast() {
+        assert_eq!(font_pixel_size_for_zoom(100, 13), 13);
+        assert_eq!(font_pixel_size_for_zoom(150, 13), 20);
+        assert_eq!(font_pixel_size_for_zoom(200, 13), 24);
+        assert_eq!(font_pixel_size_for_zoom(50, 13), 11);
+        for (mode, fg, bg) in BUBBLE_TOKEN_PAIRS {
+            let ratio = wcag_contrast_ratio(fg, bg);
+            assert!(ratio >= 4.5, "T59: {mode} contrast {ratio:.2} must be >= 4.5");
+        }
+        assert!((wcag_contrast_ratio((0, 0, 0), (255, 255, 255)) - 21.0).abs() < 0.01);
     }
 
     #[test]

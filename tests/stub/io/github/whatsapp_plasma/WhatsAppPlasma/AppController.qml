@@ -27,6 +27,8 @@ QtObject {
     property var pairIssuedAtMs: 0
     property bool canSend: true
     property var calls: []
+    property int font_zoom_percent: 100
+    function applyFontZoomPercent(p) { calls.push(["applyFontZoomPercent", p]); font_zoom_percent = p; }
 
     function startCodePairing(phone) { calls.push(["startCodePairing", phone]); }
     function startQrPairing() { calls.push(["startQrPairing"]); }

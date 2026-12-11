@@ -207,8 +207,13 @@ Kirigami.Page {
     function selectSection(section) {
         // T42: remember the open conversation before leaving, persist
         // the destination, and restore on return to a list section.
-        if (section !== ready.currentSection)
+        if (section !== ready.currentSection) {
             ready.saveSectionState();
+            // T60: switching sections auto-relocks per-session unlocks.
+            const lm = ready.findByObjectName(ready.listPage, "chatModel");
+            if (lm && typeof lm.relockAllChats === "function")
+                lm.relockAllChats();
+        }
         ready.persistSection(section);
         // Starred is a right-pane view over the live list, not a section
         // that replaces it (the star button must never empty the chats).
@@ -805,6 +810,7 @@ Kirigami.Page {
             "general": generalSettingsComp,
             "account": accountSettingsComp,
             "notifications": notificationsSettingsComp,
+            "appearance": appearanceSettingsComp,
             "privacy": privacySettingsComp,
             "storage": storageSettingsComp,
             "about": aboutSettingsComp,
@@ -825,6 +831,12 @@ Kirigami.Page {
     Component {
         id: accountSettingsComp
         Settings.AccountPage {
+        }
+    }
+
+    Component {
+        id: appearanceSettingsComp
+        Settings.AppearancePage {
         }
     }
 

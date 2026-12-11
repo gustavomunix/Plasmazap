@@ -44,6 +44,12 @@ FormCard.FormCardPage {
             Accessible.name: i18nc("@info:accessibility", "Account settings")
         }
         SettingsRow {
+            pageName: "appearance"
+            text: i18nc("@action:button", "Appearance")
+            icon.name: "preferences-desktop-theme"
+            Accessible.name: i18nc("@info:accessibility", "Appearance settings")
+        }
+        SettingsRow {
             pageName: "notifications"
             text: i18nc("@action:button", "Notifications")
             icon.name: "preferences-desktop-notification"

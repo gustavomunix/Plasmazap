@@ -33,6 +33,10 @@ Item {
     property color ownBubbleColor: Qt.tint(Kirigami.Theme.backgroundColor, Qt.rgba(Kirigami.Theme.positiveTextColor.r, Kirigami.Theme.positiveTextColor.g, Kirigami.Theme.positiveTextColor.b, 0.2))
     property color otherBubbleColor: Kirigami.Theme.alternateBackgroundColor
     property color color: root.isOwn ? root.ownBubbleColor : root.otherBubbleColor
+    // T59: text tokens paired with the bubble tokens (WCAG AA tested
+    // in bridge::app_controller BUBBLE_TOKEN_PAIRS, both modes).
+    property color ownTextColor: Kirigami.Theme.textColor
+    property color otherTextColor: Kirigami.Theme.textColor
 
     Shape {
         id: tailShape

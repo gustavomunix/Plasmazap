@@ -16,6 +16,7 @@ namespace {
 KStatusNotifierItem *s_item = nullptr;
 QString s_appId;
 int s_unread = 0;
+int s_connection = 0; // T59: 0 connected, 1 offline, 2 needs attention
 QAction *s_toggle = nullptr;
 
 QIcon base_app_icon()
@@ -34,6 +35,15 @@ void refresh_icon()
     if (!s_item) {
         return;
     }
+    // T59: connection state first — offline hides the item (Passive)
+    // and clears the subtitle (shown=0); attention uses the SNI
+    // NeedsAttention status so the shell pulses the icon.
+    if (s_connection == 1) {
+        s_item->setStatus(KStatusNotifierItem::Passive);
+        s_item->setToolTipSubTitle(QString());
+        return;
+    }
+    s_item->setStatus(s_connection == 2 ? KStatusNotifierItem::NeedsAttention : KStatusNotifierItem::Active);
     if (s_unread <= 0) {
         // F4: the qrc-first base icon always wins; a theme icon exists
         // on most systems (stale installed copies included) and must
@@ -140,6 +150,12 @@ bool wap_install_tray(QQmlApplicationEngine &engine, const QString &appId, const
     refresh_icon();
     window->setProperty("trayActive", true);
     return true;
+}
+
+extern "C" void wap_tray_set_connection_c(int state)
+{
+    s_connection = state;
+    refresh_icon();
 }
 
 extern "C" void wap_tray_set_unread_c(int count)
