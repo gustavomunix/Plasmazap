@@ -1684,6 +1684,32 @@ pub fn global_search_json(
     .to_string()
 }
 
+/// T56 correction: pinned panel JSON (`[{chat,id,snippet,sender,ts}]`,
+/// same shape as search hits so the overlay jumps identically). Rows
+/// come from the store `pinned_messages` (30-day cap at `now_ts`);
+/// locked chats are dropped like in `search_hits`.
+pub fn pinned_json(conn: &Connection, limit: i64, now_ts: i64) -> String {
+    let is_locked = |jid: &str| -> bool {
+        conn.query_row("SELECT locked FROM chats WHERE jid = ?1", [jid], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+            != 0
+    };
+    let rows = messages::pinned_messages(conn, limit.clamp(1, 200), now_ts);
+    serde_json::json!(
+        rows.iter()
+            .filter(|r| !is_locked(&r.chat))
+            .map(|r| serde_json::json!({
+                "chat": r.chat, "id": r.id, "snippet": r.body,
+                "sender": crate::store::names::resolve_sender_name(conn, &r.sender),
+                "ts": r.ts,
+            }))
+            .collect::<Vec<_>>()
+    )
+    .to_string()
+}
+
 /// T56: global gallery JSON (`[{msgId,chat,kind,mediaUrl,caption,senderName,tsMs}]`).
 pub fn global_media_json(conn: &Connection, filter: &str, limit: i64) -> String {
     let rows = messages::global_media_messages(conn, messages::MediaFilter::parse(filter), limit);
@@ -2281,6 +2307,10 @@ pub mod qobject {
             has_media: bool,
             limit: i32,
         ) -> QString;
+        /// T56 correction: pinned panel JSON (`[]` without a db).
+        #[qinvokable]
+        #[cxx_name = "globalPinned"]
+        fn global_pinned(self: Pin<&mut MessageModel>, limit: i32) -> QString;
         /// T56: global media gallery JSON (`[]` without a db).
         #[qinvokable]
         #[cxx_name = "globalMedia"]
@@ -3310,6 +3340,19 @@ impl qobject::MessageModel {
             )
             .as_str(),
         )
+    }
+
+    fn global_pinned(mut self: Pin<&mut Self>, limit: i32) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        let conn: &Connection = unsafe { &*ptr };
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        QString::from(pinned_json(conn, i64::from(limit), now_ts).as_str())
     }
 
     fn global_media(mut self: Pin<&mut Self>, filter: &QString, limit: i32) -> QString {
@@ -5162,6 +5205,50 @@ mod tests {
             serde_json::from_str(&chat_links_json(&conn, CHAT, 50)).unwrap();
         assert_eq!(links.as_array().unwrap().len(), 1);
         assert_eq!(links[0]["link"], "https://example.com/page");
+    }
+
+    #[test]
+    fn t56_pinned_json_lists_fresh_pins_and_hides_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::chats::upsert_chat(
+            &conn,
+            &crate::store::chats::ChatRow {
+                jid: CHAT.into(),
+                ..Default::default()
+            },
+        );
+        assert!(messages::upsert_message(&conn, &msg("p1", 5)));
+        assert!(messages::upsert_message(&conn, &msg("p2", 6)));
+        assert!(messages::set_message_pinned(
+            &conn,
+            CHAT,
+            "p1",
+            true,
+            1_700_000_000
+        ));
+        let pinned: serde_json::Value =
+            serde_json::from_str(&pinned_json(&conn, 50, 1_700_000_100)).unwrap();
+        assert_eq!(pinned.as_array().unwrap().len(), 1);
+        assert_eq!(pinned[0]["chat"], CHAT);
+        assert_eq!(pinned[0]["id"], "p1");
+        assert_eq!(pinned[0]["snippet"], "body p1");
+        // Expired pin (older than the 30-day cap at `now`) never lists.
+        assert!(messages::set_message_pinned(&conn, CHAT, "p2", true, 100));
+        let pinned: serde_json::Value =
+            serde_json::from_str(&pinned_json(&conn, 50, 1_700_000_100)).unwrap();
+        assert_eq!(pinned.as_array().unwrap().len(), 1);
+        // Locked chats never leak pinned rows (same rule as search hits).
+        assert!(
+            conn.execute(
+                "UPDATE chats SET locked = 1 WHERE jid = ?1",
+                rusqlite::params![CHAT]
+            )
+            .is_ok()
+        );
+        let pinned: serde_json::Value =
+            serde_json::from_str(&pinned_json(&conn, 50, 1_700_000_100)).unwrap();
+        assert_eq!(pinned.as_array().unwrap().len(), 0);
     }
 
     #[test]

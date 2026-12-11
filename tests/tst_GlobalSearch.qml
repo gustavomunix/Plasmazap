@@ -66,6 +66,23 @@ TestCase {
         win.destroy();
     }
 
+    function test_pinned_panel_jumps() {
+        const win = overlayComponent.createObject(null);
+        verify(win !== null, "overlay window failed");
+        wait(80);
+        const signals = [];
+        win.overlay.hitActivated.connect(function(chat, id) { signals.push([chat, id]); });
+        win.overlay.open();
+        wait(50);
+        verify(win.overlay.pinnedCount === 1, "expected 1 pinned, got: " + win.overlay.pinnedCount);
+        const list = findDeep(win.overlay, function(it) { return it.objectName === "globalSearchPinned"; });
+        verify(list !== null && list.visible === true, "pinned panel must be visible with empty query");
+        win.overlay.activatePinned(0);
+        verify(signals.length === 1 && signals[0][0] === "a@s.whatsapp.net" && signals[0][1] === "p1",
+               "activatePinned must jump by (chat,id), got: " + JSON.stringify(signals));
+        win.destroy();
+    }
+
     function test_media_filter_hides_images() {
         const win = mediaComponent.createObject(null);
         verify(win !== null, "MediaPage window failed");

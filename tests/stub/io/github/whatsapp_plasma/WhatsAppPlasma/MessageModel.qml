@@ -77,6 +77,12 @@ ListModel {
         });
         return JSON.stringify(query === "" ? [] : hits);
     }
+    function globalPinned(limit) {
+        calls.push(["globalPinned", limit]);
+        return JSON.stringify([
+            { chat: "a@s.whatsapp.net", id: "p1", snippet: "pinned hello", sender: "Ana", ts: 1700000000 }
+        ]);
+    }
     function globalMedia(filter, limit) {
         calls.push(["globalMedia", filter, limit]);
         const all = [

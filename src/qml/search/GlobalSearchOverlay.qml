@@ -19,8 +19,10 @@ Item {
     signal hitActivated(string chatJid, string msgId)
 
     property var hits: []
+    property var pinned: []
     property bool mediaOnly: false
     readonly property int hitCount: overlay.hits.length
+    readonly property int pinnedCount: overlay.pinned.length
 
     MessageModel {
         id: searchModel
@@ -29,7 +31,29 @@ Item {
 
     function open() {
         overlay.visible = true;
+        overlay.loadPinned();
         searchField.forceActiveFocus();
+    }
+
+    // T56 correction: pinned panel (store pinned_messages via the
+    // bridge) beside the starred list; refreshes on open.
+    function loadPinned() {
+        overlay.pinned = [];
+        if (typeof searchModel.globalPinned !== "function")
+            return;
+        try {
+            overlay.pinned = JSON.parse(searchModel.globalPinned(50) || "[]");
+        } catch (e) {
+            overlay.pinned = [];
+        }
+    }
+
+    function activatePinned(index) {
+        if (index < 0 || index >= overlay.pinned.length)
+            return;
+        const hit = overlay.pinned[index];
+        overlay.close();
+        overlay.hitActivated(hit.chat, hit.id);
     }
 
     function close() {
@@ -122,6 +146,30 @@ Item {
                 width: ListView.view.width
                 text: modelData.snippet ?? ""
                 onClicked: overlay.activateHit(index)
+            }
+        }
+
+        Kirigami.Heading {
+            Layout.fillWidth: true
+            level: 3
+            visible: overlay.pinnedCount > 0 && searchField.text.trim() === ""
+            text: i18nc("@title:group", "Pinned messages")
+        }
+
+        ListView {
+            id: pinnedList
+            objectName: "globalSearchPinned"
+            Layout.fillWidth: true
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 8
+            visible: overlay.pinnedCount > 0 && searchField.text.trim() === ""
+            clip: true
+            model: overlay.pinned
+            delegate: QQC2.ItemDelegate {
+                required property var modelData
+                required property int index
+                width: ListView.view.width
+                text: modelData.snippet ?? ""
+                onClicked: overlay.activatePinned(index)
             }
         }
 
