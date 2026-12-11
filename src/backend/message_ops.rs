@@ -1025,4 +1025,23 @@ mod tests {
         assert!(row.view_once);
         assert_eq!(row.content_blob, Some(blob));
     }
+
+    /// W4 edge (T20): `can_edit` boundary — 14:59 (899s) inside the
+    /// 15-minute window is editable; exactly 15:00 (900s) is refused.
+    #[test]
+    fn can_edit_boundary_1459_ok_1500_refused() {
+        let row = MessageRow {
+            from_me: true,
+            kind: "text".to_string(),
+            status: "sent".to_string(),
+            ts: 10_000,
+            ..MessageRow::default()
+        };
+        assert!(can_edit(&row, 10_000));
+        assert!(can_edit(&row, 10_000 + 899), "14:59 must be editable");
+        assert!(!can_edit(&row, 10_000 + 900), "15:00 must be refused");
+        assert!(!can_edit(&row, 10_000 + 901));
+        // Before the message existed is never editable either.
+        assert!(!can_edit(&row, 9_999));
+    }
 }
