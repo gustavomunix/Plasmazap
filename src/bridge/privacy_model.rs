@@ -46,6 +46,38 @@ pub struct BlocklistView {
 pub struct PrivacyState {
     rows: Vec<BlocklistView>,
     settings: Vec<(String, String)>,
+    /// T38: a full reload landed (distinguishes "never fetched" and
+    /// "server did not send this category" from an empty value).
+    loaded: bool,
+}
+
+/// T38: crate-proved value list for a privacy category (spike S1:
+/// `PrivacyCategory::is_valid_value`); empty for unknown categories
+/// so combos never offer a value the crate would ignore.
+pub fn valid_privacy_values(category: &str) -> Vec<String> {
+    use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+    let cat = PrivacyCategory::from(category);
+    if matches!(cat, PrivacyCategory::Other(_)) {
+        return Vec::new();
+    }
+    [
+        "all",
+        "contacts",
+        "none",
+        "contact_blacklist",
+        "match_last_seen",
+        "known",
+        "off",
+        "on_standard",
+    ]
+    .into_iter()
+    .filter(|v| cat.is_valid_value(&PrivacyValue::from(*v)))
+    .map(str::to_string)
+    .collect()
+}
+
+pub fn is_valid_privacy_combo(category: &str, value: &str) -> bool {
+    valid_privacy_values(category).iter().any(|v| v == value)
 }
 
 impl PrivacyState {
@@ -93,11 +125,28 @@ impl PrivacyState {
         rows.sort_by_key(|r| r.name.to_lowercase());
         self.rows = rows;
         self.settings = privacy::privacy_all(conn);
+        self.loaded = true;
     }
 
     pub fn clear(&mut self) {
         self.rows.clear();
         self.settings.clear();
+        self.loaded = false;
+    }
+
+    /// T38: `"ok"` when the category has a cached server value,
+    /// `"unavailable"` when never fetched or absent from the map —
+    /// an honest unknown, never masquerading as an empty value.
+    pub fn setting_state(&self, category: &str) -> &'static str {
+        if self.loaded && self.settings.iter().any(|(c, _)| c == category) {
+            "ok"
+        } else {
+            "unavailable"
+        }
+    }
+
+    pub fn setting_available(&self, category: &str) -> bool {
+        self.setting_state(category) == "ok"
     }
 
     pub fn cell(&self, idx: usize, role: i32) -> Cell {
@@ -183,6 +232,15 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setting"]
         fn setting(self: Pin<&mut PrivacyModel>, category: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "settingState"]
+        fn setting_state(self: Pin<&mut PrivacyModel>, category: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "settingAvailable"]
+        fn setting_available(self: Pin<&mut PrivacyModel>, category: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "validValues"]
+        fn valid_values(self: Pin<&mut PrivacyModel>, category: &QString) -> QString;
         #[qinvokable]
         #[cxx_name = "block"]
         fn block(self: Pin<&mut PrivacyModel>, jid: &QString);
@@ -382,6 +440,33 @@ impl qobject::PrivacyModel {
         )
     }
 
+    fn setting_state(mut self: Pin<&mut Self>, category: &QString) -> QString {
+        self.as_mut().flush_backlog();
+        QString::from(
+            self.as_ref()
+                .rust()
+                .state
+                .setting_state(&category.to_string()),
+        )
+    }
+
+    fn setting_available(mut self: Pin<&mut Self>, category: &QString) -> bool {
+        self.as_mut().flush_backlog();
+        self.as_ref()
+            .rust()
+            .state
+            .setting_available(&category.to_string())
+    }
+
+    fn valid_values(self: Pin<&mut Self>, category: &QString) -> QString {
+        let _ = self;
+        QString::from(
+            valid_privacy_values(&category.to_string())
+                .join(",")
+                .as_str(),
+        )
+    }
+
     fn block(self: Pin<&mut Self>, jid: &QString) {
         let _ = self;
         hub().send(Command::BlockUser {
@@ -480,7 +565,10 @@ impl cxx_qt::Initialize for qobject::PrivacyModel {
 
 #[cfg(test)]
 mod tests {
-    use super::{PrivacyState, ROLE_AVATAR_URL, ROLE_BLOCKED_TS_MS, ROLE_JID, ROLE_NAME};
+    use super::{
+        PrivacyState, ROLE_AVATAR_URL, ROLE_BLOCKED_TS_MS, ROLE_JID, ROLE_NAME,
+        is_valid_privacy_combo, valid_privacy_values,
+    };
     use crate::bridge::chat_list_model::Cell;
     use crate::store::contacts::{ContactRow, upsert_contact};
 
@@ -523,5 +611,32 @@ mod tests {
         assert_eq!(s.setting("last"), "contacts");
         assert_eq!(s.setting("online"), "");
         assert_eq!(s.settings(), [("last".to_string(), "contacts".to_string())]);
+    }
+    #[test]
+    fn t38_unavailable_is_not_an_empty_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::privacy::set_privacy(&conn, "last", "contacts").unwrap();
+        let mut s = PrivacyState::new();
+        // Never loaded: honest unavailable, not a blank combo value.
+        assert_eq!(s.setting_state("last"), "unavailable");
+        s.replace(&conn);
+        assert_eq!(s.setting_state("last"), "ok");
+        assert_eq!(s.setting("last"), "contacts");
+        // Loaded but the server never sent `online`: still unavailable.
+        assert_eq!(s.setting_state("online"), "unavailable");
+    }
+
+    #[test]
+    fn t38_valid_values_are_the_crates_not_the_pages() {
+        // `messages` exists (S1) with all|contacts only; blacklist is
+        // never valid there or on `calladd`.
+        assert_eq!(valid_privacy_values("messages"), ["all", "contacts"]);
+        assert!(!valid_privacy_values("calladd").contains(&"contact_blacklist".to_string()));
+        assert!(valid_privacy_values("last").contains(&"contact_blacklist".to_string()));
+        assert_eq!(valid_privacy_values("readreceipts"), ["all", "none"]);
+        assert!(valid_privacy_values("bogus").is_empty());
+        assert!(!is_valid_privacy_combo("messages", "contact_blacklist"));
+        assert!(is_valid_privacy_combo("last", "contact_blacklist"));
     }
 }

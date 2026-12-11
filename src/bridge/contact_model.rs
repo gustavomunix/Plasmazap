@@ -23,6 +23,16 @@ use crate::store::{CachedConn, chats};
 pub const ROLE_JID: i32 = 256;
 pub const ROLE_NAME: i32 = 257;
 pub const ROLE_ABOUT: i32 = 258;
+/// T38: peer's Meta username (`""` = unknown).
+pub const ROLE_USERNAME: i32 = 259;
+/// T38: real cached avatar (`file://` URL, empty when none).
+pub const ROLE_AVATAR_URL: i32 = 260;
+/// T38: business identity present (business name or profile).
+pub const ROLE_IS_BUSINESS: i32 = 261;
+/// T38: business display name.
+pub const ROLE_BUSINESS_NAME: i32 = 262;
+/// T38: a cached business profile row exists.
+pub const ROLE_HAS_BUSINESS_PROFILE: i32 = 263;
 
 /// Plain-data contact row, sorted by display name (case-insensitive).
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +40,46 @@ pub struct ContactView {
     pub jid: String,
     pub name: String,
     pub about: String,
+    pub username: String,
+    pub avatar_url: String,
+    pub business_name: String,
+    pub is_business: bool,
+    pub has_business_profile: bool,
+}
+
+/// T38: media/link/document rows of one chat for the info drawer
+/// (JSON `[{id, kind, mediaId, ts}]`, newest first). `kind_filter`
+/// empty lists every media kind; results never cross chats.
+pub fn chat_media_json(conn: &Connection, jid: &str, kind_filter: &str) -> String {
+    let canon = chats::resolve_canonical(conn, jid);
+    let (sql, params): (String, Vec<String>) = if kind_filter.is_empty() {
+        (
+            "SELECT id, kind, COALESCE(media_id,''), ts FROM messages              WHERE chat = ?1 AND media_id IS NOT NULL ORDER BY ts DESC, rowid DESC LIMIT 200"
+                .to_string(),
+            vec![canon],
+        )
+    } else {
+        (
+            "SELECT id, kind, COALESCE(media_id,''), ts FROM messages              WHERE chat = ?1 AND media_id IS NOT NULL AND kind = ?2 ORDER BY ts DESC, rowid DESC LIMIT 200"
+                .to_string(),
+            vec![canon, kind_filter.to_string()],
+        )
+    };
+    let items: Vec<serde_json::Value> = conn
+        .prepare_cached(&sql)
+        .and_then(|mut q| {
+            q.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "kind": r.get::<_, String>(1)?,
+                    "mediaId": r.get::<_, String>(2)?,
+                    "ts": r.get::<_, i64>(3)?,
+                }))
+            })
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        })
+        .unwrap_or_default();
+    serde_json::Value::Array(items).to_string()
 }
 
 impl ContactView {
@@ -87,7 +137,10 @@ impl ContactState {
 
     fn read_all(conn: &Connection) -> Vec<ContactView> {
         let mut rows = conn
-            .prepare("SELECT jid, push_name, saved_name, about FROM contacts")
+            .prepare(
+                "SELECT jid, push_name, saved_name, about, \
+                 COALESCE(username,''), COALESCE(business_name,'') FROM contacts",
+            )
             .and_then(|mut q| {
                 q.query_map([], |r| {
                     Ok((
@@ -95,16 +148,39 @@ impl ContactState {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()
             })
             .unwrap_or_default()
             .into_iter()
-            .map(|(jid, push, saved, about)| ContactView {
-                name: ContactView::display_name(&saved, &push, &jid),
-                jid,
-                about,
+            .map(|(jid, push, saved, about, username, business_name)| {
+                let canon = chats::resolve_canonical(conn, &jid);
+                let mut avatar = crate::store::avatars::avatar_url_for(
+                    conn,
+                    crate::store::avatars::AvatarOwner::Contact,
+                    &canon,
+                );
+                if avatar.is_empty() {
+                    avatar = crate::store::avatars::avatar_url_for(
+                        conn,
+                        crate::store::avatars::AvatarOwner::Chat,
+                        &canon,
+                    );
+                }
+                let has_profile = crate::store::business::get_profile(conn, &canon).is_some();
+                ContactView {
+                    name: ContactView::display_name(&saved, &push, &jid),
+                    jid,
+                    about,
+                    username,
+                    avatar_url: avatar,
+                    is_business: has_profile || !business_name.trim().is_empty(),
+                    business_name,
+                    has_business_profile: has_profile,
+                }
             })
             .collect::<Vec<_>>();
         rows.sort_by_key(|a| a.name.to_lowercase());
@@ -224,6 +300,11 @@ impl ContactState {
             ROLE_JID => Cell::Text(r.jid.clone()),
             ROLE_NAME => Cell::Text(r.name.clone()),
             ROLE_ABOUT => Cell::Text(r.about.clone()),
+            ROLE_USERNAME => Cell::Text(r.username.clone()),
+            ROLE_AVATAR_URL => Cell::Text(r.avatar_url.clone()),
+            ROLE_IS_BUSINESS => Cell::Bool(r.is_business),
+            ROLE_BUSINESS_NAME => Cell::Text(r.business_name.clone()),
+            ROLE_HAS_BUSINESS_PROFILE => Cell::Bool(r.has_business_profile),
             _ => Cell::Text(String::new()),
         }
     }
@@ -315,6 +396,10 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "search"]
         fn search(self: Pin<&mut ContactModel>, query: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "chatMedia"]
+        fn chat_media(self: Pin<&mut ContactModel>, jid: &QString, kind: &QString) -> QString;
 
         #[qsignal]
         #[cxx_name = "searchDone"]
@@ -529,6 +614,16 @@ impl qobject::ContactModel {
         self.as_mut().flush_backlog();
     }
 
+    fn chat_media(mut self: Pin<&mut Self>, jid: &QString, kind: &QString) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        // SAFETY: same cached-handle contract as `open_database`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&chat_media_json(conn, &jid.to_string(), &kind.to_string()))
+    }
+
     fn search(mut self: Pin<&mut Self>, query: &QString) {
         let query = query.to_string();
         self.as_mut().rust_mut().state.set_filter(&query);
@@ -562,6 +657,14 @@ impl qobject::ContactModel {
         h.insert(ROLE_JID, QByteArray::from("jid"));
         h.insert(ROLE_NAME, QByteArray::from("displayName"));
         h.insert(ROLE_ABOUT, QByteArray::from("about"));
+        h.insert(ROLE_USERNAME, QByteArray::from("username"));
+        h.insert(ROLE_AVATAR_URL, QByteArray::from("avatarUrl"));
+        h.insert(ROLE_IS_BUSINESS, QByteArray::from("isBusiness"));
+        h.insert(ROLE_BUSINESS_NAME, QByteArray::from("businessName"));
+        h.insert(
+            ROLE_HAS_BUSINESS_PROFILE,
+            QByteArray::from("hasBusinessProfile"),
+        );
         h
     }
 }
@@ -743,5 +846,108 @@ mod tests {
             s.plan_change(&conn, "ghost@x"),
             ContactPlan::Missing
         ));
+    }
+    #[test]
+    fn t38_contact_roles_username_avatar_business() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        contacts::upsert_contact(
+            &conn,
+            &ContactRow {
+                jid: "biz@s.whatsapp.net".into(),
+                saved_name: "Shop".into(),
+                business_name: "Shop LLC".into(),
+                username: "shopuser".into(),
+                ..ContactRow::default()
+            },
+        );
+        let media = dir.path().join("media");
+        let path =
+            crate::store::avatars::write_avatar(&media, "biz@s.whatsapp.net", "pic1", b"\xff\xd8s")
+                .unwrap();
+        crate::store::avatars::record_avatar(
+            &conn,
+            crate::store::avatars::AvatarOwner::Contact,
+            "biz@s.whatsapp.net",
+            "pic1",
+            &path,
+        );
+        crate::store::business::upsert_business_profile(
+            &conn,
+            &crate::store::business::BusinessProfileRow {
+                jid: "biz@s.whatsapp.net".into(),
+                name: "Shop LLC".into(),
+                description: "things".into(),
+                cover_id: None,
+            },
+        );
+        let mut s = ContactState::new();
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 1);
+        assert!(matches!(s.cell(0, ROLE_USERNAME, ), Cell::Text(ref v) if v == "shopuser"));
+        let avatar = s.cell(0, ROLE_AVATAR_URL);
+        assert!(
+            matches!(&avatar, Cell::Text(v) if v.starts_with("file://")),
+            "{avatar:?}"
+        );
+        assert!(matches!(s.cell(0, ROLE_IS_BUSINESS,), Cell::Bool(true)));
+        assert!(matches!(s.cell(0, ROLE_BUSINESS_NAME, ), Cell::Text(ref v) if v == "Shop LLC"));
+        assert!(matches!(
+            s.cell(0, ROLE_HAS_BUSINESS_PROFILE,),
+            Cell::Bool(true)
+        ));
+    }
+
+    #[test]
+    fn t38_chat_media_query_only_chat_and_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let msg =
+            |chat: &str, id: &str, kind: &str, media: &str| crate::store::messages::MessageRow {
+                chat: chat.into(),
+                id: id.into(),
+                sender: "peer@s.whatsapp.net".into(),
+                ts: 10,
+                kind: kind.into(),
+                body: String::new(),
+                media_id: Some(media.into()),
+                ..Default::default()
+            };
+        crate::store::chats::upsert_chat(
+            &conn,
+            &crate::store::chats::ChatRow {
+                jid: "a@s.whatsapp.net".into(),
+                ..Default::default()
+            },
+        );
+        crate::store::chats::upsert_chat(
+            &conn,
+            &crate::store::chats::ChatRow {
+                jid: "b@s.whatsapp.net".into(),
+                ..Default::default()
+            },
+        );
+        crate::store::messages::upsert_message(
+            &conn,
+            &msg("a@s.whatsapp.net", "m1", "image", "img-a"),
+        );
+        crate::store::messages::upsert_message(
+            &conn,
+            &msg("a@s.whatsapp.net", "m2", "video", "vid-a"),
+        );
+        crate::store::messages::upsert_message(
+            &conn,
+            &msg("b@s.whatsapp.net", "m3", "image", "img-b"),
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&chat_media_json(&conn, "a@s.whatsapp.net", "image")).unwrap();
+        let ids: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["m1"]);
+        assert_eq!(v[0]["mediaId"], "img-a");
     }
 }
