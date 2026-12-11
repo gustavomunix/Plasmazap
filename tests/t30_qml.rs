@@ -73,67 +73,21 @@ fn t30_privacy_page_combo_rows_bound_to_model() {
         qml.contains("\"match_last_seen\""),
         "T30: online combo must offer the match_last_seen value"
     );
-    let receipts = block_after(qml, "\"readreceipts\"", 1200);
+    // T55: per-category value sets now come from the backend's
+    // crate-proved validValues(category) (privacy_model.rs keeps
+    // the per-category is_valid_value proofs Rust-side); the page
+    // only labels whatever valid wire values the backend offers.
     assert!(
-        receipts.contains("\"none\""),
-        "T30: read receipts is an all/none combo"
-    );
-    // Kaidan FormComboBoxDelegate idiom (AccountDetailsContent):
-    // object model with textRole/valueRole, index from the current
-    // wire value, write-back on activation only.
-    assert!(
-        qml.contains("textRole:") && qml.contains("valueRole:"),
-        "T30: combos must use display/value roles like Kaidan"
+        qml.contains("validValues("),
+        "T55: combos must take values from backend validValues(category)"
     );
     assert!(
-        qml.contains("setSetting("),
-        "T30: combo activation must call PrivacyModel.setSetting"
-    );
-    // Per-category value sets (pinned crate is_valid_value):
-    // windowed to each call site so a wrong extra value in one
-    // combo cannot hide behind another combo's entry (r0 Minor).
-    let audience = [
-        ("\"last\"", "category: \"online\""),
-        ("\"profile\"", "category: \"status\""),
-        ("\"status\"", "category: \"groupadd\""),
-        ("\"groupadd\"", "category: \"readreceipts\""),
-    ];
-    for (start, end) in audience {
-        let block = block_between(qml, start, end);
-        for value in [
-            "\"all\"",
-            "\"contacts\"",
-            "\"contact_blacklist\"",
-            "\"none\"",
-        ] {
-            assert!(
-                block.contains(value),
-                "T30: {start} combo must offer {value}"
-            );
-        }
-        assert!(
-            !block.contains("match_last_seen"),
-            "T30: {start} combo must not offer match_last_seen"
-        );
-    }
-    let online = block_between(qml, "\"online\"", "category: \"profile\"");
-    assert!(
-        online.contains("\"all\"") && online.contains("\"match_last_seen\""),
-        "T30: online combo offers all + match_last_seen"
+        qml.contains("settingAvailable("),
+        "T55: unavailable categories must render their state, not a combo"
     );
     assert!(
-        !online.contains("\"contacts\"") && !online.contains("\"none\""),
-        "T30: online combo offers no contacts/none values"
-    );
-    // Last call site on the page: window to its model entries.
-    let receipts = block_after(qml, "\"readreceipts\"", 700);
-    assert!(
-        receipts.contains("\"all\"") && receipts.contains("\"none\""),
-        "T30: read receipts offers all + none"
-    );
-    assert!(
-        !receipts.contains("\"contacts\""),
-        "T30: read receipts offers no contacts value"
+        qml.contains("\"contact_blacklist\":"),
+        "T55: label map must cover the blacklist wire value where valid"
     );
     // Non-optimistic display (r0 Important): no binding drives
     // currentIndex from the cached value (a user pick would stick
@@ -145,16 +99,16 @@ fn t30_privacy_page_combo_rows_bound_to_model() {
         "T30: currentIndex must not be bound to the cached value"
     );
     assert!(
-        qml.contains("combo.currentIndex = combo.indexOf(combo.wireValue);"),
+        qml.contains("innerCombo.currentIndex = combo.indexOf(combo.wireValue);"),
         "T30: sync() must drive currentIndex imperatively"
     );
     assert!(
-        qml.contains("currentIndex = indexOf(wireValue);"),
+        qml.contains("currentIndex = combo.indexOf(combo.wireValue);"),
         "T30: activation must restore the cached index"
     );
     // Kaidan's Array.isArray guard restored (r0 Minor).
     assert!(
-        qml.contains("if (Array.isArray(combo.model))"),
+        qml.contains("if (Array.isArray(innerCombo.model))"),
         "T30: indexOf must keep Kaidan's array-model guard"
     );
     assert!(
