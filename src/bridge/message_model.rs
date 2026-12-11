@@ -569,9 +569,7 @@ fn own_id_for(conn: &Connection) -> String {
     )
     .map(|(pn, lid)| {
         let raw = if pn.is_empty() { lid } else { pn };
-        if raw.contains('@') {
-            raw
-        } else if raw.is_empty() {
+        if raw.contains('@') || raw.is_empty() {
             raw
         } else {
             format!("{raw}@s.whatsapp.net")
@@ -918,97 +916,6 @@ impl MessageState {
         let rows = messages::starred_messages(conn, STARRED_LIMIT);
         self.rows = enrich_window(conn, &rows, &mut RowEnrichCache::default());
         self.recompute_breaks();
-    }
-
-    /// Own JID for `rich_data_json_for` stamps (account pn, else lid).
-    fn own_id_for(conn: &Connection) -> String {
-        conn.query_row(
-            "SELECT COALESCE(pn,''), COALESCE(lid,'') FROM account ORDER BY id LIMIT 1",
-            [],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
-        .map(|(pn, lid)| {
-            let raw = if pn.is_empty() { lid } else { pn };
-            if raw.contains('@') {
-                raw
-            } else if raw.is_empty() {
-                raw
-            } else {
-                format!("{raw}@s.whatsapp.net")
-            }
-        })
-        .unwrap_or_default()
-    }
-
-    /// T39 tick icon per receipt status (sent != server_ack, read != played).
-    pub fn tick_icon(status: &str) -> &'static str {
-        match status {
-            "pending" => "clock",
-            "sent" => "single",
-            "server_ack" => "server",
-            "delivered" => "double",
-            "read" => "blue-double",
-            "played" => "blue-double",
-            "failed" => "alert",
-            _ => "none",
-        }
-    }
-
-    /// T39 tick accessible label per receipt status.
-    pub fn tick_label(status: &str) -> &'static str {
-        match status {
-            "pending" => "Sending",
-            "sent" => "Sent",
-            "server_ack" => "Received by server",
-            "delivered" => "Delivered",
-            "read" => "Read",
-            "played" => "Listened",
-            "failed" => "Failed",
-            _ => "",
-        }
-    }
-
-    /// T39 media transfer state for the retry affordance.
-    pub fn media_state_for(status: &str, has_media: bool, media_missing: bool) -> &'static str {
-        if status == "failed" && has_media {
-            "failed"
-        } else if has_media && media_missing {
-            "missing"
-        } else if has_media {
-            "ready"
-        } else {
-            ""
-        }
-    }
-
-    pub const AUDIO_RATES: [i32; 6] = [50, 75, 100, 125, 150, 200];
-    pub const AUDIO_RATE_KEY: &str = "ui.audio_rate_percent";
-
-    pub fn snap_audio_rate(v: i32) -> i32 {
-        *AUDIO_RATES
-            .iter()
-            .min_by_key(|r| (*r - v).abs())
-            .unwrap_or(&100)
-    }
-
-    pub fn load_audio_rate_percent(conn: &Connection) -> i32 {
-        conn.query_row(
-            "SELECT value FROM settings_kv WHERE key = ?1",
-            [AUDIO_RATE_KEY],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|v| v.parse::<i32>().ok())
-        .map(snap_audio_rate)
-        .unwrap_or(100)
-    }
-
-    pub fn store_audio_rate_percent(conn: &Connection, v: i32) -> bool {
-        conn.execute(
-        "INSERT INTO settings_kv(key, value) VALUES(?1, ?2)          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (AUDIO_RATE_KEY, snap_audio_rate(v).to_string()),
-    )
-    .is_ok()
     }
 
     /// Recompute the M-I21 grouping flags over the held window:

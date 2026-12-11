@@ -962,14 +962,13 @@ impl ChatListState {
             .rows
             .iter()
             .position(|r| r.jid == jid || r.canon_jid == jid)
+            && self.rows[idx].typing_kind != kind
         {
-            if self.rows[idx].typing_kind != kind {
-                self.rows[idx].typing_kind = kind.to_string();
-                self.ops.push(ModelOp::DataChanged {
-                    first: idx as i32,
-                    last: idx as i32,
-                });
-            }
+            self.rows[idx].typing_kind = kind.to_string();
+            self.ops.push(ModelOp::DataChanged {
+                first: idx as i32,
+                last: idx as i32,
+            });
         }
     }
 

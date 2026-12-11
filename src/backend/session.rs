@@ -395,7 +395,7 @@ impl LinkDriver for WaLink {
                                 use super::calls::Admission;
                                 match admission {
                                     Admission::Refused => None,
-                                    _ => facade.info(&ic.action.call_id().to_string()),
+                                    _ => facade.info(ic.action.call_id()),
                                 }
                             })
                             .map(|info| call_snapshot_delta(&info))

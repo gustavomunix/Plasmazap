@@ -62,6 +62,7 @@ impl CallsState {
     /// Apply one snapshot; `true` when the overlay should appear
     /// (a live call reached the stage) — the `callStateChanged` signal
     /// fires on every apply, the overlay opens on this edge.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         call_id: &str,
@@ -215,39 +216,39 @@ impl qobject::CallsModel {
         false
     }
 
-    fn send_built(mut self: Pin<&mut Self>, cmd: Option<Command>, refused: &str) -> bool {
+    fn send_built(self: Pin<&mut Self>, cmd: Option<Command>, refused: &str) -> bool {
         match cmd {
             Some(cmd) => send_or_report(hub(), cmd),
             None => self.fail(refused),
         }
     }
 
-    fn place_call(mut self: Pin<&mut Self>, peer: &QString, video: bool) -> bool {
+    fn place_call(self: Pin<&mut Self>, peer: &QString, video: bool) -> bool {
         let cmd = place_call_command(&peer.to_string(), video);
         self.send_built(cmd, "Enter a contact to call.")
     }
 
-    fn accept_call(mut self: Pin<&mut Self>, call_id: &QString) -> bool {
+    fn accept_call(self: Pin<&mut Self>, call_id: &QString) -> bool {
         let cmd = accept_call_command(&call_id.to_string());
         self.send_built(cmd, "No ringing call to answer.")
     }
 
-    fn decline_call(mut self: Pin<&mut Self>, call_id: &QString) -> bool {
+    fn decline_call(self: Pin<&mut Self>, call_id: &QString) -> bool {
         let cmd = decline_call_command(&call_id.to_string());
         self.send_built(cmd, "No ringing call to decline.")
     }
 
-    fn end_call(mut self: Pin<&mut Self>, call_id: &QString) -> bool {
+    fn end_call(self: Pin<&mut Self>, call_id: &QString) -> bool {
         let cmd = end_call_command(&call_id.to_string());
         self.send_built(cmd, "No live call to end.")
     }
 
-    fn apply_muted(mut self: Pin<&mut Self>, call_id: &QString, muted: bool) -> bool {
+    fn apply_muted(self: Pin<&mut Self>, call_id: &QString, muted: bool) -> bool {
         let cmd = set_call_muted_command(&call_id.to_string(), muted);
         self.send_built(cmd, "No live call to mute.")
     }
 
-    fn set_camera(mut self: Pin<&mut Self>, _call_id: &QString, _on: bool) -> bool {
+    fn set_camera(self: Pin<&mut Self>, _call_id: &QString, _on: bool) -> bool {
         // Honest refusal: no camera capture/H.264 bridge exists yet.
         self.fail("Camera is not available yet.")
     }

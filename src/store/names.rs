@@ -340,7 +340,8 @@ pub fn latest_preview(conn: &Connection, chat: &str) -> Option<LatestPreview> {
     // Window covers protocol bursts (call/system/future-type rows) so an older
     // real message still wins the preview; the scan stops at the first
     // displayable row, so wider chats cost one bounded query.
-    let rows: Vec<(String, String, bool, String, bool, String, Option<Vec<u8>>)> = conn
+    type PreviewScanRow = (String, String, bool, String, bool, String, Option<Vec<u8>>);
+    let rows: Vec<PreviewScanRow> = conn
         .prepare_cached(
             "SELECT body, kind, from_me, sender, revoked, status, content_blob FROM messages WHERE chat = ?1
              ORDER BY ts DESC, rowid DESC LIMIT 50",
