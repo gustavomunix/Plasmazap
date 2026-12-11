@@ -268,6 +268,29 @@ pub struct LatestPreview {
     pub text: String,
     pub from_me: bool,
     pub sender: String,
+    /// T37: receipt status/kind of the preview row plus its media
+    /// meta (voice seconds/ptt), parsed from the row blob here so
+    /// bridges never re-query the messages table.
+    pub status: String,
+    pub kind: String,
+    pub seconds: Option<u32>,
+    pub ptt: bool,
+    /// True when the preview text is a real caption/body (not a
+    /// generated media label) — captions win over glyph labels.
+    pub caption: bool,
+}
+
+fn preview_media_meta(blob: Option<&[u8]>) -> (Option<u32>, bool) {
+    let Some(blob) = blob else {
+        return (None, false);
+    };
+    let v: serde_json::Value = serde_json::from_slice(blob).unwrap_or(serde_json::Value::Null);
+    (
+        v.get("seconds")
+            .and_then(|s| s.as_u64())
+            .and_then(|s| u32::try_from(s).ok()),
+        v.get("ptt").and_then(|b| b.as_bool()).unwrap_or(false),
+    )
 }
 
 /// Collapse every whitespace run (newlines, tabs, multi-spaces) to single
@@ -317,14 +340,14 @@ pub fn latest_preview(conn: &Connection, chat: &str) -> Option<LatestPreview> {
     // Window covers protocol bursts (call/system/future-type rows) so an older
     // real message still wins the preview; the scan stops at the first
     // displayable row, so wider chats cost one bounded query.
-    let rows: Vec<(String, String, bool, String, bool)> = conn
+    let rows: Vec<(String, String, bool, String, bool, String, Option<Vec<u8>>)> = conn
         .prepare_cached(
-            "SELECT body, kind, from_me, sender, revoked FROM messages WHERE chat = ?1
+            "SELECT body, kind, from_me, sender, revoked, status, content_blob FROM messages WHERE chat = ?1
              ORDER BY ts DESC, rowid DESC LIMIT 50",
         )
         .ok()?
         .query_map([&canon], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
         })
         .ok()?
         .collect::<Result<_, _>>()
@@ -333,26 +356,43 @@ pub fn latest_preview(conn: &Connection, chat: &str) -> Option<LatestPreview> {
     // Newest displayable message wins; pure protocol rows are skipped so a
     // call/system/future-type row never hides real content behind
     // "Unsupported message".
-    for (text, kind, from_me, sender, revoked) in &rows {
+    for (text, kind, from_me, sender, revoked, status, blob) in &rows {
+        let (seconds, ptt) = preview_media_meta(blob.as_deref());
         if *revoked {
             return Some(LatestPreview {
                 text: DELETED_LABEL.to_string(),
                 from_me: *from_me,
                 sender: sender.clone(),
+                status: status.clone(),
+                kind: kind.clone(),
+                seconds,
+                ptt,
+                caption: false,
             });
         }
         if let Some(preview) = display_preview(text, kind) {
             return Some(LatestPreview {
+                caption: !one_line_preview(text).trim().is_empty(),
                 text: preview,
                 from_me: *from_me,
                 sender: sender.clone(),
+                status: status.clone(),
+                kind: kind.clone(),
+                seconds,
+                ptt,
             });
         }
     }
+    let (seconds, ptt) = preview_media_meta(newest.6.as_deref());
     Some(LatestPreview {
         text: fallback_preview(&newest.1),
         from_me: newest.2,
         sender: newest.3.clone(),
+        status: newest.5.clone(),
+        kind: newest.1.clone(),
+        seconds,
+        ptt,
+        caption: false,
     })
 }
 

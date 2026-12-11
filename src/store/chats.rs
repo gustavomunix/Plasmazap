@@ -817,6 +817,8 @@ pub enum ChatFilter {
     Favorites,
     Groups,
     Archived,
+    /// T37: pinned chats only (`pinned_ts > 0`, never archived).
+    Pinned,
 }
 
 /// `chats` columns in row-mapping order.
@@ -865,10 +867,11 @@ pub fn list_chats(conn: &Connection, filter: ChatFilter, limit: i64, offset: i64
         ChatFilter::Favorites => "archived = 0 AND favorite = 1",
         ChatFilter::Groups => "archived = 0 AND kind IN ('group', 'community')",
         ChatFilter::Archived => "archived = 1",
+        ChatFilter::Pinned => "archived = 0 AND pinned_ts > 0",
     };
     let sql = format!(
         "SELECT {CHAT_COLS} FROM chats WHERE {predicate}
-         ORDER BY (pinned_ts > 0) DESC, pinned_ts DESC, last_ts DESC
+         ORDER BY (pinned_ts > 0) DESC, pinned_ts DESC, last_ts DESC, jid DESC
          LIMIT ?1 OFFSET ?2"
     );
     match conn.prepare_cached(&sql).and_then(|mut q| {

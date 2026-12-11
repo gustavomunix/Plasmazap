@@ -123,6 +123,28 @@ pub const ROLE_LABEL_NAMES: i32 = 272;
 /// Palette-index texts of the same labels (Task 31), parallel to
 /// [`ROLE_LABEL_NAMES`].
 pub const ROLE_LABEL_COLORS: i32 = 273;
+/// T37: manual mark-unread sentinel (unread counter stays 0).
+pub const ROLE_UNREAD_MARKED: i32 = 274;
+/// T37: mention count awaiting in this chat.
+pub const ROLE_UNREAD_MENTION: i32 = 275;
+/// T37: receipt status of the latest message (ticks).
+pub const ROLE_LAST_MESSAGE_STATUS: i32 = 276;
+/// T37: `typing`/`recording`/`draft`/`message`/`none`.
+pub const ROLE_PREVIEW_KIND: i32 = 277;
+/// T37: unsent composer draft for this chat.
+pub const ROLE_DRAFT: i32 = 278;
+/// T37: channel/newsletter seal.
+pub const ROLE_IS_CHANNEL: i32 = 279;
+/// T37: computed preview label (glyph/Voice/caption/(You)).
+pub const ROLE_PREVIEW_TEXT: i32 = 280;
+/// T37: own group role (`member`/`admin`/`superadmin`, empty off groups).
+pub const ROLE_SELF_ROLE: i32 = 281;
+/// T37: own role is admin or superadmin.
+pub const ROLE_IS_ADMIN: i32 = 282;
+/// T37: group announce-only mode (Task 29).
+pub const ROLE_GROUP_ANNOUNCE: i32 = 283;
+/// T37: group metadata locked flag (Task 29; distinct from chat lock).
+pub const ROLE_GROUP_LOCKED: i32 = 284;
 
 /// Plain-data chat row for the model (store order: pinned first, then recency).
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +155,18 @@ pub struct ChatRowView {
     pub last_ts: i64,
     pub unread: i64,
     pub unread_marked: bool,
+    pub unread_mention: i64,
+    pub draft: String,
+    /// Live typing kind for this chat (`""`/`typing`/`recording`).
+    pub typing_kind: String,
+    pub last_message_status: String,
+    pub last_message_kind: String,
+    pub last_message_seconds: Option<u32>,
+    pub last_message_ptt: bool,
+    pub last_message_caption: bool,
+    pub self_role: String,
+    pub group_announce: bool,
+    pub group_locked: bool,
     pub pinned_ts: i64,
     pub muted_until: i64,
     pub archived: bool,
@@ -170,6 +204,17 @@ impl From<&ChatRow> for ChatRowView {
             last_ts: r.last_ts,
             unread: r.unread,
             unread_marked: r.unread_marked,
+            unread_mention: r.unread_mention,
+            draft: r.draft.clone(),
+            typing_kind: String::new(),
+            last_message_status: String::new(),
+            last_message_kind: String::new(),
+            last_message_seconds: None,
+            last_message_ptt: false,
+            last_message_caption: false,
+            self_role: String::new(),
+            group_announce: false,
+            group_locked: false,
             pinned_ts: r.pinned_ts,
             muted_until: r.muted_until,
             archived: r.archived,
@@ -214,12 +259,26 @@ impl ChatRowView {
         if let Some(p) = crate::store::names::latest_preview(conn, &row.jid) {
             v.last_message = p.text;
             v.last_message_is_own = p.from_me;
+            v.last_message_status = p.status;
+            v.last_message_kind = p.kind;
+            v.last_message_seconds = p.seconds;
+            v.last_message_ptt = p.ptt;
+            v.last_message_caption = p.caption;
             if row.kind == "group" || row.kind == "community" {
                 v.last_message_sender_name = cache
                     .sender
                     .entry(p.sender.clone())
                     .or_insert_with(|| crate::store::names::resolve_sender_name(conn, &p.sender))
                     .clone();
+            }
+        }
+        if matches!(row.kind.as_str(), "group" | "community") {
+            let own = cache_own_id(conn);
+            if let Some(gv) = crate::backend::messages::groups::group_self_view(conn, &canon, &own)
+            {
+                v.self_role = gv.role.unwrap_or_default();
+                v.group_announce = gv.announce;
+                v.group_locked = gv.locked;
             }
         }
         v.avatar_url = cache
@@ -247,8 +306,60 @@ impl ChatRowView {
 }
 
 /// Mirrors `list_chats` ordering: pinned first (by `pinned_ts`), then recency.
-fn sort_key(v: &ChatRowView) -> (bool, i64, i64) {
-    (v.pinned_ts > 0, v.pinned_ts, v.last_ts)
+fn sort_key(v: &ChatRowView) -> (bool, i64, i64, String) {
+    (v.pinned_ts > 0, v.pinned_ts, v.last_ts, v.jid.clone())
+}
+
+fn cache_own_id(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT COALESCE(pn, ''), COALESCE(lid, '') FROM account ORDER BY id LIMIT 1",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )
+    .map(|(pn, lid)| if pn.is_empty() { lid } else { pn })
+    .unwrap_or_default()
+}
+
+/// T37 preview precedence: typing > draft > message.
+pub fn preview_kind_for(typing_kind: &str, draft: &str, has_message: bool) -> &'static str {
+    match typing_kind {
+        "typing" => "typing",
+        "recording" => "recording",
+        _ if !draft.is_empty() => "draft",
+        _ if has_message => "message",
+        _ => "none",
+    }
+}
+
+pub fn voice_label(secs: u32) -> String {
+    format!("Voice {}:{:02}", secs / 60, secs % 60)
+}
+
+/// T37 computed preview label: caption wins; voice notes read
+/// `Voice m:ss`; own messages in groups/channels get `(You)`.
+pub fn preview_label(
+    kind: &str,
+    text: &str,
+    ptt: bool,
+    seconds: u32,
+    from_me: bool,
+    grouped: bool,
+) -> String {
+    let body = if kind == "audio" && ptt {
+        // `text` here is the store media label unless a caption set it.
+        if text.is_empty() || text.contains("Audio") || text.contains("Voice") {
+            voice_label(seconds)
+        } else {
+            text.to_string()
+        }
+    } else {
+        text.to_string()
+    };
+    if from_me && grouped && !body.is_empty() {
+        format!("(You) {body}")
+    } else {
+        body
+    }
 }
 
 /// Qt-neutral cell value; the bridge maps it to `QVariant`.
@@ -291,13 +402,15 @@ fn enrich_many(conn: &Connection, rows: &[ChatRow]) -> Vec<ChatRowView> {
         .collect()
 }
 
-/// Filter chips (§7): 0 All, 1 Unread, 2 Favorites, 3 Groups, 4 Archived.
+/// Filter chips (§7): 0 All, 1 Unread, 2 Favorites, 3 Groups, 4 Archived,
+/// 5 Pinned (T37).
 pub fn filter_from_int(v: i32) -> ChatFilter {
     match v {
         1 => ChatFilter::Unread,
         2 => ChatFilter::Favorites,
         3 => ChatFilter::Groups,
         4 => ChatFilter::Archived,
+        5 => ChatFilter::Pinned,
         _ => ChatFilter::All,
     }
 }
@@ -309,6 +422,7 @@ pub fn filter_to_int(f: ChatFilter) -> i32 {
         ChatFilter::Favorites => 2,
         ChatFilter::Groups => 3,
         ChatFilter::Archived => 4,
+        ChatFilter::Pinned => 5,
     }
 }
 
@@ -633,7 +747,7 @@ fn list_chats_with_label(
     let sql = format!(
         "SELECT {CHAT_COLS} FROM chats
          WHERE archived = 0 AND jid IN (SELECT chat FROM chat_labels WHERE label = ?1)
-         ORDER BY (pinned_ts > 0) DESC, pinned_ts DESC, last_ts DESC
+         ORDER BY (pinned_ts > 0) DESC, pinned_ts DESC, last_ts DESC, jid DESC
          LIMIT ?2 OFFSET ?3"
     );
     match conn.prepare_cached(&sql).and_then(|mut q| {
@@ -841,6 +955,24 @@ impl ChatListState {
         self.ops.clear();
     }
 
+    /// T37: live typing kind for a held row (`""` clears); queues a
+    /// data-changed op so the preview role refreshes.
+    pub fn set_typing_kind(&mut self, jid: &str, kind: &str) {
+        if let Some(idx) = self
+            .rows
+            .iter()
+            .position(|r| r.jid == jid || r.canon_jid == jid)
+        {
+            if self.rows[idx].typing_kind != kind {
+                self.rows[idx].typing_kind = kind.to_string();
+                self.ops.push(ModelOp::DataChanged {
+                    first: idx as i32,
+                    last: idx as i32,
+                });
+            }
+        }
+    }
+
     pub fn is_authed(&self, jid: &str) -> bool {
         self.authed.contains(jid)
     }
@@ -911,6 +1043,48 @@ impl ChatListState {
             } else {
                 r.label_colors.clone()
             }),
+            ROLE_UNREAD_MARKED => Cell::Bool(!hidden && r.unread_marked),
+            ROLE_UNREAD_MENTION => Cell::Int(if hidden { 0 } else { r.unread_mention }),
+            ROLE_LAST_MESSAGE_STATUS => Cell::Text(if hidden {
+                String::new()
+            } else {
+                r.last_message_status.clone()
+            }),
+            ROLE_PREVIEW_KIND => Cell::Text(
+                preview_kind_for(&r.typing_kind, &r.draft, !r.last_message.is_empty()).to_string(),
+            ),
+            ROLE_DRAFT => Cell::Text(if hidden {
+                String::new()
+            } else {
+                r.draft.clone()
+            }),
+            ROLE_IS_CHANNEL => Cell::Bool(matches!(r.kind.as_str(), "newsletter" | "channel")),
+            ROLE_PREVIEW_TEXT => {
+                let grouped = matches!(
+                    r.kind.as_str(),
+                    "group" | "community" | "newsletter" | "channel"
+                );
+                Cell::Text(if hidden {
+                    String::new()
+                } else {
+                    preview_label(
+                        &r.last_message_kind,
+                        &r.last_message,
+                        r.last_message_ptt,
+                        r.last_message_seconds.unwrap_or(0),
+                        r.last_message_is_own,
+                        grouped,
+                    )
+                })
+            }
+            ROLE_SELF_ROLE => Cell::Text(if hidden {
+                String::new()
+            } else {
+                r.self_role.clone()
+            }),
+            ROLE_IS_ADMIN => Cell::Bool(matches!(r.self_role.as_str(), "admin" | "superadmin")),
+            ROLE_GROUP_ANNOUNCE => Cell::Bool(r.group_announce),
+            ROLE_GROUP_LOCKED => Cell::Bool(r.group_locked),
             _ => Cell::Text(String::new()),
         }
     }
@@ -1057,6 +1231,7 @@ impl ChatListState {
                     !row.archived && matches!(row.kind.as_str(), "group" | "community")
                 }
                 ChatFilter::Archived => row.archived,
+                ChatFilter::Pinned => !row.archived && row.pinned_ts > 0,
             }
         };
         base && self.matches_search(row)
@@ -1240,6 +1415,7 @@ pub mod qobject {
         /// the roster badge (F1b; `total_unread` stays the message sum for
         /// the tray).
         #[qproperty(i32, unread_chats)]
+        #[qproperty(i32, missed_calls)]
         /// Active search text (labs-patterns T2, `setSearchText`):
         /// `""` when no search runs. Mirrors `chat_filter`.
         #[qproperty(QString, search_text)]
@@ -1457,6 +1633,7 @@ pub struct ChatListModelRust {
     chat_filter: i32,
     total_unread: i32,
     unread_chats: i32,
+    missed_calls: i32,
     search_text: QString,
     state: ChatListState,
     /// Lazily-opened, reused handle: `open_p1` (key KDF + migrations) runs
@@ -1472,6 +1649,7 @@ impl Default for ChatListModelRust {
             chat_filter: 0,
             total_unread: 0,
             unread_chats: 0,
+            missed_calls: 0,
             search_text: QString::default(),
             state: ChatListState::new(),
             db: CachedConn::new(),
@@ -1559,6 +1737,29 @@ pub fn unread_chats(conn: &Connection) -> i32 {
     }
 }
 
+/// T37: per-destination unread badges for the rail.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DestinationBadges {
+    pub chats: i64,
+    pub mentions: i64,
+    pub calls_missed: i64,
+}
+
+pub fn unread_by_destination(conn: &Connection) -> DestinationBadges {
+    let mentions = conn
+        .query_row(
+            "SELECT COALESCE(SUM(unread_mention), 0) FROM chats WHERE archived = 0",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    DestinationBadges {
+        chats: chats::total_unread(conn),
+        mentions,
+        calls_missed: crate::store::calls::missed_call_count(conn),
+    }
+}
+
 impl qobject::ChatListModel {
     /// Raw cached handle for one call sequence. SAFETY (all uses below):
     /// the handle is only replaced by `db.set` (`open_database`,
@@ -1575,6 +1776,9 @@ impl qobject::ChatListModel {
         let filter = self.as_mut().rust_mut().state.filter();
         self.as_mut().set_chat_filter(filter_to_int(filter));
         self.as_mut().set_unread_chats(unread_chats(conn));
+        self.as_mut().set_missed_calls(
+            i32::try_from(unread_by_destination(conn).calls_missed).unwrap_or(i32::MAX),
+        );
         let search = self.as_mut().rust_mut().state.search_text().to_string();
         self.as_mut().set_search_text(QString::from(&search));
     }
@@ -1649,6 +1853,28 @@ impl qobject::ChatListModel {
     /// Apply one backlog event with correct Qt bracketing (plan → begin →
     /// commit → end for inserts; commit → dataChanged for updates).
     fn apply_one(mut self: Pin<&mut Self>, conn: &Connection, ev: &DomainEvent) {
+        if let DomainEvent::ChatPresenceChanged { chat, state } = ev {
+            let kind = match state {
+                Some(ts) => match ts.kind {
+                    crate::backend::messages::TypingKind::Audio => "recording",
+                    crate::backend::messages::TypingKind::Text => "typing",
+                },
+                None => "",
+            };
+            self.as_mut().rust_mut().state.set_typing_kind(chat, kind);
+            let ops = self.as_mut().rust_mut().state.take_ops();
+            let invalid = QModelIndex::default();
+            for op in ops {
+                if let ModelOp::DataChanged { first, last } = op {
+                    unsafe {
+                        let top = self.as_mut().index(first, 0, &invalid);
+                        let bottom = self.as_mut().index(last, 0, &invalid);
+                        self.as_mut().data_changed(&top, &bottom);
+                    }
+                }
+            }
+            return;
+        }
         for jid in ChatListState::jids_for_event(ev) {
             self.as_mut().refresh_jid(conn, &jid);
         }
@@ -2154,6 +2380,20 @@ impl qobject::ChatListModel {
         h.insert(ROLE_AVATAR_URL, QByteArray::from("avatarUrl"));
         h.insert(ROLE_LABEL_NAMES, QByteArray::from("labelNames"));
         h.insert(ROLE_LABEL_COLORS, QByteArray::from("labelColors"));
+        h.insert(ROLE_UNREAD_MARKED, QByteArray::from("unreadMarked"));
+        h.insert(ROLE_UNREAD_MENTION, QByteArray::from("unreadMention"));
+        h.insert(
+            ROLE_LAST_MESSAGE_STATUS,
+            QByteArray::from("lastMessageStatus"),
+        );
+        h.insert(ROLE_PREVIEW_KIND, QByteArray::from("previewKind"));
+        h.insert(ROLE_DRAFT, QByteArray::from("draft"));
+        h.insert(ROLE_IS_CHANNEL, QByteArray::from("isChannel"));
+        h.insert(ROLE_PREVIEW_TEXT, QByteArray::from("previewText"));
+        h.insert(ROLE_SELF_ROLE, QByteArray::from("selfRole"));
+        h.insert(ROLE_IS_ADMIN, QByteArray::from("isAdmin"));
+        h.insert(ROLE_GROUP_ANNOUNCE, QByteArray::from("groupAnnounce"));
+        h.insert(ROLE_GROUP_LOCKED, QByteArray::from("groupLocked"));
         h
     }
 }
@@ -3524,5 +3764,148 @@ mod tests {
         );
         chats::upsert_chat(&conn, &chat("r@x", 0, 98));
         assert!(matches!(s.plan_upsert(&conn, "r@x"), UpsertPlan::Missing));
+    }
+    #[test]
+    fn t37_archived_only_surfaces_in_archived_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut arch = chat("arch@x", 3, 30);
+        arch.archived = true;
+        arch.favorite = true;
+        arch.kind = "group".into();
+        arch.pinned_ts = 99;
+        chats::upsert_chat(&conn, &arch);
+        chats::upsert_chat(&conn, &chat("live@x", 1, 20));
+        for (filter, expect_arch) in [
+            (ChatFilter::All, false),
+            (ChatFilter::Unread, false),
+            (ChatFilter::Favorites, false),
+            (ChatFilter::Groups, false),
+            (ChatFilter::Pinned, false),
+            (ChatFilter::Archived, true),
+        ] {
+            let mut s = ChatListState::new();
+            s.set_filter(filter);
+            s.replace(&conn);
+            let has = s.rows().iter().any(|r| r.jid == "arch@x");
+            assert_eq!(has, expect_arch, "{filter:?}");
+        }
+        assert_eq!(filter_from_int(5), ChatFilter::Pinned);
+        assert_eq!(filter_to_int(ChatFilter::Pinned), 5);
+    }
+
+    #[test]
+    fn t37_mark_unread_sentinel_role_and_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut marked = chat("m@x", 0, 10);
+        marked.unread_marked = true;
+        chats::upsert_chat(&conn, &marked);
+        let mut s = ChatListState::new();
+        s.set_filter(ChatFilter::Unread);
+        s.replace(&conn);
+        assert_eq!(s.rows().len(), 1, "marked chat belongs to Unread");
+        assert!(matches!(s.cell(0, ROLE_UNREAD_MARKED, 0), Cell::Bool(true)));
+        assert!(matches!(s.cell(0, ROLE_UNREAD, 0), Cell::Int(0)));
+    }
+
+    #[test]
+    fn t37_mention_role_and_destination_badges() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut mention = chat("g@x", 4, 10);
+        mention.unread_mention = 2;
+        mention.kind = "group".into();
+        chats::upsert_chat(&conn, &mention);
+        crate::store::calls::record_call(
+            &conn,
+            &crate::store::calls::CallRow {
+                id: "c1".into(),
+                peer: "p@x".into(),
+                direction: "in".into(),
+                outcome: "missed".into(),
+                started: 5,
+                ..Default::default()
+            },
+        );
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        assert!(matches!(s.cell(0, ROLE_UNREAD_MENTION, 0), Cell::Int(2)));
+        let badges = unread_by_destination(&conn);
+        assert_eq!(badges.chats, 4);
+        assert_eq!(badges.mentions, 2);
+        assert_eq!(badges.calls_missed, 1);
+    }
+
+    #[test]
+    fn t37_tie_break_is_jid_desc() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        chats::upsert_chat(&conn, &chat("a@x", 0, 10));
+        chats::upsert_chat(&conn, &chat("z@x", 0, 10));
+        chats::upsert_chat(&conn, &chat("m@x", 0, 10));
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        assert_eq!(
+            s.rows().iter().map(|r| r.jid.as_str()).collect::<Vec<_>>(),
+            ["z@x", "m@x", "a@x"]
+        );
+    }
+
+    #[test]
+    fn t37_preview_kind_precedence_and_voice_label() {
+        assert_eq!(preview_kind_for("typing", "draft", true), "typing");
+        assert_eq!(preview_kind_for("recording", "draft", true), "recording");
+        assert_eq!(preview_kind_for("", "draft", true), "draft");
+        assert_eq!(preview_kind_for("", "", true), "message");
+        assert_eq!(preview_kind_for("", "", false), "none");
+        assert_eq!(voice_label(14), "Voice 0:14");
+        assert_eq!(voice_label(65), "Voice 1:05");
+        // Caption wins over the media glyph label.
+        assert_eq!(
+            preview_label("image", "my caption", false, 0, false, false),
+            "my caption"
+        );
+        assert_eq!(
+            preview_label("audio", "", true, 14, true, true),
+            "(You) Voice 0:14"
+        );
+    }
+
+    #[test]
+    fn t37_group_self_role_admin_announce_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        conn.execute(
+            "INSERT INTO account(id, pn) VALUES ('acc', 'me@s.whatsapp.net')",
+            [],
+        )
+        .unwrap();
+        let mut g = chat("grp@g.us", 0, 10);
+        g.kind = "group".into();
+        chats::upsert_chat(&conn, &g);
+        crate::store::groups::upsert_group(
+            &conn,
+            &crate::store::groups::GroupMeta {
+                jid: "grp@g.us".into(),
+                subject: "G".into(),
+                announce: true,
+                locked: true,
+                approval: "off".into(),
+                add_mode: "all".into(),
+                ..Default::default()
+            },
+        );
+        crate::store::groups::upsert_participant(&conn, "grp@g.us", "me@s.whatsapp.net", "admin");
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        assert!(matches!(s.cell(0, ROLE_SELF_ROLE, 0), Cell::Text(ref v) if v == "admin"));
+        assert!(matches!(s.cell(0, ROLE_IS_ADMIN, 0), Cell::Bool(true)));
+        assert!(matches!(
+            s.cell(0, ROLE_GROUP_ANNOUNCE, 0),
+            Cell::Bool(true)
+        ));
+        assert!(matches!(s.cell(0, ROLE_GROUP_LOCKED, 0), Cell::Bool(true)));
+        assert!(matches!(s.cell(0, ROLE_IS_CHANNEL, 0), Cell::Bool(false)));
     }
 }
