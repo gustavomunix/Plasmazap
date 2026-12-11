@@ -286,6 +286,13 @@ impl qobject::CallsModel {
     }
 }
 
+/// T57 correction: the single ringtone owner (QML) rings only while a
+/// live call is incoming/outgoing — never on `active`, never without
+/// a call. Mirrors the QML `shouldRing` binding exactly.
+pub fn ringtone_should_play(call_id: &str, phase: &str) -> bool {
+    !call_id.is_empty() && matches!(phase, "incoming" | "outgoing" | "ringing")
+}
+
 /// T57: validate a WhatsApp call link; returns the code or `None`.
 pub fn parse_call_link(link: &str) -> Option<String> {
     let link = link.trim();
@@ -394,6 +401,16 @@ mod tests {
                 muted: true,
             })
         );
+    }
+
+    #[test]
+    fn t57_ringtone_plays_only_while_ringing() {
+        assert!(ringtone_should_play("c1", "incoming"));
+        assert!(ringtone_should_play("c1", "outgoing"));
+        assert!(ringtone_should_play("c1", "ringing"));
+        assert!(!ringtone_should_play("c1", "active"));
+        assert!(!ringtone_should_play("c1", ""));
+        assert!(!ringtone_should_play("", "incoming"));
     }
 
     #[test]

@@ -1006,6 +1006,15 @@ Kirigami.Page {
         onActivated: globalSearchOverlay.open()
     }
 
+    // T57 correction: single ringtone owner, bound to the same call
+    // signals as the card (rings incoming/outgoing, stops on accept/end).
+    Calls.RingtonePlayer {
+        id: ringtonePlayer
+        objectName: "ringtonePlayer"
+        callId: typeof CallsModel !== "undefined" ? (CallsModel.callId ?? CallsModel.call_id ?? "") : ""
+        phase: typeof CallsModel !== "undefined" ? CallsModel.phase : ""
+    }
+
     // T57: live call card overlay (draggable, clamped) over any section.
     Calls.CallCard {
         id: liveCallCard

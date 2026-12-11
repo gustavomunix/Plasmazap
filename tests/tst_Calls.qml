@@ -67,6 +67,34 @@ TestCase {
         win.destroy();
     }
 
+    Component {
+        id: ringtoneComponent
+        Window {
+            property alias ring: rp
+            width: 400
+            height: 300
+            visible: true
+            Calls.RingtonePlayer { id: rp; callId: "c1"; phase: "incoming" }
+        }
+    }
+
+    // T57 correction: ringtone rings only while ringing (incoming/
+    // outgoing), stops on active/end; idle never rings.
+    function test_ringtone_rings_only_while_ringing() {
+        const win = ringtoneComponent.createObject(null);
+        verify(win !== null, "RingtonePlayer window failed");
+        wait(80);
+        verify(win.ring.shouldRing === true, "incoming live call must ring");
+        win.ring.phase = "outgoing";
+        verify(win.ring.shouldRing === true, "outgoing live call must ring");
+        win.ring.phase = "active";
+        verify(win.ring.shouldRing === false, "accepted call must stop ringing");
+        win.ring.phase = "incoming";
+        win.ring.callId = "";
+        verify(win.ring.shouldRing === false, "no live call must not ring");
+        win.destroy();
+    }
+
     function test_history_missed_filter_and_bad_link() {
         const win = pageComponent.createObject(null);
         verify(win !== null, "CallsPage window failed");
