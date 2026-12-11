@@ -66,6 +66,38 @@ pub struct OpDeps {
     pub own_id: String,
 }
 
+/// Edit window for own sent text (T20): 15 minutes from `ts`.
+pub const EDIT_WINDOW_SECS: i64 = 15 * 60;
+/// Delete-for-everyone window for own messages (T20): 48 hours.
+pub const DELETE_EVERYONE_WINDOW_SECS: i64 = 48 * 3600;
+
+/// Statuses in which an outbound row is on the phone and mutable (T20).
+const SENT_STATUSES: &[&str] = &["sent", "server_ack", "delivered", "read"];
+
+/// `can_edit` guard (T20): own, sent, text, inside the 15-minute
+/// window. Revalidated backend-side in [`execute`] before the link.
+pub fn can_edit(row: &MessageRow, now: i64) -> bool {
+    row.from_me
+        && !row.revoked
+        && row.kind == "text"
+        && SENT_STATUSES.contains(&row.status.as_str())
+        && now >= row.ts
+        && now - row.ts < EDIT_WINDOW_SECS
+}
+
+/// `can_delete_everyone` guard (T20): own messages only inside the
+/// window; other people's messages defer to the server (group-admin
+/// revoke), so they pass here.
+pub fn can_delete_everyone(row: &MessageRow, now: i64) -> bool {
+    if !row.from_me {
+        return true;
+    }
+    !row.revoked
+        && SENT_STATUSES.contains(&row.status.as_str())
+        && now >= row.ts
+        && now - row.ts < DELETE_EVERYONE_WINDOW_SECS
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -98,6 +130,20 @@ fn target_row(db: &SharedDb, chat: &str, target_id: &str) -> Result<MessageRow, 
 pub async fn execute(deps: &OpDeps, chat: &str, target_id: &str, op: MsgOp) -> Result<(), String> {
     let canonical = canonical_chat(&deps.db, chat)?;
     let row = target_row(&deps.db, &canonical, target_id)?;
+    // T20 guards, revalidated backend-side before any link call.
+    let now = now_secs();
+    match &op {
+        MsgOp::Edit { .. } if !can_edit(&row, now) => {
+            return Err("edit refused: not an own sent text inside the edit window".to_string());
+        }
+        MsgOp::Revoke if !can_delete_everyone(&row, now) => {
+            return Err("delete refused: outside the delete-for-everyone window".to_string());
+        }
+        MsgOp::Forward { .. } if row.view_once => {
+            return Err("cannot forward a view-once message".to_string());
+        }
+        _ => {}
+    }
     // M-C1 (F5a): forwarding a media row must not degrade to its caption
     // text (the session arm would send `body` as a text message). Refuse
     // before the link call so nothing is sent and nothing is inserted;
@@ -448,6 +494,22 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             seed_msg(&conn, "c@s.whatsapp.net", "m1", "v1", true);
+            conn.execute(
+                "UPDATE messages SET ts = ?, server_ts = ?, status = 'sent' WHERE id = 'm1'",
+                rusqlite::params![
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60
+                ],
+            )
+            .unwrap();
         }
         let link = Arc::new(FakeOps::default());
         let (deps, sink) = deps(&db, link.clone());
@@ -484,6 +546,22 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             seed_msg(&conn, "c@s.whatsapp.net", "m1", "bye", true);
+            conn.execute(
+                "UPDATE messages SET ts = ?, server_ts = ?, status = 'sent' WHERE id = 'm1'",
+                rusqlite::params![
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60
+                ],
+            )
+            .unwrap();
         }
         let link = Arc::new(FakeOps::default());
         let (deps, _) = deps(&db, link);
@@ -700,6 +778,130 @@ mod tests {
         assert_eq!(dest, 0, "nothing inserted in the destination chat");
     }
 
+    /// T20: edit/delete-everyone guards — 14:59 passes, 15:00 refuses,
+    /// non-own and unsent rows refuse; the backend revalidates before
+    /// any link call.
+    #[test]
+    fn edit_delete_guards_boundary() {
+        let base = MessageRow {
+            from_me: true,
+            ts: 1000,
+            kind: "text".to_string(),
+            status: "sent".to_string(),
+            ..Default::default()
+        };
+        assert!(can_edit(&base, 1000 + 899));
+        assert!(!can_edit(&base, 1000 + 900));
+        let mut other = base.clone();
+        other.from_me = false;
+        assert!(!can_edit(&other, 1001));
+        let mut pending = base.clone();
+        pending.status = "pending".to_string();
+        assert!(!can_edit(&pending, 1001));
+        let mut media = base.clone();
+        media.kind = "image".to_string();
+        assert!(!can_edit(&media, 1001));
+        assert!(can_delete_everyone(&base, 1000 + 47 * 3600));
+        assert!(!can_delete_everyone(&base, 1000 + 49 * 3600));
+        assert!(can_delete_everyone(&other, 1000 + 49 * 3600));
+    }
+
+    #[tokio::test]
+    async fn edit_of_stale_own_message_refused_before_link() {
+        let (_dir, db) = open_db();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        {
+            let conn = db.lock().unwrap();
+            crate::store::chats::upsert_chat(
+                &conn,
+                &ChatRow {
+                    jid: "c@s.whatsapp.net".into(),
+                    kind: "dm".into(),
+                    ..ChatRow::default()
+                },
+            );
+            upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: "c@s.whatsapp.net".to_string(),
+                    id: "old1".to_string(),
+                    sender: "me@s.whatsapp.net".to_string(),
+                    from_me: true,
+                    ts: now - 901,
+                    server_ts: now - 901,
+                    kind: "text".to_string(),
+                    body: "v1".to_string(),
+                    status: "sent".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        let link = Arc::new(FakeOps::default());
+        let (deps, _) = deps(&db, link.clone());
+        let err = execute(
+            &deps,
+            "c@s.whatsapp.net",
+            "old1",
+            MsgOp::Edit {
+                body: "v2".to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("edit"), "{err}");
+        assert!(link.calls.lock().unwrap().is_empty());
+    }
+
+    /// T20: forwarding a view-once row is refused at the origin —
+    /// no link call, nothing inserted.
+    #[tokio::test]
+    async fn forward_view_once_refused_at_origin() {
+        let (_dir, db) = open_db();
+        {
+            let conn = db.lock().unwrap();
+            crate::store::chats::upsert_chat(
+                &conn,
+                &ChatRow {
+                    jid: "a@s.whatsapp.net".into(),
+                    kind: "dm".into(),
+                    ..ChatRow::default()
+                },
+            );
+            upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: "a@s.whatsapp.net".to_string(),
+                    id: "vo1".to_string(),
+                    sender: "a@s.whatsapp.net".to_string(),
+                    from_me: false,
+                    ts: 100,
+                    server_ts: 100,
+                    kind: "text".to_string(),
+                    body: "once".to_string(),
+                    view_once: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let link = Arc::new(FakeOps::default());
+        let (deps, _) = deps(&db, link.clone());
+        let err = execute(
+            &deps,
+            "a@s.whatsapp.net",
+            "vo1",
+            MsgOp::Forward {
+                to_chat: "b@s.whatsapp.net".to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("view-once"), "{err}");
+        assert!(link.calls.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn op_on_unknown_message_touches_nothing() {
         let (_dir, db) = open_db();
@@ -719,6 +921,22 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             seed_msg(&conn, "c@s.whatsapp.net", "m1", "v1", true);
+            conn.execute(
+                "UPDATE messages SET ts = ?, server_ts = ?, status = 'sent' WHERE id = 'm1'",
+                rusqlite::params![
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60
+                ],
+            )
+            .unwrap();
         }
         let link = Arc::new(FakeOps {
             calls: Mutex::new(Vec::new()),

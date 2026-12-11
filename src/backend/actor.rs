@@ -3310,12 +3310,12 @@ mod tests {
             &self,
             chat: &str,
             body: String,
-            quoted_id: Option<String>,
+            quote: Option<crate::backend::send::QuoteInfo>,
         ) -> Result<String, crate::backend::send::SendError> {
             self.texts
                 .lock()
                 .unwrap()
-                .push((chat.to_string(), body, quoted_id));
+                .push((chat.to_string(), body, quote.map(|q| q.stanza_id)));
             if *self.fail.lock().unwrap() {
                 return Err(crate::backend::send::SendError::Link("down".to_string()));
             }
@@ -3328,7 +3328,7 @@ mod tests {
             kind: &str,
             mime: &str,
             caption: String,
-            _quoted_id: Option<String>,
+            _quote: Option<crate::backend::send::QuoteInfo>,
             _uploaded: &UploadedMedia,
         ) -> Result<String, crate::backend::send::SendError> {
             self.media.lock().unwrap().push((

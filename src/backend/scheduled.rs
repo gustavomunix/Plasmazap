@@ -202,13 +202,13 @@ mod tests {
             &self,
             chat: &str,
             body: String,
-            quoted_id: Option<String>,
+            quote: Option<crate::backend::send::QuoteInfo>,
         ) -> Result<String, SendError> {
             if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(SendError::Link("offline".to_string()));
             }
             let mut calls = self.calls.lock().unwrap();
-            calls.push((chat.to_string(), body, quoted_id));
+            calls.push((chat.to_string(), body, quote.map(|q| q.stanza_id)));
             Ok(format!("srv-{}", calls.len()))
         }
 
@@ -218,7 +218,7 @@ mod tests {
             _kind: &str,
             _mime: &str,
             _caption: String,
-            _quoted_id: Option<String>,
+            _quote: Option<crate::backend::send::QuoteInfo>,
             _uploaded: &crate::backend::media::UploadedMedia,
         ) -> Result<String, SendError> {
             Err(SendError::Link("media sends not faked here".to_string()))

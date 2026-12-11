@@ -76,6 +76,96 @@ impl std::fmt::Display for SendError {
     }
 }
 
+/// A full quote for the wire (T20): stanza id plus, when the quoted row
+/// is in the store, the group participant, the remote JID and a preview
+/// of the quoted message by kind. Resolved backend-side
+/// ([`quote_info_for`]) before the link call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuoteInfo {
+    pub stanza_id: String,
+    pub participant: Option<String>,
+    pub remote_jid: Option<String>,
+    pub quoted: Option<wa::Message>,
+}
+
+/// Build the wire `ContextInfo` for one full quote (T20).
+pub fn context_info(quote: &QuoteInfo) -> wa::ContextInfo {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+    let mut ctx = wa::ContextInfo::default();
+    ctx.stanza_id = Some(quote.stanza_id.clone());
+    ctx.participant = quote.participant.clone();
+    ctx.remote_jid = quote.remote_jid.clone();
+    if let Some(q) = &quote.quoted {
+        ctx.quoted_message = MessageField::some(q.clone());
+    }
+    ctx
+}
+
+/// Preview proto for one stored row, by kind (T20 quote snippet): text
+/// rides as `conversation`, media kinds carry their caption.
+fn quoted_preview(row: &MessageRow) -> wa::Message {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+    let caption = (!row.body.is_empty()).then(|| row.body.clone());
+    let mut msg = wa::Message::default();
+    match row.kind.as_str() {
+        "image" => {
+            let mut m = wa::message::ImageMessage::default();
+            m.caption = caption;
+            msg.image_message = MessageField::some(m);
+        }
+        "video" | "ptv" => {
+            let mut m = wa::message::VideoMessage::default();
+            m.caption = caption;
+            msg.video_message = MessageField::some(m);
+        }
+        "document" => {
+            let mut m = wa::message::DocumentMessage::default();
+            m.caption = caption;
+            msg.document_message = MessageField::some(m);
+        }
+        "audio" | "ptt" => {
+            msg.audio_message = MessageField::some(wa::message::AudioMessage::default());
+        }
+        "sticker" => {
+            msg.sticker_message = MessageField::some(wa::message::StickerMessage::default());
+        }
+        _ => {
+            if !row.body.is_empty() {
+                msg.conversation = caption;
+            }
+        }
+    }
+    msg
+}
+
+/// Resolve the full quote for `(canonical_chat, quoted_id)` from the
+/// store (T20). A missing row degrades to the bare stanza id (the old
+/// behaviour) — never an error, never a wrong participant.
+pub fn quote_info_for(deps: &SendDeps, canonical_chat: &str, quoted_id: &str) -> QuoteInfo {
+    let row = {
+        let conn = lock_db(deps);
+        crate::store::messages::message_by_id(&conn, canonical_chat, quoted_id)
+    };
+    let Some(row) = row else {
+        return QuoteInfo {
+            stanza_id: quoted_id.to_string(),
+            participant: None,
+            remote_jid: None,
+            quoted: None,
+        };
+    };
+    let is_group = canonical_chat
+        .parse::<Jid>()
+        .map(|j| j.is_group())
+        .unwrap_or_else(|_| canonical_chat.ends_with("@g.us"));
+    QuoteInfo {
+        stanza_id: quoted_id.to_string(),
+        participant: is_group.then(|| row.sender.clone()),
+        remote_jid: is_group.then(|| canonical_chat.to_string()),
+        quoted: Some(quoted_preview(&row)),
+    }
+}
+
 /// Transport behind the send path: faked in tests, [`ClientLink`] in production.
 ///
 /// Verified against `labs/whatsapp-rust` (v0.8.0 tag): `Client::send_message`
@@ -89,7 +179,7 @@ pub trait SendLink: Send + Sync {
         &self,
         chat: &str,
         body: String,
-        quoted_id: Option<String>,
+        quote: Option<QuoteInfo>,
     ) -> Result<String, SendError>;
     /// Send one already-uploaded media object (M-C1, F5a): builds the
     /// `wa::Message` media proto from `uploaded`'s CDN coordinates and
@@ -101,7 +191,7 @@ pub trait SendLink: Send + Sync {
         kind: &str,
         mime: &str,
         caption: String,
-        quoted_id: Option<String>,
+        quote: Option<QuoteInfo>,
         uploaded: &UploadedMedia,
     ) -> Result<String, SendError>;
     /// Send read receipts for `(sender, id)` pairs, grouped per sender.
@@ -128,7 +218,7 @@ impl SendLink for NoLink {
         &self,
         _chat: &str,
         _body: String,
-        _quoted_id: Option<String>,
+        _quote: Option<QuoteInfo>,
     ) -> Result<String, SendError> {
         Err(SendError::Link("not connected".to_string()))
     }
@@ -139,7 +229,7 @@ impl SendLink for NoLink {
         _kind: &str,
         _mime: &str,
         _caption: String,
-        _quoted_id: Option<String>,
+        _quote: Option<QuoteInfo>,
         _uploaded: &UploadedMedia,
     ) -> Result<String, SendError> {
         Err(SendError::Link("not connected".to_string()))
@@ -188,15 +278,11 @@ impl SendLink for ClientLink {
         &self,
         chat: &str,
         body: String,
-        quoted_id: Option<String>,
+        quote: Option<QuoteInfo>,
     ) -> Result<String, SendError> {
         let to = Self::parse_jid(chat)?;
-        let msg = match quoted_id {
-            Some(q) => {
-                let mut ctx = wa::ContextInfo::default();
-                ctx.stanza_id = Some(q);
-                wa::Message::text_with_context(body, ctx)
-            }
+        let msg = match quote {
+            Some(q) => wa::Message::text_with_context(body, context_info(&q)),
             None => wa::Message::text(body),
         };
         self.client
@@ -212,11 +298,11 @@ impl SendLink for ClientLink {
         kind: &str,
         mime: &str,
         caption: String,
-        quoted_id: Option<String>,
+        quote: Option<QuoteInfo>,
         uploaded: &UploadedMedia,
     ) -> Result<String, SendError> {
         let to = Self::parse_jid(chat)?;
-        let msg = build_media_message(kind, mime, caption, quoted_id, uploaded)?;
+        let msg = build_media_message(kind, mime, caption, quote, uploaded)?;
         self.client
             .send_message(to, msg)
             .await
@@ -289,15 +375,11 @@ pub fn build_media_message(
     kind: &str,
     mime: &str,
     caption: String,
-    quoted_id: Option<String>,
+    quote: Option<QuoteInfo>,
     up: &UploadedMedia,
 ) -> Result<wa::Message, SendError> {
     use whatsapp_rust::waproto::protobuf::MessageField;
-    let ctx = quoted_id.map(|q| {
-        let mut c = wa::ContextInfo::default();
-        c.stanza_id = Some(q);
-        c
-    });
+    let ctx = quote.map(|q| context_info(&q));
     let url = (!up.url.is_empty()).then(|| up.url.clone());
     let caption = (!caption.is_empty()).then_some(caption);
     let mut msg = wa::Message::default();
@@ -502,9 +584,10 @@ pub async fn send_text(
         );
         canonical
     };
+    let quote = quoted_id.map(|q| quote_info_for(deps, &canonical, q));
     match deps
         .link
-        .send_text_message(chat, body.to_string(), quoted_id.map(str::to_string))
+        .send_text_message(chat, body.to_string(), quote)
         .await
     {
         Ok(server_id) => {
@@ -617,6 +700,7 @@ pub async fn send_media(
         );
         canonical
     };
+    let quote = quoted_id.map(|q| quote_info_for(deps, &canonical, q));
     match deps
         .link
         .send_media_message(
@@ -624,7 +708,7 @@ pub async fn send_media(
             kind,
             mime,
             caption.unwrap_or_default().to_string(),
-            quoted_id.map(str::to_string),
+            quote,
             uploaded,
         )
         .await
@@ -804,7 +888,7 @@ mod tests {
         SendText {
             chat: String,
             body: String,
-            quoted: Option<String>,
+            quoted: Option<QuoteInfo>,
         },
         SendMedia {
             chat: String,
@@ -851,7 +935,7 @@ mod tests {
             &self,
             chat: &str,
             body: String,
-            quoted_id: Option<String>,
+            quote: Option<QuoteInfo>,
         ) -> Result<String, SendError> {
             self.calls
                 .lock()
@@ -859,7 +943,7 @@ mod tests {
                 .push(Call::SendText {
                     chat: chat.to_string(),
                     body,
-                    quoted: quoted_id,
+                    quoted: quote,
                 });
             if self.block.load(Ordering::SeqCst) {
                 self.gate.notified().await;
@@ -876,7 +960,7 @@ mod tests {
             kind: &str,
             mime: &str,
             caption: String,
-            _quoted_id: Option<String>,
+            _quote: Option<QuoteInfo>,
             uploaded: &UploadedMedia,
         ) -> Result<String, SendError> {
             self.calls
@@ -1065,7 +1149,12 @@ mod tests {
             [Call::SendText {
                 chat: "peer@s.whatsapp.net".to_string(),
                 body: "reply".to_string(),
-                quoted: Some("Q1".to_string()),
+                quoted: Some(QuoteInfo {
+                    stanza_id: "Q1".to_string(),
+                    participant: None,
+                    remote_jid: None,
+                    quoted: None,
+                }),
             }]
         );
         let (quoted, body): (Option<String>, String) = {
@@ -1261,7 +1350,12 @@ mod tests {
             "image",
             "image/jpeg",
             "beach".to_string(),
-            Some("Q1".to_string()),
+            Some(QuoteInfo {
+                stanza_id: "Q1".to_string(),
+                participant: None,
+                remote_jid: None,
+                quoted: None,
+            }),
             &up,
         )
         .unwrap();
@@ -1283,6 +1377,63 @@ mod tests {
             build_media_message("poll", "text/plain", String::new(), None, &up),
             Err(SendError::Link(_))
         ));
+    }
+
+    /// T20: a group media quote rides the wire complete — stanza id,
+    /// participant, remote JID and the quoted preview by kind.
+    #[test]
+    fn quote_context_group_media_is_complete() {
+        let h = harness();
+        {
+            let conn = lock_db(&h.deps);
+            crate::store::chats::upsert_chat(
+                &conn,
+                &crate::store::chats::ChatRow {
+                    jid: "g@g.us".into(),
+                    kind: "group".into(),
+                    ..Default::default()
+                },
+            );
+            upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: "g@g.us".to_string(),
+                    id: "Q9".to_string(),
+                    sender: "bob@s.whatsapp.net".to_string(),
+                    from_me: false,
+                    ts: 10,
+                    server_ts: 10,
+                    kind: "image".to_string(),
+                    body: "sunset".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        let quote = quote_info_for(&h.deps, "g@g.us", "Q9");
+        assert_eq!(quote.stanza_id, "Q9");
+        assert_eq!(quote.participant.as_deref(), Some("bob@s.whatsapp.net"));
+        assert_eq!(quote.remote_jid.as_deref(), Some("g@g.us"));
+        let ctx = context_info(&quote);
+        let quoted = ctx
+            .quoted_message
+            .as_option()
+            .expect("quoted preview present");
+        let img = quoted.image_message.as_option().expect("image preview");
+        assert_eq!(img.caption.as_deref(), Some("sunset"));
+        // And it lands on a media send's ContextInfo.
+        let msg = build_media_message(
+            "video",
+            "video/mp4",
+            "praia".to_string(),
+            Some(quote),
+            &uploaded(),
+        )
+        .unwrap();
+        let vid = msg.video_message.as_option().expect("video proto");
+        assert_eq!(vid.caption.as_deref(), Some("praia"));
+        let vctx = vid.context_info.as_option().expect("context");
+        assert_eq!(vctx.participant.as_deref(), Some("bob@s.whatsapp.net"));
+        assert_eq!(vctx.remote_jid.as_deref(), Some("g@g.us"));
     }
 
     fn outbound_row(chat: &str, id: &str, status: &str) -> MessageRow {

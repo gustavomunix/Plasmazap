@@ -655,7 +655,7 @@ Kirigami.ScrollablePage {
         // signal (and the bridge's shared error surface on false)
         // follows the model outcome, never a fake success.
         onFileChosen: (kind, fileUrl) => {
-            if (timelineModel.sendMedia(page.chatJid, kind, fileUrl))
+            if (timelineModel.sendMedia(page.chatJid, kind, fileUrl, ""))
                 page.mediaSendRequested(page.chatJid, kind, fileUrl);
         }
         onPreviewDismissed: {

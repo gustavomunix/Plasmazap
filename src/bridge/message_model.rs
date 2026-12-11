@@ -1286,7 +1286,12 @@ fn mime_for_path(path: &str) -> &'static str {
 /// Build the media send for a picked file (M-C1): upload + send in one
 /// backend command. `file_url` must be a local `file://` URL; anything
 /// else (http:, empty, blank chat/kind) builds nothing.
-pub fn send_media_command(chat: &str, kind: &str, file_url: &str) -> Option<Command> {
+pub fn send_media_command(
+    chat: &str,
+    kind: &str,
+    file_url: &str,
+    caption: &str,
+) -> Option<Command> {
     if chat.trim().is_empty() || kind.trim().is_empty() {
         return None;
     }
@@ -1297,7 +1302,7 @@ pub fn send_media_command(chat: &str, kind: &str, file_url: &str) -> Option<Comm
         mime: mime_for_path(&path).to_string(),
         path,
         kind: kind.to_string(),
-        caption: String::new(),
+        caption: caption.to_string(),
     })
 }
 
@@ -1499,6 +1504,7 @@ pub mod qobject {
             chat_jid: &QString,
             kind: &QString,
             file_url: &QString,
+            caption: &QString,
         ) -> bool;
         #[qinvokable]
         #[cxx_name = "openViewOnce"]
@@ -2188,11 +2194,18 @@ impl qobject::MessageModel {
         }
     }
 
-    fn send_media(&self, chat_jid: &QString, kind: &QString, file_url: &QString) -> bool {
+    fn send_media(
+        &self,
+        chat_jid: &QString,
+        kind: &QString,
+        file_url: &QString,
+        caption: &QString,
+    ) -> bool {
         match send_media_command(
             &chat_jid.to_string(),
             &kind.to_string(),
             &file_url.to_string(),
+            &caption.to_string(),
         ) {
             Some(cmd) => send_or_report(hub(), cmd),
             None => report_send_failed(hub()),
@@ -3087,8 +3100,13 @@ mod tests {
         // M-C1: a `file://` URL decodes to a local path (percent-decoded)
         // and the mime derives from the extension; non-file URLs and
         // empty paths build nothing.
-        let cmd = send_media_command("a@s.whatsapp.net", "image", "file:///tmp/my%20pic.jpg")
-            .expect("file url must build");
+        let cmd = send_media_command(
+            "a@s.whatsapp.net",
+            "image",
+            "file:///tmp/my%20pic.jpg",
+            "praia",
+        )
+        .expect("file url must build");
         let Command::SendMedia {
             req_id,
             chat,
@@ -3105,9 +3123,9 @@ mod tests {
         assert_eq!(path, "/tmp/my pic.jpg");
         assert_eq!(kind, "image");
         assert_eq!(mime, "image/jpeg");
-        assert_eq!(caption, "");
+        assert_eq!(caption, "praia");
         assert_eq!(
-            send_media_command("a@s.whatsapp.net", "video", "file:///tmp/clip.mp4")
+            send_media_command("a@s.whatsapp.net", "video", "file:///tmp/clip.mp4", "")
                 .map(|c| match c {
                     Command::SendMedia { mime, .. } => mime,
                     _ => panic!("expected SendMedia"),
@@ -3116,7 +3134,7 @@ mod tests {
             Some("video/mp4")
         );
         assert_eq!(
-            send_media_command("a@s.whatsapp.net", "document", "file:///tmp/blob.zzz")
+            send_media_command("a@s.whatsapp.net", "document", "file:///tmp/blob.zzz", "")
                 .map(|c| match c {
                     Command::SendMedia { mime, .. } => mime,
                     _ => panic!("expected SendMedia"),
@@ -3125,13 +3143,24 @@ mod tests {
             Some("application/octet-stream")
         );
         assert_eq!(
-            send_media_command("a@s.whatsapp.net", "image", "http://example.com/pic.jpg"),
+            send_media_command(
+                "a@s.whatsapp.net",
+                "image",
+                "http://example.com/pic.jpg",
+                ""
+            ),
             None
         );
-        assert_eq!(send_media_command("a@s.whatsapp.net", "image", ""), None);
-        assert_eq!(send_media_command("", "image", "file:///tmp/pic.jpg"), None);
         assert_eq!(
-            send_media_command("a@s.whatsapp.net", "", "file:///tmp/pic.jpg"),
+            send_media_command("a@s.whatsapp.net", "image", "", ""),
+            None
+        );
+        assert_eq!(
+            send_media_command("", "image", "file:///tmp/pic.jpg", ""),
+            None
+        );
+        assert_eq!(
+            send_media_command("a@s.whatsapp.net", "", "file:///tmp/pic.jpg", ""),
             None
         );
     }
@@ -3156,7 +3185,7 @@ mod tests {
             assert_eq!(rx.try_recv(), Ok(expected));
         }
         assert_eq!(
-            send_media_command("a@s.whatsapp.net", "image", "http://x/y.jpg"),
+            send_media_command("a@s.whatsapp.net", "image", "http://x/y.jpg", ""),
             None
         );
         assert!(rx.try_recv().is_err(), "refused build must enqueue nothing");
