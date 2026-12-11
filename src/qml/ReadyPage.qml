@@ -546,12 +546,12 @@ Kirigami.Page {
                 console.warn("openContactInfo: cannot instantiate dialog");
                 return;
             }
+            dlg.open();
             dlg.mediaGridRequested.connect(() => ready.openMediaGrid(jid));
             dlg.savedNameEdited.connect((name) => {
                 if (typeof readyChatModel.setContactSavedName === "function")
                     readyChatModel.setContactSavedName(jid, name);
             });
-            dlg.open();
             return;
         }
         const pageObj = pushContent(contactInfoComp, {
