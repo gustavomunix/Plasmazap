@@ -115,7 +115,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())
@@ -1697,9 +1697,11 @@ mod tests {
 
     // -- T26: vote / RSVP / create commands -------------------------------
 
+    type VoteCall = (String, String, String, Vec<u8>, String);
+
     #[derive(Default)]
     struct FakeStructuredLink {
-        votes: std::sync::Mutex<Vec<(String, String, String, Vec<u8>, String)>>,
+        votes: std::sync::Mutex<Vec<VoteCall>>,
         rsvps: std::sync::Mutex<Vec<(String, String, String, String)>>,
         creates: std::sync::Mutex<usize>,
         fail: std::sync::Mutex<bool>,
