@@ -30,6 +30,14 @@ pub struct ControllerState {
     pub sync_progress: i32,
     /// Own profile picture (`file://` URL or empty) for the rail footer
     /// (Task 5). Refreshed from the store, never through QML.
+    /// T35: absolute pairing deadlines (epoch ms, 0 = none) propagated
+    /// from the backend instead of discarded.
+    pub qr_expires_at_ms: i64,
+    pub qr_issued_at_ms: i64,
+    pub pair_expires_at_ms: i64,
+    pub pair_issued_at_ms: i64,
+    /// T35: persisted font zoom (50–200, default 100) in `settings_kv`.
+    pub font_zoom_percent: i32,
     pub self_avatar_url: String,
     /// Own profile fields (Task 22): empty until the profile lot feeds
     /// them from the store; the setters below mirror edits optimistically.
@@ -50,6 +58,11 @@ impl Default for ControllerState {
             error: String::new(),
             banned: false,
             sync_progress: -1,
+            qr_expires_at_ms: 0,
+            qr_issued_at_ms: 0,
+            pair_expires_at_ms: 0,
+            pair_issued_at_ms: 0,
+            font_zoom_percent: 100,
             self_avatar_url: String::new(),
             self_name: String::new(),
             self_about: String::new(),
@@ -68,6 +81,55 @@ fn sync_percent(done: u64, total: u64) -> i32 {
     i32::try_from(pct).unwrap_or(i32::MAX).clamp(0, 100)
 }
 
+/// T35: sending is honest only in `ready`; offline/syncing/logged_out
+/// keep the stored history readable but refuse new sends.
+pub fn can_send(s: &ControllerState) -> bool {
+    s.state == "ready"
+}
+
+/// T35: the manual-reconnect command sent by the `reconnectSession`
+/// invokable (backend vetoes it after a retained server logout).
+pub fn reconnect_command() -> Command {
+    Command::ReconnectSession
+}
+
+/// T35: whole seconds left on the current pairing deadline at `now_ms`
+/// (ceiling, 0 when expired/absent). Uses the latest deadline seen.
+pub fn pairing_remaining_secs(s: &ControllerState, now_ms: i64) -> u64 {
+    let expires = s.pair_expires_at_ms.max(s.qr_expires_at_ms);
+    let remaining = crate::backend::messages::deadline_remaining_ms(expires, now_ms);
+    u64::try_from(remaining.saturating_add(999) / 1000).unwrap_or(0)
+}
+
+pub const FONT_ZOOM_KEY: &str = "ui.font_zoom_percent";
+pub const FONT_ZOOM_MIN: i32 = 50;
+pub const FONT_ZOOM_MAX: i32 = 200;
+
+pub fn clamp_font_zoom(v: i32) -> i32 {
+    v.clamp(FONT_ZOOM_MIN, FONT_ZOOM_MAX)
+}
+
+pub fn load_font_zoom_percent(conn: &Connection) -> i32 {
+    conn.query_row(
+        "SELECT value FROM settings_kv WHERE key = ?1",
+        [FONT_ZOOM_KEY],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|v| v.parse::<i32>().ok())
+    .map(clamp_font_zoom)
+    .unwrap_or(100)
+}
+
+pub fn store_font_zoom_percent(conn: &Connection, v: i32) -> bool {
+    conn.execute(
+        "INSERT INTO settings_kv(key, value) VALUES(?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (FONT_ZOOM_KEY, clamp_font_zoom(v).to_string()),
+    )
+    .is_ok()
+}
+
 pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
     match ev {
         DomainEvent::NeedsOnboarding => {
@@ -80,6 +142,10 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
             s.error.clear();
             s.banned = false;
             s.sync_progress = -1;
+            s.qr_expires_at_ms = 0;
+            s.qr_issued_at_ms = 0;
+            s.pair_expires_at_ms = 0;
+            s.pair_issued_at_ms = 0;
         }
         // W3/T15 (D3): a server logout with copy keeps its own screen
         // (`logged_out`, message preserved); the explicit-wipe event
@@ -94,6 +160,10 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
             s.error = message.clone();
             s.banned = false;
             s.sync_progress = -1;
+            s.qr_expires_at_ms = 0;
+            s.qr_issued_at_ms = 0;
+            s.pair_expires_at_ms = 0;
+            s.pair_issued_at_ms = 0;
         }
         DomainEvent::LoggedOut { .. } => {
             s.state = "onboarding";
@@ -109,9 +179,13 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
         DomainEvent::QrCode {
             code,
             expires_at_ms,
-            ..
+            issued_at_ms,
         } => {
             s.state = "pairing";
+            // T35: the absolute deadline is stored even when the payload
+            // is unencodable, so remaining time never resurrects.
+            s.qr_expires_at_ms = *expires_at_ms;
+            s.qr_issued_at_ms = *issued_at_ms;
             // Keep the previous code when the new payload is unencodable
             // instead of leaving the page stuck on "Waiting for a code…".
             if let Some(matrix) = qr_matrix(code) {
@@ -125,13 +199,26 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
                         crate::backend::messages::wall_now_ms(),
                     );
                 s.qr_timeout_secs = u64::try_from(remaining.saturating_add(999) / 1000).unwrap_or(0);
+            } else {
+                let remaining = crate::backend::messages::deadline_remaining_ms(
+                    *expires_at_ms,
+                    crate::backend::messages::wall_now_ms(),
+                );
+                s.qr_timeout_secs =
+                    u64::try_from(remaining.saturating_add(999) / 1000).unwrap_or(0);
             }
             s.qr_exhausted = false;
             s.error.clear();
         }
         DomainEvent::QrExhausted => s.qr_exhausted = true,
-        DomainEvent::PairCode { code, .. } => {
+        DomainEvent::PairCode {
+            code,
+            expires_at_ms,
+            issued_at_ms,
+        } => {
             s.state = "pairing";
+            s.pair_expires_at_ms = *expires_at_ms;
+            s.pair_issued_at_ms = *issued_at_ms;
             s.pair_code = format_pair_code(code);
             s.error.clear();
         }
@@ -272,6 +359,12 @@ pub mod qobject {
         #[qproperty(QString, error_text)]
         #[qproperty(bool, banned)]
         #[qproperty(i32, sync_progress)]
+        #[qproperty(i64, qr_expires_at_ms)]
+        #[qproperty(i64, qr_issued_at_ms)]
+        #[qproperty(i64, pair_expires_at_ms)]
+        #[qproperty(i64, pair_issued_at_ms)]
+        #[qproperty(bool, can_send)]
+        #[qproperty(i32, font_zoom_percent)]
         #[qproperty(QString, self_avatar_url)]
         // Custom WRITE writers: the generated property setters would be
         // `setSelfName`/`setSelfAbout` slots, clashing with the invokables
@@ -291,6 +384,10 @@ pub mod qobject {
         fn clear_error(self: Pin<&mut AppController>);
         #[qinvokable]
         fn retry(self: Pin<&mut AppController>);
+        #[qinvokable]
+        fn reconnect_session(self: Pin<&mut AppController>);
+        #[qinvokable]
+        fn apply_font_zoom_percent(self: Pin<&mut AppController>, percent: i32);
         // Task 22 (wave-4 core): each invokable sends its matching
         // `Command`; the backend stubs answer `Unsupported` until their
         // lots land.
@@ -347,6 +444,12 @@ pub struct AppControllerRust {
     error_text: QString,
     banned: bool,
     sync_progress: i32,
+    qr_expires_at_ms: i64,
+    qr_issued_at_ms: i64,
+    pair_expires_at_ms: i64,
+    pair_issued_at_ms: i64,
+    can_send: bool,
+    font_zoom_percent: i32,
     self_avatar_url: QString,
     self_name: QString,
     self_about: QString,
@@ -373,6 +476,12 @@ impl Default for AppControllerRust {
             error_text: QString::default(),
             banned: false,
             sync_progress: ctl.sync_progress,
+            qr_expires_at_ms: 0,
+            qr_issued_at_ms: 0,
+            pair_expires_at_ms: 0,
+            pair_issued_at_ms: 0,
+            can_send: false,
+            font_zoom_percent: 100,
             self_avatar_url: QString::default(),
             self_name: QString::default(),
             self_about: QString::default(),
@@ -462,6 +571,12 @@ impl qobject::AppController {
             cur_name,
             cur_about,
             cur_status,
+            cur_qr_exp,
+            cur_qr_issued,
+            cur_pair_exp,
+            cur_pair_issued,
+            cur_can_send,
+            cur_font,
         ) = {
             let pinned = self.as_mut();
             let r = pinned.rust();
@@ -480,6 +595,12 @@ impl qobject::AppController {
                 r.self_name.to_string(),
                 r.self_about.to_string(),
                 r.self_status_text.to_string(),
+                r.qr_expires_at_ms,
+                r.qr_issued_at_ms,
+                r.pair_expires_at_ms,
+                r.pair_issued_at_ms,
+                r.can_send,
+                r.font_zoom_percent,
             )
         };
         if cur_state != c.state {
@@ -525,6 +646,25 @@ impl qobject::AppController {
         if cur_status != c.self_status_text {
             self.as_mut()
                 .set_self_status_text(QString::from(&c.self_status_text));
+        }
+        if cur_qr_exp != c.qr_expires_at_ms {
+            self.as_mut().set_qr_expires_at_ms(c.qr_expires_at_ms);
+        }
+        if cur_qr_issued != c.qr_issued_at_ms {
+            self.as_mut().set_qr_issued_at_ms(c.qr_issued_at_ms);
+        }
+        if cur_pair_exp != c.pair_expires_at_ms {
+            self.as_mut().set_pair_expires_at_ms(c.pair_expires_at_ms);
+        }
+        if cur_pair_issued != c.pair_issued_at_ms {
+            self.as_mut().set_pair_issued_at_ms(c.pair_issued_at_ms);
+        }
+        let sendable = can_send(&c);
+        if cur_can_send != sendable {
+            self.as_mut().set_can_send(sendable);
+        }
+        if cur_font != c.font_zoom_percent {
+            self.as_mut().set_font_zoom_percent(c.font_zoom_percent);
         }
     }
 
@@ -607,6 +747,21 @@ impl qobject::AppController {
         retry_reset(&mut self.as_mut().rust_mut().ctl);
         self.sync();
         send_or_report(hub(), Command::Retry);
+    }
+
+    fn reconnect_session(self: Pin<&mut Self>) {
+        send_or_report(hub(), reconnect_command());
+    }
+
+    fn apply_font_zoom_percent(mut self: Pin<&mut Self>, percent: i32) {
+        let v = clamp_font_zoom(percent);
+        self.as_mut().rust_mut().ctl.font_zoom_percent = v;
+        // Persist in the active DB when one is published (T35);
+        // in-memory value still applies for this session.
+        let _ = with_active_db(|conn| {
+            let _ = store_font_zoom_percent(conn, v);
+        });
+        self.sync();
     }
 
     fn clear_error(self: Pin<&mut Self>) {
@@ -1277,6 +1432,70 @@ mod tests {
     }
 
     #[test]
+    fn t35_qr_deadline_redelivery_calculates_remaining() {
+        // T35: absolute deadlines are propagated; a QR re-delivered 30 s
+        // after issue reports 30 s left from `expires_at`, not a fresh 60.
+        let issued = 1_700_000_000_000i64;
+        let mut s = ControllerState::default();
+        reduce(
+            &mut s,
+            &DomainEvent::QrCode {
+                code: "2@abc,def,ghi,jkl".into(),
+                expires_at_ms: issued + 60_000,
+                issued_at_ms: issued,
+            },
+        );
+        assert_eq!(s.qr_issued_at_ms, issued);
+        assert_eq!(s.qr_expires_at_ms, issued + 60_000);
+        assert_eq!(pairing_remaining_secs(&s, issued + 30_000), 30);
+        assert_eq!(pairing_remaining_secs(&s, issued + 61_000), 0);
+        // Pair-code deadlines ride the same absolute shape.
+        reduce(
+            &mut s,
+            &DomainEvent::PairCode {
+                code: "ABCDEFGH".into(),
+                expires_at_ms: issued + 120_000,
+                issued_at_ms: issued + 10_000,
+            },
+        );
+        assert_eq!(s.pair_issued_at_ms, issued + 10_000);
+        assert_eq!(s.pair_expires_at_ms, issued + 120_000);
+    }
+
+    #[test]
+    fn t35_logged_out_keeps_message_and_blocks_send() {
+        let mut s = ControllerState::default();
+        reduce(&mut s, &DomainEvent::Connected);
+        assert!(can_send(&s));
+        reduce(
+            &mut s,
+            &DomainEvent::LoggedOut {
+                account_id: "a".into(),
+                reason: "server".into(),
+                message: "logged out elsewhere".into(),
+            },
+        );
+        assert_eq!(s.state, "logged_out");
+        assert_eq!(s.error, "logged out elsewhere");
+        assert!(!can_send(&s), "offline/logged_out must not send");
+        assert_eq!(reconnect_command(), Command::ReconnectSession);
+    }
+
+    #[test]
+    fn t35_font_zoom_persists_and_clamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), key).unwrap();
+        assert_eq!(load_font_zoom_percent(&conn), 100);
+        assert!(store_font_zoom_percent(&conn, 125));
+        assert_eq!(load_font_zoom_percent(&conn), 125);
+        assert!(store_font_zoom_percent(&conn, 999));
+        assert_eq!(load_font_zoom_percent(&conn), 200);
+        assert!(store_font_zoom_percent(&conn, 1));
+        assert_eq!(load_font_zoom_percent(&conn), 50);
+    }
+
+    #[test]
     fn reduce_unencodable_qr_keeps_previous_code() {
         let mut s = ControllerState::default();
         reduce(
@@ -1297,6 +1516,6 @@ mod tests {
             },
         );
         assert!(s.qr.is_some());
-        assert_eq!(s.qr_timeout_secs, 60);
+        assert_eq!(s.qr_timeout_secs, 30);
     }
 }
