@@ -92,6 +92,40 @@ fn reaction_guests_wiring() {
     }
 }
 
+/// T48: send confirmation with caption, per-chat drafts,
+/// typing-out, Ctrl+Enter newline, kindForUrl audio/sticker.
+#[test]
+fn composer_send_qml() {
+    run_qml_test("tst_ComposerSend.qml", "tst_ComposerSend.qml");
+}
+
+#[test]
+fn composer_send_wiring() {
+    let composer = include_str!("../src/qml/chat/Composer.qml");
+    for needle in [
+        "sendConfirmDialog",
+        "offerAttachment",
+        "handlePaste",
+        "typingOutRequested",
+        "restoreDraft",
+        "Qt.ControlModifier",
+    ] {
+        assert!(composer.contains(needle), "T48: Composer must contain `{needle}`");
+    }
+    let bridge = include_str!("../src/bridge/message_model.rs");
+    for needle in ["setTypingOut", "typing_out_command"] {
+        assert!(bridge.contains(needle), "T48: bridge must contain `{needle}`");
+    }
+    let list = include_str!("../src/bridge/chat_list_model.rs");
+    for needle in ["getChatDraft", "setChatDraft"] {
+        assert!(list.contains(needle), "T48: ChatListModel must contain `{needle}`");
+    }
+    let chat = include_str!("../src/qml/chat/ChatPage.qml");
+    for needle in ["setTypingOut(", "restoreDraft(", "setChatDraft("] {
+        assert!(chat.contains(needle), "T48: ChatPage must route `{needle}`");
+    }
+}
+
 #[test]
 fn in_chat_search_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");

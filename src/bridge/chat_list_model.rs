@@ -1600,6 +1600,18 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "groupParticipants"]
         fn group_participants(self: Pin<&mut ChatListModel>, chat_jid: &QString) -> QString;
+        /// T48: per-chat composer draft read (`""` without a database).
+        #[qinvokable]
+        #[cxx_name = "getChatDraft"]
+        fn get_chat_draft(self: Pin<&mut ChatListModel>, chat_jid: &QString) -> QString;
+        /// T48: per-chat composer draft write (local-only store write).
+        #[qinvokable]
+        #[cxx_name = "setChatDraft"]
+        fn set_chat_draft(
+            self: Pin<&mut ChatListModel>,
+            chat_jid: &QString,
+            text: &QString,
+        ) -> bool;
         /// M-I5: label/quick-reply writes, each returning the hub result.
         #[qinvokable]
         #[cxx_name = "createLabel"]
@@ -2279,6 +2291,30 @@ impl qobject::ChatListModel {
         // `db.set`/`db.clear`.
         let conn: &Connection = unsafe { &*ptr };
         QString::from(&group_participants_json(conn, &chat_jid.to_string()))
+    }
+
+    fn get_chat_draft(mut self: Pin<&mut Self>, chat_jid: &QString) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::default();
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&chats::get_draft(conn, &chat_jid.to_string()))
+    }
+
+    fn set_chat_draft(
+        mut self: Pin<&mut Self>,
+        chat_jid: &QString,
+        text: &QString,
+    ) -> bool {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return false;
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        chats::set_draft(conn, &chat_jid.to_string(), &text.to_string())
     }
 
     fn create_label(mut self: Pin<&mut Self>, name: &QString, color: &QString) -> bool {

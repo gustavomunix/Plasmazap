@@ -36,9 +36,14 @@ ListModel {
         calls.push(["sendText", chatJid, body, quotedId]);
         return sendTextResult;
     }
-    function sendMedia(chatJid, kind, fileUrl) {
-        calls.push(["sendMedia", chatJid, kind, fileUrl]);
+    function sendMedia(chatJid, kind, fileUrl, caption, viewOnce) {
+        calls.push(["sendMedia", chatJid, kind, fileUrl, caption, viewOnce]);
         return sendMediaResult;
+    }
+    // T48: typing-out recording (composing/paused observations).
+    function setTypingOut(chatJid, typing) {
+        calls.push(["setTypingOut", chatJid, typing]);
+        return true;
     }
     function downloadMedia(mediaId) {
         calls.push(["downloadMedia", mediaId]);

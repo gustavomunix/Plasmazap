@@ -208,7 +208,7 @@ TestCase {
         ctx.page.mediaSendRequested.connect(function(chatJid, kind, fileUrl) {
             sentSignal = [chatJid, kind, fileUrl];
         });
-        composer.fileChosen("photos", "file:///tmp/x.jpg");
+        composer.fileChosen("photos", "file:///tmp/x.jpg", "", false);
         const calls = callsNamed(ctx.model, "sendMedia");
         verify(calls.length === 1, "sendMedia must be called once, got: " + JSON.stringify(ctx.model.calls));
         compare(calls[0][1], "a@s.whatsapp.net");

@@ -272,14 +272,11 @@ Kirigami.ScrollablePage {
         return found;
     }
 
-    // T44 drag-drop: preview first, Confirm sends via the composer.
-    property string _dropUrl: ""
-    property string _dropKind: ""
-
+    // T48: drag-drop joins picker/paste in the composer's unified
+    // send-confirmation dialog (nothing sends before Confirm).
     function dropUrl(url) {
-        page._dropUrl = url;
-        page._dropKind = typeof composer.kindForUrl === "function" ? composer.kindForUrl(url) : "file";
-        dropPreview.visible = true;
+        if (typeof composer.offerAttachment === "function")
+            composer.offerAttachment(typeof composer.kindForUrl === "function" ? composer.kindForUrl(url) : "file", url);
     }
 
     // WA-style day labels: Today / Yesterday / weekday / full date.
@@ -633,6 +630,9 @@ Kirigami.ScrollablePage {
         page._newBelow = unread;
         if (page.chatJid !== "")
             timelineModel.openChat(page.chatJid);
+        // T48: restore this chat's draft (suppressed typing-out).
+        if (typeof chatListModel.getChatDraft === "function" && typeof composer.restoreDraft === "function")
+            composer.restoreDraft(chatListModel.getChatDraft(page.chatJid));
     }
 
     // PERF-2: clear every per-chat transient when this page is reused
@@ -661,11 +661,13 @@ Kirigami.ScrollablePage {
         page._inChatSearchMatches = [];
         page.inChatSearchIndex = -1;
         inChatSearchField.text = "";
-        dropPreview.visible = false;
-        page._dropUrl = "";
         page._newBelow = 0;
         page._readBaseline = 0;
         page._openUnread = 0;
+        // T48: persist the outgoing chat's draft before the composer
+        // clears (per-chat keyed in the store; never leaks across).
+        if (page._openedJid !== "" && typeof chatListModel.setChatDraft === "function")
+            chatListModel.setChatDraft(page._openedJid, composer.fieldText);
         composer.resetChatState();
     }
 
@@ -942,56 +944,6 @@ Kirigami.ScrollablePage {
         }
     }
 
-    // T44 drop preview bar (window-level DropArea below); nothing is
-    // sent until Confirm, which rides the composer's fileChosen path.
-    Rectangle {
-        id: dropPreview
-        objectName: "dropPreview"
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: typingBubble.visible ? Kirigami.Units.gridUnit * 3 : Kirigami.Units.smallSpacing
-        z: 6
-        visible: false
-        radius: Kirigami.Units.smallSpacing
-        color: Kirigami.Theme.alternateBackgroundColor
-        implicitWidth: dropRow.implicitWidth + Kirigami.Units.largeSpacing * 2
-        implicitHeight: dropRow.implicitHeight + Kirigami.Units.largeSpacing
-
-        RowLayout {
-            id: dropRow
-            anchors.centerIn: parent
-            spacing: Kirigami.Units.smallSpacing
-
-            Kirigami.Icon {
-                Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
-                Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
-                source: "document-send"
-            }
-            QQC2.Label {
-                elide: Text.ElideMiddle
-                text: {
-                    const u = page._dropUrl;
-                    const at = u.lastIndexOf("/");
-                    return at >= 0 ? decodeURIComponent(u.slice(at + 1)) : u;
-                }
-            }
-            QQC2.Button {
-                objectName: "dropConfirm"
-                text: i18nc("@action:button", "Send")
-                Accessible.name: i18nc("@action:button", "Send dropped file")
-                onClicked: {
-                    dropPreview.visible = false;
-                    composer.fileChosen(page._dropKind, page._dropUrl);
-                }
-            }
-            QQC2.Button {
-                text: i18nc("@action:button", "Cancel")
-                Accessible.name: i18nc("@action:button", "Cancel sending dropped file")
-                onClicked: dropPreview.visible = false
-            }
-        }
-    }
-
     }
 
     property int _newBelow: 0
@@ -1047,6 +999,12 @@ Kirigami.ScrollablePage {
         width: parent.width
         height: implicitHeight
         enabled: !timelineModel.locked
+        // T48: typing-out + per-chat drafts key off the open chat.
+        chatJid: page.chatJid
+        onTypingOutRequested: (typing) => {
+            if (typeof timelineModel.setTypingOut === "function")
+                timelineModel.setTypingOut(page.chatJid, typing);
+        }
         // sendRequested stays for outside observers (ReadyPage owns no
         // timeline, so ChatPage drives MessageModel.sendText directly).
         onSendRequested: (body) => {
@@ -1075,11 +1033,12 @@ Kirigami.ScrollablePage {
             composer.editingBody = "";
             composer.editingMsgId = "";
         }
-        // M-C1: attach/drop/paste funnel into sendMedia; the page
-        // signal (and the bridge's shared error surface on false)
-        // follows the model outcome, never a fake success.
-        onFileChosen: (kind, fileUrl) => {
-            if (timelineModel.sendMedia(page.chatJid, kind, fileUrl, ""))
+        // M-C1/T48: attach/drop/paste arrive confirmed (caption +
+        // view-once from the dialog) and funnel into sendMedia; the
+        // page signal (and the bridge's shared error surface on
+        // false) follows the model outcome, never a fake success.
+        onFileChosen: (kind, fileUrl, caption, viewOnce) => {
+            if (timelineModel.sendMedia(page.chatJid, kind, fileUrl, caption ?? "", viewOnce ?? false))
                 page.mediaSendRequested(page.chatJid, kind, fileUrl);
         }
         onPreviewDismissed: {

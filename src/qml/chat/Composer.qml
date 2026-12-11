@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Composer (Kaidan ChatPageSendingPane structure): reply/edit preview strip
 // plus an expanding field with attach grid, emoji, voice and send actions on
-// one themed surface. Enter sends, Shift+Enter inserts a newline; the mic
-// becomes send while the field holds text. Emoji picker and voice
-// recording are backlog (M-I18): their buttons stay honestly disabled
-// with a tooltip instead of emitting into the void.
+// one themed surface. Enter sends, Shift+Enter/Ctrl+Enter insert a newline;
+// the mic becomes send while the field holds text. Attachments (picker,
+// drop, paste) open one send-confirmation dialog first (T48). Emoji picker
+// and voice recording are backlog (M-I18): their buttons stay honestly
+// disabled with a tooltip instead of emitting into the void.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
@@ -24,8 +25,16 @@ ColumnLayout {
     // the void; `attachPicked` remains for that lot.
     signal attachPicked(string kind)
     // Chosen local file for the Task 11 `UploadMedia` command (kind is
-    // "file" or "photos", fileUrl is the picked `file://` URL).
-    signal fileChosen(string kind, string fileUrl)
+    // "file" or "photos", fileUrl is the picked `file://` URL). T48:
+    // emitted only after the send-confirmation dialog; caption and
+    // the view-once toggle ride along (defaults keep old handlers
+    // working).
+    signal fileChosen(string kind, string fileUrl, string caption, bool viewOnce)
+    // T48 typing-out: true = composing, false = paused. The host
+    // (ChatPage) routes it to MessageModel.setTypingOut for chatJid.
+    signal typingOutRequested(bool typing)
+    // Open chat JID (host-bound); typing-out stays silent while "".
+    property string chatJid: ""
     // Backlog (M-I18): no emoji picker yet — the button is disabled;
     // the signal remains for the picker lot.
     signal emojiRequested()
@@ -100,6 +109,8 @@ ColumnLayout {
     // quick-reply store (quickReplies/_modelQuickReplies) is not
     // per-chat and survives.
     function resetChatState() {
+        composer._typingActive = false;
+        composer.cancelPendingAttachment();
         field.text = "";
         composer.replyToSender = "";
         composer.replyToBody = "";
@@ -117,6 +128,13 @@ ColumnLayout {
     }
 
     function handleReturn(event) {
+        // T48: Ctrl+Enter inserts a newline (it used to send).
+        if (event.modifiers & Qt.ControlModifier) {
+            event.accepted = true;
+            const pos = field.cursorPosition;
+            field.insert(pos, "\n");
+            return;
+        }
         if (event.modifiers & Qt.ShiftModifier)
             return;
         event.accepted = true;
@@ -129,6 +147,124 @@ ColumnLayout {
             return;
         }
         composer.trySend();
+    }
+
+    // --- T48 typing-out + drafts -----------------------------------
+    // Composing fires on the empty->text transition, paused when the
+    // field empties (send included); a 2 s renewal keeps the backend
+    // auto-pause (2.5 s) from firing mid-sentence. Draft restores run
+    // under _restoringDraft so they never emit a phantom composing.
+    property bool _restoringDraft: false
+    property bool _typingActive: false
+
+    function noteTypingTextChanged() {
+        if (composer._restoringDraft)
+            return;
+        if (field.text === "") {
+            if (composer._typingActive) {
+                composer._typingActive = false;
+                if (composer.chatJid !== "")
+                    composer.typingOutRequested(false);
+            }
+        } else if (!composer._typingActive) {
+            composer._typingActive = true;
+            if (composer.chatJid !== "")
+                composer.typingOutRequested(true);
+        }
+    }
+
+    function restoreDraft(text) {
+        composer._restoringDraft = true;
+        field.text = text ?? "";
+        composer._restoringDraft = false;
+        composer._typingActive = field.text !== "";
+    }
+
+    Timer {
+        id: typingRenewTimer
+        interval: 2000
+        repeat: true
+        running: composer._typingActive && composer.chatJid !== ""
+        onTriggered: composer.typingOutRequested(true)
+    }
+
+    // --- T48 send confirmation (picker / drop / paste unified) -----
+    property string _pendingKind: ""
+    property string _pendingUrl: ""
+
+    function pendingFileLabel() {
+        const url = composer._pendingUrl;
+        const at = url.lastIndexOf("/");
+        return at >= 0 ? decodeURIComponent(url.slice(at + 1)) : url;
+    }
+
+    // Guarded i18n (bare qmltestrunner has no ki18n context): the
+    // confirm path calls sendAsOptions imperatively and must never
+    // throw before emitting.
+    function loc(fmt) {
+        return typeof i18nc === "function" ? i18nc("@item:inlistbox", fmt) : fmt;
+    }
+
+    function sendAsOptions() {
+        switch (composer._pendingKind) {
+        case "photos":
+            return [
+                { value: "photos", label: composer.loc("Send as photo or video") },
+                { value: "document", label: composer.loc("Send as document") }
+            ];
+        case "audio":
+            return [
+                { value: "audio", label: composer.loc("Send as audio") },
+                { value: "document", label: composer.loc("Send as document") }
+            ];
+        case "sticker":
+            return [{ value: "sticker", label: composer.loc("Send as sticker") }];
+        default:
+            return [{ value: "file", label: composer.loc("Send as document") }];
+        }
+    }
+
+    function confirmedKind() {
+        if (confirmPttSwitch.checked && composer._pendingKind === "audio")
+            return "ptt";
+        const opt = composer.sendAsOptions()[confirmSendAs.currentIndex];
+        return opt ? opt.value : composer._pendingKind;
+    }
+
+    function offerAttachment(kind, fileUrl) {
+        composer._pendingKind = kind;
+        composer._pendingUrl = fileUrl;
+        confirmCaption.text = "";
+        confirmViewOnceSwitch.checked = false;
+        confirmPttSwitch.checked = false;
+        confirmSendAs.currentIndex = 0;
+        sendConfirmDialog.open();
+    }
+
+    function confirmPendingAttachment() {
+        sendConfirmDialog.close();
+        if (composer._pendingUrl === "")
+            return;
+        const kind = composer.confirmedKind();
+        const url = composer._pendingUrl;
+        composer._pendingKind = "";
+        composer._pendingUrl = "";
+        composer.fileChosen(kind, url, confirmCaption.text, confirmViewOnceSwitch.checked);
+    }
+
+    function cancelPendingAttachment() {
+        composer._pendingKind = "";
+        composer._pendingUrl = "";
+        sendConfirmDialog.close();
+    }
+
+    // Host seam for clipboard images (T48): QML cannot read image
+    // data off the system clipboard, so the shell hands pasted file
+    // URLs here; text paste stays with the field's native handling.
+    function handlePaste(fileUrl) {
+        if (!fileUrl)
+            return;
+        composer.offerAttachment(composer.kindForUrl(fileUrl), fileUrl);
     }
 
     // --- Quick replies (Task 32) -----------------------------------
@@ -303,7 +439,7 @@ ColumnLayout {
                         return;
                     }
                     for (const url of drop.urls)
-                        composer.fileChosen(composer.kindForUrl(url.toString()), url.toString());
+                        composer.offerAttachment(composer.kindForUrl(url.toString()), url.toString());
                 }
             }
         }
@@ -372,6 +508,7 @@ ColumnLayout {
                     }
                 }
                 onTextChanged: {
+                    composer.noteTypingTextChanged();
                     composer._qrDismissed = false;
                     const token = composer.slashToken();
                     if (token !== "" && composer._lastSlashToken === "")
@@ -591,10 +728,9 @@ ColumnLayout {
 
     }
 
-    // No paste Shortcut (M-I18): it intercepted Ctrl+V for a backend
-    // lot that never landed, starving the text field of text paste.
-    // Clipboard-image paste lands with that backlog item, which will
-    // hook the field itself instead of a global shortcut.
+    // No paste Shortcut (M-I18/T48): it intercepted Ctrl+V and
+    // starved the text field of text paste. Clipboard-image paste
+    // enters via handlePaste() (host seam above) instead.
 
     // Schedule-send dialog (Task 33): accepting schedules the field
     // text (with any quoted id) and clears the field like a send.
@@ -610,7 +746,7 @@ ColumnLayout {
         id: fileDialog
         title: i18nc("@title", "Attach a file")
         fileMode: FileDialog.OpenFile
-        onAccepted: composer.fileChosen("file", selectedFile.toString())
+        onAccepted: composer.offerAttachment("file", selectedFile.toString())
     }
 
     FileDialog {
@@ -620,14 +756,103 @@ ColumnLayout {
         nameFilters: [i18nc("@info", "Media files") + " (*.jpg *.jpeg *.png *.webp *.gif *.mp4 *.mov *.webm)"]
         onAccepted: {
             for (const file of selectedFiles)
-                composer.fileChosen("photos", file.toString());
+                composer.offerAttachment("photos", file.toString());
+        }
+    }
+
+    // T48 send confirmation: preview name + real caption + send-as +
+    // view-once/PTT toggles for picker, drop and paste alike. Nothing
+    // emits fileChosen until Confirm.
+    Kirigami.Dialog {
+        id: sendConfirmDialog
+        objectName: "sendConfirmDialog"
+        title: i18nc("@title", "Send attachment")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        maximumWidth: preferredWidth
+        closePolicy: QQC2.Dialog.CloseOnEscape
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                elide: Text.ElideMiddle
+                font.weight: Font.Medium
+                text: composer.pendingFileLabel()
+                Accessible.name: i18nc("@info:accessibility", "Attachment to send")
+            }
+
+            QQC2.ComboBox {
+                id: confirmSendAs
+                objectName: "sendConfirmAs"
+                Layout.fillWidth: true
+                model: composer.sendAsOptions()
+                textRole: "label"
+                Accessible.name: i18nc("@info:accessibility", "Send as")
+            }
+
+            QQC2.TextField {
+                id: confirmCaption
+                objectName: "sendConfirmCaption"
+                Layout.fillWidth: true
+                placeholderText: i18nc("@info:placeholder", "Caption (optional)")
+                Accessible.name: i18nc("@info:accessibility", "Caption")
+                onAccepted: composer.confirmPendingAttachment()
+            }
+
+            QQC2.Switch {
+                id: confirmViewOnceSwitch
+                objectName: "sendConfirmViewOnce"
+                Layout.fillWidth: true
+                visible: composer._pendingKind === "photos" || composer._pendingKind === "audio"
+                text: i18nc("@option:check", "View once")
+                Accessible.name: i18nc("@info:accessibility", "Send as view once")
+            }
+
+            QQC2.Switch {
+                id: confirmPttSwitch
+                objectName: "sendConfirmPtt"
+                Layout.fillWidth: true
+                visible: composer._pendingKind === "audio"
+                text: i18nc("@option:check", "Send as voice message")
+                Accessible.name: i18nc("@info:accessibility", "Send as voice message instead of audio file")
+            }
+        }
+
+        footer: RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Button {
+                objectName: "sendCancelButton"
+                Layout.fillWidth: true
+                text: i18nc("@action:button", "Cancel")
+                onClicked: composer.cancelPendingAttachment()
+            }
+
+            QQC2.Button {
+                objectName: "sendConfirmButton"
+                Layout.fillWidth: true
+                icon.name: "mail-send"
+                text: i18nc("@action:button", "Send")
+                onClicked: composer.confirmPendingAttachment()
+            }
         }
     }
 
     function kindForUrl(url) {
         const lower = url.toLowerCase();
+        // T48: audio files classify as audio (not document), webp
+        // stickers as sticker (the T46 sticker renderer).
+        if (lower.endsWith(".mp3") || lower.endsWith(".ogg") || lower.endsWith(".oga")
+            || lower.endsWith(".opus") || lower.endsWith(".m4a") || lower.endsWith(".aac")
+            || lower.endsWith(".wav") || lower.endsWith(".flac"))
+            return "audio";
+        if (lower.endsWith(".webp"))
+            return "sticker";
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
-            || lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".mp4")
+            || lower.endsWith(".gif") || lower.endsWith(".mp4")
             || lower.endsWith(".mov") || lower.endsWith(".webm"))
             return "photos";
         return "file";

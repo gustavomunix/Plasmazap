@@ -70,6 +70,10 @@ ListModel {
         return JSON.stringify({ "jid": jid, "displayName": jid, "isGroup": jid.indexOf("@g.us") !== -1, "participantCount": 12 });
     }
     function groupParticipants(jid) { calls.push(["groupParticipants", jid]); return "[]"; }
+    // T48: per-chat draft map (store-shaped round-trip).
+    property var drafts: ({})
+    function getChatDraft(jid) { calls.push(["getChatDraft", jid]); return drafts[jid] || ""; }
+    function setChatDraft(jid, text) { calls.push(["setChatDraft", jid, text]); drafts[jid] = text; return true; }
     function groupMutate(jid, action, value) { calls.push(["groupMutate", jid, action, value]); return true; }
     function fetchInviteLink(jid) { calls.push(["fetchInviteLink", jid]); }
     function joinGroup(code) { calls.push(["joinGroup", code]); }

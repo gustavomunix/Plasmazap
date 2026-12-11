@@ -1781,6 +1781,16 @@ pub fn send_media_command(
     })
 }
 
+/// T48: build the typing-out command for `chat`; a blank chat
+/// builds nothing (the composer renews frequently and must stay
+/// silent instead of surfacing failures).
+pub fn typing_out_command(chat: &str, typing: bool) -> Option<Command> {
+    (!chat.trim().is_empty()).then(|| Command::SetTyping {
+        chat: chat.to_string(),
+        typing,
+    })
+}
+
 /// Build the mark-read for an opened chat, or `None` when opening must not
 /// clear anything: unknown chats, chats with nothing unread, and locked
 /// chats (opening never loads their rows) stay silent. `i64::MAX` covers
@@ -1986,6 +1996,17 @@ pub mod qobject {
             kind: &QString,
             file_url: &QString,
             caption: &QString,
+            view_once: bool,
+        ) -> bool;
+        /// T48: typing-out for the open chat (`true` = composing;
+        /// the actor auto-pauses after 2.5 s). Blank chat builds
+        /// nothing and stays silent (renewals are frequent).
+        #[qinvokable]
+        #[cxx_name = "setTypingOut"]
+        fn set_typing_out(
+            self: &MessageModel,
+            chat_jid: &QString,
+            typing: bool,
         ) -> bool;
         #[qinvokable]
         #[cxx_name = "openViewOnce"]
@@ -2827,16 +2848,24 @@ impl qobject::MessageModel {
         kind: &QString,
         file_url: &QString,
         caption: &QString,
+        view_once: bool,
     ) -> bool {
         match send_media_command(
             &chat_jid.to_string(),
             &kind.to_string(),
             &file_url.to_string(),
             &caption.to_string(),
-            false,
+            view_once,
         ) {
             Some(cmd) => send_or_report(hub(), cmd),
             None => report_send_failed(hub()),
+        }
+    }
+
+    fn set_typing_out(&self, chat_jid: &QString, typing: bool) -> bool {
+        match typing_out_command(&chat_jid.to_string(), typing) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => false,
         }
     }
 
@@ -3827,6 +3856,26 @@ mod tests {
         };
         assert_eq!(quoted_id, Some("q1".to_string()));
         assert!(r2 > r1, "req ids must increase: {r1} then {r2}");
+    }
+
+    #[test]
+    fn t48_typing_out_command_shapes() {
+        assert_eq!(typing_out_command("", true), None);
+        assert_eq!(typing_out_command("   ", false), None);
+        assert_eq!(
+            typing_out_command("a@s.whatsapp.net", true),
+            Some(Command::SetTyping {
+                chat: "a@s.whatsapp.net".into(),
+                typing: true,
+            })
+        );
+        assert_eq!(
+            typing_out_command("a@s.whatsapp.net", false),
+            Some(Command::SetTyping {
+                chat: "a@s.whatsapp.net".into(),
+                typing: false,
+            })
+        );
     }
 
     #[test]

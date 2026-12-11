@@ -172,18 +172,19 @@ TestCase {
         ctx.win.destroy();
     }
 
-    // Dropped file shows a preview first; Confirm sends through the
-    // composer fileChosen path.
+    // T48: dropped file opens the composer's unified send
+    // confirmation; Confirm sends through the composer fileChosen
+    // path exactly once (supersedes the T44 drop-preview bar).
     function test_drop_preview_then_confirm_sends() {
         const ctx = makePage();
         verify(typeof ctx.page.dropUrl === "function", "ChatPage must expose dropUrl(url) (T44)");
         ctx.page.dropUrl("file:///tmp/photo.png");
         wait(50);
-        const preview = findByName(ctx.page, "dropPreview");
-        verify(preview !== null && preview.visible === true, "drop preview must show before sending");
+        const dialog = findByName(ctx.page, "sendConfirmDialog");
+        verify(dialog !== null && dialog.visible === true, "drop must open the send confirmation before sending");
         verify(callsNamed(ctx.model, "sendMedia").length === 0, "nothing must send before Confirm");
-        const confirm = findByName(ctx.page, "dropConfirm");
-        verify(confirm !== null, "dropConfirm button must exist");
+        const confirm = findByName(ctx.page, "sendConfirmButton");
+        verify(confirm !== null, "sendConfirmButton must exist");
         confirm.clicked();
         wait(50);
         const sends = callsNamed(ctx.model, "sendMedia");
