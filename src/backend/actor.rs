@@ -569,8 +569,14 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::Receiver<Command>) {
                     chat,
                     body,
                     quoted_id,
+                    mentioned_jids,
                 }) => {
-                    actor.run_send_text(req_id, chat, body, quoted_id).await;
+                    actor
+                        .run_send_text(req_id, chat, body, quoted_id, mentioned_jids)
+                        .await;
+                }
+                Some(Command::SendVoiceNote { req_id, chat, path }) => {
+                    actor.run_send_voice_note(req_id, chat, path);
                 }
                 Some(Command::MarkRead { chat, up_to_ts }) => {
                     actor.run_mark_read(chat, up_to_ts).await;
@@ -2526,6 +2532,7 @@ impl Actor {
                     &row.chat,
                     &row.body,
                     row.quoted_id.as_deref(),
+                    &[],
                 )
                 .await,
             );
@@ -2604,6 +2611,7 @@ impl Actor {
         chat: String,
         body: String,
         quoted_id: Option<String>,
+        mentioned_jids: Vec<String>,
     ) {
         let Some(deps) = self.send_deps().await else {
             self.error(ErrorCode::Storage, "no active database");
@@ -2611,7 +2619,121 @@ impl Actor {
         };
         // The outcome already surfaces on the delta path as `SendResult`
         // (M-I6: `send_text` also returns it for bulk callers).
-        drop(super::send::send_text(&deps, req_id, &chat, &body, quoted_id.as_deref()).await);
+        drop(
+            super::send::send_text(
+                &deps,
+                req_id,
+                &chat,
+                &body,
+                quoted_id.as_deref(),
+                &mentioned_jids,
+            )
+            .await,
+        );
+    }
+
+    /// T49: send one recorded voice note (`Command::SendVoiceNote`):
+    /// decode the PCM16 WAV capture, prepare+encode OGG/Opus with
+    /// waveform64 (`record.rs`), upload the bytes, then send as PTT
+    /// (`record::send_ptt` stamps seconds/ptt/waveform). Every
+    /// failure correlates by `req_id` as `SendResult`.
+    fn run_send_voice_note(&self, req_id: u64, chat: String, path: String) {
+        let (Some(db), Some(key), Some(account_id)) = (
+            self.db.clone(),
+            self.file_key,
+            self.active_entry().map(|e| e.id.clone()),
+        ) else {
+            self.error(ErrorCode::Storage, "no active database");
+            self.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                req_id,
+                error: Some(ErrorCode::Storage),
+            }));
+            return;
+        };
+        let own_id = self
+            .active_entry()
+            .and_then(|a| a.pn.clone())
+            .map(|pn| format!("{pn}@s.whatsapp.net"))
+            .unwrap_or_default();
+        let media_dir = account_paths(&self.deps.root, &account_id).media;
+        let transport = super::media::transport_of(self.deps.link.clone());
+        let driver = self.deps.link.clone();
+        let sink = self.deps.sink.clone();
+        tokio::spawn(async move {
+            let fail_sink = sink.clone();
+            let fail = move |code: ErrorCode| {
+                fail_sink.emit(DomainEvent::Delta(ModelDelta::SendResult {
+                    req_id,
+                    error: Some(code),
+                }));
+            };
+            let data =
+                match super::media::read_upload_capped(std::path::Path::new(&path), "audio").await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        fail(e.error_code());
+                        return;
+                    }
+                };
+            let recorded = match super::record::decode_wav_pcm16(&data) {
+                Ok(r) => r,
+                Err(e) => {
+                    sink.emit(DomainEvent::Error {
+                        code: ErrorCode::Internal,
+                        message: format!("voice note {req_id}: {e}"),
+                    });
+                    fail(ErrorCode::Internal);
+                    return;
+                }
+            };
+            let note = match super::record::prepare_and_encode(&recorded) {
+                Ok(n) => n,
+                Err(e) => {
+                    sink.emit(DomainEvent::Error {
+                        code: ErrorCode::Internal,
+                        message: format!("voice note {req_id}: {e}"),
+                    });
+                    fail(ErrorCode::Internal);
+                    return;
+                }
+            };
+            let row = match super::media::upload_new(
+                &transport,
+                &db,
+                &media_dir,
+                &key,
+                note.bytes.clone(),
+                "audio/ogg",
+                "audio",
+                &sink,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    fail(e.error_code());
+                    return;
+                }
+            };
+            let Some(mut uploaded) = super::media::uploaded_from_media_row(&row) else {
+                fail(ErrorCode::Internal);
+                return;
+            };
+            let link: Arc<dyn super::send::SendLink> = match driver.send_link().await {
+                Some(l) => l,
+                None => Arc::new(super::send::NoLink),
+            };
+            let deps = super::send::SendDeps {
+                db,
+                link,
+                sink,
+                own_id,
+            };
+            drop(
+                super::record::send_ptt(&deps, req_id, &chat, None, &row.id, &note, &mut uploaded)
+                    .await,
+            );
+        });
     }
 
     /// `Command::MarkRead` (F1a): receipt the inbound rows, then zero the
@@ -5052,7 +5174,8 @@ mod tests {
             chat: "c@s.whatsapp.net".into(),
             body: "hello again".into(),
             quoted_id: Some("Q1".into()),
-        })
+        
+            mentioned_jids: Vec::new(),})
         .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {
@@ -5134,7 +5257,8 @@ mod tests {
             chat: "c@s.whatsapp.net".into(),
             body: "hi".into(),
             quoted_id: None,
-        })
+        
+            mentioned_jids: Vec::new(),})
         .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {
@@ -5890,7 +6014,8 @@ mod tests {
             chat: "c@s.whatsapp.net".into(),
             body: "hello".into(),
             quoted_id: None,
-        })
+        
+            mentioned_jids: Vec::new(),})
         .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {
@@ -6003,7 +6128,8 @@ mod tests {
             chat: "c@s.whatsapp.net".into(),
             body: "hello".into(),
             quoted_id: None,
-        })
+        
+            mentioned_jids: Vec::new(),})
         .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {

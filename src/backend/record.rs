@@ -37,6 +37,9 @@ pub enum RecordError {
     Cancelled,
     /// The Opus encoder refused the samples.
     Encode(String),
+    /// T49: the captured file is not decodeable PCM16 WAV (the Qt
+    /// recorder's output contract for the composer bridge).
+    Decode(String),
 }
 
 impl std::fmt::Display for RecordError {
@@ -47,6 +50,7 @@ impl std::fmt::Display for RecordError {
             }
             RecordError::Cancelled => write!(f, "recording cancelled"),
             RecordError::Encode(e) => write!(f, "opus encode failed: {e}"),
+            RecordError::Decode(e) => write!(f, "recording decode failed: {e}"),
         }
     }
 }
@@ -237,6 +241,61 @@ pub fn encode_ogg_opus(note: &PreparedNote) -> Result<Vec<u8>, RecordError> {
         ));
     }
     Ok(out)
+}
+
+/// T49: decode a PCM16 WAV capture (the Qt recorder's output on the
+/// composer bridge: mono, device rate) into [`RecordedAudio`].
+/// Stereo files downmix to the first channel; anything else (float,
+/// 8/24-bit, non-WAV containers) refuses honestly.
+pub fn decode_wav_pcm16(bytes: &[u8]) -> Result<RecordedAudio, RecordError> {
+    fn u16le(bytes: &[u8], at: usize) -> Option<u16> {
+        bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32le(bytes: &[u8], at: usize) -> Option<u32> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    let err = |msg: &str| RecordError::Decode(msg.to_string());
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(err("not a RIFF/WAVE file"));
+    }
+    let (mut channels, mut sample_rate, mut data): (u16, u32, Option<&[u8]>) = (0, 0, None);
+    let mut at = 12usize;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let size = u32le(bytes, at + 4).unwrap_or(0) as usize;
+        let body_at = at + 8;
+        let body = bytes
+            .get(body_at..body_at.saturating_add(size))
+            .ok_or_else(|| err("truncated chunk"))?;
+        match id {
+            b"fmt " => {
+                if u16le(body, 0) != Some(1) || u16le(body, 14) != Some(16) {
+                    return Err(err("only PCM16 WAV is supported"));
+                }
+                channels = u16le(body, 2).unwrap_or(0);
+                sample_rate = u32le(body, 4).unwrap_or(0);
+            }
+            b"data" => data = Some(body),
+            _ => {}
+        }
+        at = body_at + size + (size % 2);
+    }
+    if channels == 0 || sample_rate == 0 {
+        return Err(err("missing fmt chunk"));
+    }
+    let data = data.ok_or_else(|| err("missing data chunk"))?;
+    let frame = channels as usize * 2;
+    let mut samples = Vec::with_capacity(data.len() / frame.max(1));
+    for chunk in data.chunks_exact(frame) {
+        let v = i16::from_le_bytes([chunk[0], chunk[1]]);
+        samples.push(f32::from(v) / 32768.0);
+    }
+    Ok(RecordedAudio {
+        samples,
+        sample_rate,
+    })
 }
 
 /// Prepare + encode in one step (WN's desktop route: one piece of work
@@ -564,6 +623,53 @@ mod tests {
         assert_eq!(encoded.duration_secs, 2);
         assert_eq!(encoded.waveform.len(), WAVEFORM_SAMPLES);
         assert!(encoded.bytes.len() < 16_000, "under the 16 KB/s bar");
+    }
+
+    /// T49: PCM16 WAV captures decode to samples at the device rate;
+    /// non-WAV input refuses honestly, and a decoded note encodes.
+    #[test]
+    fn wav_pcm16_decodes_and_encodes() {
+        fn wav(samples: &[i16], channels: u16, rate: u32) -> Vec<u8> {
+            let data_len = (samples.len() * 2) as u32;
+            let mut v = Vec::new();
+            v.extend_from_slice(b"RIFF");
+            v.extend_from_slice(&(36 + data_len).to_le_bytes());
+            v.extend_from_slice(b"WAVEfmt ");
+            v.extend_from_slice(&16u32.to_le_bytes());
+            v.extend_from_slice(&1u16.to_le_bytes());
+            v.extend_from_slice(&channels.to_le_bytes());
+            v.extend_from_slice(&rate.to_le_bytes());
+            v.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+            v.extend_from_slice(&(channels * 2).to_le_bytes());
+            v.extend_from_slice(&16u16.to_le_bytes());
+            v.extend_from_slice(b"data");
+            v.extend_from_slice(&data_len.to_le_bytes());
+            for s in samples {
+                v.extend_from_slice(&s.to_le_bytes());
+            }
+            v
+        }
+        let mono: Vec<i16> = (0..32_000u32)
+            .map(|_| if (0..16_000).contains(&(0 % 16_000)) { 8000 } else { 0 })
+            .collect();
+        let decoded = decode_wav_pcm16(&wav(&mono, 1, 16_000)).unwrap();
+        assert_eq!(decoded.sample_rate, 16_000);
+        assert_eq!(decoded.duration_secs(), 2);
+        let encoded = prepare_and_encode(&decoded).unwrap();
+        assert_eq!(encoded.duration_secs, 2);
+        assert_eq!(encoded.waveform.len(), WAVEFORM_SAMPLES);
+        // Stereo downmix keeps the first channel's samples.
+        let mut stereo = Vec::new();
+        for s in &mono[..100] {
+            stereo.push(*s);
+            stereo.push(0);
+        }
+        let decoded = decode_wav_pcm16(&wav(&stereo, 2, 16_000)).unwrap();
+        assert_eq!(decoded.samples.len(), 100);
+        assert!(matches!(
+            decode_wav_pcm16(b"not a wav file at all"),
+            Err(RecordError::Decode(_))
+        ));
     }
 
     /// T33: a cancelled recording is discarded, never prepared.

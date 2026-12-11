@@ -1436,7 +1436,12 @@ fn mark_read_command_for(canon: &str, locked: bool, unread: i64) -> Option<Comma
 /// Build the send for the composer, or `None` when the body carries
 /// nothing: blank sends never reach the hub (mirrors the notifier
 /// `reply_command` rule). An empty `quoted_id` means no quote.
-pub fn send_command(chat: &str, body: &str, quoted_id: &str) -> Option<Command> {
+pub fn send_command(
+    chat: &str,
+    body: &str,
+    quoted_id: &str,
+    mentioned_csv: &str,
+) -> Option<Command> {
     let body = body.trim();
     if body.is_empty() {
         return None;
@@ -1446,14 +1451,26 @@ pub fn send_command(chat: &str, body: &str, quoted_id: &str) -> Option<Command> 
         chat: chat.to_string(),
         body: body.to_string(),
         quoted_id: (!quoted_id.is_empty()).then(|| quoted_id.to_string()),
+        mentioned_jids: mentioned_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|j| !j.is_empty())
+            .map(str::to_string)
+            .collect(),
     })
 }
 
 /// Composer send against an explicit hub (M-I14): `false` when the body
 /// carries nothing or the hub drops the command, so QML only clears the
 /// composer after a send the backend actually accepted.
-pub fn try_send_text(h: &Hub, chat: &str, body: &str, quoted_id: &str) -> bool {
-    match send_command(chat, body, quoted_id) {
+pub fn try_send_text(
+    h: &Hub,
+    chat: &str,
+    body: &str,
+    quoted_id: &str,
+    mentioned_csv: &str,
+) -> bool {
+    match send_command(chat, body, quoted_id, mentioned_csv) {
         Some(cmd) => send_or_report(h, cmd),
         None => false,
     }
@@ -1791,6 +1808,20 @@ pub fn typing_out_command(chat: &str, typing: bool) -> Option<Command> {
     })
 }
 
+/// T49: build the voice-note send for a captured PCM WAV file URL;
+/// non-file URLs and blank chats build nothing.
+pub fn send_voice_note_command(chat: &str, file_url: &str) -> Option<Command> {
+    if chat.trim().is_empty() {
+        return None;
+    }
+    let path = file_url_to_path(file_url)?;
+    Some(Command::SendVoiceNote {
+        req_id: next_req_id(),
+        chat: chat.to_string(),
+        path,
+    })
+}
+
 /// Build the mark-read for an opened chat, or `None` when opening must not
 /// clear anything: unknown chats, chats with nothing unread, and locked
 /// chats (opening never loads their rows) stay silent. `i64::MAX` covers
@@ -1922,6 +1953,7 @@ pub mod qobject {
             chat_jid: &QString,
             body: &QString,
             quoted_id: &QString,
+            mentioned_jids: &QString,
         ) -> bool;
         /// Mark `chat` read up to the newest row (F1b).
         #[qinvokable]
@@ -2007,6 +2039,14 @@ pub mod qobject {
             self: &MessageModel,
             chat_jid: &QString,
             typing: bool,
+        ) -> bool;
+        /// T49: send a captured voice note (PCM WAV file URL) as PTT.
+        #[qinvokable]
+        #[cxx_name = "sendVoiceNote"]
+        fn send_voice_note(
+            self: &MessageModel,
+            chat_jid: &QString,
+            file_url: &QString,
         ) -> bool;
         #[qinvokable]
         #[cxx_name = "openViewOnce"]
@@ -2667,12 +2707,14 @@ impl qobject::MessageModel {
         chat_jid: &QString,
         body: &QString,
         quoted_id: &QString,
+        mentioned_jids: &QString,
     ) -> bool {
         let sent = try_send_text(
             hub(),
             &chat_jid.to_string(),
             &body.to_string(),
             &quoted_id.to_string(),
+            &mentioned_jids.to_string(),
         );
         self.as_mut().flush_backlog();
         sent
@@ -2864,6 +2906,13 @@ impl qobject::MessageModel {
 
     fn set_typing_out(&self, chat_jid: &QString, typing: bool) -> bool {
         match typing_out_command(&chat_jid.to_string(), typing) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => false,
+        }
+    }
+
+    fn send_voice_note(&self, chat_jid: &QString, file_url: &QString) -> bool {
+        match send_voice_note_command(&chat_jid.to_string(), &file_url.to_string()) {
             Some(cmd) => send_or_report(hub(), cmd),
             None => false,
         }
@@ -3828,15 +3877,16 @@ mod tests {
     #[test]
     fn send_text_invokable_builds_command() {
         // Blank bodies never reach the hub.
-        assert_eq!(send_command("a@s.whatsapp.net", "   ", ""), None);
-        assert_eq!(send_command("a@s.whatsapp.net", "", "q1"), None);
+        assert_eq!(send_command("a@s.whatsapp.net", "   ", "", ""), None);
+        assert_eq!(send_command("a@s.whatsapp.net", "", "q1", ""), None);
         // Non-blank bodies trim; an empty quote means no quote.
-        let first = send_command("a@s.whatsapp.net", "  hi  ", "").unwrap();
+        let first = send_command("a@s.whatsapp.net", "  hi  ", "", "").unwrap();
         let Command::SendText {
             req_id: r1,
             chat,
             body,
             quoted_id,
+            mentioned_jids,
         } = first
         else {
             panic!("send_command must build SendText, got {first:?}");
@@ -3845,16 +3895,21 @@ mod tests {
         assert_eq!(body, "hi");
         assert_eq!(quoted_id, None);
         // A quoted id rides along; every send mints a fresh id.
-        let second = send_command("a@s.whatsapp.net", "hi", "q1").unwrap();
+        let second = send_command("a@s.whatsapp.net", "hi", "q1", "111@s.whatsapp.net, 222@s.whatsapp.net").unwrap();
         let Command::SendText {
             req_id: r2,
             quoted_id,
+            mentioned_jids,
             ..
         } = second
         else {
             panic!("send_command must build SendText, got {second:?}");
         };
         assert_eq!(quoted_id, Some("q1".to_string()));
+        assert_eq!(
+            mentioned_jids,
+            vec!["111@s.whatsapp.net".to_string(), "222@s.whatsapp.net".to_string()]
+        );
         assert!(r2 > r1, "req ids must increase: {r1} then {r2}");
     }
 
@@ -3894,7 +3949,7 @@ mod tests {
         }
         let mut seen = HashSet::new();
         for _ in 0..3 {
-            let send = send_command("a@s.whatsapp.net", "hi", "").unwrap();
+            let send = send_command("a@s.whatsapp.net", "hi", "", "").unwrap();
             assert!(seen.insert(req_of(&send)), "composer id reused");
             let direct = crate::backend::messages::next_req_id();
             assert!(seen.insert(direct), "global id reused");
@@ -3911,13 +3966,13 @@ mod tests {
         // report failure (QML keeps the text) instead of dropping it.
         use crate::backend::messages::Hub;
         let hub = Hub::new();
-        assert!(!try_send_text(&hub, "a@s.whatsapp.net", "hi", ""));
+        assert!(!try_send_text(&hub, "a@s.whatsapp.net", "hi", "", ""));
         // Blank bodies never dispatch, receiver or not.
-        assert!(!try_send_text(&hub, "a@s.whatsapp.net", "  ", ""));
+        assert!(!try_send_text(&hub, "a@s.whatsapp.net", "  ", "", ""));
         // With a receiver the command lands and the result is success.
         let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         hub.set_command_sender(tx);
-        assert!(try_send_text(&hub, "a@s.whatsapp.net", "hi", ""));
+        assert!(try_send_text(&hub, "a@s.whatsapp.net", "hi", "", ""));
         assert!(matches!(rx.try_recv(), Ok(Command::SendText { .. })));
     }
 

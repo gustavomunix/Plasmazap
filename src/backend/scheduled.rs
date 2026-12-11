@@ -144,6 +144,7 @@ pub async fn run_due_sweep(
             &row.chat,
             &row.body,
             row.quoted_id.as_deref(),
+            &[],
         )
         .await;
         if sent.is_err() {

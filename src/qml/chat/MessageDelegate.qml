@@ -21,7 +21,9 @@ Item {
     // Carries the resolved sender name so the composer reply strip can
     // show "Replying to <sender>" (P1-5); the quoted id stays the caption
     // until the snippet lookup lands with its own lot.
-    signal replyRequested(string msgId, string senderName)
+    // T49: snippet carries the full quoted body (complete quote).
+    signal replyRequested(string msgId, string senderName, string snippet)
+    signal pinRequested(string msgId, bool pinned)
     signal editRequested(string msgId, string body)
     // Task 20 rich actions: the vote/respond/open send lots run behind
     // these; forward/star/delete/revoke are wired by message ops
@@ -198,7 +200,9 @@ Item {
         body: message.body
         fromMe: message.fromMe
         starred: message.starred
-        onReplyRequested: (id) => message.replyRequested(id, message.senderDisplay)
+        pinned: message.model.pinned ?? false
+        onReplyRequested: (id) => message.replyRequested(id, message.senderDisplay, message.body)
+        onPinRequested: (id, pinned) => message.pinRequested(id, pinned)
         onEditRequested: (id, text) => message.editRequested(id, text)
         onReactRequested: (id, emoji) => message.reactRequested(id, emoji)
         onForwardRequested: (id) => message.forwardRequested(id)

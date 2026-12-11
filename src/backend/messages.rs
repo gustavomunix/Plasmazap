@@ -52,6 +52,17 @@ pub enum Command {
         chat: String,
         body: String,
         quoted_id: Option<String>,
+        /// T49: wire `ContextInfo.mentionedJid` list (group @mentions
+        /// picked in the composer); empty for plain sends.
+        mentioned_jids: Vec<String>,
+    },
+    /// T49: send a recorded voice note (16 kHz mono PCM WAV at
+    /// `path`): the actor decodes + encodes via `record.rs`, uploads
+    /// the Opus bytes and sends as PTT with waveform metadata.
+    SendVoiceNote {
+        req_id: u64,
+        chat: String,
+        path: String,
     },
     /// Ask the phone for older history of `chat` via PDO
     /// (`Client::fetch_message_history`): the answer arrives later as
@@ -1272,7 +1283,8 @@ mod tests {
             chat: "a@s.whatsapp.net".into(),
             body: "hi".into(),
             quoted_id: None,
-        };
+        
+            mentioned_jids: Vec::new(),};
         assert!(hub.send(cmd.clone()));
         assert_eq!(rx.try_recv(), Ok(cmd));
     }

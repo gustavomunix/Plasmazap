@@ -101,6 +101,18 @@ pub fn context_info(quote: &QuoteInfo) -> wa::ContextInfo {
     ctx
 }
 
+/// T49: text proto context — quote context (when quoting) plus the
+/// wire `mentionedJid` list from composer @mentions. A mentions-only
+/// send (no quote) still needs a context carrier.
+pub fn text_context_info(
+    quote: Option<&QuoteInfo>,
+    mentioned_jids: &[String],
+) -> wa::ContextInfo {
+    let mut ctx = quote.map(context_info).unwrap_or_default();
+    ctx.mentioned_jid = mentioned_jids.to_vec();
+    ctx
+}
+
 /// Preview proto for one stored row, by kind (T20 quote snippet): text
 /// rides as `conversation`, media kinds carry their caption.
 fn quoted_preview(row: &MessageRow) -> wa::Message {
@@ -181,6 +193,19 @@ pub trait SendLink: Send + Sync {
         body: String,
         quote: Option<QuoteInfo>,
     ) -> Result<String, SendError>;
+    /// T49: text send carrying composer @mentions on the wire
+    /// context. Default ignores mentions (offline fakes stay valid);
+    /// `ClientLink` stamps `ContextInfo.mentionedJid`.
+    async fn send_text_message_mentions(
+        &self,
+        chat: &str,
+        body: String,
+        quote: Option<QuoteInfo>,
+        mentioned_jids: Vec<String>,
+    ) -> Result<String, SendError> {
+        let _ = mentioned_jids;
+        self.send_text_message(chat, body, quote).await
+    }
     /// Send one already-uploaded media object (M-C1, F5a): builds the
     /// `wa::Message` media proto from `uploaded`'s CDN coordinates and
     /// resolves to the server id. `caption` rides image/video/document
@@ -302,10 +327,22 @@ impl SendLink for ClientLink {
         body: String,
         quote: Option<QuoteInfo>,
     ) -> Result<String, SendError> {
+        self.send_text_message_mentions(chat, body, quote, Vec::new())
+            .await
+    }
+
+    async fn send_text_message_mentions(
+        &self,
+        chat: &str,
+        body: String,
+        quote: Option<QuoteInfo>,
+        mentioned_jids: Vec<String>,
+    ) -> Result<String, SendError> {
         let to = Self::parse_jid(chat)?;
-        let msg = match quote {
-            Some(q) => wa::Message::text_with_context(body, context_info(&q)),
-            None => wa::Message::text(body),
+        let msg = if quote.is_some() || !mentioned_jids.is_empty() {
+            wa::Message::text_with_context(body, text_context_info(quote.as_ref(), &mentioned_jids))
+        } else {
+            wa::Message::text(body)
         };
         self.client
             .send_message(to, msg)
@@ -648,6 +685,7 @@ pub async fn send_text(
     chat: &str,
     body: &str,
     quoted_id: Option<&str>,
+    mentioned_jids: &[String],
 ) -> Result<(), SendError> {
     if chat.is_empty() || chat.parse::<Jid>().is_err() {
         let err = SendError::InvalidChat(chat.to_string());
@@ -683,7 +721,7 @@ pub async fn send_text(
     let quote = quoted_id.map(|q| quote_info_for(deps, &canonical, q));
     match deps
         .link
-        .send_text_message(chat, body.to_string(), quote)
+        .send_text_message_mentions(chat, body.to_string(), quote, mentioned_jids.to_vec())
         .await
     {
         Ok(server_id) => {
@@ -1336,7 +1374,7 @@ mod tests {
         let deps = h.deps.clone();
         let task =
             tokio::spawn(
-                async move { send_text(&deps, 7, "peer@s.whatsapp.net", "hi", None).await },
+                async move { send_text(&deps, 7, "peer@s.whatsapp.net", "hi", None, &[]).await },
             );
         // The pending row must exist while the link is still blocked.
         let mut pending = None;
@@ -1426,7 +1464,7 @@ mod tests {
     #[tokio::test]
     async fn send_with_quote_passes_stanza_id() {
         let h = harness();
-        send_text(&h.deps, 1, "peer@s.whatsapp.net", "reply", Some("Q1"))
+        send_text(&h.deps, 1, "peer@s.whatsapp.net", "reply", Some("Q1"), &[])
             .await
             .unwrap();
         assert_eq!(
@@ -1457,7 +1495,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_chat_emits_error_without_row() {
         let h = harness();
-        send_text(&h.deps, 3, "", "hi", None).await.unwrap_err();
+        send_text(&h.deps, 3, "", "hi", None, &[]).await.unwrap_err();
         assert!(
             h.sink
                 .events()
@@ -1489,7 +1527,7 @@ mod tests {
                 &outbound_row("peer@s.whatsapp.net", "SERVERID1", STATUS_SERVER_ACK,)
             ));
         }
-        let outcome = send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None).await;
+        let outcome = send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None, &[]).await;
         assert_eq!(outcome, Ok(()));
         let (count, status): (i64, Option<String>) = {
             let conn = lock_db(&h.deps);
@@ -1537,7 +1575,7 @@ mod tests {
             )
             .unwrap();
         }
-        let outcome = send_text(&h.deps, 11, "peer@s.whatsapp.net", "hi", None).await;
+        let outcome = send_text(&h.deps, 11, "peer@s.whatsapp.net", "hi", None, &[]).await;
         assert!(matches!(outcome, Err(SendError::Storage(_))), "{outcome:?}");
         assert!(
             h.sink
@@ -1664,6 +1702,32 @@ mod tests {
             build_media_message("poll", "text/plain", String::new(), None, false, &up),
             Err(SendError::Link(_))
         ));
+    }
+
+    /// T49: composer @mentions ride `ContextInfo.mentionedJid` with
+    /// or without a quote; a plain send carries an empty list.
+    #[test]
+    fn text_context_info_carries_mentions() {
+        let plain = text_context_info(None, &[]);
+        assert!(plain.mentioned_jid.is_empty());
+        assert!(plain.stanza_id.is_none());
+        let mentions = text_context_info(
+            None,
+            &["111@s.whatsapp.net".to_string(), "222@g.us".to_string()],
+        );
+        assert_eq!(
+            mentions.mentioned_jid,
+            vec!["111@s.whatsapp.net".to_string(), "222@g.us".to_string()]
+        );
+        let quote = QuoteInfo {
+            stanza_id: "Q1".to_string(),
+            participant: Some("bob@s.whatsapp.net".to_string()),
+            remote_jid: Some("g@g.us".to_string()),
+            quoted: None,
+        };
+        let both = text_context_info(Some(&quote), &["111@s.whatsapp.net".to_string()]);
+        assert_eq!(both.stanza_id.as_deref(), Some("Q1"));
+        assert_eq!(both.mentioned_jid, vec!["111@s.whatsapp.net".to_string()]);
     }
 
     /// T20: a group media quote rides the wire complete — stanza id,
@@ -1952,7 +2016,7 @@ mod tests {
     async fn failure_marks_failed_with_retry() {
         let h = harness();
         *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = Some("boom".to_string());
-        send_text(&h.deps, 8, "peer@s.whatsapp.net", "hi", None)
+        send_text(&h.deps, 8, "peer@s.whatsapp.net", "hi", None, &[])
             .await
             .unwrap_err();
         assert_eq!(
@@ -1970,7 +2034,7 @@ mod tests {
         // Retry is a fresh send: the failed row stays as history, the retry
         // adopts the server id.
         *h.link.fail.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None)
+        send_text(&h.deps, 9, "peer@s.whatsapp.net", "hi", None, &[])
             .await
             .unwrap();
         assert_eq!(

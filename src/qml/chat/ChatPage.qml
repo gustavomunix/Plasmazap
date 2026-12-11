@@ -188,6 +188,29 @@ Kirigami.ScrollablePage {
         guestListDialog.open();
     }
 
+    // T49: destructive message ops ask first (named consequence).
+    property string _pendingDeleteMsgId: ""
+    property bool _pendingDeleteEveryone: false
+
+    function askDeleteConfirmation(msgId, everyone) {
+        page._pendingDeleteMsgId = msgId;
+        page._pendingDeleteEveryone = everyone;
+        deleteConfirmDialog.open();
+    }
+
+    function confirmDeleteMessage() {
+        const id = page._pendingDeleteMsgId;
+        const everyone = page._pendingDeleteEveryone;
+        page._pendingDeleteMsgId = "";
+        deleteConfirmDialog.close();
+        if (id === "")
+            return;
+        if (everyone)
+            timelineModel.revokeMessage(page.chatJid, id);
+        else
+            timelineModel.deleteMessageForMe(page.chatJid, id);
+    }
+
     // T42 restante: in-conversation search (Ctrl+F / header button).
     // The bridge FTS query returns matching ids scoped to this chat;
     // next/prev cycle through them via jumpToMessage. Matches are
@@ -630,6 +653,20 @@ Kirigami.ScrollablePage {
         page._newBelow = unread;
         if (page.chatJid !== "")
             timelineModel.openChat(page.chatJid);
+        // T49: @mention candidates from the stored group roster.
+        if (page.chatIsGroup && typeof chatListModel.groupParticipants === "function") {
+            try {
+                const raw = JSON.parse(chatListModel.groupParticipants(page.chatJid) || "[]");
+                composer.mentionCandidates = raw.map(p => ({
+                    "jid": p.member ?? "",
+                    "name": page.displayNameForJid(p.member ?? "")
+                }));
+            } catch (e) {
+                composer.mentionCandidates = [];
+            }
+        } else {
+            composer.mentionCandidates = [];
+        }
         // T48: restore this chat's draft (suppressed typing-out).
         if (typeof chatListModel.getChatDraft === "function" && typeof composer.restoreDraft === "function")
             composer.restoreDraft(chatListModel.getChatDraft(page.chatJid));
@@ -723,13 +760,25 @@ Kirigami.ScrollablePage {
             showUnreadDivider: page._openUnread > 0 && index === Math.min(page._openUnread - 1, Math.max(0, timeline.count - 1))
             unreadDividerLabel: page.loc("New messages")
             groupBegin: model.groupBegin ?? false
-            onReplyRequested: (msgId, senderName) => {
-                composer.replyToBody = msgId;
+            onReplyRequested: (msgId, senderName, snippet) => {
+                composer.replyToBody = snippet ? snippet : msgId;
                 composer.replyToSender = senderName;
             }
             onEditRequested: (msgId, body) => {
+                // T49: swap the draft out before editing so dismissing
+                // the edit restores the in-progress text.
+                if (typeof chatListModel.setChatDraft === "function")
+                    chatListModel.setChatDraft(page.chatJid, composer.fieldText);
                 composer.editingMsgId = msgId;
                 composer.editingBody = body;
+                if (typeof composer.loadEditText === "function")
+                    composer.loadEditText(body);
+                else
+                    composer.fieldText = body;
+            }
+            onPinRequested: (msgId, pinned) => {
+                if (typeof timelineModel.pinMessage === "function")
+                    timelineModel.pinMessage(page.chatJid, msgId, pinned);
             }
             onReactRequested: (msgId, emoji) => timelineModel.reactToMessage(page.chatJid, msgId, emoji)
             onPlayRequested: (mediaId) => {
@@ -753,8 +802,9 @@ Kirigami.ScrollablePage {
                 forwardDialog.open();
             }
             onStarRequested: (msgId) => timelineModel.starMessage(page.chatJid, msgId, !starred)
-            onRevokeRequested: (msgId) => timelineModel.revokeMessage(page.chatJid, msgId)
-            onDeleteRequested: (msgId) => timelineModel.deleteMessageForMe(page.chatJid, msgId)
+            // T49: destructive ops confirm first (dialog below).
+            onRevokeRequested: (msgId) => page.askDeleteConfirmation(msgId, true)
+            onDeleteRequested: (msgId) => page.askDeleteConfirmation(msgId, false)
             onMediaDownloadRequested: (mediaId) => {
                 // M-C1: route to the backend download; the bridge reports
                 // a refused build on the shared error surface, so the
@@ -1005,6 +1055,10 @@ Kirigami.ScrollablePage {
             if (typeof timelineModel.setTypingOut === "function")
                 timelineModel.setTypingOut(page.chatJid, typing);
         }
+        onVoiceNoteRequested: (fileUrl) => {
+            if (typeof timelineModel.sendVoiceNote === "function")
+                timelineModel.sendVoiceNote(page.chatJid, fileUrl);
+        }
         // sendRequested stays for outside observers (ReadyPage owns no
         // timeline, so ChatPage drives MessageModel.sendText directly).
         onSendRequested: (body) => {
@@ -1013,7 +1067,7 @@ Kirigami.ScrollablePage {
             // its field, so restore the text on false and keep the
             // strip for a retry (the bridge reports the failure on
             // the shared error surface).
-            if (!timelineModel.sendText(page.chatJid, body, composer.replyToBody)) {
+            if (!timelineModel.sendText(page.chatJid, body, composer.replyToBody, (composer.pendingMentionJids || []).join(","))) {
                 composer.fieldText = body;
                 return;
             }
@@ -1042,10 +1096,13 @@ Kirigami.ScrollablePage {
                 page.mediaSendRequested(page.chatJid, kind, fileUrl);
         }
         onPreviewDismissed: {
+            const wasEditing = composer.editingMsgId !== "";
             composer.replyToBody = "";
             composer.replyToSender = "";
             composer.editingBody = "";
             composer.editingMsgId = "";
+            if (wasEditing && typeof chatListModel.getChatDraft === "function" && typeof composer.restoreDraft === "function")
+                composer.restoreDraft(chatListModel.getChatDraft(page.chatJid));
         }
     }
 
@@ -1214,6 +1271,50 @@ Kirigami.ScrollablePage {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // T49 delete confirmation (for everyone / for me).
+    Kirigami.Dialog {
+        id: deleteConfirmDialog
+        objectName: "deleteConfirmDialog"
+        title: i18nc("@title", "Delete message")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 20
+        maximumWidth: preferredWidth
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: page._pendingDeleteEveryone
+                    ? i18nc("@info", "Delete this message for everyone in the chat? This cannot be undone.")
+                    : i18nc("@info", "Delete this message for you only?")
+            }
+        }
+
+        footer: RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Button {
+                objectName: "deleteCancelButton"
+                Layout.fillWidth: true
+                text: i18nc("@action:button", "Cancel")
+                onClicked: deleteConfirmDialog.close()
+            }
+
+            QQC2.Button {
+                objectName: "deleteConfirmButton"
+                Layout.fillWidth: true
+                icon.name: "edit-delete"
+                text: i18nc("@action:button", "Delete")
+                Accessible.name: i18nc("@info:accessibility", "Confirm delete message")
+                onClicked: page.confirmDeleteMessage()
             }
         }
     }

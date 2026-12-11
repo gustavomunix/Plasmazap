@@ -126,6 +126,41 @@ fn composer_send_wiring() {
     }
 }
 
+/// T49: mentions, emoji picker, PTT panel, complete message menu.
+#[test]
+fn composer_rich_qml() {
+    run_qml_test("tst_ComposerRich.qml", "tst_ComposerRich.qml");
+}
+
+#[test]
+fn composer_rich_wiring() {
+    let composer = include_str!("../src/qml/chat/Composer.qml");
+    for needle in [
+        "mentionCandidates",
+        "pendingMentionJids",
+        "insertEmoji",
+        "emojiPopup",
+        "startPtt",
+        "confirmPttSend",
+        "voiceNoteRequested",
+        "MediaRecorder",
+    ] {
+        assert!(composer.contains(needle), "T49: Composer must contain `{needle}`");
+    }
+    let menu = include_str!("../src/qml/chat/MessageContextMenu.qml");
+    for needle in ["pinMenuItem", "openLinkMenuItem", "pinRequested"] {
+        assert!(menu.contains(needle), "T49: menu must contain `{needle}`");
+    }
+    let chat = include_str!("../src/qml/chat/ChatPage.qml");
+    for needle in ["pinMessage(", "sendVoiceNote(", "askDeleteConfirmation", "loadEditText"] {
+        assert!(chat.contains(needle), "T49: ChatPage must route `{needle}`");
+    }
+    let send = include_str!("../src/backend/send.rs");
+    for needle in ["text_context_info", "send_text_message_mentions"] {
+        assert!(send.contains(needle), "T49: send must contain `{needle}`");
+    }
+}
+
 #[test]
 fn in_chat_search_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");

@@ -431,12 +431,13 @@ TestCase {
         const c = composerComponent.createObject(null);
         verify(c !== null, "Composer failed to instantiate");
         wait(30);
+        // T49: emoji picker + PTT panel landed; both controls live.
         const emoji = findByIcon(c, "face-smile");
         verify(emoji !== null, "emoji button must exist");
-        verify(emoji.enabled === false, "emoji button must be disabled (no picker yet)");
+        verify(emoji.enabled === true, "emoji button must be enabled (picker landed, T49)");
         const mic = findByIcon(c, "audio-input-microphone");
         verify(mic !== null, "mic button must exist");
-        verify(mic.enabled === false, "mic button must be disabled (no recording yet)");
+        verify(mic.enabled === true, "mic button must be enabled (PTT panel landed, T49)");
         verify(findByIcon(c, "document-new") !== null, "attach menu must keep the File entry");
         verify(findByIcon(c, "image-x-generic") !== null, "attach menu must keep the Photos entry");
         verify(findByIcon(c, "view-statistics") === null, "attach menu must drop Poll");

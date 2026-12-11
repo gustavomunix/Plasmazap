@@ -30,7 +30,8 @@ pub fn reply_command(chat: &str, text: &str, req_id: u64) -> Option<Command> {
         chat: chat.to_owned(),
         body: body.to_owned(),
         quoted_id: None,
-    })
+    
+        mentioned_jids: Vec::new(),})
 }
 
 /// Build the mark-read for a notification action: receipts cover every
@@ -350,7 +351,8 @@ mod tests {
                 chat: "peer@s.whatsapp.net".into(),
                 body: "hello".into(),
                 quoted_id: None,
-            }
+            
+                mentioned_jids: Vec::new(),}
         );
     }
 

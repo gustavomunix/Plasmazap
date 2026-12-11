@@ -15,8 +15,17 @@ QQC2.Menu {
     required property string body
     required property bool fromMe
     required property bool starred
+    // T49: pin state from the row's pinned role (menu label follows).
+    property bool pinned: false
+
+    // First http(s) URL in the body (OpenLink affordance).
+    readonly property string linkUrl: {
+        const m = body.match(/https?:\/\/[^\s]+/);
+        return m ? m[0] : "";
+    }
 
     signal replyRequested(string msgId)
+    signal pinRequested(string msgId, bool pinned)
     signal editRequested(string msgId, string body)
     signal reactRequested(string msgId, string emoji)
     signal forwardRequested(string msgId)
@@ -89,6 +98,23 @@ QQC2.Menu {
         icon.name: "mail-forwarded"
         text: i18nc("@action:button", "Forward")
         onTriggered: contextMenu.forwardRequested(contextMenu.msgId)
+    }
+
+    // T49: pin/unpin (bridge Task 39) + open the first body link.
+    QQC2.MenuItem {
+        objectName: "pinMenuItem"
+        icon.name: "pin"
+        text: contextMenu.pinned ? i18nc("@action:button", "Unpin") : i18nc("@action:button", "Pin")
+        Accessible.name: i18nc("@info:accessibility", "Pin or unpin this message")
+        onTriggered: contextMenu.pinRequested(contextMenu.msgId, !contextMenu.pinned)
+    }
+
+    QQC2.MenuItem {
+        objectName: "openLinkMenuItem"
+        icon.name: "globe"
+        text: i18nc("@action:button", "Open link")
+        visible: contextMenu.linkUrl !== ""
+        onTriggered: Qt.openUrlExternally(contextMenu.linkUrl)
     }
 
     QQC2.MenuItem {

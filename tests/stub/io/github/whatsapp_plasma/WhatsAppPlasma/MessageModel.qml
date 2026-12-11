@@ -32,10 +32,13 @@ ListModel {
         // window lands; the stub is synchronous, so emit inline.
         chatLoaded();
     }
-    function sendText(chatJid, body, quotedId) {
-        calls.push(["sendText", chatJid, body, quotedId]);
+    function sendText(chatJid, body, quotedId, mentionedJids) {
+        calls.push(["sendText", chatJid, body, quotedId, mentionedJids]);
         return sendTextResult;
     }
+    // T49: pin + voice-note recording.
+    function pinMessage(chatJid, targetId, pinned) { calls.push(["pinMessage", chatJid, targetId, pinned]); return true; }
+    function sendVoiceNote(chatJid, fileUrl) { calls.push(["sendVoiceNote", chatJid, fileUrl]); return true; }
     function sendMedia(chatJid, kind, fileUrl, caption, viewOnce) {
         calls.push(["sendMedia", chatJid, kind, fileUrl, caption, viewOnce]);
         return sendMediaResult;
