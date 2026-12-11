@@ -108,6 +108,16 @@ impl WaLink {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Live voip path (W6/T31), mirroring `send_link` in the `LinkDriver`
+    /// impl below: the connected `Client` behind a
+    /// [`ClientVoipLink`](super::calls::ClientVoipLink) over the pinned
+    /// crate's `voip` feature (spike S1). `None` while no handle runs, so
+    /// callers fail explicitly instead of pretending a call exists.
+    pub async fn voip_link(&self) -> Option<Arc<dyn super::calls::VoipLink>> {
+        let client = self.handle.lock().await.as_ref().map(|h| h.client())?;
+        Some(Arc::new(super::calls::ClientVoipLink::new(client)))
+    }
 }
 
 /// The `app.db` handle session start drives every durability hook

@@ -3,6 +3,7 @@ pub mod accounts;
 pub mod actor;
 pub mod bots;
 pub mod business;
+pub mod calls;
 pub mod contacts;
 pub mod keystore;
 pub mod labels;
