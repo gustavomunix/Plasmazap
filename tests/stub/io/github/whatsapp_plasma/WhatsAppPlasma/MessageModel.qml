@@ -83,4 +83,18 @@ ListModel {
         return -1;
     }
     function markChatRead(jid) { calls.push(["markChatRead", jid]); }
+    // T42 restante: FTS-shaped substring search over the stub rows,
+    // returning the JSON id array the real bridge produces.
+    function searchInChat(chatJid, query) {
+        calls.push(["searchInChat", chatJid, query]);
+        const ids = [];
+        if (query !== "") {
+            for (let i = 0; i < count; i++) {
+                const row = get(i);
+                if (String(row.body || "").indexOf(query) !== -1)
+                    ids.push(row.msgId);
+            }
+        }
+        return JSON.stringify(ids);
+    }
 }

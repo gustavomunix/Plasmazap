@@ -132,6 +132,70 @@ Kirigami.ScrollablePage {
         return idx;
     }
 
+    // T42 restante: in-conversation search (Ctrl+F / header button).
+    // The bridge FTS query returns matching ids scoped to this chat;
+    // next/prev cycle through them via jumpToMessage. Matches are
+    // re-run on every keystroke (FTS is cheap and local).
+    property bool inChatSearchVisible: false
+    property var _inChatSearchMatches: []
+    property int inChatSearchIndex: -1
+    readonly property int inChatSearchMatchCount: page._inChatSearchMatches.length
+
+    function toggleInChatSearch() {
+        page.inChatSearchVisible = !page.inChatSearchVisible;
+        if (page.inChatSearchVisible) {
+            inChatSearchField.forceActiveFocus();
+            inChatSearchField.selectAll();
+        } else {
+            page._inChatSearchMatches = [];
+            page.inChatSearchIndex = -1;
+        }
+    }
+
+    function runInChatSearch() {
+        const query = inChatSearchField.text.trim();
+        if (query === "" || page.chatJid === "" || typeof timelineModel.searchInChat !== "function") {
+            page._inChatSearchMatches = [];
+            page.inChatSearchIndex = -1;
+            return;
+        }
+        let ids = [];
+        try {
+            ids = JSON.parse(timelineModel.searchInChat(page.chatJid, query) || "[]");
+        } catch (e) {
+            ids = [];
+        }
+        page._inChatSearchMatches = ids;
+        page.inChatSearchIndex = ids.length > 0 ? 0 : -1;
+        page.jumpToCurrentMatch();
+    }
+
+    function jumpToCurrentMatch() {
+        if (page.inChatSearchIndex >= 0 && page.inChatSearchIndex < page._inChatSearchMatches.length)
+            page.jumpToMessage(page._inChatSearchMatches[page.inChatSearchIndex]);
+    }
+
+    function inChatSearchNext() {
+        if (page._inChatSearchMatches.length === 0)
+            return;
+        page.inChatSearchIndex = (page.inChatSearchIndex + 1) % page._inChatSearchMatches.length;
+        page.jumpToCurrentMatch();
+    }
+
+    function inChatSearchPrev() {
+        if (page._inChatSearchMatches.length === 0)
+            return;
+        const count = page._inChatSearchMatches.length;
+        page.inChatSearchIndex = (page.inChatSearchIndex - 1 + count) % count;
+        page.jumpToCurrentMatch();
+    }
+
+    function inChatSearchStatusText() {
+        if (page.inChatSearchMatchCount === 0)
+            return inChatSearchField.text.trim() !== "" ? i18nc("@info", "No results") : "";
+        return (page.inChatSearchIndex + 1) + " / " + page.inChatSearchMatchCount;
+    }
+
     // T47: locate a bubble's AudioContent by media id (coordinator).
     function findAudioByMediaId(mediaId) {
         let found = null;
@@ -204,8 +268,12 @@ Kirigami.ScrollablePage {
             }
         }
 
-        contentItem: RowLayout {
+        contentItem: ColumnLayout {
             spacing: Kirigami.Units.smallSpacing
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
 
             // Kaidan avatarActionButton idiom: avatar + name are ONE hoverable
             // button opening the chat details, with opacity feedback, an
@@ -288,16 +356,18 @@ Kirigami.ScrollablePage {
                 QQC2.ToolTip.visible: hovered
             }
 
-            // TODO(backend): in-chat search has no backend support; the
-            // button stays disabled with an explanatory tooltip until then.
+            // T42 restante: in-conversation search (Ctrl+F / this
+            // button) over the bridge FTS query; the bar itself sits
+            // under the header row below.
             QQC2.ToolButton {
                 icon.name: "system-search"
                 text: i18nc("@action:button", "Search in conversation")
                 display: QQC2.AbstractButton.IconOnly
-                enabled: false
-                Accessible.name: i18nc("@info:accessibility", "Search in conversation (not yet supported)")
-                QQC2.ToolTip.text: i18nc("@info:tooltip", "Searching in conversations is not yet supported")
+                enabled: page.chatJid !== ""
+                Accessible.name: i18nc("@info:accessibility", "Search in conversation")
+                QQC2.ToolTip.text: i18nc("@info:tooltip", "Search in conversation (Ctrl+F)")
                 QQC2.ToolTip.visible: hovered
+                onClicked: page.toggleInChatSearch()
             }
 
             QQC2.ToolButton {
@@ -327,7 +397,8 @@ Kirigami.ScrollablePage {
                     QQC2.MenuItem {
                         icon.name: "system-search"
                         text: i18nc("@action:button", "Search")
-                        enabled: false
+                        enabled: page.chatJid !== ""
+                        onTriggered: page.toggleInChatSearch()
                     }
                     QQC2.MenuItem {
                         icon.name: "audio-volume-muted"
@@ -342,6 +413,56 @@ Kirigami.ScrollablePage {
                         enabled: page.chatJid !== ""
                         onTriggered: chatListModel.clearChat(page.chatJid)
                     }
+                }
+            }
+            }
+
+            // T42 restante: in-conversation search bar (Ctrl+F).
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                visible: page.inChatSearchVisible
+
+                QQC2.TextField {
+                    id: inChatSearchField
+                    objectName: "inChatSearchField"
+                    Layout.fillWidth: true
+                    placeholderText: i18nc("@info:placeholder", "Search in conversation")
+                    Accessible.name: i18nc("@info:accessibility", "Search in conversation")
+                    onTextChanged: page.runInChatSearch()
+                    onAccepted: page.inChatSearchNext()
+                    Keys.onEscapePressed: page.toggleInChatSearch()
+                }
+
+                QQC2.Label {
+                    text: page.inChatSearchStatusText()
+                    visible: text !== ""
+                    color: Kirigami.Theme.disabledTextColor
+                    Accessible.name: i18nc("@info:accessibility", "Search result position")
+                }
+
+                QQC2.ToolButton {
+                    icon.name: "go-up"
+                    text: i18nc("@action:button", "Previous result")
+                    display: QQC2.AbstractButton.IconOnly
+                    Accessible.name: i18nc("@info:accessibility", "Previous search result")
+                    onClicked: page.inChatSearchPrev()
+                }
+
+                QQC2.ToolButton {
+                    icon.name: "go-down"
+                    text: i18nc("@action:button", "Next result")
+                    display: QQC2.AbstractButton.IconOnly
+                    Accessible.name: i18nc("@info:accessibility", "Next search result")
+                    onClicked: page.inChatSearchNext()
+                }
+
+                QQC2.ToolButton {
+                    icon.name: "dialog-close"
+                    text: i18nc("@action:button", "Close search")
+                    display: QQC2.AbstractButton.IconOnly
+                    Accessible.name: i18nc("@info:accessibility", "Close in-conversation search")
+                    onClicked: page.toggleInChatSearch()
                 }
             }
         }
@@ -478,6 +599,10 @@ Kirigami.ScrollablePage {
         mediaViewer.caption = "";
         page.peerOnline = false;
         page.presenceText = "";
+        page.inChatSearchVisible = false;
+        page._inChatSearchMatches = [];
+        page.inChatSearchIndex = -1;
+        inChatSearchField.text = "";
         dropPreview.visible = false;
         page._dropUrl = "";
         page._newBelow = 0;

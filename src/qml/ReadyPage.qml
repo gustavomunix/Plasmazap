@@ -835,6 +835,17 @@ Kirigami.Page {
         context: Qt.WindowShortcut
         onActivated: ready.focusListSearch()
     }
+    // T42 restante: Ctrl+F toggles the open conversation's search
+    // bar (ChatPage owns the bar; no-op without an open chat).
+    Shortcut {
+        sequences: ["Ctrl+F"]
+        context: Qt.WindowShortcut
+        onActivated: {
+            const top = contentRow.currentItem;
+            if (top && top.isChatPage === true && typeof top.toggleInChatSearch === "function")
+                top.toggleInChatSearch();
+        }
+    }
     Shortcut {
         sequences: ["Ctrl+,"]
         context: Qt.WindowShortcut
@@ -917,6 +928,7 @@ Kirigami.Page {
             textFormat: Text.PlainText
             text: [
                 i18nc("@info", "Ctrl+K — Search chats"),
+                i18nc("@info", "Ctrl+F — Search in conversation"),
                 i18nc("@info", "Ctrl+1…5 — Go to section"),
                 i18nc("@info", "Ctrl+, — Settings"),
                 i18nc("@info", "Ctrl+Shift+S — Starred messages"),
