@@ -283,6 +283,7 @@ Kirigami.Page {
                     existing.chatName = name;
                     existing.chatAvatarUrl = avatarUrl ?? "";
                     existing.chatIsGroup = isGroup ?? false;
+                    existing.chatParticipantCount = ready.participantCountFor(jid, isGroup ?? false);
                     existing.chatJid = jid;
                 }
                 return;
@@ -296,7 +297,8 @@ Kirigami.Page {
             "chatJid": jid,
             "chatName": name,
             "chatAvatarUrl": avatarUrl ?? "",
-            "chatIsGroup": isGroup ?? false
+            "chatIsGroup": isGroup ?? false,
+            "chatParticipantCount": ready.participantCountFor(jid, isGroup ?? false)
         });
     }
 
@@ -345,6 +347,16 @@ Kirigami.Page {
         if (typeof AppController.securityCode === "function")
             AppController.securityCode(jid);
         securityDialog.open();
+    }
+
+    // T41 restante: group roster size for the ChatPage header
+    // subtitle, from contactInfo's participantCount (0 on 1:1 or
+    // when the payload is unavailable).
+    function participantCountFor(jid, isGroup) {
+        if (!isGroup)
+            return 0;
+        const info = ready.contactInfoFor(jid);
+        return info && typeof info.participantCount === "number" ? info.participantCount : 0;
     }
 
     function contactInfoFor(jid) {

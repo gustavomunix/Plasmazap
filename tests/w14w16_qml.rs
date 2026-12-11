@@ -52,6 +52,27 @@ fn in_chat_search_qml() {
     run_qml_test("tst_InChatSearch.qml", "tst_InChatSearch.qml");
 }
 
+/// T41 restante: group header subtitle "N members" resolved at
+/// openChat from contactInfo participantCount; typing outranks it.
+#[test]
+fn group_subtitle_qml() {
+    run_qml_test("tst_GroupSubtitle.qml", "tst_GroupSubtitle.qml");
+}
+
+#[test]
+fn group_subtitle_wiring() {
+    let ready = include_str!("../src/qml/ReadyPage.qml");
+    assert!(
+        ready.contains("participantCountFor") && ready.contains("chatParticipantCount"),
+        "T41: ReadyPage must resolve and pass the group participant count"
+    );
+    let chat = include_str!("../src/qml/chat/ChatPage.qml");
+    assert!(
+        chat.contains("chatParticipantCount > 0"),
+        "T41: ChatPage subtitle must render the member count for groups"
+    );
+}
+
 #[test]
 fn in_chat_search_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");

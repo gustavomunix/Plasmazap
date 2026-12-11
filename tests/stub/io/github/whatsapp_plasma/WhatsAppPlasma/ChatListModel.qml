@@ -67,7 +67,7 @@ ListModel {
     function quickReplies() { return "[]"; }
     function contactInfo(jid) {
         calls.push(["contactInfo", jid]);
-        return JSON.stringify({ "jid": jid, "displayName": jid, "isGroup": false });
+        return JSON.stringify({ "jid": jid, "displayName": jid, "isGroup": jid.indexOf("@g.us") !== -1, "participantCount": 12 });
     }
     function groupParticipants(jid) { calls.push(["groupParticipants", jid]); return "[]"; }
     function groupMutate(jid, action, value) { calls.push(["groupMutate", jid, action, value]); return true; }

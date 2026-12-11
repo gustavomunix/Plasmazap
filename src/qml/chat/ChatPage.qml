@@ -60,6 +60,10 @@ Kirigami.ScrollablePage {
     // is a group: set by ReadyPage.openChat from the row's `avatarUrl`.
     property string chatAvatarUrl: ""
     property bool chatIsGroup: false
+    // T41 restante: stored participant count for the group header
+    // subtitle ("N members"), resolved by ReadyPage.openChat from
+    // contactInfo's participantCount; 0 on 1:1 chats.
+    property int chatParticipantCount: 0
     // Presence line under the name, live from the model (T41):
     // `peer_online`/`peer_last_seen` are fed by PresenceChanged for
     // the open chat; typing comes from `peer_typing` (snake_case prop;
@@ -67,7 +71,9 @@ Kirigami.ScrollablePage {
     property bool peerOnline: false
     property string presenceText: ""
 
-    readonly property string subtitleText: timelineModel.peer_typing ? i18nc("@info", "typing…") : (page.peerOnline ? i18nc("@info", "Online") : page.presenceText)
+    // T41 restante: groups show "N members" under the name (typing
+    // still outranks it); 1:1 keeps Online/last-seen.
+    readonly property string subtitleText: timelineModel.peer_typing ? page.loc("typing…") : (page.peerOnline ? page.loc("Online") : (page.chatIsGroup && page.chatParticipantCount > 0 ? page.loc("%1 members", page.chatParticipantCount) : page.presenceText))
 
     title: page.chatName !== "" ? page.chatName : i18nc("@title", "Chat")
 
