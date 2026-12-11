@@ -725,12 +725,20 @@ pub enum DomainEvent {
     NeedsOnboarding,
     QrCode {
         code: String,
-        timeout_secs: u64,
+        /// Absolute expiry (epoch ms) of this QR (W3/T17): a re-delivered
+        /// event honestly reports `expires_at_ms - now`, never a fresh
+        /// relative timeout.
+        expires_at_ms: i64,
+        /// Absolute issue instant (epoch ms) of this QR (W3/T17).
+        issued_at_ms: i64,
     },
     QrExhausted,
     PairCode {
         code: String,
-        timeout_secs: u64,
+        /// Absolute expiry (epoch ms) of this code (W3/T17).
+        expires_at_ms: i64,
+        /// Absolute issue instant (epoch ms) of this code (W3/T17).
+        issued_at_ms: i64,
     },
     PairCodeError {
         message: String,
@@ -741,7 +749,14 @@ pub enum DomainEvent {
     },
     Connecting,
     Connected,
-    Disconnected,
+    /// Paired but history sync still running (W3/T17, WN `Syncing`):
+    /// distinct from `Connected` so senders stay blocked until ready.
+    Syncing,
+    /// Transport ended (W3/T17): `reason` is the consumer-facing crate
+    /// disconnect text — never silently dropped.
+    Disconnected {
+        reason: String,
+    },
     /// Server-side logout (W3/T15, D3): non-destructive — history and key
     /// are retained, the entry stays unpaired with `message` persisted,
     /// and re-pairing restores the account. `reason` is the crate failure
@@ -891,10 +906,51 @@ pub fn next_req_id() -> u64 {
     NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Current wall-clock instant in epoch milliseconds (pairing deadlines,
+/// W3/T17).
+pub fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Absolute pairing deadline (W3/T17, WN `Lifetime`): `(issued_at_ms,
+/// expires_at_ms)` for a credential living `timeout_secs` from `now_ms`.
+pub fn pairing_deadline(timeout_secs: u64, now_ms: i64) -> (i64, i64) {
+    let ttl_ms = i64::try_from(timeout_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+    (now_ms, now_ms.saturating_add(ttl_ms))
+}
+
+/// Milliseconds left until an absolute deadline at `now_ms`, floored at
+/// zero (W3/T17): re-delivery cannot resurrect expired credentials.
+pub fn deadline_remaining_ms(expires_at_ms: i64, now_ms: i64) -> i64 {
+    expires_at_ms.saturating_sub(now_ms).max(0)
+}
+
 #[derive(Default)]
 pub struct Hub {
     commands: Mutex<Option<mpsc::UnboundedSender<Command>>>,
     sinks: Mutex<Vec<Arc<dyn EventSink>>>,
+    /// Last connection-state event (W3/T17): replayed to late
+    /// subscribers so a sink created after `Connected` still learns the
+    /// current state (cheap internal snapshot, no daemon round-trip).
+    last_conn: Mutex<Option<DomainEvent>>,
+}
+
+/// Whether `ev` is a connection-state event worth snapshotting for
+/// late subscribers (W3/T17).
+fn is_connection_state(ev: &DomainEvent) -> bool {
+    matches!(
+        ev,
+        DomainEvent::Connecting
+            | DomainEvent::Connected
+            | DomainEvent::Syncing
+            | DomainEvent::Disconnected { .. }
+            | DomainEvent::LoggedOut { .. }
+            | DomainEvent::Paired { .. }
+            | DomainEvent::NeedsOnboarding
+    )
 }
 
 impl Hub {
@@ -912,15 +968,26 @@ impl Hub {
     }
 
     pub fn subscribe(&self, sink: Arc<dyn EventSink>) {
+        let snapshot = {
+            let guard = self.last_conn.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
         self.sinks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(sink);
+            .push(sink.clone());
+        // W3/T17: replay the last connection state to the late sink.
+        if let Some(ev) = snapshot {
+            sink.emit(ev);
+        }
     }
 }
 
 impl EventSink for Hub {
     fn emit(&self, ev: DomainEvent) -> bool {
+        if is_connection_state(&ev) {
+            *self.last_conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(ev.clone());
+        }
         let snapshot = self.sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let dead: Vec<Arc<dyn EventSink>> = snapshot
             .into_iter()
@@ -1034,6 +1101,31 @@ mod tests {
         hub.set_command_sender(tx);
         assert!(hub.send(Command::Logout));
         assert_eq!(rx.try_recv(), Ok(Command::Logout));
+    }
+
+    #[test]
+    fn hub_replays_last_connection_state_to_late_subscriber() {
+        // W3/T17: a sink subscribing after `Connected` still learns the
+        // current connection state immediately (cheap internal snapshot,
+        // no daemon round-trip).
+        let hub = Hub::new();
+        assert!(hub.emit(DomainEvent::Connected));
+        let late = Arc::new(CountingSink {
+            calls: AtomicUsize::new(0),
+            alive: true,
+        });
+        hub.subscribe(late.clone());
+        assert_eq!(late.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pairing_deadline_remaining_counts_from_absolute_expiry() {
+        // W3/T17: deadlines are absolute wall-clock instants, so an event
+        // re-delivered 30 s after issue honestly reports 30 s left.
+        let (issued, expires) = pairing_deadline(60, 1_700_000_000_000);
+        assert_eq!(expires - issued, 60_000);
+        assert_eq!(deadline_remaining_ms(expires, issued + 30_000), 30_000);
+        assert_eq!(deadline_remaining_ms(expires, expires + 1), 0);
     }
 
     #[test]

@@ -2126,14 +2126,26 @@ pub fn event_to_domain(ev: &Event) -> Option<DomainEvent> {
 /// path leaves `is_mention` false rather than guessing.
 pub fn event_to_domain_with_own(ev: &Event, own_jids: &[String]) -> Option<DomainEvent> {
     Some(match ev {
-        Event::PairingQrCode(qr) => DomainEvent::QrCode {
-            code: qr.code.clone(),
-            timeout_secs: qr.timeout.as_secs(),
-        },
-        Event::PairingCode(pc) => DomainEvent::PairCode {
-            code: pc.code.clone(),
-            timeout_secs: pc.timeout.as_secs(),
-        },
+        Event::PairingQrCode(qr) => {
+            // W3/T17: absolute deadline (issued + ttl) — re-delivery
+            // cannot resurrect a fresh relative timeout.
+            let (issued_at_ms, expires_at_ms) =
+                super::pairing_deadline(qr.timeout.as_secs(), super::wall_now_ms());
+            DomainEvent::QrCode {
+                code: qr.code.clone(),
+                expires_at_ms,
+                issued_at_ms,
+            }
+        }
+        Event::PairingCode(pc) => {
+            let (issued_at_ms, expires_at_ms) =
+                super::pairing_deadline(pc.timeout.as_secs(), super::wall_now_ms());
+            DomainEvent::PairCode {
+                code: pc.code.clone(),
+                expires_at_ms,
+                issued_at_ms,
+            }
+        }
         Event::PairingCodeError(e) => DomainEvent::PairCodeError {
             message: format!("{e:?}"),
         },
@@ -2143,7 +2155,10 @@ pub fn event_to_domain_with_own(ev: &Event, own_jids: &[String]) -> Option<Domai
             pn: Some(p.id.user.to_string()),
         },
         Event::Connected(_) => DomainEvent::Connected,
-        Event::Disconnected(_) => DomainEvent::Disconnected,
+        Event::Disconnected(d) => DomainEvent::Disconnected {
+            // W3/T17: keep the reason visible (consumer-facing Display).
+            reason: format!("{}", d.reason),
+        },
         Event::LoggedOut(lo) => DomainEvent::LoggedOut {
             account_id: String::new(),
             // W3/T15: carry the failure kind + server copy (never the raw
@@ -2821,13 +2836,17 @@ mod tests {
             .code("2@x".into())
             .timeout(Duration::from_secs(60))
             .build();
-        assert_eq!(
-            event_to_domain(&Event::PairingQrCode(qr)),
+        match event_to_domain(&Event::PairingQrCode(qr)) {
             Some(DomainEvent::QrCode {
-                code: "2@x".into(),
-                timeout_secs: 60
-            })
-        );
+                code,
+                expires_at_ms,
+                issued_at_ms,
+            }) => {
+                assert_eq!(code, "2@x");
+                assert_eq!(expires_at_ms - issued_at_ms, 60_000);
+            }
+            other => panic!("expected QrCode with absolute deadline, got {other:?}"),
+        }
         let ex = PairingQrCodesExhausted::builder()
             .disconnected(true)
             .build();
@@ -2869,6 +2888,25 @@ mod tests {
         ArchiveUpdate, ClearChatUpdate, DeleteChatUpdate, LockChatUpdate, MarkChatAsReadUpdate,
         MuteUpdate, PinUpdate,
     };
+
+    #[test]
+    fn disconnected_carries_reason_instead_of_dropping_it() {
+        // W3/T17: the crate disconnect reason reaches the domain event
+        // (Display text, consumer-facing) instead of being discarded.
+        use whatsapp_rust::types::events::Disconnected;
+        use whatsapp_rust::wacore::net::DisconnectReason;
+        let ev = Event::Disconnected(
+            Disconnected::builder()
+                .reason(DisconnectReason::StreamEnded)
+                .build(),
+        );
+        assert_eq!(
+            event_to_domain(&ev),
+            Some(DomainEvent::Disconnected {
+                reason: "stream ended (EOF)".into()
+            })
+        );
+    }
 
     fn pin_ev(pinned: Option<bool>) -> Event {
         let mut action = wa::sync_action_value::PinAction::default();

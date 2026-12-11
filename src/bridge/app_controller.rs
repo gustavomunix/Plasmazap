@@ -106,13 +106,25 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
             s.banned = false;
             s.sync_progress = -1;
         }
-        DomainEvent::QrCode { code, timeout_secs } => {
+        DomainEvent::QrCode {
+            code,
+            expires_at_ms,
+            ..
+        } => {
             s.state = "pairing";
             // Keep the previous code when the new payload is unencodable
             // instead of leaving the page stuck on "Waiting for a code…".
             if let Some(matrix) = qr_matrix(code) {
                 s.qr = Some(matrix);
-                s.qr_timeout_secs = *timeout_secs;
+                // W3/T17: remaining life from the absolute deadline
+                // (ceiling to whole seconds) — re-delivery cannot
+                // resurrect a fresh relative timeout.
+                let remaining =
+                    crate::backend::messages::deadline_remaining_ms(
+                        *expires_at_ms,
+                        crate::backend::messages::wall_now_ms(),
+                    );
+                s.qr_timeout_secs = u64::try_from(remaining.saturating_add(999) / 1000).unwrap_or(0);
             }
             s.qr_exhausted = false;
             s.error.clear();
@@ -150,7 +162,16 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
             s.banned = true;
             s.error = message.clone();
         }
-        DomainEvent::Disconnected => {}
+        // W3/T17: a disconnect is visible — never `ready`, reason shown.
+        DomainEvent::Disconnected { reason } => {
+            s.state = "disconnected";
+            s.error = reason.clone();
+        }
+        DomainEvent::Syncing => {
+            if s.state != "ready" {
+                s.state = "syncing";
+            }
+        }
         // L1b knock-on (mechanical exhaustiveness): chat/delta traffic does
         // not affect the pairing state machine; L1c models consume it.
         // History-sync traffic only moves `sync_progress`, never `state`.
@@ -835,7 +856,8 @@ mod tests {
             &mut s,
             &DomainEvent::QrCode {
                 code: "2@abc,def,ghi,jkl".into(),
-                timeout_secs: 60,
+                expires_at_ms: crate::backend::messages::wall_now_ms() + 60_000,
+                issued_at_ms: crate::backend::messages::wall_now_ms(),
             },
         );
         assert_eq!(s.state, "pairing");
@@ -861,14 +883,16 @@ mod tests {
             &mut s,
             &DomainEvent::QrCode {
                 code: "x".into(),
-                timeout_secs: 20,
+                expires_at_ms: crate::backend::messages::wall_now_ms() + 20_000,
+                issued_at_ms: crate::backend::messages::wall_now_ms(),
             },
         );
         reduce(
             &mut s,
             &DomainEvent::PairCode {
                 code: "ABCDEFGH".into(),
-                timeout_secs: 60,
+                expires_at_ms: crate::backend::messages::wall_now_ms() + 60_000,
+                issued_at_ms: crate::backend::messages::wall_now_ms(),
             },
         );
         reduce(
@@ -890,6 +914,22 @@ mod tests {
         assert!(s.qr.is_none());
         assert!(s.pair_code.is_empty());
         assert!(s.phone.is_empty());
+    }
+
+    #[test]
+    fn reduce_disconnected_is_visible_with_reason() {
+        // W3/T17: a disconnect leaves `ready` and surfaces its reason.
+        let mut s = ControllerState::default();
+        reduce(&mut s, &DomainEvent::Connected);
+        assert_eq!(s.state, "ready");
+        reduce(
+            &mut s,
+            &DomainEvent::Disconnected {
+                reason: "read error: boom".into(),
+            },
+        );
+        assert_ne!(s.state, "ready");
+        assert_eq!(s.error, "read error: boom");
     }
 
     #[test]
@@ -934,7 +974,8 @@ mod tests {
             &mut s,
             &DomainEvent::QrCode {
                 code: "2@abc,def,ghi,jkl".into(),
-                timeout_secs: 60,
+                expires_at_ms: crate::backend::messages::wall_now_ms() + 60_000,
+                issued_at_ms: crate::backend::messages::wall_now_ms(),
             },
         );
         assert!(s.error.is_empty());
@@ -948,7 +989,8 @@ mod tests {
             &mut s,
             &DomainEvent::PairCode {
                 code: "ABCDEFGH".into(),
-                timeout_secs: 60,
+                expires_at_ms: crate::backend::messages::wall_now_ms() + 60_000,
+                issued_at_ms: crate::backend::messages::wall_now_ms(),
             },
         );
         assert!(s.error.is_empty());
@@ -1241,7 +1283,8 @@ mod tests {
             &mut s,
             &DomainEvent::QrCode {
                 code: "2@abc,def,ghi,jkl".into(),
-                timeout_secs: 60,
+                expires_at_ms: crate::backend::messages::wall_now_ms() + 60_000,
+                issued_at_ms: crate::backend::messages::wall_now_ms(),
             },
         );
         assert!(s.qr.is_some());
@@ -1249,7 +1292,8 @@ mod tests {
             &mut s,
             &DomainEvent::QrCode {
                 code: String::new(),
-                timeout_secs: 30,
+                expires_at_ms: crate::backend::messages::wall_now_ms() + 30_000,
+                issued_at_ms: crate::backend::messages::wall_now_ms(),
             },
         );
         assert!(s.qr.is_some());

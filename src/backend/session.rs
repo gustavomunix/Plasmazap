@@ -1374,13 +1374,17 @@ mod tests {
             .code("2@x".into())
             .timeout(Duration::from_secs(60))
             .build();
-        assert_eq!(
-            map_event(&Event::PairingQrCode(qr)),
+        match map_event(&Event::PairingQrCode(qr)) {
             Some(DomainEvent::QrCode {
-                code: "2@x".into(),
-                timeout_secs: 60
-            })
-        );
+                code,
+                expires_at_ms,
+                issued_at_ms,
+            }) => {
+                assert_eq!(code, "2@x");
+                assert_eq!(expires_at_ms - issued_at_ms, 60_000);
+            }
+            other => panic!("expected QrCode with absolute deadline, got {other:?}"),
+        }
         let ex = PairingQrCodesExhausted::builder()
             .disconnected(true)
             .build();

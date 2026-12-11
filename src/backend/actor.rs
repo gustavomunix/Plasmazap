@@ -1468,6 +1468,10 @@ impl Actor {
                 }
                 self.save();
                 self.emit(DomainEvent::Paired { account_id: id, pn });
+                // W3/T17 (WN `PairSuccess → Syncing`): history sync runs
+                // between Paired and Connected; senders stay blocked
+                // until the crate reports `Connected`.
+                self.emit(DomainEvent::Syncing);
             }
             DomainEvent::LoggedOut {
                 reason, message, ..
@@ -4664,7 +4668,9 @@ mod tests {
         assert!(message.contains('2'), "{message}");
         // Same count again: no duplicate error.
         let seen = h.sink.events().len();
-        h.link.inject(DomainEvent::Disconnected);
+        h.link.inject(DomainEvent::Disconnected {
+            reason: "gone".into(),
+        });
         until(|| h.sink.events().len() > seen).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(h.sink.events().len(), seen + 1);
@@ -4749,6 +4755,45 @@ mod tests {
             a.logout_message.as_deref(),
             Some("This device was unlinked.")
         );
+    }
+
+    /// W3/T17: `Paired` enters the distinct `Syncing` state (composer not
+    /// released early — no `Connected` is fabricated) and a disconnect
+    /// forwards visibly with its reason instead of being swallowed.
+    #[tokio::test]
+    async fn paired_enters_syncing_and_disconnect_is_visible() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        h.link.inject(DomainEvent::Paired {
+            account_id: String::new(),
+            pn: Some("5511987654321".into()),
+        });
+        let events = h.wait_events(4).await;
+        let paired_at = events
+            .iter()
+            .position(|e| matches!(e, DomainEvent::Paired { .. }))
+            .expect("Paired forwarded");
+        assert_eq!(events[paired_at + 1], DomainEvent::Syncing, "{events:?}");
+        assert!(
+            !events.contains(&DomainEvent::Connected),
+            "Syncing must not release the composer early: {events:?}"
+        );
+        h.link.inject(DomainEvent::Disconnected {
+            reason: "read error: boom".into(),
+        });
+        let events = h.wait_events(5).await;
+        assert_eq!(
+            events[4],
+            DomainEvent::Disconnected {
+                reason: "read error: boom".into()
+            },
+            "{events:?}"
+        );
+        h.shutdown().await;
     }
 
     #[tokio::test]
