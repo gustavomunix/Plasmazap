@@ -1129,17 +1129,17 @@ pub fn rich_data_json_for(
         // them so QML renders display-only cards (buttons disabled).
         "interactive" | "template" | "nativeflow" | "carousel" | "buttons" | "list" | "product"
         | "album" | "payment" => {
-            if let Some(blob) = row.content_blob.as_deref() {
-                if let Ok(dv) = serde_json::from_slice::<serde_json::Value>(blob) {
-                    if let Some(h) = dv.get("header") {
-                        v["header"] = h.clone();
-                    }
-                    if let Some(f) = dv.get("footer") {
-                        v["footer"] = f.clone();
-                    }
-                    if let Some(b) = dv.get("buttons") {
-                        v["buttons"] = b.clone();
-                    }
+            if let Some(blob) = row.content_blob.as_deref()
+                && let Ok(dv) = serde_json::from_slice::<serde_json::Value>(blob)
+            {
+                if let Some(h) = dv.get("header") {
+                    v["header"] = h.clone();
+                }
+                if let Some(f) = dv.get("footer") {
+                    v["footer"] = f.clone();
+                }
+                if let Some(b) = dv.get("buttons") {
+                    v["buttons"] = b.clone();
                 }
             }
         }
