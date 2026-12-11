@@ -348,6 +348,38 @@ ALTER TABLE chats ADD COLUMN archive_seen INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE chats ADD COLUMN unread_seen INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// V8 delta (Task 8, WN `fts.rs`): a persisted `arrival_id` per message
+/// (copied from `rowid` at insert by the combined insert trigger) gives
+/// stable pagination order that survives `VACUUM`, which rewrites
+/// rowids. The FTS index is rebuilt as external content keyed by
+/// `arrival_id` (`content_rowid='arrival_id'`), so the mapping is the
+/// persisted column itself and a VACUUM keeps it valid; the insert
+/// trigger assigns `arrival_id` and indexes the row in one body, the
+/// update trigger is `UPDATE OF body` only (the arrival assignment
+/// must not fire it), and deletes use the FTS5 `'delete'` command.
+pub const V8_DELTA: &str = "
+ALTER TABLE messages ADD COLUMN arrival_id INTEGER;
+DROP TRIGGER IF EXISTS messages_ai;
+DROP TRIGGER IF EXISTS messages_ad;
+DROP TRIGGER IF EXISTS messages_au;
+UPDATE messages SET arrival_id = rowid;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_arrival_id ON messages(arrival_id);
+DROP TABLE IF EXISTS messages_fts;
+CREATE VIRTUAL TABLE messages_fts USING fts5(body, content='messages', content_rowid='arrival_id');
+CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+  UPDATE messages SET arrival_id = new.rowid WHERE rowid = new.rowid;
+  INSERT INTO messages_fts(rowid, body) SELECT arrival_id, body FROM messages WHERE rowid = new.rowid;
+END;
+CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.arrival_id, old.body);
+END;
+CREATE TRIGGER messages_au AFTER UPDATE OF body ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.arrival_id, old.body);
+  INSERT INTO messages_fts(rowid, body) VALUES (new.arrival_id, new.body);
+END;
+INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+";
+
 /// Every table `V2_SCHEMA` must create (checked by `schema_v1_creates_all_tables`).
 pub const V2_TABLES: &[&str] = &[
     "account",

@@ -60,6 +60,9 @@ fn is_probably_encrypted(path: &Path) -> bool {
 pub fn open_p1(path: &Path, key_hex: &str) -> Result<Connection, StoreError> {
     let conn = open_app_db(path, key_hex)?;
     migrations::apply_migrations(&conn)?;
+    // V8 (Task 8): fold the WAL back after migrations so a long-lived
+    // handle does not pin pre-migration pages; passive never blocks.
+    conn.pragma_update(None, "wal_checkpoint", "PASSIVE").ok();
     Ok(conn)
 }
 
@@ -78,6 +81,9 @@ pub fn open_app_db(path: &Path, key_hex: &str) -> Result<Connection, StoreError>
     }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // V8 (Task 8): FULL synchronous — a committed write survives a power
+    // loss; NORMAL under WAL can lose the last transactions on crash.
+    conn.pragma_update(None, "synchronous", "FULL")?;
     // M-C2 (F5b): three connections write this one file (backend actor,
     // session hooks, GUI models); wait up to 5 s for the write lock
     // instead of failing instantly with SQLITE_BUSY. rusqlite already

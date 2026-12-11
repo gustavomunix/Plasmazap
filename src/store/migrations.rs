@@ -5,11 +5,11 @@ use rusqlite::Connection;
 
 use super::StoreError;
 use super::schema::{
-    V2_SCHEMA, V3_DELTA, V4_DELTA, V5_DELTA, V6_DELTA, V7A_DELTA, V7B_DELTA, V7C_DELTA,
+    V2_SCHEMA, V3_DELTA, V4_DELTA, V5_DELTA, V6_DELTA, V7A_DELTA, V7B_DELTA, V7C_DELTA, V8_DELTA,
 };
 
 /// Current schema version stamped in `PRAGMA user_version`.
-pub const CURRENT_VERSION: i64 = 9;
+pub const CURRENT_VERSION: i64 = 10;
 
 /// Bring `conn` from any older version up to [`CURRENT_VERSION`], idempotently.
 pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
@@ -62,7 +62,12 @@ pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
     }
     if version <= 8 {
         conn.execute_batch(&format!(
-            "BEGIN;\n{V7C_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
+            "BEGIN;\n{V7C_DELTA}\nPRAGMA user_version = 9;\nCOMMIT;"
+        ))?;
+    }
+    if version <= 9 {
+        conn.execute_batch(&format!(
+            "BEGIN;\n{V8_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
         ))?;
     }
     Ok(())
@@ -161,7 +166,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
         assert_eq!(version, CURRENT_VERSION);
         for table in ["chats", "contacts"] {
             let n: i64 = conn

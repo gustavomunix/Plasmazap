@@ -958,16 +958,71 @@ pub fn delete_message_local(conn: &Connection, chat: &str, msg_id: &str) -> bool
     }
 }
 
-/// Full-text search over message bodies (FTS5), newest first, capped at 50.
-/// `query` is passed to FTS5 `MATCH` verbatim (plain tokens from the UI).
+/// Turn free text into an FTS5 query (V8, Task 8; WN `build_match_query`):
+/// each whitespace token carrying a term becomes a quoted prefix term
+/// (`"tok"*`), AND-combined. FTS5 operator syntax (`AND`/`OR`/`NOT`,
+/// quotes, parens, `-`) is neutralised by the quoting, so user input can
+/// never produce a MATCH syntax error. `None` when no token is a term.
+pub fn build_match_query(input: &str) -> Option<String> {
+    let mut query = String::with_capacity(input.len() + 8);
+    for token in input.split_whitespace() {
+        if !token.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        if !query.is_empty() {
+            query.push(' ');
+        }
+        query.push('"');
+        for ch in token.chars() {
+            if ch == '"' {
+                query.push('"');
+            }
+            query.push(ch);
+        }
+        query.push_str("\"*");
+    }
+    (!query.is_empty()).then_some(query)
+}
+
+/// Shortest token that still earns relevance ranking (WN
+/// `MIN_RANKED_TERM_LEN`): below it, order by arrival instead of rank.
+const MIN_RANKED_TERM_LEN: usize = 3;
+
+/// Full-text search over message bodies (FTS5), capped at 50 (V8,
+/// Task 8). The query is sanitised by [`build_match_query`] — never
+/// passed to `MATCH` verbatim. Terms shorter than
+/// [`MIN_RANKED_TERM_LEN`] order by arrival (newest first) instead of
+/// rank; term-less input falls back to the newest messages.
 pub fn search_messages(conn: &Connection, query: &str) -> Vec<MessageRow> {
+    let Some(match_query) = build_match_query(query) else {
+        let sql = format!(
+            "SELECT {MESSAGE_COLS} FROM messages
+             ORDER BY arrival_id DESC LIMIT 50"
+        );
+        return conn
+            .prepare_cached(&sql)
+            .and_then(|mut q| {
+                q.query_map([], row_to_message)?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default();
+    };
+    let ranked = query
+        .split_whitespace()
+        .filter(|token| token.chars().any(char::is_alphanumeric))
+        .all(|token| token.chars().count() >= MIN_RANKED_TERM_LEN);
+    let order = if ranked {
+        "rank, m.arrival_id DESC"
+    } else {
+        "m.arrival_id DESC"
+    };
     let sql = format!(
         "SELECT {MESSAGE_COLS_M} FROM messages_fts
-         JOIN messages m ON m.rowid = messages_fts.rowid
-         WHERE messages_fts MATCH ?1 ORDER BY rank LIMIT 50"
+         JOIN messages m ON m.arrival_id = messages_fts.rowid
+         WHERE messages_fts MATCH ?1 ORDER BY {order} LIMIT 50"
     );
     match conn.prepare_cached(&sql).and_then(|mut q| {
-        q.query_map([query], row_to_message)?
+        q.query_map([match_query.as_str()], row_to_message)?
             .collect::<Result<Vec<_>, _>>()
     }) {
         Ok(rows) => rows,
@@ -976,6 +1031,54 @@ pub fn search_messages(conn: &Connection, query: &str) -> Vec<MessageRow> {
             Vec::new()
         }
     }
+}
+
+/// One stable arrival-order page: rows with `arrival_id > after_id`,
+/// oldest arrival first (V8, Task 8). `arrival_id` is persisted at
+/// insert, so pages stay stable across `VACUUM` (which rewrites
+/// rowids) — unlike `rowid`-keyed pagination.
+pub fn messages_after_arrival(
+    conn: &Connection,
+    after_id: i64,
+    limit: i64,
+) -> Vec<(i64, MessageRow)> {
+    let sql = format!(
+        "SELECT arrival_id, {MESSAGE_COLS} FROM messages
+         WHERE arrival_id > ?1 ORDER BY arrival_id ASC LIMIT ?2"
+    );
+    conn.prepare_cached(&sql)
+        .and_then(|mut q| {
+            q.query_map(rusqlite::params![after_id, limit], |r| {
+                Ok((r.get::<_, i64>(0)?, row_to_message_at(r, 1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default()
+}
+
+/// [`row_to_message`] with a column offset (arrival page selects
+/// `arrival_id` first).
+fn row_to_message_at(r: &rusqlite::Row<'_>, off: usize) -> Result<MessageRow, rusqlite::Error> {
+    Ok(MessageRow {
+        chat: r.get(off)?,
+        id: r.get(off + 1)?,
+        sender: r.get(off + 2)?,
+        from_me: r.get(off + 3)?,
+        ts: r.get(off + 4)?,
+        server_ts: r.get(off + 5)?,
+        kind: r.get(off + 6)?,
+        body: r.get(off + 7)?,
+        content_blob: r.get(off + 8)?,
+        quoted_chat: r.get(off + 9)?,
+        quoted_id: r.get(off + 10)?,
+        edited_ts: r.get(off + 11)?,
+        revoked: r.get(off + 12)?,
+        status: r.get(off + 13)?,
+        starred: r.get(off + 14)?,
+        view_once: r.get(off + 15)?,
+        expires_at: r.get(off + 16)?,
+        media_id: r.get(off + 17)?,
+    })
 }
 
 #[cfg(test)]
@@ -1902,5 +2005,67 @@ mod tests {
             receipts_for(&conn, "chat1@s.whatsapp.net", "v1").is_empty(),
             "view-once must never emit played (D9)"
         );
+    }
+
+    /// V8 (Task 8, WN `build_match_query`): FTS5 operator characters in
+    /// user input never error; terms prefix-match (`noon` finds
+    /// `noonday`); term-less input falls back to recency.
+    #[test]
+    fn fts_sanitizes_operator_input_and_prefix_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for (id, body) in [("m1", "see you at noon"), ("m2", "noonday special")] {
+            let mut m = msg(id);
+            m.body = body.to_string();
+            assert!(upsert_message(&conn, &m));
+        }
+        for q in ["\"", "-", "NOT", "(", "AND", "noon* OR zebra"] {
+            let _ = search_messages(&conn, q); // must not error/panic
+        }
+        let mut got: Vec<String> = search_messages(&conn, "noon")
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        got.sort();
+        assert_eq!(got, ["m1", "m2"]);
+        assert!(search_messages(&conn, "NOT").is_empty());
+        // No term at all: recency fallback returns the newest rows.
+        assert_eq!(search_messages(&conn, "\"").len(), 2);
+    }
+
+    /// V8 (Task 8): `arrival_id` persists insertion order across a
+    /// VACUUM (which rewrites rowids), and FTS search still works after.
+    #[test]
+    fn arrival_order_survives_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for id in ["m1", "m2", "m3"] {
+            let mut m = msg(id);
+            m.body = format!("body {id}");
+            assert!(upsert_message(&conn, &m));
+        }
+        let before: Vec<String> = messages_after_arrival(&conn, 0, 10)
+            .iter()
+            .map(|(_, m)| m.id.clone())
+            .collect();
+        assert_eq!(before, ["m1", "m2", "m3"]);
+        conn.execute_batch("VACUUM").unwrap();
+        let after: Vec<String> = messages_after_arrival(&conn, 0, 10)
+            .iter()
+            .map(|(_, m)| m.id.clone())
+            .collect();
+        assert_eq!(after, ["m1", "m2", "m3"]);
+        assert_eq!(search_messages(&conn, "body").len(), 3);
+    }
+
+    /// V8 (Task 8): connections open with `synchronous=FULL` (pragma 2).
+    #[test]
+    fn synchronous_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let v: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 2);
     }
 }
