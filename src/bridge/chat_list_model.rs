@@ -3189,7 +3189,7 @@ mod tests {
         assert!(!send_or_report(&hub, Command::Logout));
         assert_eq!(sink.errors.load(Ordering::SeqCst), 1);
         // With a receiver: true, the command lands, no error event.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         hub.set_command_sender(tx);
         assert!(send_or_report(&hub, Command::Logout));
         assert_eq!(rx.try_recv(), Ok(Command::Logout));

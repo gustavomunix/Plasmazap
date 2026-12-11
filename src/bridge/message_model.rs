@@ -3039,7 +3039,7 @@ mod tests {
         // Blank bodies never dispatch, receiver or not.
         assert!(!try_send_text(&hub, "a@s.whatsapp.net", "  ", ""));
         // With a receiver the command lands and the result is success.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         hub.set_command_sender(tx);
         assert!(try_send_text(&hub, "a@s.whatsapp.net", "hi", ""));
         assert!(matches!(rx.try_recv(), Ok(Command::SendText { .. })));
@@ -3143,7 +3143,7 @@ mod tests {
         // receiver; a refused build enqueues nothing.
         use crate::backend::messages::Hub;
         let hub = Hub::new();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         hub.set_command_sender(tx);
         for cmd in [
             download_media_command("mid-1").unwrap(),

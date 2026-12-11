@@ -1062,7 +1062,7 @@ mod tests {
         assert!(s.error.is_empty());
         // The resend half of `retry()`: `Command::Retry` must reach the hub.
         let hub = Hub::new();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         hub.set_command_sender(tx);
         assert!(hub.send(Command::Retry));
         assert_eq!(rx.try_recv(), Ok(Command::Retry));

@@ -856,6 +856,28 @@ impl LinkDriver for WaLink {
             .map_err(|e| format!("{e:?}"))
     }
 
+    /// W3/T18: pause the crate client (transport drops until resumed;
+    /// the run loop stays alive, no session recreation).
+    async fn pause_session(&self) -> Result<(), String> {
+        let client = self
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.client())
+            .ok_or("not connected")?;
+        client.pause().await;
+        Ok(())
+    }
+
+    /// W3/T18: release the pause — the crate run loop reconnects at
+    /// once (`Client::resume`, no backoff owed for the chosen window).
+    async fn resume_session(&self) {
+        if let Some(h) = self.handle.lock().await.as_ref() {
+            h.client().resume();
+        }
+    }
+
     async fn stop(&self) {
         if let Some(h) = self.handle.lock().await.take() {
             let report = h.shutdown().await;

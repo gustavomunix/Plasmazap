@@ -111,7 +111,8 @@ fn main() -> ExitCode {
     // Backend actor on the tokio runtime; never on the Qt thread.
     let mut _actor_task = None;
     if !smoke {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) =
+            tokio::sync::mpsc::channel(whatsappplasma::backend::messages::HUB_COMMAND_CAPACITY);
         hub().set_command_sender(tx);
         _actor_task = Some(whatsappplasma::runtime().spawn(run_actor(
             ActorDeps {

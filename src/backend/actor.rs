@@ -85,6 +85,16 @@ pub trait LinkDriver: Send + Sync {
     ) -> Result<(), String>;
     async fn logout(&self) -> Result<(), String>;
     async fn stop(&self);
+    /// Pause the live session transport (W3/T18 manual reconnect):
+    /// the crate `pause()` drops the connection until resumed without
+    /// ending the run loop. The default keeps fakes offline-capable;
+    /// `WaLink` drives `Client::pause()`.
+    async fn pause_session(&self) -> Result<(), String> {
+        Err("pause needs a live link".to_string())
+    }
+    /// Release a paused session (W3/T18): `Client::resume()` reconnects
+    /// at once, no backoff owed for the offline window.
+    async fn resume_session(&self) {}
     /// Live send path for `Command::{SendText, MarkRead, SubscribePresence}`
     /// (F1a): the [`SendLink`](super::send::SendLink) driving
     /// `Client::send_message`/`mark_as_read`; `None` (default) while no link
@@ -376,7 +386,7 @@ struct Actor {
 /// Maximum concurrent media downloads (M-I7, F5a).
 const MEDIA_DOWNLOAD_CONCURRENCY: usize = 4;
 
-pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Command>) {
+pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::Receiver<Command>) {
     let reg = match load_registry(&deps.root) {
         Ok(r) => r,
         Err(e) => {
@@ -1094,6 +1104,7 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::UnboundedReceiver<Co
                         actor.error(e, "could not update the link previews setting");
                     }
                 }
+                Some(Command::ReconnectSession) => actor.run_reconnect_session().await,
                 Some(Command::Logout) => actor.logout().await,
             },
             _ = scheduled_tick.tick() => actor.run_scheduled_sweep().await,
@@ -2557,6 +2568,26 @@ impl Actor {
         self.spawn_avatar_sync(vec![jid.to_string()]);
     }
 
+    /// W3/T18 manual reconnect (WN `ReconnectSession`): pause + resume
+    /// the live link without recreating the session. Vetoed after a
+    /// retained server logout — that account must be paired again.
+    async fn run_reconnect_session(&self) {
+        if self
+            .active_entry()
+            .is_some_and(|entry| entry.logout_message.is_some())
+        {
+            self.error(
+                ErrorCode::Link,
+                "this account must be paired again before reconnecting",
+            );
+            return;
+        }
+        match self.deps.link.pause_session().await {
+            Ok(()) => self.deps.link.resume_session().await,
+            Err(e) => self.error(ErrorCode::Link, e),
+        }
+    }
+
     async fn logout(&mut self) {
         if let Err(e) = self.deps.link.logout().await {
             log::warn!("server logout failed, wiping locally anyway: {e}");
@@ -2907,6 +2938,9 @@ mod tests {
         status_link: Mutex<Option<Arc<dyn crate::backend::status::StatusLink>>>,
         /// W3/T16: when set, `start` records the attempt then fails.
         fail_start: Mutex<bool>,
+        /// W3/T18: pause/resume observations for `ReconnectSession`.
+        pauses: Mutex<usize>,
+        resumes: Mutex<usize>,
     }
 
     #[async_trait]
@@ -2942,6 +2976,13 @@ mod tests {
         async fn logout(&self) -> Result<(), String> {
             *self.logouts.lock().unwrap() += 1;
             Ok(())
+        }
+        async fn pause_session(&self) -> Result<(), String> {
+            *self.pauses.lock().unwrap() += 1;
+            Ok(())
+        }
+        async fn resume_session(&self) {
+            *self.resumes.lock().unwrap() += 1;
         }
         async fn stop(&self) {}
         async fn send_link(&self) -> Option<Arc<dyn crate::backend::send::SendLink>> {
@@ -3154,7 +3195,7 @@ mod tests {
         link: Arc<FakeLink>,
         keys: Arc<MemoryStore>,
         sink: Arc<VecSink>,
-        tx: mpsc::UnboundedSender<Command>,
+        tx: mpsc::Sender<Command>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -3162,7 +3203,7 @@ mod tests {
         let link = Arc::new(FakeLink::default());
         let keys = Arc::new(keys);
         let sink = Arc::new(VecSink::default());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(crate::backend::messages::HUB_COMMAND_CAPACITY);
         let deps = ActorDeps {
             root: root.path().to_path_buf(),
             link: link.clone(),
@@ -3196,7 +3237,7 @@ mod tests {
             self.sink.events()
         }
         async fn shutdown(self) -> tempfile::TempDir {
-            self.tx.send(Command::Shutdown).unwrap();
+            self.tx.try_send(Command::Shutdown).unwrap();
             self.task.await.unwrap();
             self.root
         }
@@ -3305,7 +3346,7 @@ mod tests {
         let _registry = crate::store::active_db::lock_registry_for_test().await;
         let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::default());
         h.wait_events(1).await;
-        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        h.tx.try_send(Command::StartPairing(PairMode::Qr)).unwrap();
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
         assert_eq!(*h.link.starts.lock().unwrap(), vec![Some(PairMode::Qr)]);
         let reg = registry(h.root.path());
@@ -3322,7 +3363,7 @@ mod tests {
         let _registry = crate::store::active_db::lock_registry_for_test().await;
         let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::default());
         h.wait_events(1).await;
-        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        h.tx.try_send(Command::StartPairing(PairMode::Qr)).unwrap();
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
         h.link.inject(DomainEvent::Paired {
             account_id: "".into(),
@@ -3990,7 +4031,7 @@ mod tests {
         *h.link.media_expired.lock().unwrap() = true;
         *h.link.media_reupload_to.lock().unwrap() = Some("/enc/fresh".into());
         h.wait_events(2).await;
-        h.tx.send(Command::DownloadMedia {
+        h.tx.try_send(Command::DownloadMedia {
             media_id: "mid-doc".into(),
         })
         .unwrap();
@@ -4075,15 +4116,15 @@ mod tests {
         *h.link.media_bytes.lock().unwrap() = b"thumb".to_vec();
         *h.link.download_block.lock().unwrap() = true;
         h.wait_events(2).await;
-        h.tx.send(Command::DownloadMedia {
+        h.tx.try_send(Command::DownloadMedia {
             media_id: "mid-1".into(),
         })
         .unwrap();
-        h.tx.send(Command::DownloadMedia {
+        h.tx.try_send(Command::DownloadMedia {
             media_id: "mid-1".into(),
         })
         .unwrap();
-        h.tx.send(Command::DownloadMedia {
+        h.tx.try_send(Command::DownloadMedia {
             media_id: "mid-2".into(),
         })
         .unwrap();
@@ -4118,7 +4159,7 @@ mod tests {
         f.set_len(super::super::media::upload_cap_for_kind("sticker") + 1)
             .unwrap();
         drop(f);
-        h.tx.send(Command::UploadMedia {
+        h.tx.try_send(Command::UploadMedia {
             req_id: 5,
             path: big.to_string_lossy().into_owned(),
             kind: "sticker".into(),
@@ -4167,7 +4208,7 @@ mod tests {
         *h.link.send_link.lock().unwrap() = Some(link.clone());
         let path = h.root.path().join("pic.jpg");
         std::fs::write(&path, b"thumb").unwrap();
-        h.tx.send(Command::SendMedia {
+        h.tx.try_send(Command::SendMedia {
             req_id: 21,
             chat: "c@s.whatsapp.net".into(),
             path: path.to_string_lossy().into_owned(),
@@ -4231,7 +4272,7 @@ mod tests {
         f.set_len(super::super::media::upload_cap_for_kind("sticker") + 1)
             .unwrap();
         drop(f);
-        h.tx.send(Command::SendMedia {
+        h.tx.try_send(Command::SendMedia {
             req_id: 23,
             chat: "c@s.whatsapp.net".into(),
             path: big.to_string_lossy().into_owned(),
@@ -4321,7 +4362,7 @@ mod tests {
         let link = Arc::new(RecordingSendLink::default());
         *link.fail.lock().unwrap() = true;
         *h.link.send_link.lock().unwrap() = Some(link.clone());
-        h.tx.send(Command::SendText {
+        h.tx.try_send(Command::SendText {
             req_id: 31,
             chat: "c@s.whatsapp.net".into(),
             body: "hello again".into(),
@@ -4341,7 +4382,7 @@ mod tests {
         })
         .await;
         *link.fail.lock().unwrap() = false;
-        h.tx.send(Command::RetryMessage {
+        h.tx.try_send(Command::RetryMessage {
             chat: "c@s.whatsapp.net".into(),
             msg_id: "pending-31".into(),
         })
@@ -4392,7 +4433,7 @@ mod tests {
         h.wait_events(2).await;
         let link = Arc::new(RecordingSendLink::default());
         *h.link.send_link.lock().unwrap() = Some(link.clone());
-        h.tx.send(Command::RetryMessage {
+        h.tx.try_send(Command::RetryMessage {
             chat: "c@s.whatsapp.net".into(),
             msg_id: "nope".into(),
         })
@@ -4403,7 +4444,7 @@ mod tests {
             })
         })
         .await;
-        h.tx.send(Command::SendText {
+        h.tx.try_send(Command::SendText {
             req_id: 41,
             chat: "c@s.whatsapp.net".into(),
             body: "hi".into(),
@@ -4422,7 +4463,7 @@ mod tests {
             })
         })
         .await;
-        h.tx.send(Command::RetryMessage {
+        h.tx.try_send(Command::RetryMessage {
             chat: "c@s.whatsapp.net".into(),
             msg_id: "SERVER1".into(),
         })
@@ -4469,7 +4510,7 @@ mod tests {
         }
         let h = spawn_with(root, keys);
         h.wait_events(2).await;
-        h.tx.send(Command::ConsumeViewOnce {
+        h.tx.try_send(Command::ConsumeViewOnce {
             chat: "c@s.whatsapp.net".into(),
             msg_id: "V1".into(),
         })
@@ -4508,7 +4549,7 @@ mod tests {
         assert!(h.link.starts.lock().unwrap().is_empty());
         assert_eq!(registry(h.root.path()).active.as_deref(), Some("a"));
         h.keys.set_failing(false);
-        h.tx.send(Command::Retry).unwrap();
+        h.tx.try_send(Command::Retry).unwrap();
         // Retry republishes the database before reconnecting.
         assert_eq!(h.wait_events(3).await[2], DomainEvent::Connecting);
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
@@ -4522,7 +4563,7 @@ mod tests {
         let _registry = crate::store::active_db::lock_registry_for_test().await;
         let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::failing());
         h.wait_events(1).await;
-        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        h.tx.try_send(Command::StartPairing(PairMode::Qr)).unwrap();
         let events = h.wait_events(2).await;
         assert!(matches!(
             events[1],
@@ -4552,7 +4593,7 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         let h = spawn_with(root, MemoryStore::default());
         h.wait_events(1).await;
-        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        h.tx.try_send(Command::StartPairing(PairMode::Qr)).unwrap();
         until(|| {
             h.sink
                 .events()
@@ -4583,7 +4624,7 @@ mod tests {
         let h = spawn_with(tempfile::tempdir().unwrap(), MemoryStore::default());
         h.wait_events(1).await;
         *h.link.fail_start.lock().unwrap() = true;
-        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        h.tx.try_send(Command::StartPairing(PairMode::Qr)).unwrap();
         until(|| h.link.starts.lock().unwrap().len() == 1).await;
         until(|| {
             h.sink
@@ -4593,7 +4634,7 @@ mod tests {
         })
         .await;
         *h.link.fail_start.lock().unwrap() = false;
-        h.tx.send(Command::Retry).unwrap();
+        h.tx.try_send(Command::Retry).unwrap();
         until(|| h.link.starts.lock().unwrap().len() == 2).await;
         assert_eq!(
             *h.link.starts.lock().unwrap(),
@@ -4638,7 +4679,7 @@ mod tests {
         let h = spawn_with(root, MemoryStore::default());
         h.wait_events(1).await;
         assert!(h.keys.get("a").await.unwrap().is_some());
-        h.tx.send(Command::Logout).unwrap();
+        h.tx.try_send(Command::Logout).unwrap();
         until(|| *h.link.logouts.lock().unwrap() == 1).await;
         // Four events now: DatabaseReady + Connecting precede the wipe pair.
         assert_wiped_only_a(h, 4).await;
@@ -4695,7 +4736,7 @@ mod tests {
         h.keys.set_failing(false);
         // Pairing UI retry with a paired active entry resumes it instead of
         // creating an orphan second entry.
-        h.tx.send(Command::StartPairing(PairMode::Qr)).unwrap();
+        h.tx.try_send(Command::StartPairing(PairMode::Qr)).unwrap();
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
         assert_eq!(*h.link.starts.lock().unwrap(), vec![None]);
         let reg = registry(h.root.path());
@@ -4793,6 +4834,50 @@ mod tests {
             },
             "{events:?}"
         );
+        h.shutdown().await;
+    }
+
+    /// W3/T18: `ReconnectSession` pauses/resumes the live link once
+    /// without recreating the session, and is vetoed after a retained
+    /// server logout (the account must be paired again).
+    #[tokio::test]
+    async fn reconnect_session_pauses_resumes_once_and_vetoes_after_logout() {
+        let _registry = crate::store::active_db::lock_registry_for_test().await;
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), &[("a", true)], "a");
+        let h = spawn_with(root, MemoryStore::default());
+        h.wait_events(1).await;
+        until(|| !h.link.starts.lock().unwrap().is_empty()).await;
+        h.tx.try_send(Command::ReconnectSession).unwrap();
+        until(|| *h.link.resumes.lock().unwrap() == 1).await;
+        assert_eq!(*h.link.pauses.lock().unwrap(), 1);
+        assert_eq!(
+            h.link.starts.lock().unwrap().len(),
+            1,
+            "reconnect must not recreate the session"
+        );
+        // Server logout retains the account; reconnect is now vetoed.
+        h.link.inject(DomainEvent::LoggedOut {
+            account_id: String::new(),
+            reason: "LoggedOut".into(),
+            message: "unlinked".into(),
+        });
+        h.wait_events(3).await;
+        let seen = h.sink.events().len();
+        h.tx.try_send(Command::ReconnectSession).unwrap();
+        until(|| h.sink.events().len() > seen).await;
+        let events = h.sink.events();
+        assert!(
+            matches!(
+                events.last(),
+                Some(DomainEvent::Error {
+                    code: ErrorCode::Link,
+                    ..
+                })
+            ),
+            "vetoed reconnect surfaces an error: {events:?}"
+        );
+        assert_eq!(*h.link.pauses.lock().unwrap(), 1, "veto must not pause");
         h.shutdown().await;
     }
 
@@ -4921,7 +5006,7 @@ mod tests {
         let h = spawn_with(root, MemoryStore::default());
         h.wait_events(1).await;
         until(|| !h.link.starts.lock().unwrap().is_empty()).await;
-        h.tx.send(Command::FetchOlderHistory {
+        h.tx.try_send(Command::FetchOlderHistory {
             chat: "c@s.whatsapp.net".into(),
             oldest_msg_id: "M9".into(),
             from_me: false,
@@ -4956,7 +5041,7 @@ mod tests {
         let link = Arc::new(RecordingSendLink::default());
         *h.link.send_link.lock().unwrap() = Some(link.clone());
         let req_id = crate::backend::messages::next_req_id();
-        h.tx.send(Command::SendText {
+        h.tx.try_send(Command::SendText {
             req_id,
             chat: "c@s.whatsapp.net".into(),
             body: "hello".into(),
@@ -5069,7 +5154,7 @@ mod tests {
         h.wait_events(2).await;
         // No `send_link` installed: the driver reports no live link.
         let req_id = crate::backend::messages::next_req_id();
-        h.tx.send(Command::SendText {
+        h.tx.try_send(Command::SendText {
             req_id,
             chat: "c@s.whatsapp.net".into(),
             body: "hello".into(),
@@ -5145,7 +5230,7 @@ mod tests {
         }
         let link = Arc::new(RecordingSendLink::default());
         *h.link.send_link.lock().unwrap() = Some(link.clone());
-        h.tx.send(Command::MarkRead {
+        h.tx.try_send(Command::MarkRead {
             chat: "c@s.whatsapp.net".into(),
             up_to_ts: 1_700_000_002,
         })
@@ -5377,7 +5462,7 @@ mod tests {
                 chat: "c@s.whatsapp.net".into(),
             },
         ] {
-            h.tx.send(cmd).unwrap();
+            h.tx.try_send(cmd).unwrap();
         }
         until(|| h.link.chat_actions.lock().unwrap().len() >= 10).await;
         assert_eq!(
@@ -5509,7 +5594,7 @@ mod tests {
         seed(root.path(), &[("a", true)], "a");
         let h = spawn_with(root, MemoryStore::default());
         h.wait_events(2).await;
-        h.tx.send(Command::PostStatusText {
+        h.tx.try_send(Command::PostStatusText {
             req_id: 42,
             body: "hello".into(),
             background_argb: 0,
@@ -5635,7 +5720,7 @@ mod tests {
         let recording = Arc::new(RecordingStatusLink::default());
         *h.link.status_link.lock().unwrap() = Some(recording.clone());
         h.wait_events(2).await;
-        h.tx.send(Command::PostStatusText {
+        h.tx.try_send(Command::PostStatusText {
             req_id: 5,
             body: "hello".into(),
             background_argb: 0,
@@ -5731,7 +5816,7 @@ mod tests {
         seed(root.path(), &[("a", true)], "a");
         let h = spawn_with(root, MemoryStore::default());
         h.wait_events(2).await;
-        h.tx.send(Command::SearchContacts {
+        h.tx.try_send(Command::SearchContacts {
             req_id: 7,
             query: "5511987654321".into(),
         })
@@ -5751,7 +5836,7 @@ mod tests {
                 ..
             }
         )));
-        h.tx.send(Command::SecurityCode {
+        h.tx.try_send(Command::SecurityCode {
             jid: "5511987654321@s.whatsapp.net".into(),
         })
         .unwrap();

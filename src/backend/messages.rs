@@ -38,6 +38,11 @@ pub enum Command {
     /// Re-run startup: resume the paired active account after a resume-path
     /// failure (e.g. keystore down at relaunch). Ignored while the link runs.
     Retry,
+    /// W3/T18: manually reconnect the live session (pause + resume the
+    /// crate client) without recreating it. Vetoed after a retained
+    /// server logout — the account must be paired again (WN
+    /// `ReconnectSession` refusal).
+    ReconnectSession,
     Logout,
     Shutdown,
     /// L1b: queue a text send (executed by the L1f send path; the result
@@ -389,6 +394,15 @@ pub enum ErrorCode {
     /// Task 22: a wave-4 command whose backend lot has not landed yet
     /// (the per-domain stubs answer this explicitly, never silently).
     Unsupported,
+}
+
+impl ErrorCode {
+    /// Whether retrying the failed operation can plausibly succeed
+    /// (W3/T18): network/link failures are transient; disk, keystore and
+    /// unsupported faults are not fixed by asking again.
+    pub fn retryable(&self) -> bool {
+        matches!(self, ErrorCode::Link)
+    }
 }
 
 /// What the intake must do with one inbound payload (Task 19): fresh
@@ -928,9 +942,14 @@ pub fn deadline_remaining_ms(expires_at_ms: i64, now_ms: i64) -> i64 {
     expires_at_ms.saturating_sub(now_ms).max(0)
 }
 
+/// Capacity of the bridge→actor command channel (W3/T18, WN 256): a
+/// full queue makes [`Hub::send`] report failure (visible via
+/// `send_or_report`) instead of growing without bound or dropping.
+pub const HUB_COMMAND_CAPACITY: usize = 256;
+
 #[derive(Default)]
 pub struct Hub {
-    commands: Mutex<Option<mpsc::UnboundedSender<Command>>>,
+    commands: Mutex<Option<mpsc::Sender<Command>>>,
     sinks: Mutex<Vec<Arc<dyn EventSink>>>,
     /// Last connection-state event (W3/T17): replayed to late
     /// subscribers so a sink created after `Connected` still learns the
@@ -958,13 +977,15 @@ impl Hub {
         Self::default()
     }
 
-    pub fn set_command_sender(&self, tx: mpsc::UnboundedSender<Command>) {
+    pub fn set_command_sender(&self, tx: mpsc::Sender<Command>) {
         *self.commands.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
     pub fn send(&self, cmd: Command) -> bool {
         let guard = self.commands.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().is_some_and(|tx| tx.send(cmd).is_ok())
+        // W3/T18: bounded queue — `try_send` fails visibly when full
+        // (or the actor is gone) instead of buffering without bound.
+        guard.as_ref().is_some_and(|tx| tx.try_send(cmd).is_ok())
     }
 
     pub fn subscribe(&self, sink: Arc<dyn EventSink>) {
@@ -1074,6 +1095,30 @@ mod tests {
     }
 
     #[test]
+    fn error_code_retryable_classifies_disk_vs_network() {
+        // W3/T18: storage failures are not retryable; link failures are.
+        assert!(!ErrorCode::Storage.retryable());
+        assert!(ErrorCode::Link.retryable());
+        assert!(!ErrorCode::Keystore.retryable());
+        assert!(!ErrorCode::Unsupported.retryable());
+    }
+
+    #[test]
+    fn hub_full_bounded_channel_reports_failure_instead_of_dropping() {
+        // W3/T18: the command channel is bounded (256); a full queue
+        // surfaces `false` to the caller (visible error via
+        // `send_or_report`) instead of silently swallowing the command.
+        let hub = Hub::new();
+        let (tx, mut rx) = mpsc::channel(256);
+        hub.set_command_sender(tx);
+        for _ in 0..256 {
+            assert!(hub.send(Command::Logout));
+        }
+        assert!(!hub.send(Command::Logout), "full queue must report failure");
+        assert_eq!(rx.try_recv(), Ok(Command::Logout));
+    }
+
+    #[test]
     fn hub_send_without_sender_returns_false() {
         let hub = Hub::new();
         assert!(!hub.send(Command::Logout));
@@ -1082,7 +1127,7 @@ mod tests {
     #[test]
     fn send_text_command_reaches_receiver() {
         let hub = Hub::new();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(HUB_COMMAND_CAPACITY);
         hub.set_command_sender(tx);
         let cmd = Command::SendText {
             req_id: 7,
@@ -1097,7 +1142,7 @@ mod tests {
     #[test]
     fn hub_send_reaches_receiver() {
         let hub = Hub::new();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(HUB_COMMAND_CAPACITY);
         hub.set_command_sender(tx);
         assert!(hub.send(Command::Logout));
         assert_eq!(rx.try_recv(), Ok(Command::Logout));
