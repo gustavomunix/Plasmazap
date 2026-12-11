@@ -63,9 +63,16 @@ fn t28_contact_content_security_code_dialog() {
 fn t28_contact_content_block_report_entries() {
     let qml = include_str!("../src/qml/info/ContactInfoContent.qml");
     let block = block_after(qml, "id: blockButton", 1200);
+    // T54: block now confirms first (dialog with context); the
+    // confirmed action still calls the Task-22 invokable.
     assert!(
-        block.contains("AppController.blockUser("),
-        "T28: block entry must call the Task-22 AppController invokable"
+        block.contains("openBlockReport"),
+        "T54: block entry must open the confirmation dialog"
+    );
+    let confirm = block_after(qml, "function confirmBlockReport", 900);
+    assert!(
+        confirm.contains("AppController.blockUser("),
+        "T28/T54: confirmed block must call the Task-22 AppController invokable"
     );
     assert!(
         block.contains("AppController.unblockUser("),
@@ -77,8 +84,12 @@ fn t28_contact_content_block_report_entries() {
     );
     let report = block_after(qml, "id: reportButton", 900);
     assert!(
-        report.contains("AppController.reportSpam("),
-        "T28: report entry must call AppController.reportSpam"
+        report.contains("openBlockReport"),
+        "T54: report entry must open the confirmation dialog"
+    );
+    assert!(
+        confirm.contains("AppController.reportSpam("),
+        "T28/T54: confirmed report must call AppController.reportSpam"
     );
     // Bridge: the Task-22 invokables exist and send their Commands.
     let bridge = include_str!("../src/bridge/app_controller.rs");
