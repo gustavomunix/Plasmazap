@@ -38,6 +38,16 @@ pub struct ControllerState {
     pub pair_issued_at_ms: i64,
     /// T35: persisted font zoom (50–200, default 100) in `settings_kv`.
     pub font_zoom_percent: i32,
+    /// T36 tappable notice (identity/block/report); `notice_seq`
+    /// increments once per fresh notice so QML can react.
+    pub notice_kind: String,
+    pub notice_jid: String,
+    pub notice_text: String,
+    pub notice_seq: i32,
+    /// T36: kind/jid of the last fire-and-forget block/report whose
+    /// feedback has not surfaced yet.
+    pub pending_feedback_kind: String,
+    pub pending_feedback_jid: String,
     pub self_avatar_url: String,
     /// Own profile fields (Task 22): empty until the profile lot feeds
     /// them from the store; the setters below mirror edits optimistically.
@@ -63,6 +73,12 @@ impl Default for ControllerState {
             pair_expires_at_ms: 0,
             pair_issued_at_ms: 0,
             font_zoom_percent: 100,
+            notice_kind: String::new(),
+            notice_jid: String::new(),
+            notice_text: String::new(),
+            notice_seq: 0,
+            pending_feedback_kind: String::new(),
+            pending_feedback_jid: String::new(),
             self_avatar_url: String::new(),
             self_name: String::new(),
             self_about: String::new(),
@@ -128,6 +144,48 @@ pub fn store_font_zoom_percent(conn: &Connection, v: i32) -> bool {
         (FONT_ZOOM_KEY, clamp_font_zoom(v).to_string()),
     )
     .is_ok()
+}
+
+/// T36: raise a notice unless the identical one is already showing.
+fn raise_notice(s: &mut ControllerState, kind: &str, jid: &str, text: String) {
+    if s.notice_kind == kind && s.notice_jid == jid && s.notice_text == text && s.notice_seq > 0 {
+        return;
+    }
+    s.notice_kind = kind.to_string();
+    s.notice_jid = jid.to_string();
+    s.notice_text = text;
+    s.notice_seq += 1;
+}
+
+pub fn dismiss_notice(s: &mut ControllerState) {
+    s.notice_kind.clear();
+    s.notice_jid.clear();
+    s.notice_text.clear();
+}
+
+/// T36: JID whose security code the visible identity notice opens.
+pub fn notice_security_jid(s: &ControllerState) -> Option<String> {
+    (s.notice_kind == "identity" && !s.notice_jid.is_empty()).then(|| s.notice_jid.clone())
+}
+
+/// T36: remember a block/report awaiting its correlated feedback.
+pub fn note_pending_feedback(s: &mut ControllerState, kind: &str, jid: &str) {
+    s.pending_feedback_kind = kind.to_string();
+    s.pending_feedback_jid = jid.to_string();
+}
+
+fn fail_pending_feedback(s: &mut ControllerState, message: &str) {
+    if s.pending_feedback_kind.is_empty() {
+        return;
+    }
+    let kind = std::mem::take(&mut s.pending_feedback_kind);
+    let jid = std::mem::take(&mut s.pending_feedback_jid);
+    let label = if kind == "report" {
+        "Report failed"
+    } else {
+        "Block failed"
+    };
+    raise_notice(s, &kind, &jid, format!("{label}: {message}"));
 }
 
 pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
@@ -222,8 +280,29 @@ pub fn reduce(s: &mut ControllerState, ev: &DomainEvent) {
             s.pair_code = format_pair_code(code);
             s.error.clear();
         }
-        DomainEvent::PairCodeError { message }
-        | DomainEvent::Error { message, .. } => s.error = message.clone(),
+        DomainEvent::PairCodeError { message } => s.error = message.clone(),
+        DomainEvent::Error { message, .. } => {
+            s.error = message.clone();
+            fail_pending_feedback(s, message);
+        }
+        DomainEvent::Delta(ModelDelta::IdentityChanged { jid }) => {
+            raise_notice(
+                s,
+                "identity",
+                jid,
+                "Identity changed. Verify the security code.".to_string(),
+            );
+        }
+        DomainEvent::Delta(ModelDelta::BotsChanged {
+            error: Some(code), ..
+        }) if s.pending_feedback_kind == "report" => {
+            let msg = format!("{code:?}");
+            fail_pending_feedback(s, &msg);
+        }
+        DomainEvent::Delta(ModelDelta::BlocklistChanged) => {
+            s.pending_feedback_kind.clear();
+            s.pending_feedback_jid.clear();
+        }
         DomainEvent::Paired { pn, .. } => {
             s.state = "syncing";
             s.phone = pn.clone().unwrap_or_default();
@@ -365,6 +444,10 @@ pub mod qobject {
         #[qproperty(i64, pair_issued_at_ms)]
         #[qproperty(bool, can_send)]
         #[qproperty(i32, font_zoom_percent)]
+        #[qproperty(QString, notice_kind)]
+        #[qproperty(QString, notice_jid)]
+        #[qproperty(QString, notice_text)]
+        #[qproperty(i32, notice_seq)]
         #[qproperty(QString, self_avatar_url)]
         // Custom WRITE writers: the generated property setters would be
         // `setSelfName`/`setSelfAbout` slots, clashing with the invokables
@@ -388,6 +471,10 @@ pub mod qobject {
         fn reconnect_session(self: Pin<&mut AppController>);
         #[qinvokable]
         fn apply_font_zoom_percent(self: Pin<&mut AppController>, percent: i32);
+        #[qinvokable]
+        fn open_notice_security_code(self: Pin<&mut AppController>);
+        #[qinvokable]
+        fn dismiss_notice(self: Pin<&mut AppController>);
         // Task 22 (wave-4 core): each invokable sends its matching
         // `Command`; the backend stubs answer `Unsupported` until their
         // lots land.
@@ -450,6 +537,10 @@ pub struct AppControllerRust {
     pair_issued_at_ms: i64,
     can_send: bool,
     font_zoom_percent: i32,
+    notice_kind: QString,
+    notice_jid: QString,
+    notice_text: QString,
+    notice_seq: i32,
     self_avatar_url: QString,
     self_name: QString,
     self_about: QString,
@@ -482,6 +573,10 @@ impl Default for AppControllerRust {
             pair_issued_at_ms: 0,
             can_send: false,
             font_zoom_percent: 100,
+            notice_kind: QString::default(),
+            notice_jid: QString::default(),
+            notice_text: QString::default(),
+            notice_seq: 0,
             self_avatar_url: QString::default(),
             self_name: QString::default(),
             self_about: QString::default(),
@@ -577,6 +672,10 @@ impl qobject::AppController {
             cur_pair_issued,
             cur_can_send,
             cur_font,
+            cur_nkind,
+            cur_njid,
+            cur_ntext,
+            cur_nseq,
         ) = {
             let pinned = self.as_mut();
             let r = pinned.rust();
@@ -601,6 +700,10 @@ impl qobject::AppController {
                 r.pair_issued_at_ms,
                 r.can_send,
                 r.font_zoom_percent,
+                r.notice_kind.to_string(),
+                r.notice_jid.to_string(),
+                r.notice_text.to_string(),
+                r.notice_seq,
             )
         };
         if cur_state != c.state {
@@ -665,6 +768,18 @@ impl qobject::AppController {
         }
         if cur_font != c.font_zoom_percent {
             self.as_mut().set_font_zoom_percent(c.font_zoom_percent);
+        }
+        if cur_nkind != c.notice_kind {
+            self.as_mut().set_notice_kind(QString::from(&c.notice_kind));
+        }
+        if cur_njid != c.notice_jid {
+            self.as_mut().set_notice_jid(QString::from(&c.notice_jid));
+        }
+        if cur_ntext != c.notice_text {
+            self.as_mut().set_notice_text(QString::from(&c.notice_text));
+        }
+        if cur_nseq != c.notice_seq {
+            self.as_mut().set_notice_seq(c.notice_seq);
         }
     }
 
@@ -894,6 +1009,17 @@ impl qobject::AppController {
                 req_id: next_req_id(),
             },
         );
+    }
+
+    fn open_notice_security_code(self: Pin<&mut Self>) {
+        if let Some(jid) = notice_security_jid(&self.rust().ctl) {
+            send_or_report(hub(), Command::SecurityCode { jid });
+        }
+    }
+
+    fn dismiss_notice(mut self: Pin<&mut Self>) {
+        dismiss_notice(&mut self.as_mut().rust_mut().ctl);
+        self.sync();
     }
 
     fn set_link_previews_disabled(self: Pin<&mut Self>, disabled: bool) {
@@ -1493,6 +1619,55 @@ mod tests {
         assert_eq!(load_font_zoom_percent(&conn), 200);
         assert!(store_font_zoom_percent(&conn, 1));
         assert_eq!(load_font_zoom_percent(&conn), 50);
+    }
+
+    #[test]
+    fn t36_identity_change_notice_once_until_dismissed() {
+        let mut s = ControllerState::default();
+        let ev = DomainEvent::Delta(ModelDelta::IdentityChanged {
+            jid: "peer@s.whatsapp.net".into(),
+        });
+        reduce(&mut s, &ev);
+        assert_eq!(s.notice_kind, "identity");
+        assert_eq!(s.notice_jid, "peer@s.whatsapp.net");
+        assert_eq!(s.notice_seq, 1);
+        // Re-delivery of the same notice: no second emission.
+        reduce(&mut s, &ev);
+        assert_eq!(s.notice_seq, 1);
+        // Tap target: the security code for exactly this JID.
+        assert_eq!(
+            notice_security_jid(&s).as_deref(),
+            Some("peer@s.whatsapp.net")
+        );
+        dismiss_notice(&mut s);
+        assert!(notice_security_jid(&s).is_none());
+        // After dismissal a fresh change surfaces again.
+        reduce(&mut s, &ev);
+        assert_eq!(s.notice_seq, 2);
+    }
+
+    #[test]
+    fn t36_block_and_report_errors_become_visible_notices() {
+        let mut s = ControllerState::default();
+        note_pending_feedback(&mut s, "block", "peer@s.whatsapp.net");
+        reduce(
+            &mut s,
+            &DomainEvent::Error {
+                code: crate::backend::messages::ErrorCode::Link,
+                message: "boom".into(),
+            },
+        );
+        assert_eq!(s.notice_kind, "block");
+        assert!(s.notice_text.contains("boom"), "got: {}", s.notice_text);
+        note_pending_feedback(&mut s, "report", "peer@s.whatsapp.net");
+        reduce(
+            &mut s,
+            &DomainEvent::Delta(ModelDelta::BotsChanged {
+                req_id: 0,
+                error: Some(crate::backend::messages::ErrorCode::Link),
+            }),
+        );
+        assert_eq!(s.notice_kind, "report");
     }
 
     #[test]

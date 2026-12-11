@@ -1177,7 +1177,8 @@ impl ChatListState {
     /// plans a targeted remove of the held row (M-I12).
     pub fn jids_for_event(ev: &DomainEvent) -> Vec<String> {
         match ev {
-            DomainEvent::Delta(ModelDelta::ChatUpserted { jid }) => vec![jid.clone()],
+            DomainEvent::Delta(ModelDelta::ChatUpserted { jid })
+            | DomainEvent::Delta(ModelDelta::IdentityChanged { jid }) => vec![jid.clone()],
             DomainEvent::PinChanged { jid, .. }
             | DomainEvent::MuteChanged { jid, .. }
             | DomainEvent::ArchiveChanged { jid, .. }

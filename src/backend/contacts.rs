@@ -326,7 +326,7 @@ pub fn on_identity_change(
     let fingerprint = identity_fingerprint(ev);
     let conn = store.lock().unwrap_or_else(|e| e.into_inner());
     crate::store::contacts::record_identity_notice(&conn, &jid, &fingerprint)
-        .then_some(ModelDelta::ChatUpserted { jid })
+        .then_some(ModelDelta::IdentityChanged { jid })
 }
 
 /// `ContactUpdated` intake: the ping carries no profile fields, so

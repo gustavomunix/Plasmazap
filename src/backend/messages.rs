@@ -783,6 +783,11 @@ pub enum ModelDelta {
         chat: String,
         msg_id: String,
     },
+    /// T36: a contact's identity key changed (fingerprint already
+    /// deduped in the store); bridges surface one tappable notice.
+    IdentityChanged {
+        jid: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

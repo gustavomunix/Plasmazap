@@ -1388,7 +1388,7 @@ impl Actor {
                 let err = e.clone();
                 match on_err(e) {
                     Some(delta) => self.emit(DomainEvent::Delta(delta)),
-                    None => self.error(err, "wave-4 command not yet implemented"),
+                    None => self.error(err, "command failed"),
                 }
             }
         }
