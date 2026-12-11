@@ -24,6 +24,16 @@ pub struct ChatRow {
     pub parent_community: Option<String>,
     pub read_only: bool,
     pub cleared_ts: i64,
+    /// Self-read watermark (V7c): inbound rows at or below it are read.
+    pub read_boundary_ts: i64,
+    /// Explicitly covered ids beyond the watermark, JSON-encoded (V7c).
+    pub read_boundary_ids: Option<String>,
+    /// Live mute write seen (V7c): snapshots must not clear `muted_until`.
+    pub mute_seen: bool,
+    /// Live archive write seen (V7c): snapshots must not clear `archived`.
+    pub archive_seen: bool,
+    /// Live read state seen (V7c): snapshots must not resurrect `unread`.
+    pub unread_seen: bool,
 }
 
 /// JID user part (before `@`); the LID∼PN signal used for store-boundary dedup.
@@ -176,23 +186,38 @@ pub fn ensure_dm_chat(conn: &Connection, input: &str, saved_name: &str) -> Optio
 pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
     let jid = resolve_canonical(conn, &chat.jid);
     let name = pick_chat_name(conn, &jid, &chat.name);
+    // V7c seeding: a snapshot that reports the chat fully read
+    // (`unread = 0`) seeds the watermark at its `last_ts`, so older
+    // replay rows arriving afterwards stay read (the pre-V7c heuristic
+    // only gated on the counter). Explicit struct watermarks win.
+    let seed_boundary = if chat.unread == 0 { chat.last_ts } else { 0 };
+    let boundary = chat.read_boundary_ts.max(seed_boundary);
     let r = conn.execute(
         "INSERT INTO chats(jid, kind, name, avatar_id, last_msg_key, last_ts,
             unread, unread_mention, pinned_ts, muted_until, archived, locked,
-            favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+            favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts,
+            read_boundary_ts, read_boundary_ids, mute_seen, archive_seen, unread_seen)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
          ON CONFLICT(jid) DO UPDATE SET
            kind = excluded.kind, name = excluded.name, avatar_id = excluded.avatar_id,
            last_msg_key = excluded.last_msg_key,
            last_ts = max(last_ts, excluded.last_ts),
-           unread = CASE WHEN last_ts > excluded.last_ts AND unread = 0
+           unread = CASE WHEN unread_seen THEN unread
+                    WHEN last_ts > excluded.last_ts AND unread = 0
                     THEN 0 ELSE max(unread, excluded.unread) END,
            unread_mention = excluded.unread_mention,
-           pinned_ts = excluded.pinned_ts, muted_until = excluded.muted_until,
-           archived = excluded.archived, locked = excluded.locked,
+           pinned_ts = excluded.pinned_ts,
+           muted_until = CASE WHEN mute_seen THEN muted_until ELSE excluded.muted_until END,
+           archived = CASE WHEN archive_seen THEN archived ELSE excluded.archived END,
+           locked = excluded.locked,
            favorite = excluded.favorite, ephemeral_secs = excluded.ephemeral_secs,
            draft = excluded.draft, parent_community = excluded.parent_community,
-           read_only = excluded.read_only, cleared_ts = excluded.cleared_ts",
+           read_only = excluded.read_only, cleared_ts = excluded.cleared_ts,
+           read_boundary_ts = max(read_boundary_ts, excluded.read_boundary_ts),
+           read_boundary_ids = COALESCE(excluded.read_boundary_ids, read_boundary_ids),
+           mute_seen = mute_seen OR excluded.mute_seen,
+           archive_seen = archive_seen OR excluded.archive_seen,
+           unread_seen = unread_seen OR excluded.unread_seen",
         rusqlite::params![
             jid,
             chat.kind,
@@ -212,6 +237,11 @@ pub fn upsert_chat(conn: &Connection, chat: &ChatRow) {
             chat.parent_community,
             chat.read_only,
             chat.cleared_ts,
+            boundary,
+            chat.read_boundary_ids,
+            chat.mute_seen,
+            chat.archive_seen,
+            chat.unread_seen,
         ],
     );
     if let Err(e) = r {
@@ -552,6 +582,27 @@ pub fn migrate_alias_data(conn: &Connection, alias: &str, canonical: &str) {
                 .map(|c| c.cleared_ts)
                 .unwrap_or(0)
                 .max(a.cleared_ts),
+            read_boundary_ts: canon_row
+                .as_ref()
+                .map(|c| c.read_boundary_ts)
+                .unwrap_or(0)
+                .max(a.read_boundary_ts),
+            read_boundary_ids: {
+                let mut ids = decode_read_ids(
+                    canon_row
+                        .as_ref()
+                        .and_then(|c| c.read_boundary_ids.as_deref()),
+                );
+                for id in decode_read_ids(a.read_boundary_ids.as_deref()) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                encode_read_ids(&ids)
+            },
+            mute_seen: canon_row.as_ref().is_some_and(|c| c.mute_seen) || a.mute_seen,
+            archive_seen: canon_row.as_ref().is_some_and(|c| c.archive_seen) || a.archive_seen,
+            unread_seen: canon_row.as_ref().is_some_and(|c| c.unread_seen) || a.unread_seen,
         };
         // The merge wrote through: drop the alias row (its messages moved
         // first, so no `ON DELETE CASCADE` loss).
@@ -570,8 +621,9 @@ fn upsert_merged_chat(conn: &Connection, chat: &ChatRow) -> Result<(), rusqlite:
     let r = conn.execute(
         "INSERT INTO chats(jid, kind, name, avatar_id, last_msg_key, last_ts,
             unread, unread_mention, pinned_ts, muted_until, archived, locked,
-            favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+            favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts,
+            read_boundary_ts, read_boundary_ids, mute_seen, archive_seen, unread_seen)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
          ON CONFLICT(jid) DO UPDATE SET
            kind = excluded.kind, name = excluded.name, avatar_id = excluded.avatar_id,
            last_msg_key = excluded.last_msg_key, last_ts = excluded.last_ts,
@@ -580,7 +632,11 @@ fn upsert_merged_chat(conn: &Connection, chat: &ChatRow) -> Result<(), rusqlite:
            archived = excluded.archived, locked = excluded.locked,
            favorite = excluded.favorite, ephemeral_secs = excluded.ephemeral_secs,
            draft = excluded.draft, parent_community = excluded.parent_community,
-           read_only = excluded.read_only, cleared_ts = excluded.cleared_ts",
+           read_only = excluded.read_only, cleared_ts = excluded.cleared_ts,
+           read_boundary_ts = excluded.read_boundary_ts,
+           read_boundary_ids = excluded.read_boundary_ids,
+           mute_seen = excluded.mute_seen, archive_seen = excluded.archive_seen,
+           unread_seen = excluded.unread_seen",
         rusqlite::params![
             chat.jid,
             chat.kind,
@@ -600,6 +656,11 @@ fn upsert_merged_chat(conn: &Connection, chat: &ChatRow) -> Result<(), rusqlite:
             chat.parent_community,
             chat.read_only,
             chat.cleared_ts,
+            chat.read_boundary_ts,
+            chat.read_boundary_ids,
+            chat.mute_seen,
+            chat.archive_seen,
+            chat.unread_seen,
         ],
     );
     if let Err(e) = &r {
@@ -747,7 +808,8 @@ pub enum ChatFilter {
 /// `chats` columns in row-mapping order.
 pub const CHAT_COLS: &str = "jid, kind, name, avatar_id, last_msg_key, last_ts,
     unread, unread_mention, pinned_ts, muted_until, archived, locked,
-    favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts";
+    favorite, ephemeral_secs, draft, parent_community, read_only, cleared_ts,
+    read_boundary_ts, read_boundary_ids, mute_seen, archive_seen, unread_seen";
 
 fn row_to_chat(r: &rusqlite::Row<'_>) -> Result<ChatRow, rusqlite::Error> {
     Ok(ChatRow {
@@ -769,6 +831,11 @@ fn row_to_chat(r: &rusqlite::Row<'_>) -> Result<ChatRow, rusqlite::Error> {
         parent_community: r.get(15)?,
         read_only: r.get(16)?,
         cleared_ts: r.get(17)?,
+        read_boundary_ts: r.get(18)?,
+        read_boundary_ids: r.get(19)?,
+        mute_seen: r.get(20)?,
+        archive_seen: r.get(21)?,
+        unread_seen: r.get(22)?,
     })
 }
 
@@ -818,12 +885,13 @@ fn update_one(conn: &Connection, sql: &str, jid: &str, value: i64) -> bool {
     }
 }
 
-/// Set `archived` on an existing chat row.
+/// Set `archived` on an existing chat row (V7c: a live write, so the
+/// seen-flag sticks and stale snapshots cannot clear it).
 pub fn set_archived(conn: &Connection, jid: &str, archived: bool) -> bool {
     let jid = resolve_canonical(conn, jid);
     update_one(
         conn,
-        "UPDATE chats SET archived = ?1 WHERE jid = ?2",
+        "UPDATE chats SET archived = ?1, archive_seen = 1 WHERE jid = ?2",
         &jid,
         archived as i64,
     )
@@ -855,11 +923,12 @@ pub fn set_favorite(conn: &Connection, jid: &str, favorite: bool) -> bool {
 }
 
 /// Set the mute expiry (epoch seconds; `i64::MAX` = indefinite, `0` = off).
+/// V7c: a live write, so the seen-flag sticks against stale snapshots.
 pub fn set_muted_until(conn: &Connection, jid: &str, until_secs: i64) -> bool {
     let jid = resolve_canonical(conn, jid);
     update_one(
         conn,
-        "UPDATE chats SET muted_until = ?1 WHERE jid = ?2",
+        "UPDATE chats SET muted_until = ?1, mute_seen = 1 WHERE jid = ?2",
         &jid,
         until_secs,
     )
@@ -876,20 +945,147 @@ pub fn set_locked(conn: &Connection, jid: &str, locked: bool) -> bool {
     )
 }
 
-/// Mark read (`unread = 0`) or unread (`unread` raised to at least 1, never
-/// inflated past what is there) on an existing chat row.
-pub fn set_chat_read(conn: &Connection, jid: &str, read: bool) -> bool {
-    let jid = resolve_canonical(conn, jid);
-    let sql = if read {
-        "UPDATE chats SET unread = 0, unread_mention = 0 WHERE jid = ?2"
-    } else {
-        "UPDATE chats SET unread = max(unread, 1) WHERE jid = ?2"
-    };
-    match conn.execute(sql, rusqlite::params![0, jid]) {
+/// Extra read-boundary ids kept per chat (WN `READ_EXTRA_IDS_CAP`);
+/// overflow drops the oldest entries.
+pub const READ_EXTRA_IDS_CAP: usize = 256;
+
+/// Decode the stored `read_boundary_ids` JSON (`NULL`/corrupt = none).
+fn decode_read_ids(raw: Option<&str>) -> Vec<String> {
+    raw.and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default()
+}
+
+/// Encode kept ids for storage; an empty list is stored as `NULL`.
+fn encode_read_ids(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| serde_json::to_string(ids).ok())?
+}
+
+/// The chat's materialised read state (V7c, WN `read_state`): rows at or
+/// below `read_boundary_ts`, plus rows whose id is in `extra_ids`, are
+/// read. Unknown chats read as `(0, [])`.
+pub fn read_state_values(conn: &Connection, chat: &str) -> (i64, Vec<String>) {
+    let canon = resolve_canonical(conn, chat);
+    let row: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT read_boundary_ts, read_boundary_ids FROM chats WHERE jid = ?1",
+            [&canon],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    match row {
+        Some((ts, ids)) => (ts, decode_read_ids(ids.as_deref())),
+        None => (0, Vec::new()),
+    }
+}
+
+/// Fold a read into the chat's monotonic watermark (V7c, WN
+/// `advance_read_state`): the boundary only moves forward, covered ids
+/// merge (capped, oldest dropped; ids fully implied by the new boundary
+/// are pruned), and `unread` is recounted as the inbound rows no part
+/// of the state covers. Returns `true` when the state changed.
+pub fn advance_read_state(
+    conn: &Connection,
+    chat: &str,
+    boundary_ts: i64,
+    covered_ids: &[String],
+) -> bool {
+    let canon = resolve_canonical(conn, chat);
+    let (old_boundary, mut ids) = read_state_values(conn, &canon);
+    let new_boundary = old_boundary.max(boundary_ts);
+    for id in covered_ids {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    // Prune ids implied by the watermark: every inbound row under the id
+    // sits at or below it (a same-id row above keeps the id necessary).
+    if !ids.is_empty() && new_boundary > 0 {
+        ids.retain(|id| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND from_me = 0 AND ts > ?3)",
+                rusqlite::params![canon, id, new_boundary],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+                || !conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND from_me = 0 AND ts <= ?3)",
+                        rusqlite::params![canon, id, new_boundary],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+        });
+    }
+    if ids.len() > READ_EXTRA_IDS_CAP {
+        let overflow = ids.len() - READ_EXTRA_IDS_CAP;
+        ids.drain(..overflow);
+    }
+    let (_, old_ids) = read_state_values(conn, &canon);
+    if new_boundary == old_boundary && ids == old_ids {
+        return false;
+    }
+    let unread = count_uncovered_inbound(conn, &canon, new_boundary, &ids);
+    match conn.execute(
+        "UPDATE chats SET read_boundary_ts = ?1, read_boundary_ids = ?2,
+           unread = ?3, unread_seen = 1 WHERE jid = ?4",
+        rusqlite::params![new_boundary, encode_read_ids(&ids), unread, canon],
+    ) {
         Ok(n) => n > 0,
         Err(e) => {
-            log::warn!("set_chat_read failed: {e}");
+            log::warn!("advance_read_state failed: {e}");
             false
+        }
+    }
+}
+
+/// Inbound rows not covered by `(boundary, ids)` — the WN recount.
+fn count_uncovered_inbound(conn: &Connection, canon: &str, boundary: i64, ids: &[String]) -> i64 {
+    let rows: Vec<(String, i64)> = conn
+        .prepare_cached("SELECT id, ts FROM messages WHERE chat = ?1 AND from_me = 0")
+        .and_then(|mut q| {
+            q.query_map([canon], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default();
+    rows.iter()
+        .filter(|(id, ts)| *ts > boundary && !ids.iter().any(|x| x == id))
+        .count() as i64
+}
+
+/// Mark read (`unread = 0`, watermark advanced to `last_ts`, seen-flag
+/// set — V7c) or unread (`unread` raised to at least 1, never inflated
+/// past what is there) on an existing chat row.
+pub fn set_chat_read(conn: &Connection, jid: &str, read: bool) -> bool {
+    let jid = resolve_canonical(conn, jid);
+    if !read {
+        match conn.execute(
+            "UPDATE chats SET unread = max(unread, 1) WHERE jid = ?2",
+            rusqlite::params![0, jid],
+        ) {
+            Ok(n) => n > 0,
+            Err(e) => {
+                log::warn!("set_chat_read failed: {e}");
+                false
+            }
+        }
+    } else {
+        let last_ts: i64 = conn
+            .query_row("SELECT last_ts FROM chats WHERE jid = ?1", [&jid], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        advance_read_state(conn, &jid, last_ts, &[]);
+        match conn.execute(
+            "UPDATE chats SET unread = 0, unread_mention = 0, unread_seen = 1 WHERE jid = ?1",
+            [&jid],
+        ) {
+            Ok(n) => n > 0,
+            Err(e) => {
+                log::warn!("set_chat_read failed: {e}");
+                false
+            }
         }
     }
 }
@@ -1743,5 +1939,118 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert!(!chat_intake_blocked(&conn, "c@s.whatsapp.net", 1000));
+    }
+
+    /// V7c (Task 7, WN `read_boundary_ms`/`read_boundary_ids`): a read at
+    /// boundary 99 naming only sibling `m1` leaves same-second sibling
+    /// `m2` unread; later arrivals at/below the boundary stay read.
+    #[test]
+    fn watermark_with_ids_covers_same_ts_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let inbound = |id: &str, ts: i64| MessageRow {
+            chat: "c@s.whatsapp.net".to_string(),
+            id: id.to_string(),
+            sender: "c@s.whatsapp.net".to_string(),
+            ts,
+            ..Default::default()
+        };
+        assert!(upsert_message(&conn, &inbound("m1", 100)));
+        assert!(upsert_message(&conn, &inbound("m2", 100)));
+        assert_eq!(flag(&conn, "c@s.whatsapp.net", "unread"), 2);
+        assert!(advance_read_state(
+            &conn,
+            "c@s.whatsapp.net",
+            99,
+            &["m1".to_string()]
+        ));
+        assert_eq!(flag(&conn, "c@s.whatsapp.net", "unread"), 1);
+        // New arrival at the boundary second, unnamed: unread grows.
+        assert!(upsert_message(&conn, &inbound("m3", 100)));
+        assert_eq!(flag(&conn, "c@s.whatsapp.net", "unread"), 2);
+        // Arrival below the watermark: covered, no growth.
+        assert!(upsert_message(&conn, &inbound("m0", 50)));
+        assert_eq!(flag(&conn, "c@s.whatsapp.net", "unread"), 2);
+        // Stale replay of the same advance changes nothing.
+        assert!(!advance_read_state(
+            &conn,
+            "c@s.whatsapp.net",
+            99,
+            &["m1".to_string()]
+        ));
+        assert_eq!(flag(&conn, "c@s.whatsapp.net", "unread"), 2);
+    }
+
+    /// V7c (Task 7): after a live read, an old replay neither resurrects
+    /// unread via message intake nor via a stale chat snapshot.
+    #[test]
+    fn old_replay_does_not_resurrect_unread_after_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let jid = "c@s.whatsapp.net";
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: jid.to_string(),
+                last_ts: 200,
+                unread: 0,
+                ..ChatRow::default()
+            },
+        );
+        assert!(set_chat_read(&conn, jid, true));
+        let inbound = |id: &str, ts: i64| MessageRow {
+            chat: jid.to_string(),
+            id: id.to_string(),
+            sender: jid.to_string(),
+            ts,
+            ..Default::default()
+        };
+        // Old replay row (new id, old ts): covered by the watermark.
+        assert!(upsert_message(&conn, &inbound("old", 50)));
+        assert_eq!(flag(&conn, jid, "unread"), 0);
+        // Live traffic counts again.
+        assert!(upsert_message(&conn, &inbound("live", 250)));
+        assert_eq!(flag(&conn, jid, "unread"), 1);
+        // Stale snapshot with inflated unread loses to the seen read state.
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: jid.to_string(),
+                last_ts: 200,
+                unread: 9,
+                ..ChatRow::default()
+            },
+        );
+        assert_eq!(flag(&conn, jid, "unread"), 1);
+    }
+
+    /// V7c (Task 7): live mute/archive writes are seen-flagged, so an old
+    /// history snapshot (`overwrite:false` in WN) cannot clear them.
+    #[test]
+    fn live_mute_and_archive_survive_old_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let jid = "c@s.whatsapp.net";
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: jid.to_string(),
+                ..ChatRow::default()
+            },
+        );
+        assert!(set_muted_until(&conn, jid, 1_900_000_000));
+        assert!(set_archived(&conn, jid, true));
+        // Stale chunk replay carrying the pre-live values.
+        upsert_chat(
+            &conn,
+            &ChatRow {
+                jid: jid.to_string(),
+                muted_until: 0,
+                archived: false,
+                ..ChatRow::default()
+            },
+        );
+        assert_eq!(flag(&conn, jid, "muted_until"), 1_900_000_000);
+        assert_eq!(flag(&conn, jid, "archived"), 1);
     }
 }

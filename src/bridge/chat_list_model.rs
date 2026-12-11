@@ -653,6 +653,11 @@ fn list_chats_with_label(
                 parent_community: r.get(15)?,
                 read_only: r.get(16)?,
                 cleared_ts: r.get(17)?,
+                read_boundary_ts: r.get(18)?,
+                read_boundary_ids: r.get(19)?,
+                mute_seen: r.get(20)?,
+                archive_seen: r.get(21)?,
+                unread_seen: r.get(22)?,
             })
         })
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
@@ -1014,6 +1019,11 @@ impl ChatListState {
                         parent_community: r.get(15)?,
                         read_only: r.get(16)?,
                         cleared_ts: r.get(17)?,
+                        read_boundary_ts: r.get(18)?,
+                        read_boundary_ids: r.get(19)?,
+                        mute_seen: r.get(20)?,
+                        archive_seen: r.get(21)?,
+                        unread_seen: r.get(22)?,
                     })
                 })
             })

@@ -92,12 +92,12 @@ pub fn try_upsert_message(conn: &Connection, msg: &MessageRow) -> Result<bool, r
         // Checked recorder (review r0): a storage failure propagates as
         // Err instead of masquerading as a duplicate ballot.
         let changed = try_record_poll_vote(conn, &chat, &msg.body, &sender, "", msg.ts)?;
-        touch_chat_for_message(conn, &chat, msg.ts, changed && !msg.from_me);
+        touch_chat_for_message(conn, &chat, &msg.id, msg.ts, changed && !msg.from_me);
         return Ok(changed);
     }
     if msg.kind == "event_response" {
         let changed = try_record_event_response(conn, &chat, &msg.body, &sender, "", msg.ts)?;
-        touch_chat_for_message(conn, &chat, msg.ts, changed && !msg.from_me);
+        touch_chat_for_message(conn, &chat, &msg.id, msg.ts, changed && !msg.from_me);
         return Ok(changed);
     }
     // M-I4 (F5b): stamp the disappearing-timer deadline from the chat
@@ -142,7 +142,7 @@ pub fn try_upsert_message(conn: &Connection, msg: &MessageRow) -> Result<bool, r
             msg.media_id,
         ],
     )? == 1;
-    touch_chat_for_message(conn, &chat, msg.ts, inserted && !msg.from_me);
+    touch_chat_for_message(conn, &chat, &msg.id, msg.ts, inserted && !msg.from_me);
     if inserted {
         apply_pending_for_message(conn, &chat, &msg.id, &sender, msg.view_once);
     }
@@ -331,25 +331,35 @@ fn apply_pending_for_message(
     }
 }
 
-/// Advance the chat row for one message intake: `last_ts` is the newest seen
-/// timestamp; `unread` grows for newly inserted inbound messages at or past
-/// the chat watermark, and for older rows only while the chat still shows
-/// unread. A row older than everything already seen arriving at a zeroed
-/// counter (history re-imports, offline replays after a read) predates the
-/// last read, so counting it would resurrect a chat the phone already
-/// cleared; the same older row arriving with a live unread balance still
-/// counts (it may be a genuinely missed message — pinned by
-/// `upsert_message_advances_last_ts_and_unread`). Same-timestamp rows always
-/// count: live bursts routinely share one second. (`unread` is listed before
-/// `last_ts` so the comparisons always see the pre-update row, regardless of
-/// per-column evaluation order.)
-fn touch_chat_for_message(conn: &Connection, chat: &str, ts: i64, count_unread: bool) {
+/// Advance the chat row for one message intake (V7c, Task 7): `last_ts`
+/// is the newest seen timestamp; `unread` grows for a newly inserted
+/// inbound message the read watermark does not cover (`ts` above
+/// `read_boundary_ts` and id outside `read_boundary_ids` — WN
+/// `ReadState::covers`). This replaces the pre-V7c
+/// `(ts >= last_ts OR unread > 0)` heuristic: a replay older than the
+/// watermark never resurrects a read chat, while rows newer than the
+/// watermark always count, same-second siblings included.
+/// (`unread` is listed before `last_ts` so the comparisons always see
+/// the pre-update row, regardless of per-column evaluation order.)
+fn touch_chat_for_message(
+    conn: &Connection,
+    chat: &str,
+    msg_id: &str,
+    ts: i64,
+    count_unread: bool,
+) {
+    let covered = if count_unread {
+        let (boundary, ids) = super::chats::read_state_values(conn, chat);
+        ts <= boundary || ids.iter().any(|id| id == msg_id)
+    } else {
+        false
+    };
     if let Err(e) = conn.execute(
         "UPDATE chats SET
-            unread = unread + CASE WHEN ?3 = 1 AND (?2 >= last_ts OR unread > 0) THEN 1 ELSE 0 END,
+            unread = unread + CASE WHEN ?3 = 1 THEN 1 ELSE 0 END,
             last_ts = max(last_ts, ?2)
          WHERE jid = ?1",
-        rusqlite::params![chat, ts, if count_unread { 1 } else { 0 }],
+        rusqlite::params![chat, ts, if count_unread && !covered { 1 } else { 0 }],
     ) {
         log::warn!("touch_chat_for_message failed: {e}");
     }

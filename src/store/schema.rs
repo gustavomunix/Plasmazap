@@ -335,6 +335,19 @@ CREATE TABLE IF NOT EXISTS audio_played_pending(
 );
 ";
 
+/// V7c delta (Task 7, WN `read_boundary_ms`/`read_boundary_ids` +
+/// seen-flags): the self-read watermark and its explicit extra ids,
+/// plus `*_seen` flags recording that mute/archive/unread state came
+/// from a live write, so a stale history snapshot replaying later
+/// (`overwrite:false` in WN) never overwrites it.
+pub const V7C_DELTA: &str = "
+ALTER TABLE chats ADD COLUMN read_boundary_ts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE chats ADD COLUMN read_boundary_ids TEXT;
+ALTER TABLE chats ADD COLUMN mute_seen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE chats ADD COLUMN archive_seen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE chats ADD COLUMN unread_seen INTEGER NOT NULL DEFAULT 0;
+";
+
 /// Every table `V2_SCHEMA` must create (checked by `schema_v1_creates_all_tables`).
 pub const V2_TABLES: &[&str] = &[
     "account",
