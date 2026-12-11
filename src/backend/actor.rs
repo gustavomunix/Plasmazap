@@ -1463,6 +1463,15 @@ impl Actor {
                 if !filled.is_empty() {
                     log::info!("backfilled {} chat name(s) at startup", filled.len());
                 }
+                // T24: optimistic sends orphaned by a previous crash
+                // become retryable `failed` before anything reads them.
+                match super::send::sweep_orphaned_pending(&conn) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        log::info!("swept {n} orphaned pending send(s) to failed at startup")
+                    }
+                    Err(e) => self.error(ErrorCode::Storage, e.to_string()),
+                }
                 Some((key, Arc::new(std::sync::Mutex::new(conn))))
             }
             Err(e) => {

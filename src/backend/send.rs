@@ -652,14 +652,30 @@ pub async fn send_text(
 }
 
 /// Best-effort `pending → failed` transition for one optimistic row.
+/// Monotonic (T24): only a still-`pending` row moves — a row that
+/// already advanced (`sent` and beyond) is never regressed into a
+/// fake failure, and `failed` stays sticky.
 fn mark_pending_failed(deps: &SendDeps, canonical: &str, local_id: &str) {
     let conn = lock_db(deps);
     if let Err(db_e) = conn.execute(
-        "UPDATE messages SET status = ? WHERE chat = ? AND id = ? AND from_me = 1",
-        rusqlite::params![STATUS_FAILED, canonical, local_id],
+        "UPDATE messages SET status = ? WHERE chat = ? AND id = ? AND from_me = 1 AND status = ?",
+        rusqlite::params![STATUS_FAILED, canonical, local_id, STATUS_PENDING],
     ) {
         log::warn!("send mark failed: {db_e}");
     }
+}
+
+/// Startup sweep (T24): optimistic `pending-{req_id}` rows still
+/// `pending` at startup are orphans of a crashed/killed run — no live
+/// send owns them. Move them to retryable `failed` (body/quote/media
+/// preserved for `RetryMessage`); rows that already advanced and
+/// inbound rows are untouched. Returns the swept count.
+pub fn sweep_orphaned_pending(conn: &Connection) -> Result<usize, rusqlite::Error> {
+    conn.execute(
+        "UPDATE messages SET status = ?
+         WHERE from_me = 1 AND status = ? AND id LIKE 'pending-%'",
+        rusqlite::params![STATUS_FAILED, STATUS_PENDING],
+    )
 }
 
 /// Queue a media send (M-C1, F5a): insert the `pending` row first
@@ -1487,6 +1503,119 @@ mod tests {
         let plain =
             build_media_message("image", "image/jpeg", String::new(), None, false, &up).unwrap();
         assert_eq!(plain.image_message.as_option().unwrap().view_once, None);
+    }
+
+    /// T24: startup sweep turns orphaned `pending-{req}` rows into
+    /// retryable `failed` (body/quote preserved for retry); sent rows
+    /// and inbound rows are untouched.
+    #[test]
+    fn sweep_orphaned_pending_marks_failed() {
+        let h = harness();
+        {
+            let conn = lock_db(&h.deps);
+            upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: "peer@s.whatsapp.net".to_string(),
+                    id: "pending-99".to_string(),
+                    sender: "me@s.whatsapp.net".to_string(),
+                    from_me: true,
+                    ts: 1,
+                    server_ts: 1,
+                    kind: "text".to_string(),
+                    body: "unsent draft".to_string(),
+                    quoted_id: Some("Q1".to_string()),
+                    status: STATUS_PENDING.to_string(),
+                    ..Default::default()
+                },
+            );
+            upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: "peer@s.whatsapp.net".to_string(),
+                    id: "SERVER1".to_string(),
+                    sender: "me@s.whatsapp.net".to_string(),
+                    from_me: true,
+                    ts: 1,
+                    server_ts: 1,
+                    kind: "text".to_string(),
+                    body: "done".to_string(),
+                    status: STATUS_SENT.to_string(),
+                    ..Default::default()
+                },
+            );
+            upsert_message(
+                &conn,
+                &MessageRow {
+                    chat: "peer@s.whatsapp.net".to_string(),
+                    id: "pending-100".to_string(),
+                    sender: "peer@s.whatsapp.net".to_string(),
+                    from_me: false,
+                    ts: 1,
+                    server_ts: 1,
+                    kind: "text".to_string(),
+                    body: "inbound".to_string(),
+                    status: STATUS_PENDING.to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        let swept = {
+            let conn = lock_db(&h.deps);
+            sweep_orphaned_pending(&conn).unwrap()
+        };
+        assert_eq!(swept, 1);
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "pending-99").as_deref(),
+            Some(STATUS_FAILED)
+        );
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "SERVER1").as_deref(),
+            Some(STATUS_SENT)
+        );
+        assert_eq!(
+            row_status(&h.deps, "peer@s.whatsapp.net", "pending-100").as_deref(),
+            Some(STATUS_PENDING)
+        );
+        // The swept row is exactly what the retry gate accepts.
+        let conn = lock_db(&h.deps);
+        let row = crate::store::messages::message_by_id(&conn, "peer@s.whatsapp.net", "pending-99")
+            .unwrap();
+        assert_eq!(row.status, STATUS_FAILED);
+        assert_eq!(row.body, "unsent draft");
+        assert_eq!(row.quoted_id.as_deref(), Some("Q1"));
+    }
+
+    /// T24: `failed` is sticky — a late ack/receipt never resurrects it
+    /// into a fake success; `mark_pending_failed` never regresses a row
+    /// that already advanced.
+    #[test]
+    fn failed_status_is_sticky_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        upsert_message(
+            &conn,
+            &outbound_row("c@s.whatsapp.net", "f1", STATUS_FAILED),
+        );
+        apply_server_ack(&conn, "c@s.whatsapp.net", "f1");
+        apply_receipt_to_status(
+            &conn,
+            &ReceiptMark {
+                chat: "c@s.whatsapp.net".to_string(),
+                msg_id: "f1".to_string(),
+                participant: "peer".to_string(),
+                kind: "read".to_string(),
+                ts: 9,
+            },
+        );
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM messages WHERE chat = 'c@s.whatsapp.net' AND id = 'f1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, STATUS_FAILED);
     }
 
     fn outbound_row(chat: &str, id: &str, status: &str) -> MessageRow {
