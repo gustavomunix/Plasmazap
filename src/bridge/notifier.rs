@@ -30,8 +30,9 @@ pub fn reply_command(chat: &str, text: &str, req_id: u64) -> Option<Command> {
         chat: chat.to_owned(),
         body: body.to_owned(),
         quoted_id: None,
-    
-        mentioned_jids: Vec::new(),})
+
+        mentioned_jids: Vec::new(),
+    })
 }
 
 /// Build the mark-read for a notification action: receipts cover every
@@ -409,8 +410,9 @@ mod tests {
                 chat: "peer@s.whatsapp.net".into(),
                 body: "hello".into(),
                 quoted_id: None,
-            
-                mentioned_jids: Vec::new(),}
+
+                mentioned_jids: Vec::new(),
+            }
         );
     }
 
@@ -501,7 +503,9 @@ mod tests {
         dm_chat(&conn, "peer@s.whatsapp.net", "Alice");
         // Defaults: everything on, mentions not required.
         let prefs = super::notify_prefs(&conn);
-        assert!(prefs.enabled && prefs.preview && prefs.sound && !prefs.mentions_only && prefs.calls);
+        assert!(
+            prefs.enabled && prefs.preview && prefs.sound && !prefs.mentions_only && prefs.calls
+        );
         let set_kv = |key: &str, value: &str| {
             conn.execute(
                 "INSERT INTO settings_kv(key, value) VALUES (?1, ?2)
@@ -512,21 +516,25 @@ mod tests {
         };
         // Master off: nothing fires.
         set_kv("notify.enabled", "0");
-        assert!(super::notification_for_message(
-            &conn,
-            &inbound("peer@s.whatsapp.net", "hi"),
-            1_700_000_001
-        )
-        .is_none());
+        assert!(
+            super::notification_for_message(
+                &conn,
+                &inbound("peer@s.whatsapp.net", "hi"),
+                1_700_000_001
+            )
+            .is_none()
+        );
         set_kv("notify.enabled", "1");
         // Mentions-only: plain message silent, mention fires.
         set_kv("notify.mentions_only", "1");
-        assert!(super::notification_for_message(
-            &conn,
-            &inbound("peer@s.whatsapp.net", "hi"),
-            1_700_000_001
-        )
-        .is_none());
+        assert!(
+            super::notification_for_message(
+                &conn,
+                &inbound("peer@s.whatsapp.net", "hi"),
+                1_700_000_001
+            )
+            .is_none()
+        );
         let mut mention = inbound("peer@s.whatsapp.net", "hi @me");
         mention.is_mention = true;
         assert!(super::notification_for_message(&conn, &mention, 1_700_000_001).is_some());

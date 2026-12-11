@@ -2667,14 +2667,15 @@ impl Actor {
                     error: Some(code),
                 }));
             };
-            let data =
-                match super::media::read_upload_capped(std::path::Path::new(&path), "audio").await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        fail(e.error_code());
-                        return;
-                    }
-                };
+            let data = match super::media::read_upload_capped(std::path::Path::new(&path), "audio")
+                .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    fail(e.error_code());
+                    return;
+                }
+            };
             let recorded = match super::record::decode_wav_pcm16(&data) {
                 Ok(r) => r,
                 Err(e) => {
@@ -5174,8 +5175,9 @@ mod tests {
             chat: "c@s.whatsapp.net".into(),
             body: "hello again".into(),
             quoted_id: Some("Q1".into()),
-        
-            mentioned_jids: Vec::new(),})
+
+            mentioned_jids: Vec::new(),
+        })
         .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {
@@ -5257,8 +5259,9 @@ mod tests {
             chat: "c@s.whatsapp.net".into(),
             body: "hi".into(),
             quoted_id: None,
-        
-            mentioned_jids: Vec::new(),})
+
+            mentioned_jids: Vec::new(),
+        })
         .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {
@@ -6014,8 +6017,9 @@ mod tests {
             chat: "c@s.whatsapp.net".into(),
             body: "hello".into(),
             quoted_id: None,
-        
-            mentioned_jids: Vec::new(),})
+
+            mentioned_jids: Vec::new(),
+        })
         .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {
@@ -6128,8 +6132,9 @@ mod tests {
             chat: "c@s.whatsapp.net".into(),
             body: "hello".into(),
             quoted_id: None,
-        
-            mentioned_jids: Vec::new(),})
+
+            mentioned_jids: Vec::new(),
+        })
         .unwrap();
         until(|| {
             h.sink.events().iter().any(|e| {

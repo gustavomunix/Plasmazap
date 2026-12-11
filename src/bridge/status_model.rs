@@ -109,8 +109,9 @@ pub fn status_reply_command(
         chat: sender_jid.to_string(),
         body: body.to_string(),
         quoted_id: Some(status_id.to_string()),
-    
-        mentioned_jids: Vec::new(),})
+
+        mentioned_jids: Vec::new(),
+    })
 }
 
 /// Plain-data status rows: active statuses at `now_ms`, self section
@@ -1173,7 +1174,10 @@ mod tests {
         assert!(crate::store::status::set_audience(
             &conn,
             "denylist",
-            &["111@s.whatsapp.net".to_string(), "222@s.whatsapp.net".to_string()],
+            &[
+                "111@s.whatsapp.net".to_string(),
+                "222@s.whatsapp.net".to_string()
+            ],
         ));
         let v: serde_json::Value = serde_json::from_str(&audience_info_json(&conn)).unwrap();
         assert_eq!(v["mode"], "denylist");
@@ -1191,8 +1195,9 @@ mod tests {
                 chat: "peer@s.whatsapp.net".into(),
                 body: "nice".into(),
                 quoted_id: Some("ST1".into()),
-            
-                mentioned_jids: Vec::new(),}
+
+                mentioned_jids: Vec::new(),
+            }
         );
         assert!(status_reply_command("status@broadcast", "ST1", "nice", 7).is_none());
         assert!(status_reply_command("peer@s.whatsapp.net", "ST1", "  ", 7).is_none());

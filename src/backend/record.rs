@@ -249,7 +249,9 @@ pub fn encode_ogg_opus(note: &PreparedNote) -> Result<Vec<u8>, RecordError> {
 /// 8/24-bit, non-WAV containers) refuses honestly.
 pub fn decode_wav_pcm16(bytes: &[u8]) -> Result<RecordedAudio, RecordError> {
     fn u16le(bytes: &[u8], at: usize) -> Option<u16> {
-        bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+        bytes
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
     }
     fn u32le(bytes: &[u8], at: usize) -> Option<u32> {
         bytes
@@ -650,7 +652,13 @@ mod tests {
             v
         }
         let mono: Vec<i16> = (0..32_000u32)
-            .map(|_| if (0..16_000).contains(&(0 % 16_000)) { 8000 } else { 0 })
+            .map(|_| {
+                if (0..16_000).contains(&(0 % 16_000)) {
+                    8000
+                } else {
+                    0
+                }
+            })
             .collect();
         let decoded = decode_wav_pcm16(&wav(&mono, 1, 16_000)).unwrap();
         assert_eq!(decoded.sample_rate, 16_000);

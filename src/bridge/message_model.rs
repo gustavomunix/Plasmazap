@@ -2108,19 +2108,11 @@ pub mod qobject {
         /// nothing and stays silent (renewals are frequent).
         #[qinvokable]
         #[cxx_name = "setTypingOut"]
-        fn set_typing_out(
-            self: &MessageModel,
-            chat_jid: &QString,
-            typing: bool,
-        ) -> bool;
+        fn set_typing_out(self: &MessageModel, chat_jid: &QString, typing: bool) -> bool;
         /// T49: send a captured voice note (PCM WAV file URL) as PTT.
         #[qinvokable]
         #[cxx_name = "sendVoiceNote"]
-        fn send_voice_note(
-            self: &MessageModel,
-            chat_jid: &QString,
-            file_url: &QString,
-        ) -> bool;
+        fn send_voice_note(self: &MessageModel, chat_jid: &QString, file_url: &QString) -> bool;
         #[qinvokable]
         #[cxx_name = "openViewOnce"]
         fn open_view_once(
@@ -3143,11 +3135,7 @@ impl qobject::MessageModel {
         QString::from(serde_json::json!(ids).to_string().as_str())
     }
 
-    fn reaction_detail(
-        mut self: Pin<&mut Self>,
-        chat_jid: &QString,
-        msg_id: &QString,
-    ) -> QString {
+    fn reaction_detail(mut self: Pin<&mut Self>, chat_jid: &QString, msg_id: &QString) -> QString {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
             return QString::from("[]");
@@ -3186,8 +3174,8 @@ impl qobject::MessageModel {
     }
 
     fn save_media_to_downloads(&self, file_url: &QString) -> QString {
-        let saved = downloads_dir()
-            .and_then(|dir| save_media_to_downloads_in(&file_url.to_string(), &dir));
+        let saved =
+            downloads_dir().and_then(|dir| save_media_to_downloads_in(&file_url.to_string(), &dir));
         QString::from(saved.unwrap_or_default().as_str())
     }
 
@@ -3993,7 +3981,13 @@ mod tests {
         assert_eq!(body, "hi");
         assert_eq!(quoted_id, None);
         // A quoted id rides along; every send mints a fresh id.
-        let second = send_command("a@s.whatsapp.net", "hi", "q1", "111@s.whatsapp.net, 222@s.whatsapp.net").unwrap();
+        let second = send_command(
+            "a@s.whatsapp.net",
+            "hi",
+            "q1",
+            "111@s.whatsapp.net, 222@s.whatsapp.net",
+        )
+        .unwrap();
         let Command::SendText {
             req_id: r2,
             quoted_id,
@@ -4006,7 +4000,10 @@ mod tests {
         assert_eq!(quoted_id, Some("q1".to_string()));
         assert_eq!(
             mentioned_jids,
-            vec!["111@s.whatsapp.net".to_string(), "222@s.whatsapp.net".to_string()]
+            vec![
+                "111@s.whatsapp.net".to_string(),
+                "222@s.whatsapp.net".to_string()
+            ]
         );
         assert!(r2 > r1, "req ids must increase: {r1} then {r2}");
     }

@@ -1283,8 +1283,9 @@ mod tests {
             chat: "a@s.whatsapp.net".into(),
             body: "hi".into(),
             quoted_id: None,
-        
-            mentioned_jids: Vec::new(),};
+
+            mentioned_jids: Vec::new(),
+        };
         assert!(hub.send(cmd.clone()));
         assert_eq!(rx.try_recv(), Ok(cmd));
     }

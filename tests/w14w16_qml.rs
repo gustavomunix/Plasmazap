@@ -83,12 +83,28 @@ fn reaction_guests_qml() {
 #[test]
 fn reaction_guests_wiring() {
     let bridge = include_str!("../src/bridge/message_model.rs");
-    for needle in ["reactionDetail", "eventGuests", "reactions_detail_json", "event_guests_json"] {
-        assert!(bridge.contains(needle), "T46: bridge must contain `{needle}`");
+    for needle in [
+        "reactionDetail",
+        "eventGuests",
+        "reactions_detail_json",
+        "event_guests_json",
+    ] {
+        assert!(
+            bridge.contains(needle),
+            "T46: bridge must contain `{needle}`"
+        );
     }
     let chat = include_str!("../src/qml/chat/ChatPage.qml");
-    for needle in ["reactionDetailDialog", "guestListDialog", "openReactionDetail", "openGuestList"] {
-        assert!(chat.contains(needle), "T46: ChatPage must contain `{needle}`");
+    for needle in [
+        "reactionDetailDialog",
+        "guestListDialog",
+        "openReactionDetail",
+        "openGuestList",
+    ] {
+        assert!(
+            chat.contains(needle),
+            "T46: ChatPage must contain `{needle}`"
+        );
     }
 }
 
@@ -110,15 +126,24 @@ fn composer_send_wiring() {
         "restoreDraft",
         "Qt.ControlModifier",
     ] {
-        assert!(composer.contains(needle), "T48: Composer must contain `{needle}`");
+        assert!(
+            composer.contains(needle),
+            "T48: Composer must contain `{needle}`"
+        );
     }
     let bridge = include_str!("../src/bridge/message_model.rs");
     for needle in ["setTypingOut", "typing_out_command"] {
-        assert!(bridge.contains(needle), "T48: bridge must contain `{needle}`");
+        assert!(
+            bridge.contains(needle),
+            "T48: bridge must contain `{needle}`"
+        );
     }
     let list = include_str!("../src/bridge/chat_list_model.rs");
     for needle in ["getChatDraft", "setChatDraft"] {
-        assert!(list.contains(needle), "T48: ChatListModel must contain `{needle}`");
+        assert!(
+            list.contains(needle),
+            "T48: ChatListModel must contain `{needle}`"
+        );
     }
     let chat = include_str!("../src/qml/chat/ChatPage.qml");
     for needle in ["setTypingOut(", "restoreDraft(", "setChatDraft("] {
@@ -145,14 +170,22 @@ fn composer_rich_wiring() {
         "voiceNoteRequested",
         "MediaRecorder",
     ] {
-        assert!(composer.contains(needle), "T49: Composer must contain `{needle}`");
+        assert!(
+            composer.contains(needle),
+            "T49: Composer must contain `{needle}`"
+        );
     }
     let menu = include_str!("../src/qml/chat/MessageContextMenu.qml");
     for needle in ["pinMenuItem", "openLinkMenuItem", "pinRequested"] {
         assert!(menu.contains(needle), "T49: menu must contain `{needle}`");
     }
     let chat = include_str!("../src/qml/chat/ChatPage.qml");
-    for needle in ["pinMessage(", "sendVoiceNote(", "askDeleteConfirmation", "loadEditText"] {
+    for needle in [
+        "pinMessage(",
+        "sendVoiceNote(",
+        "askDeleteConfirmation",
+        "loadEditText",
+    ] {
         assert!(chat.contains(needle), "T49: ChatPage must route `{needle}`");
     }
     let send = include_str!("../src/backend/send.rs");
@@ -179,7 +212,10 @@ fn hover_actions_wiring() {
         "HoverHandler",
         "hoverActionsVisible",
     ] {
-        assert!(delegate.contains(needle), "T50: MessageDelegate must contain `{needle}`");
+        assert!(
+            delegate.contains(needle),
+            "T50: MessageDelegate must contain `{needle}`"
+        );
     }
 }
 
@@ -205,14 +241,25 @@ fn media_viewer_wiring() {
         "mediaCounter",
         "setZoom",
     ] {
-        assert!(viewer.contains(needle), "T51: MediaViewer must contain `{needle}`");
+        assert!(
+            viewer.contains(needle),
+            "T51: MediaViewer must contain `{needle}`"
+        );
     }
     let bridge = include_str!("../src/bridge/message_model.rs");
     for needle in ["chatMedia", "saveMediaToDownloads", "safe_download_name"] {
-        assert!(bridge.contains(needle), "T51: bridge must contain `{needle}`");
+        assert!(
+            bridge.contains(needle),
+            "T51: bridge must contain `{needle}`"
+        );
     }
     let chat = include_str!("../src/qml/chat/ChatPage.qml");
-    for needle in ["openGallery(", "openSingle(", "consumeViewOnce(", "saveMediaToDownloads("] {
+    for needle in [
+        "openGallery(",
+        "openSingle(",
+        "consumeViewOnce(",
+        "saveMediaToDownloads(",
+    ] {
         assert!(chat.contains(needle), "T51: ChatPage must route `{needle}`");
     }
 }
@@ -227,20 +274,39 @@ fn onboarding_logged_out_qml() {
 #[test]
 fn onboarding_logged_out_wiring() {
     let main = include_str!("../src/qml/Main.qml");
-    for needle in ["logged_out", "LoggedOutPage", "syncProgressBar", "showLoggedOut"] {
+    for needle in [
+        "logged_out",
+        "LoggedOutPage",
+        "syncProgressBar",
+        "showLoggedOut",
+    ] {
         assert!(main.contains(needle), "T52: Main must contain `{needle}`");
     }
     let qr = include_str!("../src/qml/onboarding/PairQrPage.qml");
-    for needle in ["qrExpiresAtMs", "refreshRemaining", "qrProgressBar", "qrLowTimeWarning"] {
-        assert!(qr.contains(needle), "T52: PairQrPage must contain `{needle}`");
+    for needle in [
+        "qrExpiresAtMs",
+        "refreshRemaining",
+        "qrProgressBar",
+        "qrLowTimeWarning",
+    ] {
+        assert!(
+            qr.contains(needle),
+            "T52: PairQrPage must contain `{needle}`"
+        );
     }
     let code = include_str!("../src/qml/onboarding/PairCodePage.qml");
     for needle in ["pairExpiresAtMs", "codeExpired", "getNewCodeButton"] {
-        assert!(code.contains(needle), "T52: PairCodePage must contain `{needle}`");
+        assert!(
+            code.contains(needle),
+            "T52: PairCodePage must contain `{needle}`"
+        );
     }
     let account = include_str!("../src/qml/settings/AccountPage.qml");
     for needle in ["logoutButton", "logoutConfirmDialog", "logoutConfirmButton"] {
-        assert!(account.contains(needle), "T52: AccountPage must contain `{needle}`");
+        assert!(
+            account.contains(needle),
+            "T52: AccountPage must contain `{needle}`"
+        );
     }
     let chat = include_str!("../src/qml/chat/ChatPage.qml");
     assert!(
@@ -267,17 +333,34 @@ fn story_viewer_wiring() {
         "statusReplyField",
         "textStatusBackground",
     ] {
-        assert!(viewer.contains(needle), "T53: StoryViewer must contain `{needle}`");
+        assert!(
+            viewer.contains(needle),
+            "T53: StoryViewer must contain `{needle}`"
+        );
     }
     let bridge = include_str!("../src/bridge/status_model.rs");
-    assert!(bridge.contains("audienceInfo"), "T53: bridge must expose audienceInfo");
+    assert!(
+        bridge.contains("audienceInfo"),
+        "T53: bridge must expose audienceInfo"
+    );
     let composer = include_str!("../src/qml/updates/StatusComposer.qml");
-    for needle in ["refreshAudience", "privacyOptions", "audienceNoticeText", "privacyCombo"] {
-        assert!(composer.contains(needle), "T53: StatusComposer must contain `{needle}`");
+    for needle in [
+        "refreshAudience",
+        "privacyOptions",
+        "audienceNoticeText",
+        "privacyCombo",
+    ] {
+        assert!(
+            composer.contains(needle),
+            "T53: StatusComposer must contain `{needle}`"
+        );
     }
     let updates = include_str!("../src/qml/updates/UpdatesPage.qml");
     for needle in ["backgroundArgb", "\"isOwn\""] {
-        assert!(updates.contains(needle), "T53: UpdatesPage must pass `{needle}` to the viewer");
+        assert!(
+            updates.contains(needle),
+            "T53: UpdatesPage must pass `{needle}` to the viewer"
+        );
     }
 }
 
@@ -301,23 +384,49 @@ fn info_groups_wiring() {
         "openMediaGrid",
         "onContactCardOpenRequested",
     ] {
-        assert!(ready.contains(needle), "T54: ReadyPage must contain `{needle}`");
+        assert!(
+            ready.contains(needle),
+            "T54: ReadyPage must contain `{needle}`"
+        );
     }
     assert!(
         !ready.contains("\"isAdmin\": false"),
         "T54: ReadyPage must not hardcode isAdmin:false anymore"
     );
     let bridge = include_str!("../src/bridge/chat_list_model.rs");
-    for needle in ["groupSettings", "resetInviteLink", "setMemberLabel", "setContactSavedName", "\"username\"", "\"lastIncoming\""] {
-        assert!(bridge.contains(needle), "T54: bridge must contain `{needle}`");
+    for needle in [
+        "groupSettings",
+        "resetInviteLink",
+        "setMemberLabel",
+        "setContactSavedName",
+        "\"username\"",
+        "\"lastIncoming\"",
+    ] {
+        assert!(
+            bridge.contains(needle),
+            "T54: bridge must contain `{needle}`"
+        );
     }
     let content = include_str!("../src/qml/info/ContactInfoContent.qml");
-    for needle in ["blockReportDialog", "blockReportContext", "avatarFullDialog", "contactUsername", "businessSection", "mediaGridRequested"] {
-        assert!(content.contains(needle), "T54: ContactInfoContent must contain `{needle}`");
+    for needle in [
+        "blockReportDialog",
+        "blockReportContext",
+        "avatarFullDialog",
+        "contactUsername",
+        "businessSection",
+        "mediaGridRequested",
+    ] {
+        assert!(
+            content.contains(needle),
+            "T54: ContactInfoContent must contain `{needle}`"
+        );
     }
     let invite = include_str!("../src/qml/groups/InvitePage.qml");
     for needle in ["resetLinkDialog", "joinPendingLabel"] {
-        assert!(invite.contains(needle), "T54: InvitePage must contain `{needle}`");
+        assert!(
+            invite.contains(needle),
+            "T54: InvitePage must contain `{needle}`"
+        );
     }
 }
 
@@ -330,29 +439,80 @@ fn settings_real_qml() {
 #[test]
 fn settings_real_wiring() {
     let notifications = include_str!("../src/qml/settings/NotificationsPage.qml");
-    for needle in ["notifyMasterSwitch", "notifyPreviewSwitch", "notifySoundSwitch", "notifyMentionsSwitch", "notifyCallsSwitch", "notifyPrefs", "setNotifyPref"] {
-        assert!(notifications.contains(needle), "T55: NotificationsPage must contain `{needle}`");
+    for needle in [
+        "notifyMasterSwitch",
+        "notifyPreviewSwitch",
+        "notifySoundSwitch",
+        "notifyMentionsSwitch",
+        "notifyCallsSwitch",
+        "notifyPrefs",
+        "setNotifyPref",
+    ] {
+        assert!(
+            notifications.contains(needle),
+            "T55: NotificationsPage must contain `{needle}`"
+        );
     }
     let storage = include_str!("../src/qml/settings/StoragePage.qml");
-    for needle in ["storageUsage", "clearMediaCache", "clearCacheDialog", "storageMediaValue"] {
-        assert!(storage.contains(needle), "T55: StoragePage must contain `{needle}`");
+    for needle in [
+        "storageUsage",
+        "clearMediaCache",
+        "clearCacheDialog",
+        "storageMediaValue",
+    ] {
+        assert!(
+            storage.contains(needle),
+            "T55: StoragePage must contain `{needle}`"
+        );
     }
     let privacy = include_str!("../src/qml/settings/PrivacyPage.qml");
-    for needle in ["settingAvailable", "validValues", "Unavailable", "End-to-end encryption"] {
-        assert!(privacy.contains(needle), "T55: PrivacyPage must contain `{needle}`");
+    for needle in [
+        "settingAvailable",
+        "validValues",
+        "Unavailable",
+        "End-to-end encryption",
+    ] {
+        assert!(
+            privacy.contains(needle),
+            "T55: PrivacyPage must contain `{needle}`"
+        );
     }
     let general = include_str!("../src/qml/settings/GeneralPage.qml");
-    for needle in ["autoDownloadCombo", "setAutoDownload", "keepArchivedSwitch", "enterSendsSwitch"] {
-        assert!(general.contains(needle), "T55: GeneralPage must contain `{needle}`");
+    for needle in [
+        "autoDownloadCombo",
+        "setAutoDownload",
+        "keepArchivedSwitch",
+        "enterSendsSwitch",
+    ] {
+        assert!(
+            general.contains(needle),
+            "T55: GeneralPage must contain `{needle}`"
+        );
     }
     let bridge = include_str!("../src/bridge/chat_list_model.rs");
-    for needle in ["notifyPrefs", "setNotifyPref", "storageUsage", "clearMediaCache", "setAutoDownload", "setKeepArchived"] {
-        assert!(bridge.contains(needle), "T55: bridge must contain `{needle}`");
+    for needle in [
+        "notifyPrefs",
+        "setNotifyPref",
+        "storageUsage",
+        "clearMediaCache",
+        "setAutoDownload",
+        "setKeepArchived",
+    ] {
+        assert!(
+            bridge.contains(needle),
+            "T55: bridge must contain `{needle}`"
+        );
     }
     let notifier = include_str!("../src/bridge/notifier.rs");
-    assert!(notifier.contains("notify_prefs"), "T55: notifier must consume notify prefs");
+    assert!(
+        notifier.contains("notify_prefs"),
+        "T55: notifier must consume notify prefs"
+    );
     let ready = include_str!("../src/qml/ReadyPage.qml");
-    assert!(ready.contains("helpSettingsComp"), "T55: ReadyPage must route the Help page");
+    assert!(
+        ready.contains("helpSettingsComp"),
+        "T55: ReadyPage must route the Help page"
+    );
 }
 
 #[test]
@@ -364,6 +524,9 @@ fn in_chat_search_wiring() {
     );
     let chat = include_str!("../src/qml/chat/ChatPage.qml");
     for needle in ["searchInChat(", "inChatSearchNext", "inChatSearchPrev"] {
-        assert!(chat.contains(needle), "T42: ChatPage must contain `{needle}`");
+        assert!(
+            chat.contains(needle),
+            "T42: ChatPage must contain `{needle}`"
+        );
     }
 }

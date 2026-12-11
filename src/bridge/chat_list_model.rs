@@ -643,10 +643,17 @@ pub fn notify_prefs_json(conn: &Connection) -> String {
 /// T55: persist one notification pref (`enabled|preview|sound|
 /// mentions_only|calls`); unknown keys refuse.
 pub fn set_notify_pref(conn: &Connection, key: &str, enabled: bool) -> bool {
-    if !matches!(key, "enabled" | "preview" | "sound" | "mentions_only" | "calls") {
+    if !matches!(
+        key,
+        "enabled" | "preview" | "sound" | "mentions_only" | "calls"
+    ) {
         return false;
     }
-    kv_set(conn, &format!("notify.{key}"), if enabled { "1" } else { "0" })
+    kv_set(
+        conn,
+        &format!("notify.{key}"),
+        if enabled { "1" } else { "0" },
+    )
 }
 
 /// T55: measured storage for one account layout: db (+wal/shm)
@@ -735,7 +742,11 @@ pub fn set_auto_download(conn: &Connection, mode: &str, max_bytes: i64) -> bool 
         return false;
     }
     kv_set(conn, "media.auto_download_mode", mode)
-        && kv_set(conn, "media.auto_download_max_bytes", &max_bytes.to_string())
+        && kv_set(
+            conn,
+            "media.auto_download_max_bytes",
+            &max_bytes.to_string(),
+        )
 }
 
 /// T55: keep-archived inverse of the persisted unarchive flag.
@@ -754,12 +765,7 @@ pub fn member_label_key(group_jid: &str, member_jid: &str) -> String {
     format!("member_label:{group_jid}:{member_jid}")
 }
 
-pub fn set_member_label(
-    conn: &Connection,
-    group_jid: &str,
-    member_jid: &str,
-    label: &str,
-) -> bool {
+pub fn set_member_label(conn: &Connection, group_jid: &str, member_jid: &str, label: &str) -> bool {
     let key = member_label_key(group_jid, member_jid);
     let trimmed = label.trim();
     let result = if trimmed.is_empty() {
@@ -782,9 +788,11 @@ pub fn set_member_label(
 
 pub fn member_label(conn: &Connection, group_jid: &str, member_jid: &str) -> String {
     let key = member_label_key(group_jid, member_jid);
-    conn.query_row("SELECT value FROM settings_kv WHERE key = ?1", [&key], |r| {
-        r.get::<_, String>(0)
-    })
+    conn.query_row(
+        "SELECT value FROM settings_kv WHERE key = ?1",
+        [&key],
+        |r| r.get::<_, String>(0),
+    )
     .unwrap_or_default()
 }
 
@@ -974,7 +982,9 @@ pub fn contact_info_json(conn: &Connection, jid: &str) -> String {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )
         .ok()
-        .map(|(msg_id, ts)| serde_json::json!({ "msgId": msg_id, "tsMs": ts.saturating_mul(1000) }));
+        .map(
+            |(msg_id, ts)| serde_json::json!({ "msgId": msg_id, "tsMs": ts.saturating_mul(1000) }),
+        );
     serde_json::json!({
         "jid": canon,
         "displayName": names::resolve_display_name(conn, &canon),
@@ -1886,11 +1896,7 @@ pub mod qobject {
         /// T55: persist one notification pref (local kv write).
         #[qinvokable]
         #[cxx_name = "setNotifyPref"]
-        fn set_notify_pref(
-            self: Pin<&mut ChatListModel>,
-            key: &QString,
-            enabled: bool,
-        ) -> bool;
+        fn set_notify_pref(self: Pin<&mut ChatListModel>, key: &QString, enabled: bool) -> bool;
         /// T55: measured storage usage JSON for the active account.
         #[qinvokable]
         #[cxx_name = "storageUsage"]
@@ -1907,11 +1913,8 @@ pub mod qobject {
         /// T55: persist auto-download mode + cap (local kv writes).
         #[qinvokable]
         #[cxx_name = "setAutoDownload"]
-        fn set_auto_download(
-            self: Pin<&mut ChatListModel>,
-            mode: &QString,
-            max_bytes: i64,
-        ) -> bool;
+        fn set_auto_download(self: Pin<&mut ChatListModel>, mode: &QString, max_bytes: i64)
+        -> bool;
         /// T55: keep-archived read (kv inverse flag).
         #[qinvokable]
         #[cxx_name = "keepArchived"]
@@ -2623,11 +2626,7 @@ impl qobject::ChatListModel {
         QString::from(&chats::get_draft(conn, &chat_jid.to_string()))
     }
 
-    fn set_chat_draft(
-        mut self: Pin<&mut Self>,
-        chat_jid: &QString,
-        text: &QString,
-    ) -> bool {
+    fn set_chat_draft(mut self: Pin<&mut Self>, chat_jid: &QString, text: &QString) -> bool {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
             return false;
@@ -2672,11 +2671,7 @@ impl qobject::ChatListModel {
         )
     }
 
-    fn set_contact_saved_name(
-        mut self: Pin<&mut Self>,
-        jid: &QString,
-        name: &QString,
-    ) -> bool {
+    fn set_contact_saved_name(mut self: Pin<&mut Self>, jid: &QString, name: &QString) -> bool {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
             return false;
@@ -2696,11 +2691,7 @@ impl qobject::ChatListModel {
         QString::from(&notify_prefs_json(conn))
     }
 
-    fn set_notify_pref(
-        mut self: Pin<&mut Self>,
-        key: &QString,
-        enabled: bool,
-    ) -> bool {
+    fn set_notify_pref(mut self: Pin<&mut Self>, key: &QString, enabled: bool) -> bool {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
             return false;
@@ -2746,11 +2737,7 @@ impl qobject::ChatListModel {
         QString::from(&auto_download_json(conn))
     }
 
-    fn set_auto_download(
-        mut self: Pin<&mut Self>,
-        mode: &QString,
-        max_bytes: i64,
-    ) -> bool {
+    fn set_auto_download(mut self: Pin<&mut Self>, mode: &QString, max_bytes: i64) -> bool {
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
             return false;
@@ -3786,9 +3773,14 @@ mod tests {
         // T54: username/business/last-inbound keys ride along.
         assert_eq!(v["username"], "");
         assert_eq!(v["savedName"], "Ann");
-        assert!(set_contact_saved_name(&conn, "5511999999999@s.whatsapp.net", "Annie"));
+        assert!(set_contact_saved_name(
+            &conn,
+            "5511999999999@s.whatsapp.net",
+            "Annie"
+        ));
         let v: serde_json::Value =
-            serde_json::from_str(&contact_info_json(&conn, "5511999999999@s.whatsapp.net")).unwrap();
+            serde_json::from_str(&contact_info_json(&conn, "5511999999999@s.whatsapp.net"))
+                .unwrap();
         assert_eq!(v["savedName"], "Annie");
         assert_eq!(v["displayName"], "Annie");
         assert_eq!(v["businessName"], "Ann Shop");
@@ -4182,14 +4174,16 @@ mod tests {
                 ..Default::default()
             },
         );
-        let v: serde_json::Value = serde_json::from_str(&group_settings_json(&conn, "123@g.us")).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&group_settings_json(&conn, "123@g.us")).unwrap();
         assert_eq!(v["subject"], "Hiking");
         assert_eq!(v["announce"], true);
         assert_eq!(v["locked"], true);
         assert_eq!(v["approvalOn"], true);
         assert_eq!(v["ephemeralSecs"], 0);
         // Unknown group reads defaults, never zeros-as-meaning.
-        let v: serde_json::Value = serde_json::from_str(&group_settings_json(&conn, "nope@g.us")).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&group_settings_json(&conn, "nope@g.us")).unwrap();
         assert_eq!(v["subject"], "");
         assert_eq!(v["announce"], false);
         // Reset rides FetchInviteLink with reset=true.
@@ -4203,12 +4197,25 @@ mod tests {
         assert_eq!(reset_invite_link_command("  "), None);
         // Member label round-trips through settings_kv and rides the roster JSON.
         crate::store::groups::upsert_participant(&conn, "123@g.us", "a@s.whatsapp.net", "member");
-        assert!(set_member_label(&conn, "123@g.us", "a@s.whatsapp.net", "Driver"));
-        assert_eq!(member_label(&conn, "123@g.us", "a@s.whatsapp.net"), "Driver");
+        assert!(set_member_label(
+            &conn,
+            "123@g.us",
+            "a@s.whatsapp.net",
+            "Driver"
+        ));
+        assert_eq!(
+            member_label(&conn, "123@g.us", "a@s.whatsapp.net"),
+            "Driver"
+        );
         let v: serde_json::Value =
             serde_json::from_str(&group_participants_json(&conn, "123@g.us")).unwrap();
         assert_eq!(v[0]["label"], "Driver");
-        assert!(set_member_label(&conn, "123@g.us", "a@s.whatsapp.net", "  "));
+        assert!(set_member_label(
+            &conn,
+            "123@g.us",
+            "a@s.whatsapp.net",
+            "  "
+        ));
         assert_eq!(member_label(&conn, "123@g.us", "a@s.whatsapp.net"), "");
     }
 
@@ -4244,14 +4251,16 @@ mod tests {
         assert!(db_bytes > 0);
         assert_eq!((media_bytes, media_files), (10, 2));
         let wrong = dir.path().join("other.db");
-        assert!(clear_media_cache_in(
-            &media_dir,
-            wrong.to_string_lossy().as_ref(),
-            Some(&db_path)
-        )
-        .is_none());
+        assert!(
+            clear_media_cache_in(&media_dir, wrong.to_string_lossy().as_ref(), Some(&db_path))
+                .is_none()
+        );
         assert_eq!(
-            clear_media_cache_in(&media_dir, db_path.to_string_lossy().as_ref(), Some(&db_path)),
+            clear_media_cache_in(
+                &media_dir,
+                db_path.to_string_lossy().as_ref(),
+                Some(&db_path)
+            ),
             Some(10)
         );
         assert!(media_dir.exists());

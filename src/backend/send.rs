@@ -104,10 +104,7 @@ pub fn context_info(quote: &QuoteInfo) -> wa::ContextInfo {
 /// T49: text proto context — quote context (when quoting) plus the
 /// wire `mentionedJid` list from composer @mentions. A mentions-only
 /// send (no quote) still needs a context carrier.
-pub fn text_context_info(
-    quote: Option<&QuoteInfo>,
-    mentioned_jids: &[String],
-) -> wa::ContextInfo {
+pub fn text_context_info(quote: Option<&QuoteInfo>, mentioned_jids: &[String]) -> wa::ContextInfo {
     let mut ctx = quote.map(context_info).unwrap_or_default();
     ctx.mentioned_jid = mentioned_jids.to_vec();
     ctx
@@ -1372,10 +1369,9 @@ mod tests {
         let h = harness();
         h.link.block.store(true, Ordering::SeqCst);
         let deps = h.deps.clone();
-        let task =
-            tokio::spawn(
-                async move { send_text(&deps, 7, "peer@s.whatsapp.net", "hi", None, &[]).await },
-            );
+        let task = tokio::spawn(async move {
+            send_text(&deps, 7, "peer@s.whatsapp.net", "hi", None, &[]).await
+        });
         // The pending row must exist while the link is still blocked.
         let mut pending = None;
         for _ in 0..400 {
@@ -1495,7 +1491,9 @@ mod tests {
     #[tokio::test]
     async fn invalid_chat_emits_error_without_row() {
         let h = harness();
-        send_text(&h.deps, 3, "", "hi", None, &[]).await.unwrap_err();
+        send_text(&h.deps, 3, "", "hi", None, &[])
+            .await
+            .unwrap_err();
         assert!(
             h.sink
                 .events()
