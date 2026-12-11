@@ -4320,7 +4320,8 @@ mod tests {
             })
         })
         .await;
-        // Progress ran 0 → n around the reupload leg.
+        // T23 honest progress: the fake link is whole-buffer, so only
+        // the completion count is reported — no fake 0% start event.
         let prog: Vec<(u64, u64)> = h
             .sink
             .events()
@@ -4334,9 +4335,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(prog.iter().any(|(r, _)| *r == 0), "{prog:?}");
         let n = b"pdf-plaintext-bytes!".len() as u64;
-        assert_eq!(prog.last(), Some(&(n, n)));
+        assert_eq!(prog, vec![(n, n)], "{prog:?}");
         let root = h.shutdown().await;
         // The index rotated to the reuploaded path and cached the bytes.
         let conn = open_p1(&account_paths(root.path(), "a").app_db, &key_hex).unwrap();
