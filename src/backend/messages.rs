@@ -396,6 +396,56 @@ pub enum Command {
     SetLinkPreviewsDisabled {
         disabled: bool,
     },
+    /// T39/W5: cast one poll ballot (structured backend owns the
+    /// optimistic record + rollback).
+    VotePoll {
+        chat: String,
+        poll_id: String,
+        option: String,
+    },
+    /// T39/W5: RSVP to an event (`going`/`maybe`/`declined`).
+    RespondEvent {
+        chat: String,
+        event_id: String,
+        response: String,
+        extra_guests: Option<i32>,
+    },
+    /// T39/W5: create a poll in `chat`.
+    CreatePoll {
+        chat: String,
+        question: String,
+        options: Vec<String>,
+        selectable_count: u32,
+    },
+    /// T39/W5: create an event in `chat`.
+    CreateEvent {
+        chat: String,
+        name: String,
+        description: Option<String>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        location_name: Option<String>,
+        join_link: Option<String>,
+        lat: Option<f64>,
+        lng: Option<f64>,
+        scheduled_call: Option<bool>,
+        extra_guests_allowed: Option<bool>,
+    },
+    /// T39/W5: send a static location card.
+    SendLocation {
+        req_id: u64,
+        chat: String,
+        lat: f64,
+        lng: f64,
+        name: String,
+        address: String,
+    },
+    /// T39: pin/unpin one message in `chat`.
+    PinMessage {
+        chat: String,
+        target_id: String,
+        pinned: bool,
+    },
 }
 
 /// Correlated result for a `Command` that carries a `req_id` (L1f execution).

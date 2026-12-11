@@ -100,6 +100,18 @@ pub const ROLE_DAY_BREAK: i32 = 293;
 /// changed versus the row above; row 0 always begins its group).
 /// Drives bubble tails and run spacing.
 pub const ROLE_GROUP_BEGIN: i32 = 294;
+/// T39: server accepted (`server_ack`) distinct from `sent`.
+pub const ROLE_SERVER_ACK: i32 = 295;
+/// T39: played (voice listened) distinct from `read`.
+pub const ROLE_PLAYED: i32 = 296;
+/// T39: tick icon name for QML (`clock`/`single`/`double`/`blue`/...).
+pub const ROLE_TICK_ICON: i32 = 297;
+/// T39: tick accessible label (`Sent`/`Listened`/…).
+pub const ROLE_TICK_LABEL: i32 = 298;
+/// T39: media transfer state (`failed`/`missing`/`ready`/empty).
+pub const ROLE_MEDIA_STATE: i32 = 299;
+/// T39: message is pinned.
+pub const ROLE_PINNED: i32 = 300;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +167,8 @@ pub struct MessageView {
     /// sender/side/day changed versus the row above.
     pub day_break: bool,
     pub group_begin: bool,
+    /// T39: pinned_ts > 0 (batched at enrich time).
+    pub pinned: bool,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -187,6 +201,7 @@ impl From<&messages::MessageRow> for MessageView {
             order_status: String::new(),
             day_break: false,
             group_begin: false,
+            pinned: false,
         }
     }
 }
@@ -224,6 +239,8 @@ pub struct RowEnrichCache {
     /// single-row fallback query; uncovered chats (single-row `enrich`,
     /// `refresh_row`) still use the fallbacks.
     batched: HashSet<String>,
+    /// T39 pinned ids per canonical chat (batched in `enrich_window`).
+    pinned: HashMap<String, HashSet<String>>,
 }
 
 /// Canonical JID through the window memo (F2a item 4).
@@ -301,6 +318,14 @@ fn enrich_window(
             messages::messages_for_ids(conn, chat_canon, &quoted_ids),
         );
         cache.batched.insert(chat_canon.clone());
+        let pinned_ids: HashSet<String> = conn
+            .prepare_cached("SELECT id FROM messages WHERE chat = ?1 AND pinned_ts > 0")
+            .and_then(|mut q| {
+                q.query_map([chat_canon], |r| r.get::<_, String>(0))
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        cache.pinned.insert(chat_canon.clone(), pinned_ids);
     }
     rows.iter()
         .zip(canons.iter())
@@ -372,7 +397,18 @@ impl MessageView {
             .iter()
             .map(|(emoji, count)| reaction_label(emoji, *count))
             .collect();
-        v.rich_data = crate::backend::structured::rich_data_json(conn, row);
+        v.pinned = match cache.pinned.get(chat_canon) {
+            Some(ids) => ids.contains(&row.id),
+            None => conn
+                .query_row(
+                    "SELECT pinned_ts FROM messages WHERE chat = ?1 AND id = ?2",
+                    rusqlite::params![chat_canon, row.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|ts| ts > 0)
+                .unwrap_or(false),
+        };
+        v.rich_data = crate::backend::structured::rich_data_json_for(conn, row, &own_id_for(conn));
         // Task 34: order rows carry their card in `content_blob` (the
         // token stays in the blob only; `richData` never exposes it).
         if v.kind == "order"
@@ -524,6 +560,97 @@ fn rank_to_status(rank: i64) -> &'static str {
     }
 }
 
+/// Own JID for `rich_data_json_for` stamps (account pn, else lid).
+fn own_id_for(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT COALESCE(pn,''), COALESCE(lid,'') FROM account ORDER BY id LIMIT 1",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )
+    .map(|(pn, lid)| {
+        let raw = if pn.is_empty() { lid } else { pn };
+        if raw.contains('@') {
+            raw
+        } else if raw.is_empty() {
+            raw
+        } else {
+            format!("{raw}@s.whatsapp.net")
+        }
+    })
+    .unwrap_or_default()
+}
+
+/// T39 tick icon per receipt status (sent != server_ack, read != played).
+pub fn tick_icon(status: &str) -> &'static str {
+    match status {
+        "pending" => "clock",
+        "sent" => "single",
+        "server_ack" => "server",
+        "delivered" => "double",
+        "read" => "blue-double",
+        "played" => "blue-double",
+        "failed" => "alert",
+        _ => "none",
+    }
+}
+
+/// T39 tick accessible label per receipt status.
+pub fn tick_label(status: &str) -> &'static str {
+    match status {
+        "pending" => "Sending",
+        "sent" => "Sent",
+        "server_ack" => "Received by server",
+        "delivered" => "Delivered",
+        "read" => "Read",
+        "played" => "Listened",
+        "failed" => "Failed",
+        _ => "",
+    }
+}
+
+/// T39 media transfer state for the retry affordance.
+pub fn media_state_for(status: &str, has_media: bool, media_missing: bool) -> &'static str {
+    if status == "failed" && has_media {
+        "failed"
+    } else if has_media && media_missing {
+        "missing"
+    } else if has_media {
+        "ready"
+    } else {
+        ""
+    }
+}
+
+pub const AUDIO_RATES: [i32; 6] = [50, 75, 100, 125, 150, 200];
+pub const AUDIO_RATE_KEY: &str = "ui.audio_rate_percent";
+
+pub fn snap_audio_rate(v: i32) -> i32 {
+    *AUDIO_RATES
+        .iter()
+        .min_by_key(|r| (*r - v).abs())
+        .unwrap_or(&100)
+}
+
+pub fn load_audio_rate_percent(conn: &Connection) -> i32 {
+    conn.query_row(
+        "SELECT value FROM settings_kv WHERE key = ?1",
+        [AUDIO_RATE_KEY],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|v| v.parse::<i32>().ok())
+    .map(snap_audio_rate)
+    .unwrap_or(100)
+}
+
+pub fn store_audio_rate_percent(conn: &Connection, v: i32) -> bool {
+    conn.execute(
+        "INSERT INTO settings_kv(key, value) VALUES(?1, ?2)          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (AUDIO_RATE_KEY, snap_audio_rate(v).to_string()),
+    )
+    .is_ok()
+}
+
 /// Recompute the M-I21 grouping flags over a newest-first window: each
 /// row compares against index-1 (its newer neighbour, the row above in
 /// the BottomToTop timeline); row 0 always begins its day and group.
@@ -586,6 +713,10 @@ pub struct MessageState {
     /// on-demand). `loadOlder` fires at most one request per oldest row, so a
     /// phone with nothing older does not get spammed.
     requested_older_for: Option<String>,
+    /// T39 single-player coordinator: media id currently playing.
+    playing: Option<String>,
+    /// T39 persisted playback rate percent (snapped to AUDIO_RATES).
+    audio_rate: i32,
 }
 
 impl Default for MessageState {
@@ -608,6 +739,8 @@ impl MessageState {
             ops: Vec::new(),
             media_progress: std::collections::HashMap::new(),
             requested_older_for: None,
+            playing: None,
+            audio_rate: 100,
         }
     }
 
@@ -625,6 +758,7 @@ impl MessageState {
         self.ops.clear();
         self.media_progress.clear();
         self.requested_older_for = None;
+        self.playing = None;
     }
 
     /// Whether the model currently shows the starred list (Starred page).
@@ -662,6 +796,40 @@ impl MessageState {
 
     pub fn set_typing(&mut self, typing: bool) {
         self.peer_typing = typing;
+    }
+
+    /// T39: start playing `media_id`; returns the previously playing
+    /// id (to pause) when a different bubble was playing.
+    pub fn play_audio(&mut self, media_id: &str) -> Option<String> {
+        if media_id.is_empty() {
+            return None;
+        }
+        let prev = self.playing.take();
+        self.playing = Some(media_id.to_string());
+        prev.filter(|p| p != media_id)
+    }
+
+    pub fn stop_audio(&mut self, media_id: &str) {
+        if self.playing.as_deref() == Some(media_id) {
+            self.playing = None;
+        }
+    }
+
+    pub fn playing_id(&self) -> Option<&str> {
+        self.playing.as_deref()
+    }
+
+    pub fn audio_rate(&self) -> i32 {
+        self.audio_rate
+    }
+
+    pub fn set_audio_rate(&mut self, v: i32) {
+        self.audio_rate = snap_audio_rate(v);
+    }
+
+    /// T39: held-row index for `id` (jump-to-message), if loaded.
+    pub fn jump_to_id(&self, id: &str) -> Option<usize> {
+        self.rows.iter().position(|r| r.id == id)
     }
 
     pub fn unlock(&mut self, jid: &str) {
@@ -750,6 +918,97 @@ impl MessageState {
         let rows = messages::starred_messages(conn, STARRED_LIMIT);
         self.rows = enrich_window(conn, &rows, &mut RowEnrichCache::default());
         self.recompute_breaks();
+    }
+
+    /// Own JID for `rich_data_json_for` stamps (account pn, else lid).
+    fn own_id_for(conn: &Connection) -> String {
+        conn.query_row(
+            "SELECT COALESCE(pn,''), COALESCE(lid,'') FROM account ORDER BY id LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .map(|(pn, lid)| {
+            let raw = if pn.is_empty() { lid } else { pn };
+            if raw.contains('@') {
+                raw
+            } else if raw.is_empty() {
+                raw
+            } else {
+                format!("{raw}@s.whatsapp.net")
+            }
+        })
+        .unwrap_or_default()
+    }
+
+    /// T39 tick icon per receipt status (sent != server_ack, read != played).
+    pub fn tick_icon(status: &str) -> &'static str {
+        match status {
+            "pending" => "clock",
+            "sent" => "single",
+            "server_ack" => "server",
+            "delivered" => "double",
+            "read" => "blue-double",
+            "played" => "blue-double",
+            "failed" => "alert",
+            _ => "none",
+        }
+    }
+
+    /// T39 tick accessible label per receipt status.
+    pub fn tick_label(status: &str) -> &'static str {
+        match status {
+            "pending" => "Sending",
+            "sent" => "Sent",
+            "server_ack" => "Received by server",
+            "delivered" => "Delivered",
+            "read" => "Read",
+            "played" => "Listened",
+            "failed" => "Failed",
+            _ => "",
+        }
+    }
+
+    /// T39 media transfer state for the retry affordance.
+    pub fn media_state_for(status: &str, has_media: bool, media_missing: bool) -> &'static str {
+        if status == "failed" && has_media {
+            "failed"
+        } else if has_media && media_missing {
+            "missing"
+        } else if has_media {
+            "ready"
+        } else {
+            ""
+        }
+    }
+
+    pub const AUDIO_RATES: [i32; 6] = [50, 75, 100, 125, 150, 200];
+    pub const AUDIO_RATE_KEY: &str = "ui.audio_rate_percent";
+
+    pub fn snap_audio_rate(v: i32) -> i32 {
+        *AUDIO_RATES
+            .iter()
+            .min_by_key(|r| (*r - v).abs())
+            .unwrap_or(&100)
+    }
+
+    pub fn load_audio_rate_percent(conn: &Connection) -> i32 {
+        conn.query_row(
+            "SELECT value FROM settings_kv WHERE key = ?1",
+            [AUDIO_RATE_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(snap_audio_rate)
+        .unwrap_or(100)
+    }
+
+    pub fn store_audio_rate_percent(conn: &Connection, v: i32) -> bool {
+        conn.execute(
+        "INSERT INTO settings_kv(key, value) VALUES(?1, ?2)          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (AUDIO_RATE_KEY, snap_audio_rate(v).to_string()),
+    )
+    .is_ok()
     }
 
     /// Recompute the M-I21 grouping flags over the held window:
@@ -1061,6 +1320,19 @@ impl MessageState {
             ROLE_ORDER_STATUS => Cell::Text(r.order_status.clone()),
             ROLE_DAY_BREAK => Cell::Bool(r.day_break),
             ROLE_GROUP_BEGIN => Cell::Bool(r.group_begin),
+            ROLE_SERVER_ACK => Cell::Bool(r.status == "server_ack"),
+            ROLE_PLAYED => Cell::Bool(r.status == "played"),
+            ROLE_TICK_ICON => Cell::Text(tick_icon(&r.status).to_string()),
+            ROLE_TICK_LABEL => Cell::Text(tick_label(&r.status).to_string()),
+            ROLE_MEDIA_STATE => Cell::Text(
+                media_state_for(
+                    &r.status,
+                    r.media_id.as_deref().is_some_and(|m| !m.is_empty()),
+                    r.media_url.is_empty(),
+                )
+                .to_string(),
+            ),
+            ROLE_PINNED => Cell::Bool(r.pinned),
             _ => Cell::Text(String::new()),
         }
     }
@@ -1205,6 +1477,145 @@ pub fn fetch_order_command(chat: &str, msg_id: &str) -> Option<Command> {
         chat: chat.to_string(),
         msg_id: msg_id.to_string(),
     })
+}
+
+/// T39: pin/unpin one message.
+pub fn pin_command(chat: &str, target_id: &str, pinned: bool) -> Command {
+    Command::PinMessage {
+        chat: chat.to_string(),
+        target_id: target_id.to_string(),
+        pinned,
+    }
+}
+
+/// T39/W5: cast a poll vote.
+pub fn vote_poll_command(chat: &str, poll_id: &str, option: &str) -> Command {
+    Command::VotePoll {
+        chat: chat.to_string(),
+        poll_id: poll_id.to_string(),
+        option: option.to_string(),
+    }
+}
+
+/// T39/W5: RSVP (`extra_guests < 0` sends none).
+pub fn respond_event_command(
+    chat: &str,
+    event_id: &str,
+    response: &str,
+    extra_guests: i32,
+) -> Command {
+    Command::RespondEvent {
+        chat: chat.to_string(),
+        event_id: event_id.to_string(),
+        response: response.to_string(),
+        extra_guests: (extra_guests >= 0).then_some(extra_guests),
+    }
+}
+
+/// T39/W5: create a poll from comma-separated options.
+pub fn create_poll_command(
+    chat: &str,
+    question: &str,
+    options_csv: &str,
+    selectable_count: u32,
+) -> Option<Command> {
+    let options: Vec<String> = options_csv
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!chat.trim().is_empty() && !question.trim().is_empty() && options.len() >= 2).then(|| {
+        Command::CreatePoll {
+            chat: chat.to_string(),
+            question: question.trim().to_string(),
+            options,
+            selectable_count: selectable_count.max(1),
+        }
+    })
+}
+
+/// T39/W5: create an event (0 ms/coords = unset).
+#[allow(clippy::too_many_arguments)]
+pub fn create_event_command(
+    chat: &str,
+    name: &str,
+    description: &str,
+    start_ms: i64,
+    end_ms: i64,
+    location_name: &str,
+    join_link: &str,
+    lat: Option<f64>,
+    lng: Option<f64>,
+    scheduled_call: bool,
+    extra_guests_allowed: bool,
+) -> Option<Command> {
+    (!chat.trim().is_empty() && !name.trim().is_empty()).then(|| Command::CreateEvent {
+        chat: chat.to_string(),
+        name: name.trim().to_string(),
+        description: (!description.is_empty()).then(|| description.to_string()),
+        start_ms: (start_ms > 0).then_some(start_ms),
+        end_ms: (end_ms > 0).then_some(end_ms),
+        location_name: (!location_name.is_empty()).then_some(location_name.to_string()),
+        join_link: (!join_link.is_empty()).then_some(join_link.to_string()),
+        lat,
+        lng,
+        scheduled_call: Some(scheduled_call),
+        extra_guests_allowed: Some(extra_guests_allowed),
+    })
+}
+
+/// T39/W5: send a static location (non-finite coords refused).
+pub fn send_location_command(
+    chat: &str,
+    lat: f64,
+    lng: f64,
+    name: &str,
+    address: &str,
+) -> Option<Command> {
+    (!chat.trim().is_empty() && lat.is_finite() && lng.is_finite()).then(|| Command::SendLocation {
+        req_id: next_req_id(),
+        chat: chat.to_string(),
+        lat,
+        lng,
+        name: name.to_string(),
+        address: address.to_string(),
+    })
+}
+
+/// T39: ids in `chat` matching `query` (FTS search scoped to the chat).
+pub fn search_in_chat(conn: &Connection, chat: &str, query: &str) -> Vec<String> {
+    let canon = chats::resolve_canonical(conn, chat);
+    messages::search_messages(conn, query)
+        .into_iter()
+        .filter(|r| r.chat == canon)
+        .map(|r| r.id)
+        .collect()
+}
+
+/// T39: view-once payload JSON for the viewer, read WITHOUT consuming
+/// the row (the consume lands when the viewer closes). `None` once the
+/// row was opened (body/media cleared) or is not view-once.
+pub fn view_once_payload_json(conn: &Connection, chat: &str, msg_id: &str) -> Option<String> {
+    let canon = chats::resolve_canonical(conn, chat);
+    let row = messages::message_by_id_canon(conn, &canon, msg_id)?;
+    if !row.view_once {
+        return None;
+    }
+    let media_id = row.media_id.clone().unwrap_or_default();
+    if row.body.is_empty() && media_id.is_empty() {
+        return None;
+    }
+    let v = MessageView::enrich(conn, &row);
+    Some(
+        serde_json::json!({
+            "id": row.id,
+            "kind": row.kind,
+            "mediaId": media_id,
+            "mediaUrl": v.media_url,
+            "body": row.body,
+        })
+        .to_string(),
+    )
 }
 
 /// Decode a QML `file://` URL to a local path (M-C1): percent-decoded,
@@ -1510,7 +1921,77 @@ pub mod qobject {
         ) -> bool;
         #[qinvokable]
         #[cxx_name = "openViewOnce"]
-        fn open_view_once(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
+        fn open_view_once(
+            self: Pin<&mut MessageModel>,
+            chat_jid: &QString,
+            msg_id: &QString,
+        ) -> QString;
+        #[qinvokable]
+        #[cxx_name = "consumeViewOnce"]
+        fn consume_view_once(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "pinMessage"]
+        fn pin_message(
+            self: &MessageModel,
+            chat_jid: &QString,
+            target_id: &QString,
+            pinned: bool,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "votePoll"]
+        fn vote_poll(
+            self: &MessageModel,
+            chat_jid: &QString,
+            poll_id: &QString,
+            option: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "respondEvent"]
+        fn respond_event(
+            self: &MessageModel,
+            chat_jid: &QString,
+            event_id: &QString,
+            response: &QString,
+            extra_guests: i32,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "createPoll"]
+        fn create_poll(
+            self: &MessageModel,
+            chat_jid: &QString,
+            question: &QString,
+            options_csv: &QString,
+            selectable_count: i32,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "sendLocation"]
+        fn send_location(
+            self: &MessageModel,
+            chat_jid: &QString,
+            lat: f64,
+            lng: f64,
+            name: &QString,
+            address: &QString,
+        ) -> bool;
+        #[qinvokable]
+        #[cxx_name = "playAudio"]
+        fn play_audio(self: Pin<&mut MessageModel>, media_id: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "pauseAudio"]
+        fn pause_audio(self: Pin<&mut MessageModel>, media_id: &QString);
+        #[qinvokable]
+        #[cxx_name = "setAudioRate"]
+        fn set_audio_rate(self: Pin<&mut MessageModel>, percent: i32);
+        #[qinvokable]
+        #[cxx_name = "searchInChat"]
+        fn search_in_chat(
+            self: Pin<&mut MessageModel>,
+            chat_jid: &QString,
+            query: &QString,
+        ) -> QString;
+        #[qinvokable]
+        #[cxx_name = "jumpToId"]
+        fn jump_to_id(self: Pin<&mut MessageModel>, msg_id: &QString) -> i32;
         #[qinvokable]
         #[cxx_name = "retryMessage"]
         fn retry_message(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
@@ -2215,11 +2696,147 @@ impl qobject::MessageModel {
         }
     }
 
-    fn open_view_once(&self, chat_jid: &QString, msg_id: &QString) -> bool {
+    fn open_view_once(mut self: Pin<&mut Self>, chat_jid: &QString, msg_id: &QString) -> QString {
+        // T39: expose the payload BEFORE consuming; the consume lands
+        // in `consumeViewOnce` when the viewer closes.
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::default();
+        };
+        // SAFETY: same cached-handle contract as other invokables.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(
+            view_once_payload_json(conn, &chat_jid.to_string(), &msg_id.to_string())
+                .unwrap_or_default()
+                .as_str(),
+        )
+    }
+
+    fn consume_view_once(&self, chat_jid: &QString, msg_id: &QString) -> bool {
         match open_view_once_command(&chat_jid.to_string(), &msg_id.to_string()) {
             Some(cmd) => send_or_report(hub(), cmd),
             None => report_send_failed(hub()),
         }
+    }
+
+    fn pin_message(&self, chat_jid: &QString, target_id: &QString, pinned: bool) -> bool {
+        send_or_report(
+            hub(),
+            pin_command(&chat_jid.to_string(), &target_id.to_string(), pinned),
+        )
+    }
+
+    fn vote_poll(&self, chat_jid: &QString, poll_id: &QString, option: &QString) -> bool {
+        send_or_report(
+            hub(),
+            vote_poll_command(
+                &chat_jid.to_string(),
+                &poll_id.to_string(),
+                &option.to_string(),
+            ),
+        )
+    }
+
+    fn respond_event(
+        &self,
+        chat_jid: &QString,
+        event_id: &QString,
+        response: &QString,
+        extra_guests: i32,
+    ) -> bool {
+        send_or_report(
+            hub(),
+            respond_event_command(
+                &chat_jid.to_string(),
+                &event_id.to_string(),
+                &response.to_string(),
+                extra_guests,
+            ),
+        )
+    }
+
+    fn create_poll(
+        &self,
+        chat_jid: &QString,
+        question: &QString,
+        options_csv: &QString,
+        selectable_count: i32,
+    ) -> bool {
+        match create_poll_command(
+            &chat_jid.to_string(),
+            &question.to_string(),
+            &options_csv.to_string(),
+            selectable_count.max(0) as u32,
+        ) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
+    }
+
+    fn send_location(
+        &self,
+        chat_jid: &QString,
+        lat: f64,
+        lng: f64,
+        name: &QString,
+        address: &QString,
+    ) -> bool {
+        match send_location_command(
+            &chat_jid.to_string(),
+            lat,
+            lng,
+            &name.to_string(),
+            &address.to_string(),
+        ) {
+            Some(cmd) => send_or_report(hub(), cmd),
+            None => report_send_failed(hub()),
+        }
+    }
+
+    fn play_audio(mut self: Pin<&mut Self>, media_id: &QString) -> QString {
+        let prev = self
+            .as_mut()
+            .rust_mut()
+            .state
+            .play_audio(&media_id.to_string());
+        QString::from(prev.unwrap_or_default().as_str())
+    }
+
+    fn pause_audio(mut self: Pin<&mut Self>, media_id: &QString) {
+        self.as_mut()
+            .rust_mut()
+            .state
+            .stop_audio(&media_id.to_string());
+    }
+
+    fn set_audio_rate(mut self: Pin<&mut Self>, percent: i32) {
+        self.as_mut().rust_mut().state.set_audio_rate(percent);
+        self.as_mut().flush_backlog();
+        if let Some(ptr) = self.as_mut().db_ptr() {
+            // SAFETY: same cached-handle contract as other invokables.
+            let conn: &Connection = unsafe { &*ptr };
+            let _ = store_audio_rate_percent(conn, percent);
+        }
+    }
+
+    fn search_in_chat(mut self: Pin<&mut Self>, chat_jid: &QString, query: &QString) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        // SAFETY: same cached-handle contract as other invokables.
+        let conn: &Connection = unsafe { &*ptr };
+        let ids = search_in_chat(conn, &chat_jid.to_string(), &query.to_string());
+        QString::from(serde_json::json!(ids).to_string().as_str())
+    }
+
+    fn jump_to_id(mut self: Pin<&mut Self>, msg_id: &QString) -> i32 {
+        self.as_mut()
+            .rust_mut()
+            .state
+            .jump_to_id(&msg_id.to_string())
+            .map(|i| i32::try_from(i).unwrap_or(i32::MAX))
+            .unwrap_or(-1)
     }
 
     fn retry_message(&self, chat_jid: &QString, msg_id: &QString) -> bool {
@@ -2275,6 +2892,12 @@ impl qobject::MessageModel {
         h.insert(ROLE_ORDER_STATUS, QByteArray::from("orderStatus"));
         h.insert(ROLE_DAY_BREAK, QByteArray::from("dayBreak"));
         h.insert(ROLE_GROUP_BEGIN, QByteArray::from("groupBegin"));
+        h.insert(ROLE_SERVER_ACK, QByteArray::from("serverAck"));
+        h.insert(ROLE_PLAYED, QByteArray::from("played"));
+        h.insert(ROLE_TICK_ICON, QByteArray::from("tickIcon"));
+        h.insert(ROLE_TICK_LABEL, QByteArray::from("tickLabel"));
+        h.insert(ROLE_MEDIA_STATE, QByteArray::from("mediaState"));
+        h.insert(ROLE_PINNED, QByteArray::from("pinned"));
         h
     }
 }
@@ -3919,5 +4542,178 @@ mod tests {
         assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_encode(&[0xff, 0xd8, 0x01]), "/9gB");
+    }
+    #[test]
+    fn t39_tick_roles_separate_ack_and_played() {
+        assert_eq!(tick_label("sent"), "Sent");
+        assert_eq!(tick_label("server_ack"), "Received by server");
+        assert_eq!(tick_label("played"), "Listened");
+        assert_eq!(tick_label("read"), "Read");
+        assert_ne!(tick_icon("sent"), tick_icon("server_ack"));
+        assert_eq!(tick_icon("played"), "blue-double");
+        assert_ne!(tick_label("read"), tick_label("played"));
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        for (id, status) in [("a", "sent"), ("b", "server_ack"), ("c", "played")] {
+            let mut r = msg(id, 1);
+            r.status = status.into();
+            r.from_me = true;
+            assert!(messages::upsert_message(&conn, &r));
+        }
+        let s = open_with(&conn, 0);
+        // newest-first by ts tie: insertion order reversed by page query;
+        // find rows by id instead of assuming positions.
+        let idx = |id: &str| s.rows().iter().position(|r| r.id == id).unwrap();
+        assert!(matches!(
+            s.cell(idx("b"), ROLE_SERVER_ACK),
+            Cell::Bool(true)
+        ));
+        assert!(matches!(
+            s.cell(idx("a"), ROLE_SERVER_ACK),
+            Cell::Bool(false)
+        ));
+        assert!(matches!(s.cell(idx("c"), ROLE_PLAYED), Cell::Bool(true)));
+        assert!(matches!(s.cell(idx("c"), ROLE_TICK_LABEL), Cell::Text(ref v) if v == "Listened"));
+        assert_eq!(media_state_for("failed", true, false), "failed");
+        assert_eq!(media_state_for("sent", true, true), "missing");
+        assert_eq!(media_state_for("sent", true, false), "ready");
+        assert_eq!(media_state_for("sent", false, true), "");
+    }
+
+    #[test]
+    fn t39_single_player_and_persisted_rate() {
+        let mut s = MessageState::new();
+        assert_eq!(s.play_audio("m1").as_deref(), None);
+        assert_eq!(s.play_audio("m2").as_deref(), Some("m1"));
+        assert_eq!(s.playing_id(), Some("m2"));
+        s.stop_audio("m2");
+        assert_eq!(s.playing_id(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert_eq!(load_audio_rate_percent(&conn), 100);
+        assert!(store_audio_rate_percent(&conn, 137));
+        assert_eq!(load_audio_rate_percent(&conn), 125);
+        assert!(store_audio_rate_percent(&conn, 999));
+        assert_eq!(load_audio_rate_percent(&conn), 200);
+    }
+
+    #[test]
+    fn t39_pin_search_jump_and_view_once_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::chats::upsert_chat(
+            &conn,
+            &crate::store::chats::ChatRow {
+                jid: CHAT.into(),
+                ..Default::default()
+            },
+        );
+        let mut hello = msg("h1", 5);
+        hello.body = "hello needle world".into();
+        assert!(messages::upsert_message(&conn, &hello));
+        let mut vo = msg("vo1", 6);
+        vo.kind = "image".into();
+        vo.view_once = true;
+        vo.media_id = Some("media-vo".into());
+        vo.body = String::new();
+        assert!(messages::upsert_message(&conn, &vo));
+        // Pin: command shape + role after the store write.
+        assert_eq!(
+            pin_command(CHAT, "h1", true),
+            Command::PinMessage {
+                chat: CHAT.to_string(),
+                target_id: "h1".to_string(),
+                pinned: true,
+            }
+        );
+        assert!(messages::set_message_pinned(&conn, CHAT, "h1", true, 100));
+        let s = open_with(&conn, 0);
+        let idx = s.rows().iter().position(|r| r.id == "h1").unwrap();
+        assert!(matches!(s.cell(idx, ROLE_PINNED), Cell::Bool(true)));
+        assert_eq!(s.jump_to_id("h1"), Some(idx));
+        assert_eq!(s.jump_to_id("nope"), None);
+        let hits = search_in_chat(&conn, CHAT, "needle");
+        assert_eq!(hits, ["h1"]);
+        // View-once: payload exposed WITHOUT consuming; row intact.
+        let payload = view_once_payload_json(&conn, CHAT, "vo1").expect("payload");
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["mediaId"], "media-vo");
+        assert_eq!(v["kind"], "image");
+        assert!(
+            messages::message_by_id(&conn, CHAT, "vo1")
+                .unwrap()
+                .media_id
+                .is_some()
+        );
+        // After consume: no payload (opened state).
+        assert!(messages::consume_view_once(&conn, CHAT, "vo1").is_some());
+        assert!(view_once_payload_json(&conn, CHAT, "vo1").is_none());
+    }
+
+    #[test]
+    fn t39_rich_data_carries_own_vote_and_w5_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::chats::upsert_chat(
+            &conn,
+            &crate::store::chats::ChatRow {
+                jid: CHAT.into(),
+                ..Default::default()
+            },
+        );
+        conn.execute("INSERT INTO account(id, pn) VALUES ('acc', 'me')", [])
+            .unwrap();
+        let mut poll = msg("poll1", 7);
+        poll.kind = "poll".into();
+        poll.body = "Lunch?".into();
+        poll.content_blob = Some(crate::backend::structured::poll_blob_with_secret(
+            &["Pizza".to_string(), "Burger".to_string()],
+            &[7u8; 32],
+        ));
+        assert!(messages::upsert_message(&conn, &poll));
+        messages::record_poll_vote(
+            &conn,
+            CHAT,
+            "poll1",
+            "me@s.whatsapp.net",
+            &crate::backend::structured::option_hash_hex("Pizza"),
+            9,
+        );
+        let s = open_with(&conn, 0);
+        let idx = s.rows().iter().position(|r| r.id == "poll1").unwrap();
+        let rich = s.cell(idx, ROLE_RICH_DATA);
+        let Cell::Text(json) = rich else {
+            panic!("rich")
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["myVote"], serde_json::json!([0]));
+        // W5 command builders (vote/RSVP/create/location).
+        assert_eq!(
+            vote_poll_command(CHAT, "poll1", "Pizza"),
+            Command::VotePoll {
+                chat: CHAT.to_string(),
+                poll_id: "poll1".to_string(),
+                option: "Pizza".to_string(),
+            }
+        );
+        assert_eq!(
+            respond_event_command(CHAT, "ev1", "going", 2),
+            Command::RespondEvent {
+                chat: CHAT.to_string(),
+                event_id: "ev1".to_string(),
+                response: "going".to_string(),
+                extra_guests: Some(2),
+            }
+        );
+        assert!(matches!(
+            create_poll_command(CHAT, "Q?", "A,B", 1),
+            Some(Command::CreatePoll { .. })
+        ));
+        assert!(matches!(
+            send_location_command(CHAT, 1.5, 2.5, "Place", ""),
+            Some(Command::SendLocation { .. })
+        ));
+        let ev = create_event_command(CHAT, "Party", "", 0, 0, "", "", None, None, false, true);
+        assert!(matches!(ev, Some(Command::CreateEvent { .. })));
     }
 }

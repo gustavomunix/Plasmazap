@@ -715,6 +715,21 @@ impl LinkDriver for WaLink {
                         .map_err(|e| e.to_string())
                 }
             }
+            MsgOp::Pin { pinned } => {
+                if pinned {
+                    client
+                        .pin_message(&target, whatsapp_rust::PinDuration::Days30)
+                        .await
+                        .map(|_| None)
+                        .map_err(|e| e.to_string())
+                } else {
+                    client
+                        .unpin_message(&target)
+                        .await
+                        .map(|_| None)
+                        .map_err(|e| e.to_string())
+                }
+            }
             MsgOp::Star { starred } => {
                 let actions = client.chat_actions();
                 let out = if starred {

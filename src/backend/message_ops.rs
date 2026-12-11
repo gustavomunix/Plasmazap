@@ -41,6 +41,8 @@ pub enum MsgOp {
     Forward { to_chat: String },
     /// Star (`true`) or unstar the target.
     Star { starred: bool },
+    /// Pin (`true`) or unpin the target (T39).
+    Pin { pinned: bool },
 }
 
 /// CDN coordinates for a media forward (T22): the live session relays
@@ -299,6 +301,9 @@ fn apply_store(
             )
         }
         MsgOp::Star { starred } => messages::set_starred(conn, &call.chat, &call.msg_id, *starred),
+        MsgOp::Pin { pinned } => {
+            messages::set_message_pinned(conn, &call.chat, &call.msg_id, *pinned, now)
+        }
     }
 }
 
@@ -702,6 +707,40 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             assert!(crate::store::messages::starred_messages(&conn, 10).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn t39_pin_then_unpin_moves_store_column() {
+        let (_dir, db) = open_db();
+        {
+            let conn = db.lock().unwrap();
+            seed_msg(&conn, "c@s.whatsapp.net", "m1", "pin me", false);
+        }
+        let link = Arc::new(FakeOps::default());
+        let (deps, _) = deps(&db, link);
+        execute(&deps, "c@s.whatsapp.net", "m1", MsgOp::Pin { pinned: true })
+            .await
+            .unwrap();
+        {
+            let conn = db.lock().unwrap();
+            let pinned = crate::store::messages::pinned_messages(&conn, 10, 1_700_000_000);
+            assert_eq!(
+                pinned.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                ["m1"]
+            );
+        }
+        execute(
+            &deps,
+            "c@s.whatsapp.net",
+            "m1",
+            MsgOp::Pin { pinned: false },
+        )
+        .await
+        .unwrap();
+        {
+            let conn = db.lock().unwrap();
+            assert!(crate::store::messages::pinned_messages(&conn, 10, 1_700_000_000).is_empty());
         }
     }
 

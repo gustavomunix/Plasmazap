@@ -690,6 +690,79 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::Receiver<Command>) {
                         .run_msg_op(chat, target_id, MsgOp::Star { starred })
                         .await;
                 }
+                Some(Command::PinMessage {
+                    chat,
+                    target_id,
+                    pinned,
+                }) => {
+                    actor.run_msg_op(chat, target_id, MsgOp::Pin { pinned }).await;
+                }
+                Some(Command::VotePoll {
+                    chat,
+                    poll_id,
+                    option,
+                }) => {
+                    actor.run_structured_vote(chat, poll_id, option).await;
+                }
+                Some(Command::RespondEvent {
+                    chat,
+                    event_id,
+                    response,
+                    extra_guests,
+                }) => {
+                    actor
+                        .run_structured_rsvp(chat, event_id, response, extra_guests)
+                        .await;
+                }
+                Some(Command::CreatePoll {
+                    chat,
+                    question,
+                    options,
+                    selectable_count,
+                }) => {
+                    actor
+                        .run_structured_create_poll(chat, question, options, selectable_count)
+                        .await;
+                }
+                Some(Command::CreateEvent {
+                    chat,
+                    name,
+                    description,
+                    start_ms,
+                    end_ms,
+                    location_name,
+                    join_link,
+                    lat,
+                    lng,
+                    scheduled_call,
+                    extra_guests_allowed,
+                }) => {
+                    actor
+                        .run_structured_create_event(
+                            chat,
+                            name,
+                            description,
+                            start_ms,
+                            end_ms,
+                            location_name,
+                            join_link,
+                            lat,
+                            lng,
+                            scheduled_call,
+                            extra_guests_allowed,
+                        )
+                        .await;
+                }
+                Some(Command::SendLocation {
+                    req_id,
+                    chat,
+                    lat,
+                    lng,
+                    name,
+                    address,
+                }) => {
+                    actor.run_send_location(req_id, chat, lat, lng, name, address).await;
+                }
                 Some(Command::CreateGroup { subject, participants }) => {
                     actor.run_create_group(subject, participants).await;
                 }
@@ -2694,6 +2767,156 @@ impl Actor {
     /// failures surface as explicit `Link` errors, never silently.
     /// `own_id` is our JID for locally-recorded reactions/forwards (empty
     /// when the account has no phone number yet).
+    /// T39/W5 structured deps (vote/RSVP/create) over the live link.
+    fn structured_deps(&self) -> Option<super::structured::StructuredDeps> {
+        let db = self.db.clone()?;
+        let own_id = self
+            .active_entry()
+            .and_then(|a| a.pn.clone())
+            .map(|pn| format!("{pn}@s.whatsapp.net"))
+            .unwrap_or_default();
+        Some(super::structured::StructuredDeps {
+            db,
+            link: self.deps.link.clone(),
+            own_id,
+        })
+    }
+
+    async fn run_structured_vote(&self, chat: String, poll_id: String, option: String) {
+        let Some(deps) = self.structured_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        match super::structured::vote_poll(&deps, &chat, &poll_id, &option).await {
+            Ok(()) => self.emit(DomainEvent::Delta(ModelDelta::MessageChanged {
+                chat,
+                msg_id: poll_id,
+            })),
+            Err(e) => self.error(ErrorCode::Link, e),
+        }
+    }
+
+    async fn run_structured_rsvp(
+        &self,
+        chat: String,
+        event_id: String,
+        response: String,
+        extra_guests: Option<i32>,
+    ) {
+        let Some(deps) = self.structured_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        match super::structured::respond_event(&deps, &chat, &event_id, &response, extra_guests)
+            .await
+        {
+            Ok(()) => self.emit(DomainEvent::Delta(ModelDelta::MessageChanged {
+                chat,
+                msg_id: event_id,
+            })),
+            Err(e) => self.error(ErrorCode::Link, e),
+        }
+    }
+
+    async fn run_structured_create_poll(
+        &self,
+        chat: String,
+        question: String,
+        options: Vec<String>,
+        selectable_count: u32,
+    ) {
+        let Some(deps) = self.structured_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let draft = super::structured::PollDraft {
+            question,
+            options,
+            selectable_count,
+        };
+        match super::structured::create_poll(&deps, &chat, &draft).await {
+            Ok(_) => {
+                self.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                    chat: chat.clone(),
+                    rows: 1,
+                }));
+                self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid: chat }));
+            }
+            Err(e) => self.error(ErrorCode::Link, e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_structured_create_event(
+        &self,
+        chat: String,
+        name: String,
+        description: Option<String>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        location_name: Option<String>,
+        join_link: Option<String>,
+        lat: Option<f64>,
+        lng: Option<f64>,
+        scheduled_call: Option<bool>,
+        extra_guests_allowed: Option<bool>,
+    ) {
+        let Some(deps) = self.structured_deps() else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let draft = super::structured::EventDraft {
+            name,
+            description,
+            start_ms,
+            end_ms,
+            location_name,
+            join_link,
+            lat,
+            lng,
+            scheduled_call,
+            extra_guests_allowed,
+        };
+        match super::structured::create_event(&deps, &chat, &draft).await {
+            Ok(_) => {
+                self.emit(DomainEvent::Delta(ModelDelta::MessagesInserted {
+                    chat: chat.clone(),
+                    rows: 1,
+                }));
+                self.emit(DomainEvent::Delta(ModelDelta::ChatUpserted { jid: chat }));
+            }
+            Err(e) => self.error(ErrorCode::Link, e),
+        }
+    }
+
+    async fn run_send_location(
+        &self,
+        req_id: u64,
+        chat: String,
+        lat: f64,
+        lng: f64,
+        name: String,
+        address: String,
+    ) {
+        let Some(deps) = self.send_deps().await else {
+            self.error(ErrorCode::Storage, "no active database");
+            return;
+        };
+        let loc = super::structured::LocationBlob {
+            lat,
+            lng,
+            name: (!name.is_empty()).then_some(name),
+            address: (!address.is_empty()).then_some(address),
+        };
+        if let Err(e) = super::send::send_location(&deps, req_id, &chat, &loc).await {
+            let code = match &e {
+                super::send::SendError::Storage(_) => ErrorCode::Storage,
+                _ => ErrorCode::Link,
+            };
+            self.error(code, e.to_string());
+        }
+    }
+
     async fn run_msg_op(&self, chat: String, target_id: String, op: MsgOp) {
         let Some(db) = self.db.clone() else {
             self.error(ErrorCode::Storage, "no active database");
