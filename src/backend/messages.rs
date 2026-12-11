@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Commands (bridge → backend) and domain events (backend → bridge), plus the hub joining them.
 
+use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
@@ -431,6 +432,139 @@ pub struct ReceivedMessage {
     pub op: ReceivedOp,
 }
 
+/// How long a typing/recording notice is trusted without renewal (W2/T10,
+/// D10): clients re-send while composing, so the TTL only has to outlive
+/// the gap between notices — a missing `paused` can never wedge the UI.
+pub const TYPING_TTL_SECS: i64 = 10;
+
+/// What a peer is composing (W2/T10, D10). Recording is its own kind: it
+/// must never be flattened into text typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TypingKind {
+    #[default]
+    Text,
+    Audio,
+}
+
+impl TypingKind {
+    /// Verb for one participant (`"typing"` / `"recording audio"`).
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Text => "typing",
+            Self::Audio => "recording audio",
+        }
+    }
+}
+
+/// The single typing/presence shape every consumer reads (W2/T10, D10):
+/// chat + sender + display name + kind + expiry (epoch seconds). The list,
+/// timeline and notifier all consume this one struct — no parallel shapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypingState {
+    pub chat: String,
+    pub sender: String,
+    pub name: String,
+    pub kind: TypingKind,
+    pub expires: i64,
+}
+
+impl TypingState {
+    /// A fresh notice at `now` (epoch seconds), expiring one TTL later.
+    pub fn new(
+        chat: impl Into<String>,
+        sender: impl Into<String>,
+        name: impl Into<String>,
+        kind: TypingKind,
+        now: i64,
+    ) -> Self {
+        Self {
+            chat: chat.into(),
+            sender: sender.into(),
+            name: name.into(),
+            kind,
+            expires: now + TYPING_TTL_SECS,
+        }
+    }
+
+    /// Whether the notice is still trusted at `now`.
+    pub fn is_live(&self, now: i64) -> bool {
+        self.expires > now
+    }
+}
+
+/// Live typing state for every chat (W2/T10, WN `PresenceRegistry`): keyed
+/// by `(chat, sender)` so a renewed notice replaces — never duplicates —
+/// the sender, and every read filters by deadline. Owned by the front
+/// end; never persisted.
+#[derive(Debug, Default)]
+pub struct TypingRegistry {
+    states: HashMap<(String, String), TypingState>,
+}
+
+impl TypingRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record (or renew) `sender` composing `kind` in `chat` at `now`.
+    pub fn record(
+        &mut self,
+        chat: &str,
+        sender: &str,
+        name: &str,
+        kind: TypingKind,
+        now: i64,
+    ) -> TypingState {
+        let state = TypingState::new(chat, sender, name, kind, now);
+        self.states
+            .insert((chat.to_string(), sender.to_string()), state.clone());
+        state
+    }
+
+    /// Store an already-built state (e.g. one carried by an event).
+    pub fn apply(&mut self, state: TypingState) {
+        self.states
+            .insert((state.chat.clone(), state.sender.clone()), state);
+    }
+
+    /// Forget `sender` in `chat` (explicit `paused`); `true` when present.
+    pub fn clear(&mut self, chat: &str, sender: &str) -> bool {
+        self.states.remove(&(chat.to_string(), sender.to_string())).is_some()
+    }
+
+    /// A message from `sender` in `chat` landed: composing ends more
+    /// reliably here than via a later `paused`. `true` when present.
+    pub fn clear_on_message(&mut self, chat: &str, sender: &str) -> bool {
+        self.clear(chat, sender)
+    }
+
+    /// Drop expired entries at `now`; `true` when anything was removed so
+    /// the caller can redraw.
+    pub fn prune(&mut self, now: i64) -> bool {
+        let before = self.states.len();
+        self.states.retain(|_, state| state.is_live(now));
+        self.states.len() != before
+    }
+
+    /// Who is composing in `chat` right now, sorted by name (stable order
+    /// for re-renders). Expired entries are filtered, never returned.
+    pub fn active(&self, chat: &str, now: i64) -> Vec<TypingState> {
+        let mut live: Vec<TypingState> = self
+            .states
+            .values()
+            .filter(|state| state.chat == chat && state.is_live(now))
+            .cloned()
+            .collect();
+        live.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.sender.cmp(&b.sender)));
+        live
+    }
+
+    /// Whether anyone is still within their deadline at `now`.
+    pub fn has_typing(&self, now: i64) -> bool {
+        self.states.values().any(|state| state.is_live(now))
+    }
+}
+
 /// One system timeline row, translated to plain data (Task 21): the stable
 /// id plus the rendered body for one group notification.
 #[derive(Debug, Clone, PartialEq)]
@@ -617,10 +751,15 @@ pub enum DomainEvent {
     PresenceChanged {
         jid: String,
         online: bool,
+        /// Last-seen epoch seconds when the peer shares it (W2/T10).
+        last_seen: Option<i64>,
     },
+    /// Chat composing state (W2/T10, D10): `Some` carries the one
+    /// [`TypingState`] shape (text vs audio kept distinct, TTL inside);
+    /// `None` is the explicit paused/cleared signal.
     ChatPresenceChanged {
         chat: String,
-        typing: bool,
+        state: Option<TypingState>,
     },
     /// App-state contact action: the name fields come from
     /// `wa::ContactAction` (`fullName`/`firstName` plus the `lidJid`/`pnJid`
@@ -802,6 +941,37 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.alive
         }
+    }
+
+    #[test]
+    fn typing_state_expires_after_ttl_without_paused() {
+        let mut registry = TypingRegistry::new();
+        registry.record("c@g.us", "a@s.whatsapp.net", "Ann", TypingKind::Text, 1_000);
+        assert_eq!(registry.active("c@g.us", 1_009).len(), 1);
+        // No `paused` ever arrives: the deadline alone drops the entry.
+        assert!(registry.active("c@g.us", 1_011).is_empty());
+        assert!(registry.prune(1_011));
+        assert!(registry.active("c@g.us", 1_011).is_empty());
+    }
+
+    #[test]
+    fn typing_renewal_extends_and_message_clears_sender() {
+        let mut registry = TypingRegistry::new();
+        registry.record("c@g.us", "a@s.whatsapp.net", "Ann", TypingKind::Audio, 1_000);
+        registry.record("c@g.us", "b@s.whatsapp.net", "Bob", TypingKind::Text, 1_000);
+        // A second notice from Ann renews her deadline (and her kind).
+        registry.record("c@g.us", "a@s.whatsapp.net", "Ann", TypingKind::Text, 1_005);
+        let live = registry.active("c@g.us", 1_014);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].sender, "a@s.whatsapp.net");
+        assert_eq!(live[0].kind, TypingKind::Text);
+        // Ann's message lands: her composing state clears, Bob's is gone by TTL.
+        registry.record("c@g.us", "b@s.whatsapp.net", "Bob", TypingKind::Text, 1_006);
+        assert!(registry.clear_on_message("c@g.us", "a@s.whatsapp.net"));
+        let live = registry.active("c@g.us", 1_006);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].sender, "b@s.whatsapp.net");
+        assert!(!registry.clear_on_message("c@g.us", "a@s.whatsapp.net"));
     }
 
     #[test]

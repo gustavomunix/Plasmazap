@@ -1747,12 +1747,15 @@ impl qobject::MessageModel {
                     self.as_mut().emit_data_changed(first, last);
                 }
             }
-            DomainEvent::ChatPresenceChanged { chat, typing } => {
+            DomainEvent::ChatPresenceChanged { chat, state } => {
                 if *chat != open {
                     return;
                 }
-                self.as_mut().rust_mut().state.set_typing(*typing);
-                self.as_mut().set_peer_typing(*typing);
+                // W2/T10 mechanical adaptation: the bridge bool reads the
+                // unified state's presence; text-vs-audio lives in the state.
+                let typing = state.is_some();
+                self.as_mut().rust_mut().state.set_typing(typing);
+                self.as_mut().set_peer_typing(typing);
             }
             _ => {}
         }

@@ -39,11 +39,12 @@ use super::messages::{Command, DomainEvent, ErrorCode, EventSink, ModelDelta, hu
 fn clear_local_presence(jid: &str) {
     hub().emit(DomainEvent::ChatPresenceChanged {
         chat: jid.to_string(),
-        typing: false,
+        state: None,
     });
     hub().emit(DomainEvent::PresenceChanged {
         jid: jid.to_string(),
         online: false,
+        last_seen: None,
     });
 }
 
@@ -322,7 +323,7 @@ mod tests {
             .filter(|ev| {
                 matches!(
                     ev,
-                    DomainEvent::ChatPresenceChanged { chat, typing: false }
+                    DomainEvent::ChatPresenceChanged { chat, state: None }
                         if chat == jid
                 )
             })

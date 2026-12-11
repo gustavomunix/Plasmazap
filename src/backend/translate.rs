@@ -14,7 +14,7 @@ use super::ReceivedOp;
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus};
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use super::{DomainEvent, ReceiptMark, ReceivedMessage};
+use super::{DomainEvent, ReceiptMark, ReceivedMessage, TypingKind, TypingState};
 use crate::backend::structured as rich;
 use crate::store::chats::ChatRow;
 use crate::store::messages::MessageRow;
@@ -775,13 +775,42 @@ fn presence_to_domain(p: &PresenceUpdate) -> DomainEvent {
     DomainEvent::PresenceChanged {
         jid: p.from.to_string(),
         online: p.status == PresenceStatus::Available,
+        last_seen: p.last_seen.map(|t| t.as_secs()),
     }
+}
+
+/// Wall-clock epoch seconds for composing deadlines built from live events.
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Composing state for one chat-presence notice at `now` (W2/T10, D10):
+/// `Typing` and `RecordingAudio` stay distinct kinds; `Idle` (paused)
+/// clears. The display name falls back to the sender's user part — the
+/// notice itself carries no push name.
+pub fn chat_presence_state_at(c: &ChatPresenceUpdate, now: i64) -> Option<TypingState> {
+    let kind = match c.state {
+        ChatActivity::Typing => TypingKind::Text,
+        ChatActivity::RecordingAudio => TypingKind::Audio,
+        ChatActivity::Idle => return None,
+        _ => return None,
+    };
+    Some(TypingState::new(
+        c.source.chat.to_string(),
+        c.source.sender.to_string(),
+        c.source.sender.user.to_string(),
+        kind,
+        now,
+    ))
 }
 
 fn chat_presence_to_domain(c: &ChatPresenceUpdate) -> DomainEvent {
     DomainEvent::ChatPresenceChanged {
         chat: c.source.chat.to_string(),
-        typing: matches!(c.state, ChatActivity::Typing | ChatActivity::RecordingAudio),
+        state: chat_presence_state_at(c, now_secs()),
     }
 }
 
@@ -1533,14 +1562,64 @@ mod tests {
             event_to_domain(&Event::Presence(mk(PresenceStatus::Available))),
             Some(DomainEvent::PresenceChanged {
                 jid: "5511987654321@s.whatsapp.net".into(),
-                online: true
+                online: true,
+                last_seen: None
             })
         );
         assert_eq!(
             event_to_domain(&Event::Presence(mk(PresenceStatus::Unavailable))),
             Some(DomainEvent::PresenceChanged {
                 jid: "5511987654321@s.whatsapp.net".into(),
-                online: false
+                online: false,
+                last_seen: None
+            })
+        );
+    }
+
+    #[test]
+    fn chat_presence_recording_is_distinct_from_typing() {
+        use whatsapp_rust::types::events::ChatPresenceUpdate;
+        let mk = |state| {
+            Event::ChatPresence(ChatPresenceUpdate::builder()
+                .source(source("c@g.us", "a@s.whatsapp.net", false))
+                .state(state)
+                .build())
+        };
+        let kind_of = |ev: &Event| match event_to_domain(ev) {
+            Some(DomainEvent::ChatPresenceChanged {
+                state: Some(state),
+                ..
+            }) => {
+                assert_eq!(state.chat, "c@g.us");
+                assert_eq!(state.sender, "a@s.whatsapp.net");
+                Some(state.kind)
+            }
+            Some(DomainEvent::ChatPresenceChanged { state: None, .. }) => None,
+            other => panic!("expected ChatPresenceChanged, got {other:?}"),
+        };
+        assert_eq!(kind_of(&mk(ChatActivity::Typing)), Some(super::super::TypingKind::Text));
+        assert_eq!(
+            kind_of(&mk(ChatActivity::RecordingAudio)),
+            Some(super::super::TypingKind::Audio)
+        );
+        assert_eq!(kind_of(&mk(ChatActivity::Idle)), None);
+    }
+
+    #[test]
+    fn presence_event_preserves_last_seen() {
+        let ev = Event::Presence(
+            PresenceUpdate::builder()
+                .from(Jid::pn("5511987654321"))
+                .status(PresenceStatus::Unavailable)
+                .last_seen(ts())
+                .build(),
+        );
+        assert_eq!(
+            event_to_domain(&ev),
+            Some(DomainEvent::PresenceChanged {
+                jid: "5511987654321@s.whatsapp.net".into(),
+                online: false,
+                last_seen: Some(TS_MILLIS / 1000),
             })
         );
     }
