@@ -194,6 +194,24 @@ Item {
 
     Accessible.name: fromMe ? i18nc("@info:accessibility", "Your message: %1", body) : i18nc("@info:accessibility", "Message from %1: %2", senderDisplay, body)
 
+    // T50 hover actions: shown on pointer hover over the bubble or
+    // while the bubble (or one of its action buttons) holds focus,
+    // so keyboard users reach the same react/reply/copy actions.
+    activeFocusOnTab: true
+    readonly property bool hoverActionsVisible: !message.isSystemRow && !message.locked
+        && (bubbleHover.hovered || message.activeFocus
+            || hoverReactButton.activeFocus || hoverReplyButton.activeFocus || hoverCopyButton.activeFocus)
+
+    HoverHandler {
+        id: bubbleHover
+    }
+
+    // Clipboard path for the hover copy action (menu idiom).
+    TextEdit {
+        id: bubbleClipboard
+        visible: false
+    }
+
     MessageContextMenu {
         id: bubbleMenu
         msgId: message.msgId
@@ -342,6 +360,67 @@ Item {
                             bubbleMenu.popup();
                     }
                     onPressAndHold: bubbleMenu.popup()
+                }
+
+                // T50 hover actions pill (top corner opposite the
+                // tail): quick react, reply, copy.
+                Rectangle {
+                    objectName: "hoverActions"
+                    z: 5
+                    anchors.top: parent.top
+                    anchors.topMargin: Kirigami.Units.smallSpacing / 2
+                    anchors.left: message.fromMe ? parent.left : undefined
+                    anchors.leftMargin: Kirigami.Units.smallSpacing
+                    anchors.right: message.fromMe ? undefined : parent.right
+                    anchors.rightMargin: Kirigami.Units.smallSpacing
+                    visible: message.hoverActionsVisible
+                    radius: height / 2
+                    color: Kirigami.Theme.backgroundColor
+                    border.color: Kirigami.Theme.disabledTextColor
+                    implicitWidth: hoverActionsRow.implicitWidth + Kirigami.Units.smallSpacing * 2
+                    implicitHeight: hoverActionsRow.implicitHeight + Kirigami.Units.smallSpacing
+
+                    RowLayout {
+                        id: hoverActionsRow
+                        anchors.centerIn: parent
+                        spacing: Kirigami.Units.smallSpacing
+
+                        QQC2.ToolButton {
+                            id: hoverReactButton
+                            objectName: "hoverReactButton"
+                            text: "👍"
+                            display: QQC2.AbstractButton.TextOnly
+                            activeFocusOnTab: true
+                            Accessible.name: i18nc("@info:accessibility", "React with thumbs up")
+                            onClicked: message.reactRequested(message.msgId, "👍")
+                        }
+
+                        QQC2.ToolButton {
+                            id: hoverReplyButton
+                            objectName: "hoverReplyButton"
+                            icon.name: "mail-reply-sender"
+                            text: i18nc("@action:button", "Reply")
+                            display: QQC2.AbstractButton.IconOnly
+                            activeFocusOnTab: true
+                            Accessible.name: i18nc("@info:accessibility", "Reply to this message")
+                            onClicked: message.replyRequested(message.msgId, message.senderDisplay, message.body)
+                        }
+
+                        QQC2.ToolButton {
+                            id: hoverCopyButton
+                            objectName: "hoverCopyButton"
+                            icon.name: "edit-copy"
+                            text: i18nc("@action:button", "Copy")
+                            display: QQC2.AbstractButton.IconOnly
+                            activeFocusOnTab: true
+                            Accessible.name: i18nc("@info:accessibility", "Copy message text")
+                            onClicked: {
+                                bubbleClipboard.text = message.body;
+                                bubbleClipboard.selectAll();
+                                bubbleClipboard.copy();
+                            }
+                        }
+                    }
                 }
 
                 ColumnLayout {

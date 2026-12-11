@@ -161,6 +161,28 @@ fn composer_rich_wiring() {
     }
 }
 
+/// T50: hover actions on message bubbles (react/reply/copy),
+/// pointer-hover and keyboard-focus reachable.
+#[test]
+fn hover_actions_qml() {
+    run_qml_test("tst_HoverActions.qml", "tst_HoverActions.qml");
+}
+
+#[test]
+fn hover_actions_wiring() {
+    let delegate = include_str!("../src/qml/chat/MessageDelegate.qml");
+    for needle in [
+        "hoverActions",
+        "hoverReactButton",
+        "hoverReplyButton",
+        "hoverCopyButton",
+        "HoverHandler",
+        "hoverActionsVisible",
+    ] {
+        assert!(delegate.contains(needle), "T50: MessageDelegate must contain `{needle}`");
+    }
+}
+
 #[test]
 fn in_chat_search_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");
