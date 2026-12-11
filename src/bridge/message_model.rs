@@ -951,6 +951,35 @@ impl MessageState {
         self.rows.iter().position(|r| r.id == id)
     }
 
+    /// T56 correction: jump outside the loaded window by paging older
+    /// local history (at most `max_pages` pages of `plan_older`).
+    /// Returns `None` only when history is exhausted (or the page cap
+    /// hits first) — callers surface that honestly instead of a
+    /// silent -1. Pages committed here queue `BeginInsertRows` ops
+    /// for the invokable layer to emit, exactly like `loadOlder`.
+    pub fn jump_with_paging(
+        &mut self,
+        conn: &Connection,
+        id: &str,
+        max_pages: usize,
+    ) -> Option<usize> {
+        if let Some(idx) = self.jump_to_id(id) {
+            return Some(idx);
+        }
+        for _ in 0..max_pages {
+            let plan = self.plan_older(conn);
+            if plan.is_empty() {
+                let _ = self.commit_older(plan);
+                break;
+            }
+            let _ = self.commit_older(plan);
+            if let Some(idx) = self.jump_to_id(id) {
+                return Some(idx);
+            }
+        }
+        self.jump_to_id(id)
+    }
+
     /// T60: OS-auth unlock (see ChatListState::unlock); proof core
     /// is [`Self::unlock_with_proof`], relock forgets the session.
     pub fn unlock(&mut self, jid: &str) -> bool {
@@ -3310,10 +3339,45 @@ impl qobject::MessageModel {
     }
 
     fn jump_to_id(mut self: Pin<&mut Self>, msg_id: &QString) -> i32 {
+        // T56 correction: page older local history until the id loads
+        // (bounded), emitting insert rows per page like loadOlder.
+        // -1 now means "not in the loaded history" and QML shows it.
+        let id = msg_id.to_string();
+        let found = self.as_mut().rust_mut().state.jump_to_id(&id);
+        if found.is_none() {
+            self.as_mut().flush_backlog();
+            if let Some(ptr) = self.as_mut().db_ptr() {
+                let conn: &Connection = unsafe { &*ptr };
+                for _ in 0..100 {
+                    let plan = self.as_mut().rust_mut().state.plan_older(conn);
+                    if plan.is_empty() {
+                        let _ = self.as_mut().rust_mut().state.commit_older(plan);
+                        let _ = self.as_mut().rust_mut().state.take_ops();
+                        break;
+                    }
+                    let first = self.as_mut().rust().state.rows().len() as i32;
+                    let last = first + plan.len() as i32 - 1;
+                    let invalid = QModelIndex::default();
+                    unsafe {
+                        self.as_mut().begin_insert_rows(&invalid, first, last);
+                    }
+                    let _ = self.as_mut().rust_mut().state.commit_older(plan);
+                    let _ = self.as_mut().rust_mut().state.take_ops();
+                    unsafe {
+                        self.as_mut().end_insert_rows();
+                    }
+                    if self.as_mut().rust_mut().state.jump_to_id(&id).is_some() {
+                        break;
+                    }
+                }
+                let has_more = self.as_mut().rust().state.has_more();
+                self.as_mut().set_has_more(has_more);
+            }
+        }
         self.as_mut()
             .rust_mut()
             .state
-            .jump_to_id(&msg_id.to_string())
+            .jump_to_id(&id)
             .map(|i| i32::try_from(i).unwrap_or(i32::MAX))
             .unwrap_or(-1)
     }
@@ -5205,6 +5269,27 @@ mod tests {
             serde_json::from_str(&chat_links_json(&conn, CHAT, 50)).unwrap();
         assert_eq!(links.as_array().unwrap().len(), 1);
         assert_eq!(links[0]["link"], "https://example.com/page");
+    }
+
+    #[test]
+    fn t56_jump_with_paging_finds_outside_window_and_exhausts_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut s = open_with(&conn, 80);
+        // Window holds the newest 50 (m80..m31); m1 is outside it.
+        assert_eq!(s.rows().len(), 50);
+        assert_eq!(s.jump_to_id("m1"), None);
+        let idx = s
+            .jump_with_paging(&conn, "m1", 10)
+            .expect("paging must reach m1");
+        assert_eq!(s.rows()[idx].id, "m1");
+        assert_eq!(s.jump_to_id("m1"), Some(idx));
+        // Missing id: pages exhausted, has_more cleared, honest None.
+        let mut s2 = MessageState::new();
+        s2.open(&conn, CHAT);
+        assert_eq!(s2.jump_with_paging(&conn, "ghost", 10), None);
+        assert!(!s2.has_more(), "exhausted paging must clear has_more");
+        assert_eq!(s2.rows().len(), 80);
     }
 
     #[test]

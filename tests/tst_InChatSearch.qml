@@ -105,6 +105,25 @@ TestCase {
         fx.win.destroy();
     }
 
+    // T56 correction: a jump the bridge cannot resolve (outside the
+    // loaded history even after paging) shows the honest notice
+    // instead of failing silently; a hit clears it.
+    function test_jump_miss_shows_notice() {
+        const fx = makePage();
+        appendRow(fx.model, "m1", "hello there");
+        const miss = fx.page.jumpToMessage("ghost-id");
+        verify(miss === -1, "missing id must report -1, got: " + miss);
+        verify(fx.page.jumpNotFound === true, "miss must set jumpNotFound");
+        const label = findByName(fx.page, "jumpNotFoundLabel");
+        verify(label !== null && label.visible === true, "jump notice must be visible");
+        // (label text is i18nc-bound; the stub has no i18nc, so the
+        // visible notice itself is the assertion here.)
+        const hit = fx.page.jumpToMessage("m1");
+        verify(hit >= 0, "loaded id must jump, got: " + hit);
+        verify(fx.page.jumpNotFound === false, "hit must clear the notice");
+        fx.win.destroy();
+    }
+
     // Next/prev cycle wraps; empty query clears matches without jumping.
     function test_next_prev_cycle_and_clear() {
         const fx = makePage();

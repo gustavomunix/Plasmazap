@@ -130,13 +130,22 @@ Kirigami.ScrollablePage {
         return shown + " " + plural + " " + verb + "…";
     }
 
-    // T44 jump-to-message by id (bridge resolves loaded rows).
+    // T56 correction: a jump that paging could not resolve is shown
+    // honestly instead of a silent -1.
+    property bool jumpNotFound: false
+
+    // T44 jump-to-message by id (bridge pages older history until
+    // the id loads or history is exhausted).
     function jumpToMessage(msgId) {
         if (typeof timelineModel.jumpToId !== "function")
             return -1;
         const idx = timelineModel.jumpToId(msgId);
-        if (idx >= 0)
+        if (idx >= 0) {
+            page.jumpNotFound = false;
             timeline.positionViewAtIndex(idx, ListView.Center);
+        } else if (msgId !== "") {
+            page.jumpNotFound = true;
+        }
         return idx;
     }
 
@@ -548,6 +557,35 @@ Kirigami.ScrollablePage {
                     onClicked: page.toggleInChatSearch()
                 }
             }
+
+            // T56 correction: honest miss after paging exhausted.
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                visible: page.jumpNotFound
+
+                Kirigami.Icon {
+                    source: "dialog-warning-symbolic"
+                    width: Kirigami.Units.iconSizes.smallMedium
+                    height: Kirigami.Units.iconSizes.smallMedium
+                }
+
+                QQC2.Label {
+                    objectName: "jumpNotFoundLabel"
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: i18nc("@info", "Message not found in the loaded history.")
+                    color: Kirigami.Theme.disabledTextColor
+                }
+
+                QQC2.ToolButton {
+                    icon.name: "dialog-close"
+                    text: i18nc("@action:button", "Dismiss")
+                    display: QQC2.AbstractButton.IconOnly
+                    Accessible.name: i18nc("@info:accessibility", "Dismiss missing-message notice")
+                    onClicked: page.jumpNotFound = false
+                }
+            }
         }
     }
 
@@ -700,6 +738,7 @@ Kirigami.ScrollablePage {
         page.peerOnline = false;
         page.presenceText = "";
         page.inChatSearchVisible = false;
+        page.jumpNotFound = false;
         page._inChatSearchMatches = [];
         page.inChatSearchIndex = -1;
         inChatSearchField.text = "";
