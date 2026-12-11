@@ -10,6 +10,9 @@ ListModel {
     property bool has_more: false
     property bool peer_typing: false
     property bool peer_online: false
+    property string typing_names: ""
+    property string typing_kind: ""
+    property int typing_count: 0
     property int peer_last_seen: 0
     property bool loading: false
     signal chatLoaded()
@@ -64,5 +67,13 @@ ListModel {
     function editMessage(a, b, c) { calls.push(["editMessage", a, b, c]); }
     function unlockChat(jid) { calls.push(["unlockChat", jid]); }
     function loadOlder() { calls.push(["loadOlder"]); }
+    function jumpToId(msgId) {
+        calls.push(["jumpToId", msgId]);
+        for (let i = 0; i < count; i++) {
+            if (get(i).msgId === msgId)
+                return i;
+        }
+        return -1;
+    }
     function markChatRead(jid) { calls.push(["markChatRead", jid]); }
 }

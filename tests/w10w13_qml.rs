@@ -126,3 +126,10 @@ fn shell_main_minimum_width_not_fixed_1024() {
 fn chat_list_chips_qml() {
     run_qml_test("tst_ChatListChips.qml", "tst_ChatListChips.qml");
 }
+
+/// T44: conversation typing, prefetch lookahead, unread divider,
+/// jump-to-message, drag-drop preview.
+#[test]
+fn chat_typing_qml() {
+    run_qml_test("tst_ChatTyping.qml", "tst_ChatTyping.qml");
+}

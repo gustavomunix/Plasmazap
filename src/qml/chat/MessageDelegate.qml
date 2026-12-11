@@ -109,6 +109,9 @@ Item {
 
     property bool showDateHeader: false
     property string dateLabel: ""
+    // T44: unread divider on the first unread row (set by ChatPage).
+    property bool showUnreadDivider: false
+    property string unreadDividerLabel: ""
     // First bubble of a sender run (Kaidan ChatMessage.isGroupBegin, set by
     // ChatPage from the neighbouring row); sharpens the tail-side corner.
     property bool groupBegin: true
@@ -158,6 +161,34 @@ Item {
             Layout.fillWidth: true
             Layout.preferredHeight: message.groupBegin ? Kirigami.Units.largeSpacing / 2 : 0
             visible: message.groupBegin
+        }
+
+        // T44 unread divider (centered pill between separators).
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+            visible: message.showUnreadDivider && !message.locked
+
+            Kirigami.Separator {
+                Layout.fillWidth: true
+            }
+            Rectangle {
+                radius: height / 2
+                color: Kirigami.Theme.alternateBackgroundColor
+                implicitWidth: dividerLabel.implicitWidth + Kirigami.Units.smallSpacing * 2
+                implicitHeight: dividerLabel.implicitHeight + Kirigami.Units.smallSpacing / 2
+
+                QQC2.Label {
+                    id: dividerLabel
+                    anchors.centerIn: parent
+                    font: Kirigami.Theme.smallFont
+                    color: Kirigami.Theme.disabledTextColor
+                    text: message.unreadDividerLabel
+                }
+            }
+            Kirigami.Separator {
+                Layout.fillWidth: true
+            }
         }
 
         // Date pill (Kaidan ChatInfo). ChatPage sets `showDateHeader` for

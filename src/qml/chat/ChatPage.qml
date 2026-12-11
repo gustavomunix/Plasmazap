@@ -104,6 +104,44 @@ Kirigami.ScrollablePage {
         return page.loc("last seen %1", stamp);
     }
 
+    // T44 typing label from the bridge summary (names/kind/count):
+    // 1:1 short verb; groups name up to two typists + "+N" overflow.
+    function typingLabelText() {
+        const kind = timelineModel.typing_kind ?? "";
+        const recording = kind === "recording";
+        const verb = recording ? page.loc("recording audio") : page.loc("typing");
+        const namesRaw = timelineModel.typing_names ?? "";
+        const count = timelineModel.typing_count ?? 0;
+        if (!page.chatIsGroup || count <= 1 || namesRaw === "")
+            return verb + "…";
+        const names = namesRaw.split(", ").filter(n => n !== "");
+        let shown = names.slice(0, 2).join(", ");
+        if (count > 2)
+            shown += " +" + (count - 2);
+        const plural = count > 1 ? page.loc("are") : page.loc("is");
+        return shown + " " + plural + " " + verb + "…";
+    }
+
+    // T44 jump-to-message by id (bridge resolves loaded rows).
+    function jumpToMessage(msgId) {
+        if (typeof timelineModel.jumpToId !== "function")
+            return -1;
+        const idx = timelineModel.jumpToId(msgId);
+        if (idx >= 0)
+            timeline.positionViewAtIndex(idx, ListView.Center);
+        return idx;
+    }
+
+    // T44 drag-drop: preview first, Confirm sends via the composer.
+    property string _dropUrl: ""
+    property string _dropKind: ""
+
+    function dropUrl(url) {
+        page._dropUrl = url;
+        page._dropKind = typeof composer.kindForUrl === "function" ? composer.kindForUrl(url) : "file";
+        dropPreview.visible = true;
+    }
+
     // WA-style day labels: Today / Yesterday / weekday / full date.
     function dayLabel(ts) {
         const day = new Date(ts * 1000);
@@ -420,6 +458,8 @@ Kirigami.ScrollablePage {
         mediaViewer.caption = "";
         page.peerOnline = false;
         page.presenceText = "";
+        dropPreview.visible = false;
+        page._dropUrl = "";
         page._newBelow = 0;
         page._readBaseline = 0;
         page._openUnread = 0;
@@ -475,6 +515,8 @@ Kirigami.ScrollablePage {
             // the same-named role anyway).
             showDateHeader: model.dayBreak ?? false
             dateLabel: page.dayLabel(ts)
+            showUnreadDivider: page._openUnread > 0 && index === Math.min(page._openUnread - 1, Math.max(0, timeline.count - 1))
+            unreadDividerLabel: page.loc("New messages")
             groupBegin: model.groupBegin ?? false
             onReplyRequested: (msgId, senderName) => {
                 composer.replyToBody = msgId;
@@ -524,6 +566,16 @@ Kirigami.ScrollablePage {
                 } else {
                     Qt.openUrlExternally(mediaUrl);
                 }
+            }
+        }
+
+        // T44 prefetch: page older rows 8 rows before the top instead
+        // of waiting for atYBeginning (bridge dedupes per oldest id).
+        onContentYChanged: {
+            if (timelineModel.has_more && timeline.count > 0) {
+                const rowH = timeline.contentHeight / timeline.count;
+                if (timeline.contentY < rowH * 8)
+                    timelineModel.loadOlder();
             }
         }
 
@@ -619,10 +671,124 @@ Kirigami.ScrollablePage {
                 anchors.verticalCenterOffset: -2
             }
         }
+
+    // T44 typing bubble (3 dots + label), anchored above the composer;
+    // it lives outside the ListView so an empty timeline never hides it.
+    Rectangle {
+        id: typingBubble
+        objectName: "typingBubble"
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: Kirigami.Units.smallSpacing
+        z: 5
+        visible: timelineModel.peer_typing === true && !timelineModel.locked
+        radius: height / 2
+        color: Kirigami.Theme.alternateBackgroundColor
+        implicitWidth: typingRow.implicitWidth + Kirigami.Units.largeSpacing * 2
+        implicitHeight: typingRow.implicitHeight + Kirigami.Units.smallSpacing * 2
+        Accessible.name: page.typingLabelText()
+
+        property real _phase: 0
+
+        NumberAnimation on _phase {
+            running: typingBubble.visible
+            loops: Animation.Infinite
+            from: 0
+            to: 1
+            duration: 900
+        }
+
+        RowLayout {
+            id: typingRow
+            anchors.centerIn: parent
+            spacing: Kirigami.Units.smallSpacing
+
+            Repeater {
+                model: 3
+                delegate: Rectangle {
+                    required property int index
+                    implicitWidth: Kirigami.Units.smallSpacing * 1.6
+                    implicitHeight: implicitWidth
+                    radius: width / 2
+                    color: Kirigami.Theme.disabledTextColor
+                    opacity: 0.35 + 0.65 * Math.abs(Math.sin((typingBubble._phase * 2 - index * 0.25) * Math.PI))
+                }
+            }
+
+            QQC2.Label {
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.disabledTextColor
+                text: page.typingLabelText()
+            }
+        }
+    }
+
+    // T44 drop preview bar (window-level DropArea below); nothing is
+    // sent until Confirm, which rides the composer's fileChosen path.
+    Rectangle {
+        id: dropPreview
+        objectName: "dropPreview"
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: typingBubble.visible ? Kirigami.Units.gridUnit * 3 : Kirigami.Units.smallSpacing
+        z: 6
+        visible: false
+        radius: Kirigami.Units.smallSpacing
+        color: Kirigami.Theme.alternateBackgroundColor
+        implicitWidth: dropRow.implicitWidth + Kirigami.Units.largeSpacing * 2
+        implicitHeight: dropRow.implicitHeight + Kirigami.Units.largeSpacing
+
+        RowLayout {
+            id: dropRow
+            anchors.centerIn: parent
+            spacing: Kirigami.Units.smallSpacing
+
+            Kirigami.Icon {
+                Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
+                source: "document-send"
+            }
+            QQC2.Label {
+                elide: Text.ElideMiddle
+                text: {
+                    const u = page._dropUrl;
+                    const at = u.lastIndexOf("/");
+                    return at >= 0 ? decodeURIComponent(u.slice(at + 1)) : u;
+                }
+            }
+            QQC2.Button {
+                objectName: "dropConfirm"
+                text: i18nc("@action:button", "Send")
+                Accessible.name: i18nc("@action:button", "Send dropped file")
+                onClicked: {
+                    dropPreview.visible = false;
+                    composer.fileChosen(page._dropKind, page._dropUrl);
+                }
+            }
+            QQC2.Button {
+                text: i18nc("@action:button", "Cancel")
+                Accessible.name: i18nc("@action:button", "Cancel sending dropped file")
+                onClicked: dropPreview.visible = false
+            }
+        }
+    }
+
     }
 
     property int _newBelow: 0
     property int _readBaseline: 0
+
+    DropArea {
+        anchors.fill: parent
+        keys: ["text/uri-list"]
+        enabled: !timelineModel.locked
+        onDropped: (drop) => {
+            if (drop.urls && drop.urls.length > 0) {
+                page.dropUrl(drop.urls[0].toString());
+                drop.acceptProposedAction();
+            }
+        }
+    }
 
     // Locked-chat gate: the model withholds rows until `unlockChat`.
     Rectangle {

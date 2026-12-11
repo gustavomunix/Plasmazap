@@ -25,7 +25,7 @@ use crate::bridge::chat_list_model::{
 use crate::store::{CachedConn, chats, messages};
 
 /// Rows per window (matches the plan's 20 + 10 paging shape).
-pub const PAGE_SIZE: i64 = 20;
+pub const PAGE_SIZE: i64 = 50; // T44: aligned with the WN window size (decision in Task 44).
 /// Starred list cap (Task 19 Starred page): no paging, one window.
 pub const STARRED_LIMIT: i64 = 200;
 
@@ -695,6 +695,9 @@ pub struct MessageState {
     /// last-seen epoch seconds, 0 unknown), fed by `PresenceChanged`.
     peer_online: bool,
     peer_last_seen: i64,
+    /// T44: live typists for the open chat, keyed by sender JID
+    /// (WN PresenceRegistry shape); expired entries prune on read.
+    typists: std::collections::HashMap<String, crate::backend::messages::TypingState>,
     authed: HashSet<String>,
     /// PERF-3: monotonically increasing open generation. `begin_open`
     /// bumps it; a `finish_open` carrying an older generation is a
@@ -736,6 +739,7 @@ impl MessageState {
             peer_typing: false,
             peer_online: false,
             peer_last_seen: 0,
+            typists: std::collections::HashMap::new(),
             authed: HashSet::new(),
             generation: 0,
             loading: false,
@@ -761,6 +765,7 @@ impl MessageState {
         self.starred_only = false;
         self.peer_online = false;
         self.peer_last_seen = 0;
+        self.typists.clear();
         self.ops.clear();
         self.media_progress.clear();
         self.requested_older_for = None;
@@ -826,6 +831,64 @@ impl MessageState {
 
     pub fn set_typing(&mut self, typing: bool) {
         self.peer_typing = typing;
+    }
+
+    /// T44: apply one composing notice for the open chat. `Some`
+    /// records/renews the sender; `None` is the paused signal, which
+    /// carries no sender — it clears the registry (the timeline then
+    /// re-derives from the next notice).
+    pub fn apply_typing(
+        &mut self,
+        state: Option<&crate::backend::messages::TypingState>,
+        now: i64,
+    ) {
+        match state {
+            Some(ts) => {
+                self.typists.retain(|_, v| v.is_live(now));
+                self.typists.insert(ts.sender.clone(), ts.clone());
+            }
+            None => self.typists.clear(),
+        }
+        self.peer_typing = !self.typists.is_empty();
+    }
+
+    /// Live typists sorted by display name (stable for the bubble).
+    pub fn live_typists(&self, now: i64) -> Vec<crate::backend::messages::TypingState> {
+        let mut live: Vec<_> = self
+            .typists
+            .values()
+            .filter(|t| t.is_live(now))
+            .cloned()
+            .collect();
+        live.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.sender.cmp(&b.sender)));
+        live
+    }
+
+    /// T44 summary for QML: (names joined ", ", kind, count).
+    pub fn typing_summary(&self, now: i64) -> (String, String, i32) {
+        let live = self.live_typists(now);
+        let names = live
+            .iter()
+            .map(|t| {
+                if t.name.trim().is_empty() {
+                    crate::store::names::user_part(&t.sender).to_string()
+                } else {
+                    t.name.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let kind = if live
+            .iter()
+            .any(|t| t.kind == crate::backend::messages::TypingKind::Audio)
+        {
+            "recording"
+        } else if live.is_empty() {
+            ""
+        } else {
+            "typing"
+        };
+        (names, kind.to_string(), live.len() as i32)
     }
 
     /// T39: start playing `media_id`; returns the previously playing
@@ -901,6 +964,7 @@ impl MessageState {
         self.peer_typing = false;
         self.peer_online = false;
         self.peer_last_seen = 0;
+        self.typists.clear();
         self.media_progress.clear();
         self.requested_older_for = None;
         self.loading = true;
@@ -946,6 +1010,7 @@ impl MessageState {
         self.peer_typing = false;
         self.peer_online = false;
         self.peer_last_seen = 0;
+        self.typists.clear();
         self.media_progress.clear();
         self.requested_older_for = None;
         self.has_more = false;
@@ -1712,6 +1777,10 @@ pub mod qobject {
         #[qproperty(bool, peer_typing)]
         #[qproperty(bool, peer_online)]
         #[qproperty(i64, peer_last_seen)]
+        /// T44 typing summary for the open chat (see `typing_summary`).
+        #[qproperty(QString, typing_names)]
+        #[qproperty(QString, typing_kind)]
+        #[qproperty(i32, typing_count)]
         #[qproperty(bool, locked)]
         #[qproperty(bool, loading)]
         type MessageModel = super::MessageModelRust;
@@ -1962,6 +2031,9 @@ pub struct MessageModelRust {
     peer_typing: bool,
     peer_online: bool,
     peer_last_seen: i64,
+    typing_names: QString,
+    typing_kind: QString,
+    typing_count: i32,
     locked: bool,
     /// PERF-3: mirrored from `state.loading()` by `sync_props`; QML
     /// reads it verbatim like the sibling snake_case properties.
@@ -1986,6 +2058,9 @@ impl Default for MessageModelRust {
             peer_typing: false,
             peer_online: false,
             peer_last_seen: 0,
+            typing_names: QString::default(),
+            typing_kind: QString::default(),
+            typing_count: 0,
             locked: false,
             loading: false,
             reader_tx: None,
@@ -2007,8 +2082,9 @@ impl qobject::MessageModel {
     }
 
     fn sync_props(mut self: Pin<&mut Self>) {
-        let (has_more, typing, chat, loading, online, last_seen) = {
+        let (has_more, typing, chat, loading, online, last_seen, t_names, t_kind, t_count) = {
             let st = &self.as_mut().rust_mut().state;
+            let (n, k, c) = st.typing_summary(super::chat_list_model::now_secs());
             (
                 st.has_more(),
                 st.peer_typing(),
@@ -2016,12 +2092,18 @@ impl qobject::MessageModel {
                 st.loading(),
                 st.peer_online(),
                 st.peer_last_seen(),
+                n,
+                k,
+                c,
             )
         };
         self.as_mut().set_has_more(has_more);
         self.as_mut().set_peer_typing(typing);
         self.as_mut().set_peer_online(online);
         self.as_mut().set_peer_last_seen(last_seen);
+        self.as_mut().set_typing_names(QString::from(&t_names));
+        self.as_mut().set_typing_kind(QString::from(&t_kind));
+        self.as_mut().set_typing_count(t_count);
         self.as_mut().set_loading(loading);
         self.as_mut().set_chat_jid(QString::from(&chat));
         let locked = match self.as_mut().db_ptr() {
@@ -2214,11 +2296,21 @@ impl qobject::MessageModel {
                 if *chat != open {
                     return;
                 }
-                // W2/T10 mechanical adaptation: the bridge bool reads the
-                // unified state's presence; text-vs-audio lives in the state.
-                let typing = state.is_some();
-                self.as_mut().rust_mut().state.set_typing(typing);
+                // T44: the unified TypingState feeds the registry; the
+                // bool plus names/kind/count summary drive the bubble.
+                let now = super::chat_list_model::now_secs();
+                self.as_mut()
+                    .rust_mut()
+                    .state
+                    .apply_typing(state.as_ref(), now);
+                let ((n, k, c), typing) = {
+                    let st = &self.as_mut().rust_mut().state;
+                    (st.typing_summary(now), st.peer_typing())
+                };
                 self.as_mut().set_peer_typing(typing);
+                self.as_mut().set_typing_names(QString::from(&n));
+                self.as_mut().set_typing_kind(QString::from(&k));
+                self.as_mut().set_typing_count(c);
             }
             _ => {}
         }
