@@ -4,10 +4,10 @@
 use rusqlite::Connection;
 
 use super::StoreError;
-use super::schema::{V2_SCHEMA, V3_DELTA, V4_DELTA, V5_DELTA, V6_DELTA};
+use super::schema::{V2_SCHEMA, V3_DELTA, V4_DELTA, V5_DELTA, V6_DELTA, V7A_DELTA};
 
 /// Current schema version stamped in `PRAGMA user_version`.
-pub const CURRENT_VERSION: i64 = 6;
+pub const CURRENT_VERSION: i64 = 7;
 
 /// Bring `conn` from any older version up to [`CURRENT_VERSION`], idempotently.
 pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
@@ -45,7 +45,12 @@ pub fn apply_migrations(conn: &Connection) -> Result<(), StoreError> {
     }
     if version <= 5 {
         conn.execute_batch(&format!(
-            "BEGIN;\n{V6_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
+            "BEGIN;\n{V6_DELTA}\nPRAGMA user_version = 6;\nCOMMIT;"
+        ))?;
+    }
+    if version <= 6 {
+        conn.execute_batch(&format!(
+            "BEGIN;\n{V7A_DELTA}\nPRAGMA user_version = {CURRENT_VERSION};\nCOMMIT;"
         ))?;
     }
     Ok(())
@@ -91,6 +96,52 @@ mod tests {
         assert_eq!(version, CURRENT_VERSION);
     }
 
+    /// V7a (Task 5): a v6 database upgrades without losing messages or
+    /// receipts, and the new receipts PK covers `kind`.
+    #[test]
+    fn v6_to_v7a_preserves_messages_and_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        {
+            let conn = open_app_db(&path, KEY).unwrap();
+            conn.execute_batch(super::super::schema::V2_SCHEMA).unwrap();
+            conn.execute_batch(super::super::schema::V3_DELTA).unwrap();
+            conn.execute_batch(super::super::schema::V6_DELTA).unwrap();
+            conn.execute("INSERT INTO chats(jid) VALUES ('c@s.whatsapp.net')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO messages(chat, id, sender, ts, body) VALUES ('c@s.whatsapp.net','m1','s',10,'hi')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO receipts(chat, msg_id, participant, kind, ts) VALUES ('c@s.whatsapp.net','m1','p','read',20)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 6).unwrap();
+        }
+        let conn = open_p1(&path, KEY).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_VERSION);
+        let body: String = conn
+            .query_row("SELECT body FROM messages WHERE id = 'm1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(body, "hi");
+        let got = super::super::messages::receipts_for(&conn, "c@s.whatsapp.net", "m1");
+        assert_eq!(got, vec![("p".to_string(), "read".to_string(), 20)]);
+        // The upgraded PK admits a second kind for the same participant.
+        super::super::messages::set_receipt(&conn, "c@s.whatsapp.net", "m1", "p", "delivered", 10);
+        assert_eq!(
+            super::super::messages::receipts_for(&conn, "c@s.whatsapp.net", "m1").len(),
+            2
+        );
+    }
+
     #[test]
     fn fresh_db_is_v6_with_avatar_columns() {
         let dir = tempfile::tempdir().unwrap();
@@ -98,7 +149,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(version, CURRENT_VERSION);
         for table in ["chats", "contacts"] {
             let n: i64 = conn

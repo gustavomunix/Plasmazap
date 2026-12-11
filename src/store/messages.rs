@@ -443,8 +443,11 @@ pub fn set_ephemeral_secs(conn: &Connection, chat: &str, secs: Option<i64>) {
     }
 }
 
-/// Record a delivery/read receipt; later writes for the same
-/// `(chat, msg_id, participant)` overwrite earlier ones.
+/// Record one receipt state (`sent`/`delivered`/`read`/`played`) for a
+/// participant (V7a, Task 5). States are independent rows keyed by
+/// `(chat, msg_id, participant, kind)` and `ts` keeps the earliest
+/// sighting (`MIN(ts)`): a replay can correct a timestamp backwards but
+/// never erases an earlier state or inflates a later one.
 pub fn set_receipt(
     conn: &Connection,
     chat: &str,
@@ -456,12 +459,33 @@ pub fn set_receipt(
     if let Err(e) = conn.execute(
         "INSERT INTO receipts(chat, msg_id, participant, kind, ts)
          VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(chat, msg_id, participant) DO UPDATE SET
-           kind = excluded.kind, ts = excluded.ts",
+         ON CONFLICT(chat, msg_id, participant, kind) DO UPDATE SET
+           ts = min(ts, excluded.ts)",
         (chat, msg_id, participant, kind, ts),
     ) {
         log::warn!("set_receipt failed: {e}");
     }
+}
+
+/// Every receipt row for one message as `(participant, kind, ts)`,
+/// ordered by participant then kind (V7a read-back for bubbles/tests).
+pub fn receipts_for(conn: &Connection, chat: &str, msg_id: &str) -> Vec<(String, String, i64)> {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    conn.prepare_cached(
+        "SELECT participant, kind, ts FROM receipts
+         WHERE chat = ?1 AND msg_id = ?2 ORDER BY participant, kind",
+    )
+    .and_then(|mut q| {
+        q.query_map((canon, msg_id), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+    })
+    .unwrap_or_default()
 }
 
 /// Unreceipted inbound rows of `chat` at or before `up_to_ts`, oldest
@@ -908,18 +932,31 @@ mod tests {
     }
 
     #[test]
-    fn receipt_upsert_overwrites() {
+    fn receipts_are_per_type_with_min_ts() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
         assert!(upsert_message(&conn, &msg("m1")));
         set_receipt(&conn, "chat1@s.whatsapp.net", "m1", "peer", "delivered", 10);
         set_receipt(&conn, "chat1@s.whatsapp.net", "m1", "peer", "read", 20);
-        let (n, kind, ts): (i64, String, i64) = conn
-            .query_row("SELECT count(*), kind, ts FROM receipts", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap();
-        assert_eq!((n, kind.as_str(), ts), (1, "read", 20));
+        let got = receipts_for(&conn, "chat1@s.whatsapp.net", "m1");
+        assert_eq!(
+            got,
+            vec![
+                ("peer".to_string(), "delivered".to_string(), 10),
+                ("peer".to_string(), "read".to_string(), 20),
+            ]
+        );
+        // Replay with an earlier ts corrects in place (MIN), no duplicate.
+        set_receipt(&conn, "chat1@s.whatsapp.net", "m1", "peer", "delivered", 5);
+        set_receipt(&conn, "chat1@s.whatsapp.net", "m1", "peer", "read", 25);
+        let got = receipts_for(&conn, "chat1@s.whatsapp.net", "m1");
+        assert_eq!(
+            got,
+            vec![
+                ("peer".to_string(), "delivered".to_string(), 5),
+                ("peer".to_string(), "read".to_string(), 20),
+            ]
+        );
     }
 
     #[test]

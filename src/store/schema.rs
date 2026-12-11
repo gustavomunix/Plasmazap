@@ -289,6 +289,28 @@ CREATE TABLE IF NOT EXISTS deleted_chats(
 );
 ";
 
+/// V7a delta (Task 5, WN `message_receipts`): receipts are per
+/// `(chat, msg_id, participant, kind)` — `sent`/`delivered`/`read`/
+/// `played` no longer overwrite each other — and `ts` keeps the
+/// earliest sighting (`MIN(ts)`) so a late replay cannot erase the
+/// delivered instant. The rebuild copies every v6 row (grouped by the
+/// new key with `MIN(ts)`), so no receipt is lost.
+pub const V7A_DELTA: &str = "
+CREATE TABLE receipts_v7(
+  chat TEXT NOT NULL,
+  msg_id TEXT NOT NULL,
+  participant TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'delivered',
+  ts INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(chat, msg_id, participant, kind)
+);
+INSERT OR IGNORE INTO receipts_v7(chat, msg_id, participant, kind, ts)
+  SELECT chat, msg_id, participant, kind, MIN(ts) FROM receipts
+  GROUP BY chat, msg_id, participant, kind;
+DROP TABLE receipts;
+ALTER TABLE receipts_v7 RENAME TO receipts;
+";
+
 /// Every table `V2_SCHEMA` must create (checked by `schema_v1_creates_all_tables`).
 pub const V2_TABLES: &[&str] = &[
     "account",
