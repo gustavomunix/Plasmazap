@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `messages` rows and idempotent keyed inserts.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// One row of `messages` (§6). Key: `(chat, id, from_me, sender)`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -89,14 +89,20 @@ pub fn try_upsert_message(conn: &Connection, msg: &MessageRow) -> Result<bool, r
     // every intake path (live + history sync) stays clean with no actor
     // changes. The parent id rides `body`, the voter is `sender`.
     if msg.kind == "poll_vote" {
-        // Checked recorder (review r0): a storage failure propagates as
-        // Err instead of masquerading as a duplicate ballot.
-        let changed = try_record_poll_vote(conn, &chat, &msg.body, &sender, "", msg.ts)?;
+        // T25: open the sealed ballot with the creation secret (stored
+        // in the parent row's blob); any failure (no parent/secret,
+        // wrong addressing) stays sealed `""` — counted in the total
+        // only, never on a guessed option. Checked recorder (review
+        // r0): a storage failure propagates as Err.
+        let hash = open_sealed_poll_ballot(conn, &chat, &msg.body, &sender, msg);
+        let changed = try_record_poll_vote(conn, &chat, &msg.body, &sender, &hash, msg.ts)?;
         touch_chat_for_message(conn, &chat, &msg.id, msg.ts, changed && !msg.from_me);
         return Ok(changed);
     }
     if msg.kind == "event_response" {
-        let changed = try_record_event_response(conn, &chat, &msg.body, &sender, "", msg.ts)?;
+        let response = open_sealed_event_response(conn, &chat, &msg.body, &sender, msg);
+        let changed =
+            try_record_event_response(conn, &chat, &msg.body, &sender, &response, msg.ts)?;
         touch_chat_for_message(conn, &chat, &msg.id, msg.ts, changed && !msg.from_me);
         return Ok(changed);
     }
@@ -486,6 +492,92 @@ pub fn try_record_poll_vote(
            AND options_hash != ?4",
         rusqlite::params![chat, poll_id, voter, options_hash, ts],
     )? == 1)
+}
+
+/// T25: decrypt one sealed ballot signal row against its creation
+/// row (secret in the parent blob, creator = parent sender). Returns
+/// comma-joined option hashes, or `""` when still sealed/unopenable.
+fn open_sealed_poll_ballot(
+    conn: &Connection,
+    chat: &str,
+    poll_id: &str,
+    voter: &str,
+    msg: &MessageRow,
+) -> String {
+    let sealed = crate::backend::structured::parse_sealed_poll_blob(msg.content_blob.as_deref());
+    let parent = message_by_id(conn, chat, poll_id);
+    let opened = (|| {
+        let (payload, iv) = sealed?;
+        let parent = parent.as_ref()?;
+        let secret =
+            crate::backend::structured::poll_creation_secret(parent.content_blob.as_deref())?;
+        crate::backend::structured::open_poll_ballot(
+            &payload,
+            &iv,
+            &secret,
+            poll_id,
+            &parent.sender,
+            voter,
+        )
+        .ok()
+    })();
+    opened.map(|h| h.join(",")).unwrap_or_default()
+}
+
+/// T25: decrypt one sealed RSVP signal row against its creation row.
+fn open_sealed_event_response(
+    conn: &Connection,
+    chat: &str,
+    event_id: &str,
+    participant: &str,
+    msg: &MessageRow,
+) -> String {
+    let sealed = crate::backend::structured::parse_sealed_event_blob(msg.content_blob.as_deref());
+    let parent = message_by_id(conn, chat, event_id);
+    let opened = (|| {
+        let (payload, iv) = sealed?;
+        let parent = parent.as_ref()?;
+        let secret =
+            crate::backend::structured::event_creation_secret(parent.content_blob.as_deref())?;
+        crate::backend::structured::open_event_response(
+            &payload,
+            &iv,
+            &secret,
+            event_id,
+            &parent.sender,
+            participant,
+        )
+        .ok()
+    })();
+    opened.unwrap_or_default()
+}
+
+/// One voter's stored ballot (`""` = sealed or no ballot; `None` = no row).
+pub fn poll_vote_of(conn: &Connection, chat: &str, poll_id: &str, voter: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT options_hash FROM poll_votes WHERE chat = ?1 AND poll_id = ?2 AND voter = ?3",
+        rusqlite::params![chat, poll_id, voter],
+        |r| r.get(0),
+    )
+    .optional()
+    .unwrap_or(None)
+}
+
+/// One participant's stored RSVP word (`None` = no row).
+pub fn event_response_of(
+    conn: &Connection,
+    chat: &str,
+    event_id: &str,
+    participant: &str,
+) -> Option<String> {
+    conn.query_row(
+        "SELECT response FROM event_responses \
+         WHERE chat = ?1 AND event_id = ?2 AND participant = ?3",
+        rusqlite::params![chat, event_id, participant],
+        |r| r.get(0),
+    )
+    .optional()
+    .unwrap_or(None)
 }
 
 /// `(options_hash, ballots)` per hash for one poll, sealed `""` included.

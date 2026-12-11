@@ -7,6 +7,7 @@
 //! and intake live in the send/actor lots, the store writers in
 //! [`crate::store::messages`]. Never logs keys, numbers or contents.
 
+use whatsapp_rust::wacore::event as event_crypto;
 use whatsapp_rust::wacore::poll as poll_crypto;
 
 // ---------------------------------------------------------------------------
@@ -107,6 +108,114 @@ pub fn open_poll_vote(
         poll_creator_jid,
         voter_jid,
     )
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Open a sealed poll ballot to option-hash hex strings (T25): the
+/// intake path decrypts with the creation secret instead of counting
+/// the ballot blind. Addressing is exactly [`seal_poll_vote`]'s.
+pub fn open_poll_ballot(
+    enc_payload: &[u8],
+    enc_iv: &[u8],
+    message_secret: &[u8],
+    poll_msg_id: &str,
+    poll_creator_jid: &str,
+    voter_jid: &str,
+) -> Result<Vec<String>, poll_crypto::PollVoteError> {
+    Ok(open_poll_vote(
+        enc_payload,
+        enc_iv,
+        message_secret,
+        poll_msg_id,
+        poll_creator_jid,
+        voter_jid,
+    )?
+    .iter()
+    .map(|h| bytes_to_hex(h))
+    .collect())
+}
+
+/// Map a stored RSVP word to the wire response type.
+fn event_response_type_of(
+    word: &str,
+) -> Result<
+    whatsapp_rust::waproto::whatsapp::message::event_response_message::EventResponseType,
+    String,
+> {
+    use whatsapp_rust::waproto::whatsapp::message::event_response_message::EventResponseType;
+    match word {
+        "going" => Ok(EventResponseType::Going),
+        "maybe" => Ok(EventResponseType::Maybe),
+        "declined" | "not_going" => Ok(EventResponseType::NotGoing),
+        other => Err(format!("unknown event response: {other}")),
+    }
+}
+
+/// Seal an event RSVP under the creation secret (T25/T26). Returns
+/// `(enc_payload, enc_iv)`.
+pub fn seal_event_response(
+    message_secret: &[u8],
+    event_msg_id: &str,
+    event_creator_jid: &str,
+    responder_jid: &str,
+    response: &str,
+    extra_guest_count: Option<i32>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use whatsapp_rust::waproto::whatsapp::message::EventResponseMessage;
+    let mut proto = EventResponseMessage::default();
+    proto.response = Some(event_response_type_of(response)?);
+    proto.extra_guest_count = extra_guest_count;
+    let (payload, iv) = event_crypto::encrypt_event_response_with_secret(
+        &proto,
+        message_secret,
+        event_msg_id,
+        event_creator_jid,
+        responder_jid,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((payload, iv.to_vec()))
+}
+
+/// Open a sealed event RSVP to its stored word (`"going"` / `"maybe"` /
+/// `"declined"`; `""` for an unknown wire type, which counts nowhere).
+pub fn open_event_response(
+    enc_payload: &[u8],
+    enc_iv: &[u8],
+    message_secret: &[u8],
+    event_msg_id: &str,
+    event_creator_jid: &str,
+    responder_jid: &str,
+) -> Result<String, String> {
+    use whatsapp_rust::waproto::whatsapp::message::event_response_message::EventResponseType;
+    let out = event_crypto::decrypt_event_response_with_secret(
+        enc_payload,
+        enc_iv,
+        message_secret,
+        event_msg_id,
+        event_creator_jid,
+        responder_jid,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(match out.response {
+        Some(EventResponseType::Going) => "going",
+        Some(EventResponseType::Maybe) => "maybe",
+        Some(EventResponseType::NotGoing) => "declined",
+        _ => "",
+    }
+    .to_string())
 }
 
 /// Tally per-option vote counts. `ballots` holds each voter's latest selected
@@ -216,6 +325,65 @@ pub fn poll_blob(options: &[String]) -> Vec<u8> {
         .into_bytes()
 }
 
+/// Encode poll options plus the creation secret (hex) so later sealed
+/// ballots can be opened at intake (T25). The secret lives only inside
+/// the encrypted `app.db` blob, never in logs or timeline JSON.
+pub fn poll_blob_with_secret(options: &[String], message_secret: &[u8]) -> Vec<u8> {
+    serde_json::json!({
+        "options": options,
+        "message_secret": bytes_to_hex(message_secret),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The creation secret stored by [`poll_blob_with_secret`], if any.
+pub fn poll_creation_secret(blob: Option<&[u8]>) -> Option<Vec<u8>> {
+    let blob = blob?;
+    let v: serde_json::Value = serde_json::from_slice(blob).ok()?;
+    hex_to_bytes(v.get("message_secret")?.as_str()?)
+}
+
+/// Encode a sealed ballot/response payload for the signal row's
+/// `content_blob` (T25): hex payload+iv the store fold decrypts with
+/// the creation secret. Never rendered.
+pub fn sealed_poll_blob(enc_payload: &[u8], enc_iv: &[u8]) -> Vec<u8> {
+    sealed_blob(enc_payload, enc_iv)
+}
+
+/// Encode a sealed event response payload (same shape as polls).
+pub fn sealed_event_blob(enc_payload: &[u8], enc_iv: &[u8]) -> Vec<u8> {
+    sealed_blob(enc_payload, enc_iv)
+}
+
+fn sealed_blob(enc_payload: &[u8], enc_iv: &[u8]) -> Vec<u8> {
+    serde_json::json!({
+        "enc_payload": bytes_to_hex(enc_payload),
+        "enc_iv": bytes_to_hex(enc_iv),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Decode `(enc_payload, enc_iv)` from a sealed signal blob.
+pub fn parse_sealed_poll_blob(blob: Option<&[u8]>) -> Option<(Vec<u8>, Vec<u8>)> {
+    parse_sealed_blob(blob)
+}
+
+/// Decode `(enc_payload, enc_iv)` from a sealed event blob.
+pub fn parse_sealed_event_blob(blob: Option<&[u8]>) -> Option<(Vec<u8>, Vec<u8>)> {
+    parse_sealed_blob(blob)
+}
+
+fn parse_sealed_blob(blob: Option<&[u8]>) -> Option<(Vec<u8>, Vec<u8>)> {
+    let blob = blob?;
+    let v: serde_json::Value = serde_json::from_slice(blob).ok()?;
+    Some((
+        hex_to_bytes(v.get("enc_payload")?.as_str()?)?,
+        hex_to_bytes(v.get("enc_iv")?.as_str()?)?,
+    ))
+}
+
 /// Decode poll options back; `[]` when the blob is missing or corrupt (the
 /// row still renders its question).
 pub fn parse_poll_options(blob: Option<&[u8]>) -> Vec<String> {
@@ -243,6 +411,8 @@ pub struct EventBlob {
     pub end_ms: Option<i64>,
     pub location_name: Option<String>,
     pub join_link: Option<String>,
+    /// Creation secret (hex) so sealed RSVPs open at intake (T25).
+    pub message_secret: Option<String>,
 }
 
 /// Encode [`EventBlob`] for the `event` row's `content_blob`.
@@ -253,6 +423,7 @@ pub fn event_blob(details: &EventBlob) -> Vec<u8> {
         "end_ms": details.end_ms,
         "location_name": details.location_name,
         "join_link": details.join_link,
+        "message_secret": details.message_secret,
     })
     .to_string()
     .into_bytes()
@@ -279,7 +450,13 @@ pub fn parse_event_blob(blob: Option<&[u8]>) -> EventBlob {
         end_ms: opt_i64(&v, "end_ms"),
         location_name: opt_str(&v, "location_name"),
         join_link: opt_str(&v, "join_link"),
+        message_secret: opt_str(&v, "message_secret"),
     }
+}
+
+/// The creation secret stored in an [`EventBlob`] blob, if any (T25).
+pub fn event_creation_secret(blob: Option<&[u8]>) -> Option<Vec<u8>> {
+    hex_to_bytes(parse_event_blob(blob).message_secret.as_deref()?)
 }
 
 /// Stored details of a `location` row (coords plus the place label, since
@@ -358,6 +535,17 @@ pub fn rich_data_json(
     conn: &rusqlite::Connection,
     row: &crate::store::messages::MessageRow,
 ) -> String {
+    rich_data_json_for(conn, row, "")
+}
+
+/// Like [`rich_data_json`] but stamps `myVote` (poll option indices) /
+/// `myResponse` (event word) for `own_id` when that voter/participant
+/// has a recorded ballot/response (T25). Empty `own_id` stamps none.
+pub fn rich_data_json_for(
+    conn: &rusqlite::Connection,
+    row: &crate::store::messages::MessageRow,
+    own_id: &str,
+) -> String {
     use crate::store::messages as store;
     // F2a item 4: plain kinds carry no rich payload, so return the
     // single-key object without building (and serialising) a `Value`.
@@ -375,20 +563,32 @@ pub fn rich_data_json(
             let options = parse_poll_options(row.content_blob.as_deref());
             let counts_raw = store::poll_vote_counts(conn, &row.chat, &row.id);
             let total: i64 = counts_raw.iter().map(|(_, n)| n).sum();
+            // Multi-choice ballots store comma-joined hashes (T25);
+            // split so each selected option counts its voter.
             let counts: Vec<i64> = options
                 .iter()
                 .map(|o| {
                     let h = option_hash_hex(o);
                     counts_raw
                         .iter()
-                        .find(|(k, _)| *k == h)
-                        .map(|(_, n)| *n)
-                        .unwrap_or(0)
+                        .map(|(k, n)| k.split(',').filter(|part| *part == h).count() as i64 * n)
+                        .sum()
                 })
                 .collect();
             v["options"] = serde_json::json!(options);
             v["counts"] = serde_json::json!(counts);
             v["total"] = serde_json::json!(total);
+            if !own_id.is_empty() {
+                let mine =
+                    store::poll_vote_of(conn, &row.chat, &row.id, own_id).unwrap_or_default();
+                let indices: Vec<usize> = options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| mine.split(',').any(|part| part == option_hash_hex(o)))
+                    .map(|(i, _)| i)
+                    .collect();
+                v["myVote"] = serde_json::json!(indices);
+            }
         }
         "event" => {
             let d = parse_event_blob(row.content_blob.as_deref());
@@ -408,6 +608,12 @@ pub fn rich_data_json(
             v["going"] = serde_json::json!(get("going"));
             v["maybe"] = serde_json::json!(get("maybe"));
             v["declined"] = serde_json::json!(get("declined"));
+            if !own_id.is_empty() {
+                v["myResponse"] = serde_json::json!(
+                    store::event_response_of(conn, &row.chat, &row.id, own_id)
+                        .filter(|r| !r.is_empty())
+                );
+            }
             v["total"] = serde_json::json!(counts.iter().map(|(_, n)| n).sum::<i64>());
         }
         "location" => {
@@ -674,6 +880,7 @@ mod tests {
             end_ms: None,
             location_name: Some("Club".into()),
             join_link: None,
+            message_secret: None,
         };
         assert_eq!(parse_event_blob(Some(&event_blob(&details))), details);
         assert_eq!(parse_event_blob(Some(b"nope")), EventBlob::default());
@@ -840,5 +1047,152 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&rich_data_json(&conn, &row)).expect("valid json");
         assert_eq!(v["type"], "te\"xt");
+    }
+
+    // -- T25: sealed intake ----------------------------------------------
+
+    #[test]
+    fn sealed_ballot_from_third_party_opens_to_right_option() {
+        let creator = "chef@s.whatsapp.net";
+        let (payload, iv) =
+            seal_poll_vote(&SECRET, "POLL1", creator, "b@s.whatsapp.net", &["Pizza"])
+                .expect("seal third-party ballot");
+        let hashes = open_poll_ballot(&payload, &iv, &SECRET, "POLL1", creator, "b@s.whatsapp.net")
+            .expect("open sealed ballot");
+        assert_eq!(hashes, vec![option_hash_hex("Pizza")]);
+        assert_ne!(hashes, vec![option_hash_hex("Sushi")]);
+    }
+
+    #[test]
+    fn sealed_event_response_opens_to_going() {
+        let creator = "chef@s.whatsapp.net";
+        let (payload, iv) =
+            seal_event_response(&SECRET, "EV1", creator, "b@s.whatsapp.net", "going", None)
+                .expect("seal rsvp");
+        assert_eq!(
+            open_event_response(&payload, &iv, &SECRET, "EV1", creator, "b@s.whatsapp.net")
+                .expect("open rsvp"),
+            "going"
+        );
+        assert!(
+            open_event_response(&payload, &iv, &SECRET, "EV1", creator, "a@s.whatsapp.net")
+                .is_err(),
+            "wrong responder must not open"
+        );
+    }
+
+    #[test]
+    fn poll_and_sealed_blobs_round_trip_secret_and_payload() {
+        let blob = poll_blob_with_secret(&["A".to_string()], &SECRET);
+        assert_eq!(parse_poll_options(Some(&blob)), vec!["A".to_string()]);
+        assert_eq!(poll_creation_secret(Some(&blob)), Some(SECRET.to_vec()));
+        assert_eq!(
+            poll_creation_secret(Some(&poll_blob(&["A".to_string()]))),
+            None
+        );
+        assert_eq!(poll_creation_secret(Some(b"nope")), None);
+        assert_eq!(poll_creation_secret(None), None);
+
+        let sealed = sealed_poll_blob(b"pay", b"iv12");
+        assert_eq!(
+            parse_sealed_poll_blob(Some(&sealed)),
+            Some((b"pay".to_vec(), b"iv12".to_vec()))
+        );
+        assert_eq!(parse_sealed_poll_blob(Some(b"nope")), None);
+    }
+
+    #[test]
+    fn rich_data_carries_my_vote_and_my_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), TEST_KEY).unwrap();
+        let poll = rich_row(
+            &conn,
+            "poll",
+            "p1",
+            "Q?",
+            Some(poll_blob(&["A".to_string(), "B".to_string()])),
+        );
+        crate::store::messages::record_poll_vote(
+            &conn,
+            "c@s.whatsapp.net",
+            "p1",
+            "me@s.whatsapp.net",
+            &option_hash_hex("B"),
+            1,
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json_for(&conn, &poll, "me@s.whatsapp.net"))
+                .expect("valid json");
+        assert_eq!(v["myVote"], serde_json::json!([1]));
+        assert_eq!(v["counts"], serde_json::json!([0, 1]));
+
+        let event = rich_row(
+            &conn,
+            "event",
+            "e1",
+            "Launch",
+            Some(event_blob(&EventBlob::default())),
+        );
+        crate::store::messages::record_event_response(
+            &conn,
+            "c@s.whatsapp.net",
+            "e1",
+            "me@s.whatsapp.net",
+            "going",
+            1,
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json_for(&conn, &event, "me@s.whatsapp.net"))
+                .expect("valid json");
+        assert_eq!(v["myResponse"], "going");
+    }
+
+    /// T25 end-to-end fold: a sealed third-party ballot signal row
+    /// opens against the creation secret and counts on its option.
+    #[test]
+    fn sealed_ballot_signal_row_folds_onto_right_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), TEST_KEY).unwrap();
+        let creator = "chef@s.whatsapp.net";
+        let poll = rich_row(
+            &conn,
+            "poll",
+            "POLL1",
+            "Lunch?",
+            Some(poll_blob_with_secret(
+                &["Sushi".to_string(), "Pizza".to_string()],
+                &SECRET,
+            )),
+        );
+        // rich_row seeded sender s@...; repoint to the creator so the
+        // fold derives creator addressing from the parent row.
+        conn.execute(
+            "UPDATE messages SET sender = ?1 WHERE id = 'POLL1'",
+            [creator],
+        )
+        .unwrap();
+        let mut poll = poll;
+        poll.sender = creator.to_string();
+        let (payload, iv) =
+            seal_poll_vote(&SECRET, "POLL1", creator, "b@s.whatsapp.net", &["Pizza"])
+                .expect("seal");
+        crate::store::messages::upsert_message(
+            &conn,
+            &crate::store::messages::MessageRow {
+                chat: "c@s.whatsapp.net".to_string(),
+                id: "vote1".to_string(),
+                sender: "b@s.whatsapp.net".to_string(),
+                ts: 5,
+                server_ts: 5,
+                kind: "poll_vote".to_string(),
+                body: "POLL1".to_string(),
+                content_blob: Some(sealed_poll_blob(&payload, &iv)),
+                ..Default::default()
+            },
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&rich_data_json(&conn, &poll)).expect("valid json");
+        assert_eq!(v["counts"], serde_json::json!([0, 1]));
+        assert_eq!(v["total"], 1);
     }
 }

@@ -49,6 +49,8 @@ pub enum MessageContent {
         question: String,
         /// Option labels in creation order (stored as JSON in `content_blob`).
         options: Vec<String>,
+        /// Creation `messageSecret` (T25), when the wire carried one.
+        message_secret: Option<Vec<u8>>,
     },
     Event {
         name: String,
@@ -58,6 +60,8 @@ pub enum MessageContent {
         end_ms: Option<i64>,
         location_name: Option<String>,
         join_link: Option<String>,
+        /// Creation `messageSecret` (T25), when the wire carried one.
+        message_secret: Option<Vec<u8>>,
     },
     Location {
         lat: f64,
@@ -73,13 +77,19 @@ pub enum MessageContent {
         count: usize,
     },
     /// Sealed poll ballot: references the creation message, never renders a
-    /// bubble — the store folds it into `poll_votes` on intake.
+    /// bubble — the store folds it into `poll_votes` on intake, opening
+    /// the sealed payload with the creation secret when one is stored
+    /// (T25). `None` payload/iv = unsealed shape, stays sealed `""`.
     PollVote {
         poll_id: String,
+        enc_payload: Option<Vec<u8>>,
+        enc_iv: Option<Vec<u8>>,
     },
-    /// Sealed event RSVP: same folding into `event_responses`.
+    /// Sealed event RSVP: same folding/opening into `event_responses`.
     EventResponse {
         event_id: String,
+        enc_payload: Option<Vec<u8>>,
+        enc_iv: Option<Vec<u8>>,
     },
     /// View-once wrapper: `kind` is the inner timeline kind ("image",
     /// "video", "audio", "text"); the row sets `view_once` and the bubble
@@ -337,7 +347,7 @@ fn as_view_once(content: MessageContent) -> MessageContent {
 /// classification as open-once.
 pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
     let (base, view_once) = unwrap_with_flags(msg);
-    let content = wa_to_content_base(base);
+    let content = wa_to_content_base(base, message_secret_of(msg));
     if view_once {
         as_view_once(content)
     } else {
@@ -345,8 +355,42 @@ pub fn wa_to_content(msg: &wa::Message) -> MessageContent {
     }
 }
 
+/// Creation `messageSecret` (T25): the first `message_context_info`
+/// secret walking the wrapper chain outward-in (the crate stamps it on
+/// the top-level creation message), falling back to a payload's own
+/// `context_info` when the caller passes one.
+fn message_secret_of(msg: &wa::Message) -> Option<Vec<u8>> {
+    let mut layer = msg;
+    for _ in 0..32 {
+        if let Some(secret) = layer
+            .message_context_info
+            .as_option()
+            .and_then(|c| c.message_secret.clone())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(secret);
+        }
+        match unwrap_step(layer) {
+            Some((inner, _)) => layer = inner,
+            None => return None,
+        }
+    }
+    None
+}
+
+fn creation_secret_of(
+    _msg: &wa::Message,
+    _payload_ctx: Option<&wa::ContextInfo>,
+    passed: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    // The payload `ContextInfo` carries no secret on this crate
+    // version; only the top-level `MessageContextInfo` does (already
+    // collected by `message_secret_of`).
+    passed.filter(|s| !s.is_empty())
+}
+
 /// Classification of an already-unwrapped payload.
-fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
+fn wa_to_content_base(msg: &wa::Message, creation_secret: Option<Vec<u8>>) -> MessageContent {
     if let Some(pm) = msg.protocol_message.as_option() {
         match pm.r#type {
             Some(wa::message::protocol_message::Type::Revoke) => {
@@ -518,18 +562,28 @@ fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
             return MessageContent::Poll {
                 question: p.name.clone().unwrap_or_default(),
                 options,
+                message_secret: creation_secret_of(
+                    msg,
+                    p.context_info.as_option(),
+                    creation_secret.clone(),
+                ),
             };
         }
     }
-    // Sealed poll ballot: only the creation reference survives (the vote
-    // payload decrypts with the creation secret, owned by the tally lot).
+    // Sealed poll ballot (T25): keep the sealed payload so the store
+    // fold can open it with the creation secret.
     if let Some(upd) = msg.poll_update_message.as_option() {
         let poll_id = upd
             .poll_creation_message_key
             .as_option()
             .and_then(|k| k.id.clone())
             .unwrap_or_default();
-        return MessageContent::PollVote { poll_id };
+        let vote = upd.vote.as_option();
+        return MessageContent::PollVote {
+            poll_id,
+            enc_payload: vote.and_then(|v| v.enc_payload.clone()),
+            enc_iv: vote.and_then(|v| v.enc_iv.clone()),
+        };
     }
     // Sealed event RSVP: same sealed-payload situation as poll votes.
     if let Some(enc) = msg.enc_event_response_message.as_option() {
@@ -538,7 +592,11 @@ fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
             .as_option()
             .and_then(|k| k.id.clone())
             .unwrap_or_default();
-        return MessageContent::EventResponse { event_id };
+        return MessageContent::EventResponse {
+            event_id,
+            enc_payload: enc.enc_payload.clone(),
+            enc_iv: enc.enc_iv.clone(),
+        };
     }
     if let Some(ev) = msg.event_message.as_option() {
         return MessageContent::Event {
@@ -548,6 +606,11 @@ fn wa_to_content_base(msg: &wa::Message) -> MessageContent {
             end_ms: ev.end_time,
             location_name: ev.location.as_option().and_then(|l| l.name.clone()),
             join_link: ev.join_link.clone(),
+            message_secret: creation_secret_of(
+                msg,
+                ev.context_info.as_option(),
+                creation_secret.clone(),
+            ),
         };
     }
     if let Some(loc) = msg.location_message.as_option() {
@@ -1130,13 +1193,20 @@ fn content_to_row_parts(
         // needed (placeholder path); live/history intake applies the
         // replacement in place via `edit_replacement` instead.
         MessageContent::Edited { content, .. } => content_to_row_parts(*content),
-        MessageContent::Poll { question, options } => (
+        MessageContent::Poll {
+            question,
+            options,
+            message_secret,
+        } => (
             "poll".to_string(),
             question,
             None,
             false,
             false,
-            Some(rich::poll_blob(&options)),
+            Some(match &message_secret {
+                Some(secret) => rich::poll_blob_with_secret(&options, secret),
+                None => rich::poll_blob(&options),
+            }),
         ),
         MessageContent::Event {
             name,
@@ -1145,6 +1215,7 @@ fn content_to_row_parts(
             end_ms,
             location_name,
             join_link,
+            message_secret,
         } => (
             "event".to_string(),
             name,
@@ -1157,6 +1228,8 @@ fn content_to_row_parts(
                 end_ms,
                 location_name,
                 join_link,
+                message_secret: message_secret
+                    .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
             })),
         ),
         MessageContent::Location {
@@ -1191,16 +1264,35 @@ fn content_to_row_parts(
         ),
         // Signal rows: the parent id rides `body` so the store can fold the
         // ballot/response into its table on intake (never rendered).
-        MessageContent::PollVote { poll_id } => {
-            ("poll_vote".to_string(), poll_id, None, false, false, None)
-        }
-        MessageContent::EventResponse { event_id } => (
+        MessageContent::PollVote {
+            poll_id,
+            enc_payload,
+            enc_iv,
+        } => (
+            "poll_vote".to_string(),
+            poll_id,
+            None,
+            false,
+            false,
+            match (enc_payload, enc_iv) {
+                (Some(p), Some(iv)) => Some(rich::sealed_poll_blob(&p, &iv)),
+                _ => None,
+            },
+        ),
+        MessageContent::EventResponse {
+            event_id,
+            enc_payload,
+            enc_iv,
+        } => (
             "event_response".to_string(),
             event_id,
             None,
             false,
             false,
-            None,
+            match (enc_payload, enc_iv) {
+                (Some(p), Some(iv)) => Some(rich::sealed_event_blob(&p, &iv)),
+                _ => None,
+            },
         ),
         MessageContent::ViewOnce {
             kind,
@@ -3308,6 +3400,7 @@ mod tests {
             MessageContent::Poll {
                 question: "Lunch?".to_string(),
                 options: vec!["Sushi".to_string(), "Pizza".to_string()],
+                message_secret: None,
             }
         );
         let (kind, body, _, _, view_once, blob) = content_to_row_parts(content);
@@ -3342,6 +3435,7 @@ mod tests {
                 end_ms: None,
                 location_name: Some("Club".to_string()),
                 join_link: Some("https://call.link".to_string()),
+                message_secret: None,
             }
         );
         let (kind, body, _, _, _, blob) = content_to_row_parts(content);
@@ -3417,7 +3511,9 @@ mod tests {
         assert_eq!(
             wa_to_content(&msg),
             MessageContent::PollVote {
-                poll_id: "POLL1".to_string()
+                poll_id: "POLL1".to_string(),
+                enc_payload: None,
+                enc_iv: None,
             }
         );
         let (kind, body, _, _, _, _) = content_to_row_parts(wa_to_content(&msg));
@@ -3432,7 +3528,9 @@ mod tests {
         assert_eq!(
             wa_to_content(&msg),
             MessageContent::EventResponse {
-                event_id: "EV1".to_string()
+                event_id: "EV1".to_string(),
+                enc_payload: None,
+                enc_iv: None,
             }
         );
     }
@@ -3472,6 +3570,7 @@ mod tests {
             content: Box::new(MessageContent::Poll {
                 question: "Q?".to_string(),
                 options: vec!["A".to_string(), "B".to_string()],
+                message_secret: None,
             }),
         };
         let (kind, body, media_id, revoked, view_once, blob) = content_to_row_parts(edited);

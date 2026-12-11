@@ -503,10 +503,17 @@ fn content_parts(content: MessageContent) -> (String, String, Option<Vec<u8>>) {
     match content {
         MessageContent::Text { body } => ("text".to_string(), body, None),
         MessageContent::Media { kind, caption, .. } => (kind, caption.unwrap_or_default(), None),
-        MessageContent::Poll { question, options } => (
+        MessageContent::Poll {
+            question,
+            options,
+            message_secret,
+        } => (
             "poll".to_string(),
             question,
-            Some(rich::poll_blob(&options)),
+            Some(match &message_secret {
+                Some(secret) => rich::poll_blob_with_secret(&options, secret),
+                None => rich::poll_blob(&options),
+            }),
         ),
         MessageContent::Edited { content, .. } => content_parts(*content),
         _ => ("text".to_string(), String::new(), None),
