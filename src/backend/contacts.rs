@@ -607,7 +607,7 @@ mod tests {
         let first = on_identity_change(&ev, &db);
         assert_eq!(
             first,
-            Some(ModelDelta::ChatUpserted {
+            Some(ModelDelta::IdentityChanged {
                 jid: PN.to_string()
             })
         );
@@ -622,7 +622,7 @@ mod tests {
             .build();
         assert_eq!(
             on_identity_change(&ev2, &db),
-            Some(ModelDelta::ChatUpserted {
+            Some(ModelDelta::IdentityChanged {
                 jid: PN.to_string()
             })
         );
