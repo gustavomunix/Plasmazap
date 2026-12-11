@@ -9,6 +9,7 @@
 , kdePackages
 , corrosion
 , pkg-config
+, gettext
 , perl
 , lld
 , qt6
@@ -34,6 +35,7 @@ stdenv.mkDerivation (finalAttrs: {
       ../CMakeLists.txt
       ../src
       ../data
+      ../po
     ];
   };
 
@@ -50,6 +52,7 @@ stdenv.mkDerivation (finalAttrs: {
     kdePackages.extra-cmake-modules
     corrosion
     pkg-config
+    gettext
     perl
     lld
     kdePackages.wrapQtAppsHook
