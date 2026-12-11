@@ -691,6 +691,7 @@ Kirigami.ScrollablePage {
         forwardList.currentIndex = -1;
         headerMenu.close();
         mediaViewer.closeViewer();
+        mediaViewer.visible = false;
         page.peerOnline = false;
         page.presenceText = "";
         page.inChatSearchVisible = false;
