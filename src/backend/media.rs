@@ -572,6 +572,7 @@ fn make_progress(
 /// `reupload` params shape. `Err(Expired)` (row → `expired`) when no message
 /// references the media or the phone reports it gone; transport failures
 /// mark the row `failed` and surface the original error.
+#[allow(clippy::too_many_arguments)]
 async fn reupload_and_fetch(
     link: &Arc<dyn MediaTransport>,
     db: &SharedDb,

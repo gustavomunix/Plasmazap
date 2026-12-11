@@ -185,6 +185,7 @@ pub trait SendLink: Send + Sync {
     /// `wa::Message` media proto from `uploaded`'s CDN coordinates and
     /// resolves to the server id. `caption` rides image/video/document
     /// protos; audio/sticker carry none.
+    #[allow(clippy::too_many_arguments)]
     async fn send_media_message(
         &self,
         chat: &str,
@@ -919,7 +920,7 @@ mod tests {
         SendText {
             chat: String,
             body: String,
-            quoted: Option<QuoteInfo>,
+            quoted: Option<Box<QuoteInfo>>,
         },
         SendMedia {
             chat: String,
@@ -974,7 +975,7 @@ mod tests {
                 .push(Call::SendText {
                     chat: chat.to_string(),
                     body,
-                    quoted: quote,
+                    quoted: quote.map(Box::new),
                 });
             if self.block.load(Ordering::SeqCst) {
                 self.gate.notified().await;
@@ -1185,12 +1186,12 @@ mod tests {
             [Call::SendText {
                 chat: "peer@s.whatsapp.net".to_string(),
                 body: "reply".to_string(),
-                quoted: Some(QuoteInfo {
+                quoted: Some(Box::new(QuoteInfo {
                     stanza_id: "Q1".to_string(),
                     participant: None,
                     remote_jid: None,
                     quoted: None,
-                }),
+                })),
             }]
         );
         let (quoted, body): (Option<String>, String) = {
