@@ -66,9 +66,13 @@ TestCase {
         return findByName(root, name);
     }
 
+    // Retain every window on the TestCase: an unreferenced Window is
+    // GC'd mid-test (destroying the composer under a wait()).
+    property var _retainedWindows: []
     function makeComposer() {
         const win = composerComponent.createObject(null);
-        verify(win !== null, "Composer window failed to instantiate");
+        verify(win !== null, "Composer window failed");
+        _retainedWindows.push(win);
         wait(50);
         return win.composer;
     }
