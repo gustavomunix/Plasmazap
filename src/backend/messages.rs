@@ -231,6 +231,8 @@ pub enum Command {
     /// `ModelDelta::InviteLink`).
     FetchInviteLink {
         chat: String,
+        /// T29: ask the server to rotate the invite code.
+        reset: bool,
     },
     /// Task 21: join a group by invite code (or full link; the code is
     /// extracted).

@@ -289,19 +289,22 @@ pub trait LinkDriver: Send + Sync {
         &self,
         _chat: String,
         _mutation: super::messages::groups::GroupMutation,
-    ) -> Result<(), String> {
+    ) -> Result<super::messages::groups::GroupMutationReport, String> {
         Err("groups need a live link".to_string())
     }
     /// Invite link for `chat` from the phone (Task 21). The default keeps
     /// fakes offline-capable; `WaLink` drives
     /// `client.groups().get_invite_link()`.
-    async fn group_invite_link(&self, _chat: String) -> Result<String, String> {
+    async fn group_invite_link(&self, _chat: String, _reset: bool) -> Result<String, String> {
         Err("groups need a live link".to_string())
     }
     /// Join a group by invite code (Task 21): returns the joined group JID.
     /// The default keeps fakes offline-capable; `WaLink` drives
     /// `client.groups().join_with_invite_code()`.
-    async fn join_group(&self, _code: String) -> Result<String, String> {
+    async fn join_group(
+        &self,
+        _code: String,
+    ) -> Result<super::messages::groups::JoinOutcome, String> {
         Err("groups need a live link".to_string())
     }
     /// T26 structured commands. Defaults keep fakes offline-capable;
@@ -693,8 +696,8 @@ pub async fn run_actor(deps: ActorDeps, mut commands: mpsc::Receiver<Command>) {
                 Some(Command::GroupMutate { chat, mutation }) => {
                     actor.run_group_mutate(chat, mutation).await;
                 }
-                Some(Command::FetchInviteLink { chat }) => {
-                    actor.run_fetch_invite_link(chat).await;
+                Some(Command::FetchInviteLink { chat, reset }) => {
+                    actor.run_fetch_invite_link(chat, reset).await;
                 }
                 Some(Command::JoinGroup { code }) => {
                     actor.run_join_group(code).await;
@@ -2763,12 +2766,12 @@ impl Actor {
         }
     }
 
-    async fn run_fetch_invite_link(&self, chat: String) {
+    async fn run_fetch_invite_link(&self, chat: String, reset: bool) {
         let Some(deps) = self.group_deps() else {
             self.error(ErrorCode::Storage, "no active database");
             return;
         };
-        match super::messages::groups::invite_link(&deps, &chat).await {
+        match super::messages::groups::invite_link(&deps, &chat, reset).await {
             Ok(link) => {
                 self.emit(DomainEvent::Delta(ModelDelta::InviteLink { chat, link }));
             }

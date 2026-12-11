@@ -443,6 +443,7 @@ pub fn group_mutate_command(chat: &str, action: &str, value: &str) -> Option<Com
 pub fn fetch_invite_link_command(chat: &str) -> Option<Command> {
     (!chat.trim().is_empty()).then(|| Command::FetchInviteLink {
         chat: chat.to_string(),
+        reset: false,
     })
 }
 
@@ -3290,7 +3291,10 @@ mod tests {
         assert_eq!(group_mutate_command("", "leave", ""), None);
         assert_eq!(
             fetch_invite_link_command(g),
-            Some(Command::FetchInviteLink { chat: g.into() })
+            Some(Command::FetchInviteLink {
+                chat: g.into(),
+                reset: false
+            })
         );
         assert_eq!(fetch_invite_link_command(" "), None);
         assert_eq!(

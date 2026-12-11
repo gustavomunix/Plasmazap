@@ -754,9 +754,9 @@ impl LinkDriver for WaLink {
         &self,
         chat: String,
         mutation: super::messages::groups::GroupMutation,
-    ) -> Result<(), String> {
-        use super::messages::groups::GroupMutation;
-        use whatsapp_rust::features::PreviousDescription;
+    ) -> Result<super::messages::groups::GroupMutationReport, String> {
+        use super::messages::groups::{GroupMutation, GroupMutationReport};
+        use whatsapp_rust::features::{MemberAddMode, MembershipApprovalMode, PreviousDescription};
         use whatsapp_rust::wacore::iq::groups::{GroupDescription, GroupSubject};
         let client = self
             .handle
@@ -773,26 +773,49 @@ impl LinkDriver for WaLink {
         };
         let groups = client.groups();
         match mutation {
-            GroupMutation::AddMembers(list) => groups
-                .add_participants(&jid, &members(&list)?)
-                .await
-                .map(|_| ()),
+            GroupMutation::AddMembers(list) => {
+                // T29: per-participant accounting from the crate's
+                // `ParticipantChangeResponse` list (add-request refusals
+                // included in `failed`).
+                let results = groups
+                    .add_participants(&jid, &members(&list)?)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut report = GroupMutationReport::default();
+                for r in &results {
+                    if r.is_ok() {
+                        report.succeeded.push(r.jid.to_string());
+                    } else {
+                        report.failed.push(r.jid.to_string());
+                    }
+                }
+                // Members the server did not answer about count as failed.
+                for m in &list {
+                    if !report.succeeded.contains(m) && !report.failed.contains(m) {
+                        report.failed.push(m.clone());
+                    }
+                }
+                Ok(report)
+            }
             GroupMutation::RemoveMembers(list) => groups
                 .remove_participants(&jid, &members(&list)?)
                 .await
-                .map(|_| ()),
+                .map(|_| GroupMutationReport::default()),
             GroupMutation::Promote(list) => groups
                 .promote_participants(&jid, &members(&list)?)
                 .await
-                .map(|_| ()),
+                .map(|_| GroupMutationReport::default()),
             GroupMutation::Demote(list) => groups
                 .demote_participants(&jid, &members(&list)?)
                 .await
-                .map(|_| ()),
+                .map(|_| GroupMutationReport::default()),
             GroupMutation::Subject(subject) => {
                 let subject =
                     GroupSubject::new(subject).map_err(|e| format!("invalid subject: {e}"))?;
-                groups.set_subject(&jid, subject).await
+                groups
+                    .set_subject(&jid, subject)
+                    .await
+                    .map(|_| GroupMutationReport::default())
             }
             GroupMutation::Description(description) => {
                 let description = description
@@ -802,18 +825,53 @@ impl LinkDriver for WaLink {
                 groups
                     .set_description(&jid, description, PreviousDescription::Resolve)
                     .await
+                    .map(|_| GroupMutationReport::default())
             }
-            GroupMutation::Announce(announce) => groups.set_announce(&jid, announce).await,
-            GroupMutation::Locked(locked) => groups.set_locked(&jid, locked).await,
-            GroupMutation::Leave => groups.leave(&jid).await,
+            GroupMutation::Announce(announce) => groups
+                .set_announce(&jid, announce)
+                .await
+                .map(|_| GroupMutationReport::default()),
+            GroupMutation::Locked(locked) => groups
+                .set_locked(&jid, locked)
+                .await
+                .map(|_| GroupMutationReport::default()),
+            GroupMutation::Leave => groups
+                .leave(&jid)
+                .await
+                .map(|_| GroupMutationReport::default()),
+            GroupMutation::MembershipApproval(on) => groups
+                .set_membership_approval(
+                    &jid,
+                    if on {
+                        MembershipApprovalMode::On
+                    } else {
+                        MembershipApprovalMode::Off
+                    },
+                )
+                .await
+                .map(|_| GroupMutationReport::default()),
+            GroupMutation::MemberAddMode(admin_only) => groups
+                .set_member_add_mode(
+                    &jid,
+                    if admin_only {
+                        MemberAddMode::AdminAdd
+                    } else {
+                        MemberAddMode::AllMemberAdd
+                    },
+                )
+                .await
+                .map(|_| GroupMutationReport::default()),
+            GroupMutation::Photo(bytes) => groups
+                .set_profile_picture(&jid, bytes)
+                .await
+                .map(|_| GroupMutationReport::default()),
         }
-        .map(|_| ())
         .map_err(|e| e.to_string())
     }
 
     /// Invite link for `chat` from the phone (Task 21) over
-    /// `Client::groups().get_invite_link()`.
-    async fn group_invite_link(&self, chat: String) -> Result<String, String> {
+    /// `Client::groups().get_invite_link(jid, reset)`.
+    async fn group_invite_link(&self, chat: String, reset: bool) -> Result<String, String> {
         let client = self
             .handle
             .lock()
@@ -824,15 +882,20 @@ impl LinkDriver for WaLink {
         let jid: whatsapp_rust::Jid = chat.parse().map_err(|e| format!("invalid chat JID: {e}"))?;
         client
             .groups()
-            .get_invite_link(&jid, false)
+            .get_invite_link(&jid, reset)
             .await
             .map_err(|e| e.to_string())
     }
 
-    /// Join a group by invite code (Task 21) over
+    /// Join a group by invite code (Task 21/T29) over
     /// `Client::groups().join_with_invite_code()`: accepts a bare code or a
-    /// full `chat.whatsapp.com/…` link. Returns the joined group JID.
-    async fn join_group(&self, code: String) -> Result<String, String> {
+    /// full `chat.whatsapp.com/…` link. `PendingApproval` propagates as
+    /// its own outcome instead of pretending the join landed.
+    async fn join_group(
+        &self,
+        code: String,
+    ) -> Result<super::messages::groups::JoinOutcome, String> {
+        use super::messages::groups::JoinOutcome;
         let client = self
             .handle
             .lock()
@@ -844,7 +907,12 @@ impl LinkDriver for WaLink {
             .groups()
             .join_with_invite_code(&code)
             .await
-            .map(|r| r.group_jid().to_string())
+            .map(|r| match r {
+                whatsapp_rust::JoinGroupResult::Joined(jid) => JoinOutcome::Joined(jid.to_string()),
+                whatsapp_rust::JoinGroupResult::PendingApproval(jid) => {
+                    JoinOutcome::PendingApproval(jid.to_string())
+                }
+            })
             .map_err(|e| e.to_string())
     }
 
