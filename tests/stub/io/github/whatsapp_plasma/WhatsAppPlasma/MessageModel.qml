@@ -68,6 +68,11 @@ ListModel {
     function unlockChat(jid) { calls.push(["unlockChat", jid]); }
     function loadOlder() { calls.push(["loadOlder"]); }
     function votePoll(chatJid, pollId, option) { calls.push(["votePoll", chatJid, pollId, option]); return true; }
+    property string playAudioPrev: ""
+    function playAudio(mediaId) { calls.push(["playAudio", mediaId]); return playAudioPrev; }
+    function pauseAudio(mediaId) { calls.push(["pauseAudio", mediaId]); }
+    function setAudioRate(percent) { calls.push(["setAudioRate", percent]); }
+    function markPlayed(chatJid, msgId) { calls.push(["markPlayed", chatJid, msgId]); return true; }
     function respondEvent(chatJid, eventId, response, extraGuests) { calls.push(["respondEvent", chatJid, eventId, response, extraGuests]); return true; }
     function jumpToId(msgId) {
         calls.push(["jumpToId", msgId]);

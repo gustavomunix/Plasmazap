@@ -169,3 +169,22 @@ fn rich_content_wiring() {
         "T46: richData must expose business header/buttons from the display blob"
     );
 }
+
+/// T47: waveform audio, inline video, GIF/sticker animation.
+#[test]
+fn media_content_qml() {
+    run_qml_test("tst_MediaContent.qml", "tst_MediaContent.qml");
+}
+
+/// T47 text pins: ChatPage routes play coordination/rate/played
+/// into the bridge invokables from Task 39.
+#[test]
+fn media_content_wiring() {
+    let chatpage = include_str!("../src/qml/chat/ChatPage.qml");
+    for needle in ["playAudio(", "setAudioRate(", "markPlayed("] {
+        assert!(
+            chatpage.contains(needle),
+            "T47: ChatPage must route `{needle}`"
+        );
+    }
+}

@@ -4,6 +4,7 @@
 // media viewer player. Download and progress mirror ImageContent.
 import QtQuick
 import QtQuick.Effects
+import QtMultimedia as Multimedia
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
@@ -20,6 +21,33 @@ Item {
 
     signal downloadRequested()
     signal openRequested()
+    // Transfer state ("failed"/"expired" -> retry affordance).
+    property string mediaState: ""
+
+    // T47 inline playback state (poster until first play).
+    property bool inlinePlaying: false
+    readonly property bool _failed: root.mediaState === "failed" || root.mediaState === "expired"
+    readonly property bool _playerError: playerLoader.item !== null && playerLoader.item.error !== Multimedia.MediaPlayer.NoError
+
+    function toggleInline() {
+        if (!root.cached)
+            return;
+        root.inlinePlaying = !root.inlinePlaying;
+        if (playerLoader.item !== null) {
+            if (root.inlinePlaying)
+                playerLoader.item.play();
+            else
+                playerLoader.item.pause();
+        }
+    }
+
+    function retryInline() {
+        root.inlinePlaying = false;
+        if (playerLoader.item !== null) {
+            playerLoader.item.stop();
+            playerLoader.item.source = root.mediaUrl;
+        }
+    }
 
     readonly property string posterSource: root.thumbnail !== "" ? root.thumbnail : root.mediaUrl
     readonly property bool cached: root.mediaUrl !== ""
@@ -47,16 +75,34 @@ Item {
             Layout.fillWidth: true
             Layout.preferredHeight: Kirigami.Units.gridUnit * 9
 
+            Loader {
+                id: playerLoader
+                anchors.fill: parent
+                active: root.cached && root.inlinePlaying
+                sourceComponent: Multimedia.MediaPlayer {
+                    id: inlinePlayer
+                    source: root.mediaUrl
+                    videoOutput: inlineVideo
+                    audioOutput: Multimedia.AudioOutput {}
+                    onErrorChanged: root.inlinePlaying = root.inlinePlaying && error === Multimedia.MediaPlayer.NoError
+                }
+            }
+            Multimedia.VideoOutput {
+                id: inlineVideo
+                anchors.fill: parent
+                visible: root.inlinePlaying && root.cached
+            }
+
             Image {
                 anchors.fill: parent
                 asynchronous: true
                 cache: false
                 fillMode: Image.PreserveAspectCrop
                 retainWhileLoading: true
+                visible: !root.inlinePlaying && root.posterSource !== ""
                 source: root.posterSource
                 sourceSize.width: width
                 sourceSize.height: height
-                visible: root.posterSource !== ""
                 layer {
                     enabled: GraphicsInfo.api !== GraphicsInfo.Software
                     effect: MultiEffect {
@@ -103,12 +149,13 @@ Item {
             }
 
             QQC2.ToolButton {
+                objectName: root._failed && !root.cached ? "mediaRetryButton" : "videoPlayButton"
                 anchors.centerIn: parent
-                icon.name: root.cached || root.posterSource !== "" ? "media-playback-start" : "download"
-                text: root.cached || root.posterSource !== "" ? i18nc("@action:button", "Play video") : i18nc("@action:button", "Download video")
+                icon.name: root._failed && !root.cached ? "view-refresh" : (root.inlinePlaying ? "media-playback-pause" : (root.cached || root.posterSource !== "" ? "media-playback-start" : "download"))
+                text: root._failed && !root.cached ? i18nc("@action:button", "Retry download") : (root.inlinePlaying ? i18nc("@action:button", "Pause video") : (root.cached || root.posterSource !== "" ? i18nc("@action:button", "Play video") : i18nc("@action:button", "Download video")))
                 display: QQC2.AbstractButton.IconOnly
                 Accessible.name: text
-                visible: !root.busy
+                visible: !root.busy && !root._playerError
                 background: Rectangle {
                     radius: width / 2
                     color: Kirigami.Theme.backgroundColor
@@ -116,10 +163,54 @@ Item {
                 }
                 onClicked: {
                     if (root.cached)
-                        root.openRequested();
+                        root.toggleInline();
                     else
                         root.downloadRequested();
                 }
+            }
+
+            // T47 inline error + retry.
+            ColumnLayout {
+                anchors.centerIn: parent
+                spacing: Kirigami.Units.smallSpacing
+                visible: root._playerError
+
+                Kirigami.Icon {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.large
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.large
+                    source: "dialog-error"
+                }
+                QQC2.Label {
+                    Layout.alignment: Qt.AlignHCenter
+                    text: i18nc("@info", "Couldn't play this video")
+                }
+                QQC2.Button {
+                    objectName: "videoRetryButton"
+                    Layout.alignment: Qt.AlignHCenter
+                    icon.name: "view-refresh"
+                    text: i18nc("@action:button", "Retry")
+                    Accessible.name: i18nc("@action:button", "Retry playing video")
+                    onClicked: root.retryInline()
+                }
+            }
+
+            // Fullscreen/viewer affordance, separate from inline play.
+            QQC2.ToolButton {
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Kirigami.Units.smallSpacing
+                icon.name: "view-fullscreen"
+                text: i18nc("@action:button", "Open video viewer")
+                display: QQC2.AbstractButton.IconOnly
+                Accessible.name: text
+                visible: root.cached && !root.busy
+                background: Rectangle {
+                    radius: width / 2
+                    color: Kirigami.Theme.backgroundColor
+                    border.color: Kirigami.Theme.disabledTextColor
+                }
+                onClicked: root.openRequested()
             }
 
             QQC2.Label {

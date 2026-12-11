@@ -18,6 +18,18 @@ Item {
     property int mediaProgress: -1
     // Caption (the message body) shown under the picture.
     property string caption: ""
+    // Animated-media flag (GIF/sticker meta): AnimatedImage with
+    // tap-to-play/pause (T47, no eternal autoplay).
+    property bool animated: false
+    // Transfer state ("failed"/"expired" -> retry affordance).
+    property string mediaState: ""
+    readonly property bool _failed: root.mediaState === "failed" || root.mediaState === "expired"
+    property bool gifPlaying: false
+
+    function toggleGif() {
+        if (root.animated)
+            root.gifPlaying = !root.gifPlaying;
+    }
 
     signal downloadRequested()
     signal openRequested()
@@ -41,8 +53,9 @@ Item {
             Layout.fillWidth: true
             Layout.preferredHeight: Kirigami.Units.gridUnit * 9
 
-            Image {
+            AnimatedImage {
                 id: picture
+                playing: root.animated ? root.gifPlaying : true
                 anchors.fill: parent
                 asynchronous: true
                 cache: false
@@ -77,7 +90,12 @@ Item {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
                     enabled: root.cached
-                    onClicked: root.openRequested()
+                    onClicked: {
+                        if (root.animated)
+                            root.toggleGif();
+                        else
+                            root.openRequested();
+                    }
                 }
             }
 
@@ -98,9 +116,10 @@ Item {
             }
 
             QQC2.ToolButton {
+                objectName: root._failed ? "mediaRetryButton" : "mediaDownloadButton"
                 anchors.centerIn: parent
-                icon.name: "download"
-                text: i18nc("@action:button", "Download photo")
+                icon.name: root._failed ? "view-refresh" : "download"
+                text: root._failed ? i18nc("@action:button", "Retry download") : i18nc("@action:button", "Download photo")
                 display: QQC2.AbstractButton.IconOnly
                 Accessible.name: i18nc("@action:button", "Download photo")
                 visible: !root.cached && !root.busy

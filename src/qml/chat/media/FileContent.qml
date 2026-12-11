@@ -4,6 +4,7 @@
 // and an open affordance once cached.
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Dialogs
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 
@@ -17,6 +18,12 @@ Item {
     property int mediaProgress: -1
     // Whether the `file://` copy is on disk (drives open vs download).
     property bool cached: false
+    // Separate caption line (shown only when it differs from the name).
+    property string caption: ""
+    // Local `file://` URL for save-as/reveal actions.
+    property string mediaUrl: ""
+
+    signal saveAsRequested(string fromUrl, string toUrl)
 
     signal downloadRequested()
     signal openRequested()
@@ -83,6 +90,16 @@ Item {
                 }
             }
 
+            QQC2.Label {
+                objectName: "fileCaption"
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                visible: root.caption !== "" && root.caption !== root.fileName
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.disabledTextColor
+                text: root.caption
+            }
+
             QQC2.ProgressBar {
                 Layout.fillWidth: true
                 from: 0
@@ -91,6 +108,43 @@ Item {
                 visible: root.busy
                 Accessible.name: i18nc("@info:accessibility", "Download progress: %1 percent", root.mediaProgress)
             }
+        }
+
+        QQC2.ToolButton {
+            objectName: "fileSaveAs"
+            icon.name: "document-save-as"
+            text: i18nc("@action:button", "Save as")
+            display: QQC2.AbstractButton.IconOnly
+            Accessible.name: text
+            visible: root.cached && !root.busy
+            onClicked: saveDialog.open()
+        }
+
+        QQC2.ToolButton {
+            objectName: "fileReveal"
+            icon.name: "folder-open"
+            text: i18nc("@action:button", "Show in folder")
+            display: QQC2.AbstractButton.IconOnly
+            Accessible.name: text
+            visible: root.cached && !root.busy
+            onClicked: {
+                const u = root.mediaUrl;
+                const at = u.lastIndexOf("/");
+                if (at > 0)
+                    Qt.openUrlExternally(u.slice(0, at + 1));
+            }
+        }
+
+        FileDialog {
+            id: saveDialog
+            title: i18nc("@title", "Save file as")
+            fileMode: FileDialog.SaveFile
+            selectedFile: {
+                const u = root.mediaUrl;
+                const at = u.lastIndexOf("/");
+                return at >= 0 ? u.slice(at + 1) : u;
+            }
+            onAccepted: root.saveAsRequested(root.mediaUrl, selectedFile.toString())
         }
 
         QQC2.ToolButton {

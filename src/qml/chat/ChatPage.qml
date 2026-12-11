@@ -132,6 +132,26 @@ Kirigami.ScrollablePage {
         return idx;
     }
 
+    // T47: locate a bubble's AudioContent by media id (coordinator).
+    function findAudioByMediaId(mediaId) {
+        let found = null;
+        const walk = (item) => {
+            if (!item || found)
+                return;
+            if (item.mediaId === mediaId && typeof item.pausePlayback === "function"
+                && item.playToggle !== undefined) {
+                found = item;
+                return;
+            }
+            let kids = (item.children || []).concat(item.data || []);
+            if (item.contentItem) kids.push(item.contentItem);
+            for (let i = 0; i < kids.length; i++)
+                walk(kids[i]);
+        };
+        walk(timeline);
+        return found;
+    }
+
     // T44 drag-drop: preview first, Confirm sends via the composer.
     property string _dropUrl: ""
     property string _dropKind: ""
@@ -527,6 +547,18 @@ Kirigami.ScrollablePage {
                 composer.editingBody = body;
             }
             onReactRequested: (msgId, emoji) => timelineModel.reactToMessage(page.chatJid, msgId, emoji)
+            onPlayRequested: (mediaId) => {
+                // T47 single-player coordinator: bridge returns the
+                // previously playing id; pause that bubble in place.
+                const prev = timelineModel.playAudio(mediaId);
+                if (prev !== "" && prev !== mediaId) {
+                    const other = page.findAudioByMediaId(prev);
+                    if (other)
+                        other.pausePlayback();
+                }
+            }
+            onPlayedRequested: (msgId) => timelineModel.markPlayed(page.chatJid, msgId)
+            onRateRequested: (percent) => timelineModel.setAudioRate(percent)
             onPollVoteRequested: (msgId, index) => timelineModel.votePoll(page.chatJid, msgId, String(index))
             onEventRespondRequested: (msgId, response) => timelineModel.respondEvent(page.chatJid, msgId, response, 0)
             onForwardRequested: (msgId) => {

@@ -41,6 +41,11 @@ Item {
     signal mediaDownloadRequested(string mediaId)
     // Failed outbound rows (M-I6): the retry affordance in the meta row.
     signal retryRequested(string msgId)
+    // T47 audio coordination: play request (media id), one-shot
+    // played emission, persisted playback rate.
+    signal playRequested(string mediaId)
+    signal playedRequested(string msgId)
+    signal rateRequested(int percent)
     // Order card refresh (M-I6): OrderContent's button redelivered.
     signal orderRefreshRequested(string msgId)
 
@@ -83,6 +88,9 @@ Item {
     readonly property int mediaProgress: message.model.mediaProgress ?? -1
     readonly property int mediaSize: message.model.mediaSize ?? 0
     readonly property int mediaDuration: message.model.mediaDuration ?? 0
+    readonly property var mediaWaveform: message.model.waveform ?? []
+    readonly property bool mediaAnimated: message.model.animated ?? false
+    readonly property string mediaState: message.model.mediaState ?? ""
     // Kinds with a media branch below (Task 11 translate kinds).
     readonly property bool hasMedia: ["image", "video", "audio", "document", "sticker"].indexOf(message.kind) !== -1
     // Structured payload for Task 20 rich kinds (`richData` model role:
@@ -362,6 +370,8 @@ Item {
                         mediaUrl: message.mediaUrl
                         thumbnail: message.mediaThumbnail
                         mediaProgress: message.mediaProgress
+                        animated: message.mediaAnimated
+                        mediaState: message.mediaState
                         caption: message.body
                         onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
                         onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl, message.body)
@@ -374,6 +384,7 @@ Item {
                         thumbnail: message.mediaThumbnail
                         mediaProgress: message.mediaProgress
                         mediaDuration: message.mediaDuration
+                        mediaState: message.mediaState
                         caption: message.body
                         onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
                         onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl, message.body)
@@ -385,7 +396,13 @@ Item {
                         mediaUrl: message.mediaUrl
                         mediaProgress: message.mediaProgress
                         mediaDuration: message.mediaDuration
+                        mediaId: message.mediaId
+                        waveform: message.mediaWaveform
+                        mediaState: message.mediaState
                         onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
+                        onPlayRequested: (id) => message.playRequested(id)
+                        onPlayedRequested: message.playedRequested(message.msgId)
+                        onRateRequested: (percent) => message.rateRequested(percent)
                     }
 
                     Media.FileContent {
@@ -394,6 +411,8 @@ Item {
                         fileName: message.body
                         mediaSize: message.mediaSize
                         mediaProgress: message.mediaProgress
+                        mediaUrl: message.mediaUrl
+                        caption: message.richData.caption ?? ""
                         cached: message.mediaUrl !== ""
                         onDownloadRequested: message.mediaDownloadRequested(message.mediaId)
                         onOpenRequested: message.mediaOpenRequested(message.msgId, message.kind, message.mediaId, message.mediaUrl, message.body)

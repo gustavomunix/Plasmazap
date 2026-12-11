@@ -112,6 +112,10 @@ pub const ROLE_TICK_LABEL: i32 = 298;
 pub const ROLE_MEDIA_STATE: i32 = 299;
 /// T39: message is pinned.
 pub const ROLE_PINNED: i32 = 300;
+/// T47: voice-note waveform bytes as a JSON array string (64 points).
+pub const ROLE_WAVEFORM: i32 = 301;
+/// T47: animated-media flag (GIF/sticker) from the media meta blob.
+pub const ROLE_ANIMATED: i32 = 302;
 
 /// Plain-data message row, newest-first in the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +173,10 @@ pub struct MessageView {
     pub group_begin: bool,
     /// T39: pinned_ts > 0 (batched at enrich time).
     pub pinned: bool,
+    /// T47: waveform bytes from the media index (empty when unknown).
+    pub waveform: Vec<u8>,
+    /// T47: animated flag from the row's media meta blob.
+    pub animated: bool,
 }
 
 impl From<&messages::MessageRow> for MessageView {
@@ -202,6 +210,15 @@ impl From<&messages::MessageRow> for MessageView {
             day_break: false,
             group_begin: false,
             pinned: false,
+            waveform: crate::backend::messages::translate::parse_media_meta(
+                r.content_blob.as_deref(),
+            )
+            .waveform
+            .unwrap_or_default(),
+            animated: crate::backend::messages::translate::parse_media_meta(
+                r.content_blob.as_deref(),
+            )
+            .animated,
         }
     }
 }
@@ -357,11 +374,12 @@ impl MessageView {
         v.avatar_url = avatar;
         if let Some(id) = row.media_id.as_deref().filter(|s| !s.is_empty()) {
             if let Some(m) = cache.media.get(id) {
-                let (url, thumb, size, duration) = media_cells_from_row(m, &v.kind);
+                let (url, thumb, size, duration, wave) = media_cells_from_row(m, &v.kind);
                 v.media_url = url;
                 v.thumbnail = thumb;
                 v.media_size = size;
                 v.media_duration = duration;
+                v.waveform = wave;
             } else if !cache.batched.contains(chat_canon) {
                 // Uncovered chat (single-row path): re-read directly. A
                 // covered chat already proved the id unknown — stay empty.
@@ -433,11 +451,13 @@ impl MessageView {
 
     /// Re-read this row's media URLs from the index (P2-1 `MediaReady`).
     fn refresh_media(&mut self, conn: &Connection) {
-        let (url, thumb, size, duration) = media_cells(conn, self.media_id.as_deref(), &self.kind);
+        let (url, thumb, size, duration, wave) =
+            media_cells(conn, self.media_id.as_deref(), &self.kind);
         self.media_url = url;
         self.thumbnail = thumb;
         self.media_size = size;
         self.media_duration = duration;
+        self.waveform = wave;
     }
 }
 
@@ -449,12 +469,12 @@ fn media_cells(
     conn: &Connection,
     media_id: Option<&str>,
     kind: &str,
-) -> (String, String, i64, i64) {
+) -> (String, String, i64, i64, Vec<u8>) {
     let Some(id) = media_id.filter(|s| !s.is_empty()) else {
-        return (String::new(), String::new(), 0, 0);
+        return (String::new(), String::new(), 0, 0, Vec::new());
     };
     let Some(row) = crate::store::media::get_media(conn, id) else {
-        return (String::new(), String::new(), 0, 0);
+        return (String::new(), String::new(), 0, 0, Vec::new());
     };
     media_cells_from_row(&row, kind)
 }
@@ -464,7 +484,7 @@ fn media_cells(
 fn media_cells_from_row(
     row: &crate::store::media::MediaRow,
     kind: &str,
-) -> (String, String, i64, i64) {
+) -> (String, String, i64, i64, Vec<u8>) {
     let url = row
         .local_path
         .clone()
@@ -478,7 +498,13 @@ fn media_cells_from_row(
         }
         _ => String::new(),
     };
-    (url, thumb, row.size, row.duration.unwrap_or(0))
+    (
+        url,
+        thumb,
+        row.size,
+        row.duration.unwrap_or(0),
+        row.waveform.clone().unwrap_or_default(),
+    )
 }
 
 /// Minimal RFC 4648 base-64 encoder (no new dependency: `--locked` gate).
@@ -1341,6 +1367,10 @@ impl MessageState {
                 .to_string(),
             ),
             ROLE_PINNED => Cell::Bool(r.pinned),
+            ROLE_WAVEFORM => {
+                Cell::Text(serde_json::to_string(&r.waveform).unwrap_or_else(|_| "[]".to_string()))
+            }
+            ROLE_ANIMATED => Cell::Bool(r.animated),
             _ => Cell::Text(String::new()),
         }
     }
@@ -1996,6 +2026,12 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setAudioRate"]
         fn set_audio_rate(self: Pin<&mut MessageModel>, percent: i32);
+        /// T47: emit the played receipt for a voice note the user
+        /// actually played (bridge guards blank ids; backend dedupes
+        /// and excludes view-once, D9).
+        #[qinvokable]
+        #[cxx_name = "markPlayed"]
+        fn mark_played(self: Pin<&mut MessageModel>, chat_jid: &QString, msg_id: &QString) -> bool;
         #[qinvokable]
         #[cxx_name = "searchInChat"]
         fn search_in_chat(
@@ -2875,6 +2911,15 @@ impl qobject::MessageModel {
             .stop_audio(&media_id.to_string());
     }
 
+    fn mark_played(self: Pin<&mut Self>, chat_jid: &QString, msg_id: &QString) -> bool {
+        let chat = chat_jid.to_string();
+        let msg = msg_id.to_string();
+        if chat.trim().is_empty() || msg.trim().is_empty() {
+            return false;
+        }
+        send_or_report(hub(), Command::MarkAsPlayed { chat, msg_id: msg })
+    }
+
     fn set_audio_rate(mut self: Pin<&mut Self>, percent: i32) {
         self.as_mut().rust_mut().state.set_audio_rate(percent);
         self.as_mut().flush_backlog();
@@ -2964,6 +3009,8 @@ impl qobject::MessageModel {
         h.insert(ROLE_TICK_LABEL, QByteArray::from("tickLabel"));
         h.insert(ROLE_MEDIA_STATE, QByteArray::from("mediaState"));
         h.insert(ROLE_PINNED, QByteArray::from("pinned"));
+        h.insert(ROLE_WAVEFORM, QByteArray::from("waveform"));
+        h.insert(ROLE_ANIMATED, QByteArray::from("animated"));
         h
     }
 }
