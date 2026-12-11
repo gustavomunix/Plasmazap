@@ -535,7 +535,9 @@ impl TypingRegistry {
 
     /// Forget `sender` in `chat` (explicit `paused`); `true` when present.
     pub fn clear(&mut self, chat: &str, sender: &str) -> bool {
-        self.states.remove(&(chat.to_string(), sender.to_string())).is_some()
+        self.states
+            .remove(&(chat.to_string(), sender.to_string()))
+            .is_some()
     }
 
     /// A message from `sender` in `chat` landed: composing ends more
@@ -967,7 +969,13 @@ mod tests {
     #[test]
     fn typing_renewal_extends_and_message_clears_sender() {
         let mut registry = TypingRegistry::new();
-        registry.record("c@g.us", "a@s.whatsapp.net", "Ann", TypingKind::Audio, 1_000);
+        registry.record(
+            "c@g.us",
+            "a@s.whatsapp.net",
+            "Ann",
+            TypingKind::Audio,
+            1_000,
+        );
         registry.record("c@g.us", "b@s.whatsapp.net", "Bob", TypingKind::Text, 1_000);
         // A second notice from Ann renews her deadline (and her kind).
         registry.record("c@g.us", "a@s.whatsapp.net", "Ann", TypingKind::Text, 1_005);
