@@ -3972,7 +3972,7 @@ mod tests {
             chat,
             body,
             quoted_id,
-            mentioned_jids,
+            mentioned_jids: _,
         } = first
         else {
             panic!("send_command must build SendText, got {first:?}");

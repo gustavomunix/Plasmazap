@@ -651,15 +651,7 @@ mod tests {
             }
             v
         }
-        let mono: Vec<i16> = (0..32_000u32)
-            .map(|_| {
-                if (0..16_000).contains(&(0 % 16_000)) {
-                    8000
-                } else {
-                    0
-                }
-            })
-            .collect();
+        let mono: Vec<i16> = (0..32_000u32).map(|_| 8000).collect();
         let decoded = decode_wav_pcm16(&wav(&mono, 1, 16_000)).unwrap();
         assert_eq!(decoded.sample_rate, 16_000);
         assert_eq!(decoded.duration_secs(), 2);
