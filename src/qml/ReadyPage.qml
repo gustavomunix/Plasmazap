@@ -26,6 +26,7 @@ import "settings" as Settings
 import "system" as System
 import "bots" as Bots
 import "business" as Business
+import "search" as Search
 
 Kirigami.Page {
     id: ready
@@ -982,9 +983,27 @@ Kirigami.Page {
     }
 
     Shortcut {
-        sequences: ["Ctrl+K", "Ctrl+Shift+F"]
+        sequences: ["Ctrl+K"]
         context: Qt.WindowShortcut
         onActivated: ready.focusListSearch()
+    }
+    // T56: Ctrl+Shift+F opens the global search overlay (FTS).
+    Shortcut {
+        sequences: ["Ctrl+Shift+F"]
+        context: Qt.WindowShortcut
+        onActivated: globalSearchOverlay.open()
+    }
+
+    Search.GlobalSearchOverlay {
+        id: globalSearchOverlay
+        objectName: "globalSearchOverlay"
+        anchors.fill: parent
+        onHitActivated: (chatJid, msgId) => {
+            ready.openChatFromNotification(chatJid);
+            const top = contentRow.currentItem;
+            if (top && top.isChatPage === true && typeof top.jumpToMessage === "function")
+                top.jumpToMessage(msgId);
+        }
     }
     // T42 restante: Ctrl+F toggles the open conversation's search
     // bar (ChatPage owns the bar; no-op without an open chat).

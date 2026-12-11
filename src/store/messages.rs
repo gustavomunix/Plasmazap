@@ -1272,6 +1272,144 @@ pub fn search_messages(conn: &Connection, query: &str) -> Vec<MessageRow> {
     }
 }
 
+/// T56/W17: one global-search hit (WN `search_messages` shape).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    pub chat: String,
+    pub id: String,
+    pub snippet: String,
+    pub sender: String,
+    pub ts: i64,
+}
+
+/// T56: global gallery filter over message `kind` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaFilter {
+    All,
+    Image,
+    Video,
+    Audio,
+    Document,
+    Sticker,
+}
+
+impl MediaFilter {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "image" => Self::Image,
+            "video" => Self::Video,
+            "audio" => Self::Audio,
+            "document" | "doc" => Self::Document,
+            "sticker" => Self::Sticker,
+            _ => Self::All,
+        }
+    }
+    fn kind_predicate(self) -> &'static str {
+        match self {
+            Self::All => "1 = 1",
+            Self::Image => "m.kind IN ('image')",
+            Self::Video => "m.kind IN ('video','ptv','gif')",
+            Self::Audio => "m.kind IN ('audio','ptt','voice')",
+            Self::Document => "m.kind IN ('document','file','doc')",
+            Self::Sticker => "m.kind IN ('sticker')",
+        }
+    }
+}
+
+fn snippet_for(body: &str, query: &str) -> String {
+    let lower = body.to_lowercase();
+    let pos = query
+        .split_whitespace()
+        .find_map(|t| lower.find(&t.to_lowercase()));
+    let Some(pos) = pos else {
+        return body.chars().take(160).collect();
+    };
+    let start = body[..pos].chars().count().saturating_sub(40);
+    let text: String = body.chars().skip(start).take(160).collect();
+    if start > 0 {
+        format!("…{text}")
+    } else {
+        text
+    }
+}
+
+/// T56: global FTS hits; locked chats never leak (no name/preview).
+pub fn search_hits(
+    conn: &Connection,
+    query: &str,
+    chat: Option<&str>,
+    has_media: bool,
+    limit: i64,
+) -> Vec<SearchHit> {
+    let limit = limit.clamp(1, 200);
+    let mut rows = search_messages(conn, query);
+    if let Some(chat) = chat.filter(|c| !c.is_empty()) {
+        let canon = crate::store::chats::resolve_canonical(conn, chat);
+        rows.retain(|r| r.chat == canon || r.chat == chat);
+    }
+    if has_media {
+        rows.retain(|r| r.media_id.is_some());
+    }
+    // Locked exclusion: drop rows whose chat is locked.
+    let is_locked = |jid: &str| -> bool {
+        conn.query_row("SELECT locked FROM chats WHERE jid = ?1", [jid], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+            != 0
+    };
+    rows.retain(|r| !is_locked(&r.chat));
+    rows.truncate(limit as usize);
+    rows.into_iter()
+        .map(|r| SearchHit {
+            snippet: snippet_for(&r.body, query),
+            sender: crate::store::names::resolve_sender_name(conn, &r.sender),
+            chat: r.chat,
+            id: r.id,
+            ts: r.ts,
+        })
+        .collect()
+}
+
+/// T56: global media gallery rows (newest first, view-once excluded,
+/// locked chats excluded).
+pub fn global_media_messages(conn: &Connection, filter: MediaFilter, limit: i64) -> Vec<MessageRow> {
+    let pred = filter.kind_predicate();
+    let sql = format!(
+        "SELECT {MESSAGE_COLS_M} FROM messages m JOIN chats c ON c.jid = m.chat
+         WHERE m.media_id IS NOT NULL AND m.view_once = 0 AND COALESCE(c.locked,0) = 0 AND {pred}
+         ORDER BY m.ts DESC, m.rowid DESC LIMIT ?1"
+    );
+    // MESSAGE_COLS_M is alias-prefixed for the FTS join x; for the global
+    // query the alias is m. — verify column list matches.
+    match conn.prepare_cached(&sql).and_then(|mut q| {
+        q.query_map([limit.clamp(1, 500)], row_to_message)?
+            .collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("global_media_messages failed: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// T56: extract http(s) links from a body (trailing punctuation trimmed).
+pub fn extract_links(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in body.split_whitespace() {
+        if let Some(start) = token.find("http://").or_else(|| token.find("https://")) {
+            let link = token[start..]
+                .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\''])
+                .to_string();
+            if link.len() > "https://".len() && !out.contains(&link) {
+                out.push(link);
+            }
+        }
+    }
+    out
+}
+
 /// One stable arrival-order page: rows with `arrival_id > after_id`,
 /// oldest arrival first (V8, Task 8). `arrival_id` is persisted at
 /// insert, so pages stay stable across `VACUUM` (which rewrites
@@ -1473,6 +1611,47 @@ mod tests {
                 .any(|m| m.id == "m2")
         );
         assert!(search_messages(&conn, "zebra").is_empty());
+    }
+
+    #[test]
+    fn t56_search_hits_media_filter_links_and_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut m1 = msg("m1");
+        m1.body = "meet at noon https://example.com/x".into();
+        m1.ts = 10;
+        assert!(upsert_message(&conn, &m1));
+        let mut m2 = msg("m2");
+        m2.body = "noon photo".into();
+        m2.kind = "image".into();
+        m2.media_id = Some("media2".into());
+        m2.ts = 20;
+        assert!(upsert_message(&conn, &m2));
+        let mut m3 = msg("m3");
+        m3.body = "report.pdf".into();
+        m3.kind = "document".into();
+        m3.media_id = Some("media3".into());
+        m3.ts = 30;
+        assert!(upsert_message(&conn, &m3));
+        let hits = search_hits(&conn, "noon", None, false, 50);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.snippet.contains("noon")));
+        assert!(hits.iter().all(|h| !h.sender.is_empty() || h.chat.contains("chat1")));
+        let media_only = search_hits(&conn, "noon", None, true, 50);
+        assert_eq!(media_only.len(), 1);
+        assert_eq!(media_only[0].id, "m2");
+        let scoped = search_hits(&conn, "noon", Some("chat1@s.whatsapp.net"), false, 50);
+        assert_eq!(scoped.len(), 2);
+        let docs = global_media_messages(&conn, MediaFilter::Document, 50);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].id, "m3");
+        let all_media = global_media_messages(&conn, MediaFilter::All, 50);
+        assert_eq!(all_media.len(), 2);
+        assert_eq!(extract_links("see https://a.b/c and http://x.y/z."), ["https://a.b/c", "http://x.y/z"]);
+        // Locked chat never leaks into global hits.
+        conn.execute("UPDATE chats SET locked = 1 WHERE jid = 'chat1@s.whatsapp.net'", []).unwrap();
+        assert!(search_hits(&conn, "noon", None, false, 50).is_empty());
+        assert!(global_media_messages(&conn, MediaFilter::All, 50).is_empty());
     }
 
     #[test]

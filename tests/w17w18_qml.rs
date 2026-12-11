@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// WhatsNative W17-W18 QML proofs (Tasks 56-62): each test runs its
+// tst_*.qml under qmltestrunner against tests/stub (same recipe as
+// w14w16). T61 makes a missing runner a failure, not a skip.
+
+fn run_qml_test(label: &str, input: &str) {
+    use std::process::Command;
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let stub = format!("{root}/tests/stub");
+    let input = format!("{root}/tests/{input}");
+    let runner = std::env::var("WP_QMLTESTRUNNER").unwrap_or_else(|_| "qmltestrunner".to_string());
+    let mut cmd = Command::new(&runner);
+    cmd.arg("-input")
+        .arg(&input)
+        .env("QML_IMPORT_PATH", &stub)
+        .env("QML2_IMPORT_PATH", &stub)
+        .env("QT_QPA_PLATFORM", "offscreen");
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(e) => panic!("w17w18: cannot run {runner} for {label}: {e} (run inside `nix develop`)"),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        output.status.success() && combined.contains("0 failed"),
+        "w17w18: {label} must pass under qmltestrunner\nstdout tail:\n{}\nstderr tail:\n{}",
+        tail(&stdout, 4000),
+        tail(&stderr, 4000)
+    );
+}
+
+fn tail(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        text.to_string()
+    } else {
+        text[text.len() - max..].to_string()
+    }
+}
+
+#[test]
+fn global_search_qml() {
+    run_qml_test("tst_GlobalSearch.qml", "tst_GlobalSearch.qml");
+}
+
+#[test]
+fn global_search_wiring() {
+    let ready = include_str!("../src/qml/ReadyPage.qml");
+    assert!(
+        ready.contains("Ctrl+Shift+F") && ready.contains("globalSearchOverlay.open()"),
+        "T56: Ctrl+Shift+F must open the global search overlay"
+    );
+    let overlay = include_str!("../src/qml/search/GlobalSearchOverlay.qml");
+    assert!(
+        overlay.contains("220") && overlay.contains("globalSearch"),
+        "T56: overlay must debounce 220ms and call globalSearch"
+    );
+    let media = include_str!("../src/qml/media/MediaPage.qml");
+    assert!(
+        media.contains("globalMedia") && media.contains("setMediaFilter"),
+        "T56: MediaPage must be a real filtered gallery"
+    );
+}

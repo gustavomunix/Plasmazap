@@ -1647,6 +1647,45 @@ pub fn search_in_chat(conn: &Connection, chat: &str, query: &str) -> Vec<String>
         .collect()
 }
 
+/// T56: global search JSON (`[{chat,id,snippet,sender,ts}]`).
+pub fn global_search_json(conn: &Connection, query: &str, chat: &str, has_media: bool, limit: i64) -> String {
+    let hits = messages::search_hits(conn, query, Some(chat), has_media, limit);
+    serde_json::json!(hits.iter().map(|h| serde_json::json!({
+        "chat": h.chat, "id": h.id, "snippet": h.snippet, "sender": h.sender, "ts": h.ts
+    })).collect::<Vec<_>>()).to_string()
+}
+
+/// T56: global gallery JSON (`[{msgId,chat,kind,mediaUrl,caption,senderName,tsMs}]`).
+pub fn global_media_json(conn: &Connection, filter: &str, limit: i64) -> String {
+    let rows = messages::global_media_messages(conn, messages::MediaFilter::parse(filter), limit);
+    serde_json::json!(rows.iter().map(|row| {
+        let v = MessageView::enrich(conn, row);
+        serde_json::json!({
+            "msgId": row.id, "chat": row.chat, "kind": row.kind, "mediaUrl": v.media_url,
+            "caption": row.body,
+            "senderName": crate::store::names::resolve_sender_name(conn, &row.sender),
+            "tsMs": row.ts.saturating_mul(1000),
+        })
+    }).collect::<Vec<_>>()).to_string()
+}
+
+/// T56: per-chat extracted links JSON (`[{chat,id,link,ts}]`, locked excluded).
+pub fn chat_links_json(conn: &Connection, chat: &str, limit: i64) -> String {
+    let canon = chats::resolve_canonical(conn, chat);
+    let locked = conn.query_row("SELECT locked FROM chats WHERE jid = ?1", [&canon], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    if locked != 0 {
+        return "[]".to_string();
+    }
+    let rows = messages::page_messages(conn, &canon, i64::MAX, limit.clamp(1, 500));
+    let mut out = Vec::new();
+    for row in &rows {
+        for link in messages::extract_links(&row.body) {
+            out.push(serde_json::json!({"chat": row.chat, "id": row.id, "link": link, "ts": row.ts}));
+        }
+    }
+    serde_json::Value::Array(out).to_string()
+}
+
 /// T46 remainder: per-reactor reaction detail JSON
 /// (`[{reactor, emoji, ts}]`, oldest first) for the who-reacted
 /// sheet. The store keeps one row per reactor, so this is a read.
@@ -2192,6 +2231,18 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "jumpToId"]
         fn jump_to_id(self: Pin<&mut MessageModel>, msg_id: &QString) -> i32;
+        /// T56: global FTS search JSON (`[]` without an open database).
+        #[qinvokable]
+        #[cxx_name = "globalSearch"]
+        fn global_search(self: Pin<&mut MessageModel>, query: &QString, chat_jid: &QString, has_media: bool, limit: i32) -> QString;
+        /// T56: global media gallery JSON (`[]` without a db).
+        #[qinvokable]
+        #[cxx_name = "globalMedia"]
+        fn global_media(self: Pin<&mut MessageModel>, filter: &QString, limit: i32) -> QString;
+        /// T56: per-chat extracted-links JSON (`[]` without a db).
+        #[qinvokable]
+        #[cxx_name = "chatLinks"]
+        fn chat_links(self: Pin<&mut MessageModel>, chat_jid: &QString, limit: i32) -> QString;
         /// T46 remainder: per-reactor reaction detail JSON for the
         /// who-reacted sheet (`[]` without an open database).
         #[qinvokable]
@@ -3186,6 +3237,27 @@ impl qobject::MessageModel {
             .jump_to_id(&msg_id.to_string())
             .map(|i| i32::try_from(i).unwrap_or(i32::MAX))
             .unwrap_or(-1)
+    }
+
+    fn global_search(mut self: Pin<&mut Self>, query: &QString, chat_jid: &QString, has_media: bool, limit: i32) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else { return QString::from("[]"); };
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(global_search_json(conn, &query.to_string(), &chat_jid.to_string(), has_media, i64::from(limit)).as_str())
+    }
+
+    fn global_media(mut self: Pin<&mut Self>, filter: &QString, limit: i32) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else { return QString::from("[]"); };
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(global_media_json(conn, &filter.to_string(), i64::from(limit)).as_str())
+    }
+
+    fn chat_links(mut self: Pin<&mut Self>, chat_jid: &QString, limit: i32) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else { return QString::from("[]"); };
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(chat_links_json(conn, &chat_jid.to_string(), i64::from(limit)).as_str())
     }
 
     fn retry_message(&self, chat_jid: &QString, msg_id: &QString) -> bool {
@@ -4982,6 +5054,33 @@ mod tests {
         assert_eq!(load_audio_rate_percent(&conn), 125);
         assert!(store_audio_rate_percent(&conn, 999));
         assert_eq!(load_audio_rate_percent(&conn), 200);
+    }
+
+    #[test]
+    fn t56_global_search_json_and_media_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::chats::upsert_chat(&conn, &crate::store::chats::ChatRow { jid: CHAT.into(), ..Default::default() });
+        let mut a = msg("a1", 5);
+        a.body = "needle link https://example.com/page".into();
+        assert!(messages::upsert_message(&conn, &a));
+        let mut b = msg("b1", 6);
+        b.kind = "image".into();
+        b.body = "needle photo".into();
+        b.media_id = Some("mb".into());
+        assert!(messages::upsert_message(&conn, &b));
+        let hits: serde_json::Value = serde_json::from_str(&global_search_json(&conn, "needle", "", false, 50)).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 2);
+        assert_eq!(hits[0]["chat"], CHAT);
+        let media_hits: serde_json::Value = serde_json::from_str(&global_search_json(&conn, "needle", "", true, 50)).unwrap();
+        assert_eq!(media_hits.as_array().unwrap().len(), 1);
+        let gallery: serde_json::Value = serde_json::from_str(&global_media_json(&conn, "document", 50)).unwrap();
+        assert_eq!(gallery.as_array().unwrap().len(), 0);
+        let gallery2: serde_json::Value = serde_json::from_str(&global_media_json(&conn, "image", 50)).unwrap();
+        assert_eq!(gallery2.as_array().unwrap().len(), 1);
+        let links: serde_json::Value = serde_json::from_str(&chat_links_json(&conn, CHAT, 50)).unwrap();
+        assert_eq!(links.as_array().unwrap().len(), 1);
+        assert_eq!(links[0]["link"], "https://example.com/page");
     }
 
     #[test]

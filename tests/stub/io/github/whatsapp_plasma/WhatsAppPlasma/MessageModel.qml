@@ -65,6 +65,32 @@ ListModel {
             { msgId: "c", kind: "video", mediaUrl: "file:///tmp/c.mp4", caption: "third", senderName: "Ana", tsMs: 1700000200000 }
         ]);
     }
+    // T56: canned global search / gallery / links mirroring bridge JSON.
+    function globalSearch(query, chatJid, hasMedia, limit) {
+        calls.push(["globalSearch", query, chatJid, hasMedia, limit]);
+        const all = [
+            { chat: "a@s.whatsapp.net", id: "m1", snippet: "hello needle world", sender: "Ana", ts: 1700000000 },
+            { chat: "b@s.whatsapp.net", id: "m9", snippet: "another needle photo", sender: "Bob", ts: 1700000100 }
+        ];
+        const hits = all.filter(function(h) {
+            return h.snippet.indexOf(query) !== -1 && (!hasMedia || h.id === "m9");
+        });
+        return JSON.stringify(query === "" ? [] : hits);
+    }
+    function globalMedia(filter, limit) {
+        calls.push(["globalMedia", filter, limit]);
+        const all = [
+            { msgId: "a", chat: "a@s.whatsapp.net", kind: "image", mediaUrl: "file:///tmp/a.jpg", caption: "first", senderName: "Ana", tsMs: 1700000000000 },
+            { msgId: "b", chat: "a@s.whatsapp.net", kind: "document", mediaUrl: "file:///tmp/b.pdf", caption: "doc", senderName: "Ana", tsMs: 1700000100000 },
+            { msgId: "c", chat: "a@s.whatsapp.net", kind: "video", mediaUrl: "file:///tmp/c.mp4", caption: "clip", senderName: "Bob", tsMs: 1700000200000 }
+        ];
+        const keep = all.filter(function(m) { return filter === "" || filter === "all" || m.kind === filter; });
+        return JSON.stringify(keep);
+    }
+    function chatLinks(chatJid, limit) {
+        calls.push(["chatLinks", chatJid, limit]);
+        return JSON.stringify([{ chat: chatJid, id: "m1", link: "https://example.com/page", ts: 1700000000 }]);
+    }
     function saveMediaToDownloads(fileUrl) {
         calls.push(["saveMediaToDownloads", fileUrl]);
         return "saved.jpg";
