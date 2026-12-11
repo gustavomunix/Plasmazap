@@ -12,6 +12,7 @@ pub mod messages;
 pub mod newsletter;
 pub mod privacy;
 pub mod profile;
+pub mod record;
 pub mod scheduled;
 pub mod send;
 pub mod session;

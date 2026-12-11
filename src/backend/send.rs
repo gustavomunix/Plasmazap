@@ -206,6 +206,15 @@ pub trait SendLink: Send + Sync {
     async fn subscribe_presence(&self, chat: &str) -> Result<(), SendError>;
     /// Typing in (`true`) / out (`false`) for `chat`.
     async fn set_typing(&self, chat: &str, typing: bool) -> Result<(), SendError>;
+    /// Recording presence for `chat` (W6/T33, Task 19 motor consumer):
+    /// `true` announces the recording verb while a PTT is captured.
+    /// Default refuses so fakes stay offline-capable; `ClientLink` uses
+    /// `Chatstate::send_recording` (v0.8.0 `features/chatstate.rs:49`).
+    async fn set_recording(&self, _chat: &str, _recording: bool) -> Result<(), SendError> {
+        Err(SendError::Link(
+            "recording presence needs a live link".to_string(),
+        ))
+    }
     /// Send a static location pin (T26). Default refuses so fakes that
     /// never exercise it stay offline-capable; `ClientLink` builds the
     /// `LocationMessage` proto (WN `send_location` shape).
@@ -375,6 +384,25 @@ impl SendLink for ClientLink {
             chatstate.send_paused(&jid).await
         }
         .map_err(|e| SendError::Link(e.to_string()))
+    }
+
+    /// T33: recording verb via `Chatstate::send_recording`; stopping
+    /// (`false`) falls back to the paused chatstate (the crate has no
+    /// stop-recording stanza, presence simply expires per its TTL).
+    async fn set_recording(&self, chat: &str, recording: bool) -> Result<(), SendError> {
+        let jid = Self::parse_jid(chat)?;
+        let chatstate = self.client.chatstate();
+        if recording {
+            chatstate
+                .send_recording(&jid)
+                .await
+                .map_err(|e| SendError::Link(e.to_string()))
+        } else {
+            chatstate
+                .send_paused(&jid)
+                .await
+                .map_err(|e| SendError::Link(e.to_string()))
+        }
     }
 
     /// T26: static location pin — `LocationMessage` proto mirroring WN
