@@ -789,6 +789,81 @@ fn edit_replacement(content: &MessageContent) -> Option<(String, String)> {
     }
 }
 
+/// Every `ContextInfo` carried by one (unwrapped) layer's payloads:
+/// extended text plus the media kinds that carry captions/quotes.
+fn layer_contexts(msg: &wa::Message) -> Vec<&wa::ContextInfo> {
+    let mut out = Vec::new();
+    for ctx in [
+        msg.extended_text_message
+            .as_option()
+            .and_then(|m| m.context_info.as_option()),
+        msg.image_message
+            .as_option()
+            .and_then(|m| m.context_info.as_option()),
+        msg.video_message
+            .as_option()
+            .and_then(|m| m.context_info.as_option()),
+        msg.audio_message
+            .as_option()
+            .and_then(|m| m.context_info.as_option()),
+        msg.document_message
+            .as_option()
+            .and_then(|m| m.context_info.as_option()),
+        msg.sticker_message
+            .as_option()
+            .and_then(|m| m.context_info.as_option()),
+        msg.ptv_message
+            .as_option()
+            .and_then(|m| m.context_info.as_option()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out.push(ctx);
+    }
+    out
+}
+
+/// Every JID the wire says this message mentions (W2/T13): the union of
+/// `ContextInfo.mentionedJid` over the whole wrapper chain (group-mentioned
+/// carriers, captions and quotes included), order-preserving, deduped.
+pub fn mentioned_jids(msg: &wa::Message) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut layer = msg;
+    for _ in 0..32 {
+        for ctx in layer_contexts(layer) {
+            for jid in &ctx.mentioned_jid {
+                if !jid.is_empty() && !out.contains(jid) {
+                    out.push(jid.clone());
+                }
+            }
+        }
+        match unwrap_step(layer) {
+            Some((inner, _)) => layer = inner,
+            None => break,
+        }
+    }
+    out
+}
+
+/// Whether `msg` mentions the account itself (W2/T13): any wire-mentioned
+/// JID whose full form or user part matches an own form (the account's PN
+/// and LID addresses both count — callers pass every own form they know).
+pub fn is_mention_of(msg: &wa::Message, own_jids: &[String]) -> bool {
+    if own_jids.is_empty() {
+        return false;
+    }
+    let own_users: Vec<&str> = own_jids
+        .iter()
+        .map(|j| j.split('@').next().unwrap_or(j.as_str()))
+        .collect();
+    mentioned_jids(msg).iter().any(|jid| {
+        own_jids.iter().any(|own| own == jid)
+            || own_users
+                .contains(&jid.split('@').next().unwrap_or(jid.as_str()))
+    })
+}
+
 /// Quoted reference for one decrypted payload: `extended_text_message`
 /// context info only (text replies; the only quote shape the timeline
 /// renders). Media-quote stanzas keep no quoted preview in v1.
@@ -1445,6 +1520,12 @@ fn group_update_text(g: &GroupUpdate) -> Option<String> {
 }
 
 fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
+    received_from_inbound_with_own(m, &[])
+}
+
+/// As [`received_from_inbound`], with the account's own JID forms for the
+/// mention flag (W2/T13): `is_mention_of` against `own_jids`.
+fn received_from_inbound_with_own(m: &InboundMessage, own_jids: &[String]) -> ReceivedMessage {
     let info = &m.info;
     // Task 19: the op rides with the payload so the actor backstop applies
     // the same outcome the durability hook committed (no re-classification).
@@ -1509,6 +1590,7 @@ fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
         quoted_id: quote_of(&m.message).map(|q| q.id),
         push_name: info.push_name.to_string(),
         view_once,
+        is_mention: is_mention_of(&m.message, own_jids),
         content_blob,
         op,
     }
@@ -1518,6 +1600,14 @@ fn received_from_inbound(m: &InboundMessage) -> ReceivedMessage {
 /// Extends the P0 `map_event` (now delegated to this function): pairing and
 /// connection lifecycle arms are preserved verbatim.
 pub fn event_to_domain(ev: &Event) -> Option<DomainEvent> {
+    event_to_domain_with_own(ev, &[])
+}
+
+/// As [`event_to_domain`], with the account's own JID forms (PN + LID)
+/// for the mention flag on received messages (W2/T13). Callers that know
+/// the own addresses (the intake hooks' owner) use this origin; the plain
+/// path leaves `is_mention` false rather than guessing.
+pub fn event_to_domain_with_own(ev: &Event, own_jids: &[String]) -> Option<DomainEvent> {
     Some(match ev {
         Event::PairingQrCode(qr) => DomainEvent::QrCode {
             code: qr.code.clone(),
@@ -1547,7 +1637,10 @@ pub fn event_to_domain(ev: &Event) -> Option<DomainEvent> {
                 .unwrap_or_else(|| format!("{:?}, {}s", ban.code, ban.expire.as_secs())),
         },
         Event::Messages(batch) => DomainEvent::MessageReceived {
-            messages: batch.iter().map(received_from_inbound).collect(),
+            messages: batch
+                .iter()
+                .map(|m| received_from_inbound_with_own(m, own_jids))
+                .collect(),
         },
         Event::Receipt(r) => DomainEvent::ReceiptChanged {
             receipts: receipt_to_store(r),
@@ -1956,6 +2049,62 @@ mod tests {
                 last_seen: Some(TS_MILLIS / 1000),
             })
         );
+    }
+
+    // W2/T13: mention origin — the wire `mentionedJid` list against the
+    // account's own JID forms (PN and LID user parts both match).
+    #[test]
+    fn mention_detection_matches_own_pn_and_lid_user_parts() {
+        let mut ctx = wa::ContextInfo::default();
+        ctx.mentioned_jid = vec![
+            "5511987654321@s.whatsapp.net".to_string(),
+            "999888777@lid".to_string(),
+        ];
+        let mut ext = ExtendedTextMessage::default();
+        ext.text = Some("oi @5511987654321".to_string());
+        ext.context_info = MessageField::some(ctx);
+        let mut msg = wa::Message::default();
+        msg.extended_text_message = MessageField::some(ext);
+        assert_eq!(
+            mentioned_jids(&msg),
+            vec![
+                "5511987654321@s.whatsapp.net".to_string(),
+                "999888777@lid".to_string()
+            ]
+        );
+        assert!(is_mention_of(&msg, &["5511987654321@s.whatsapp.net".to_string()]));
+        assert!(is_mention_of(&msg, &["5511987654321".to_string()]));
+        assert!(is_mention_of(&msg, &["999888777@lid".to_string()]));
+        assert!(!is_mention_of(&msg, &["1100000000000@s.whatsapp.net".to_string()]));
+        assert!(!is_mention_of(&text_msg("sem mencao"), &["5511987654321".to_string()]));
+    }
+
+    #[test]
+    fn mention_flag_rides_received_message() {
+        let mut ctx = wa::ContextInfo::default();
+        ctx.mentioned_jid = vec!["5511987654321@s.whatsapp.net".to_string()];
+        let mut ext = ExtendedTextMessage::default();
+        ext.text = Some("oi".to_string());
+        ext.context_info = MessageField::some(ctx);
+        let mut msg = wa::Message::default();
+        msg.extended_text_message = MessageField::some(ext);
+        let batch = MessageBatch::builder()
+            .messages(Arc::from(vec![inbound(
+                msg,
+                "g@g.us",
+                "a@s.whatsapp.net",
+                "M1",
+            )]))
+            .origin(whatsapp_rust::types::events::BatchOrigin::Live)
+            .build();
+        let ev = event_to_domain_with_own(
+            &Event::Messages(batch),
+            &["5511987654321@s.whatsapp.net".to_string()],
+        );
+        let Some(DomainEvent::MessageReceived { messages }) = ev else {
+            panic!("expected MessageReceived, got {ev:?}");
+        };
+        assert!(messages[0].is_mention);
     }
 
     #[test]

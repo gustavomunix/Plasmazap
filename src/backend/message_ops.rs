@@ -804,6 +804,7 @@ mod tests {
             quoted_id: None,
             push_name: String::new(),
             view_once: true,
+            is_mention: false,
             content_blob: Some(blob.clone()),
             op: crate::backend::messages::ReceivedOp::Insert,
         };

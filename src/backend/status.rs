@@ -1002,6 +1002,7 @@ mod tests {
             quoted_id: None,
             push_name: String::new(),
             view_once: false,
+            is_mention: false,
             content_blob: None,
             op: ReceivedOp::Insert,
         }

@@ -43,13 +43,27 @@ pub const INTAKE_CHUNK: usize = 500;
 /// Single hook instance shared by every durability/capture/admission hook.
 pub struct IntakeHooks {
     db: tokio::sync::Mutex<Option<SharedDb>>,
+    /// The account's own JID forms (PN + LID) for the mention flag
+    /// (W2/T13); empty until the owner registers them.
+    own_jids: Mutex<Vec<String>>,
 }
 
 impl IntakeHooks {
     pub fn new() -> Self {
         Self {
             db: tokio::sync::Mutex::new(None),
+            own_jids: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Register the account's own JID forms (W2/T13) so live intake can
+    /// origin the `is_mention` flag and count `unread_mention`.
+    pub fn set_own_jids(&self, jids: Vec<String>) {
+        *self.own_jids.lock().unwrap_or_else(|e| e.into_inner()) = jids;
+    }
+
+    fn own_jids(&self) -> Vec<String> {
+        self.own_jids.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Attach `app.db`; until then [`IntakeHooks::persist`] reports not
@@ -65,6 +79,19 @@ impl IntakeHooks {
     /// it to a boxed crate error, so no richer error crosses this boundary.
     #[allow(clippy::result_unit_err)]
     pub fn persist_batch(conn: &Connection, batch: &[InboundMessage]) -> Result<(), ()> {
+        Self::persist_batch_with_own(conn, batch, &[])
+    }
+
+    /// As [`IntakeHooks::persist_batch`], with the account's own JID forms
+    /// (W2/T13): a newly inserted inbound message mentioning the account
+    /// increments `chats.unread_mention` — unconditionally, muted or
+    /// archived chats included; redeliveries never double-count.
+    #[allow(clippy::result_unit_err)]
+    pub fn persist_batch_with_own(
+        conn: &Connection,
+        batch: &[InboundMessage],
+        own_jids: &[String],
+    ) -> Result<(), ()> {
         conn.execute_batch("BEGIN IMMEDIATE").map_err(|_| ())?;
         let mut failed = false;
         for m in batch {
@@ -105,11 +132,23 @@ impl IntakeHooks {
                     if let Some(secs) = super::translate::ephemeral_secs_of(&m.message) {
                         crate::store::messages::set_ephemeral_secs(conn, &row.chat, Some(secs));
                     }
-                    if !upsert_message(conn, &row) && !message_exists(conn, &row) {
+                    let inserted = upsert_message(conn, &row);
+                    if !inserted && !message_exists(conn, &row) {
                         failed = true;
                         break;
                     }
                     apply_media_meta(conn, &row);
+                    if inserted
+                        && !row.from_me
+                        && super::translate::is_mention_of(&m.message, own_jids)
+                    {
+                        let canon = crate::store::chats::resolve_canonical(conn, &row.chat);
+                        let _ = conn.execute(
+                            "UPDATE chats SET unread_mention = unread_mention + 1 \
+                             WHERE jid = ?1",
+                            [&canon],
+                        );
+                    }
                     // Inbound senders only: own messages carry our own push name,
                     // which must never fill the peer's chat name or contact row.
                     // The DM chat fill is idempotent (only empty names change);
@@ -148,7 +187,7 @@ impl IntakeHooks {
         let db = self.db.lock().await.clone();
         let Some(db) = db else { return Err(()) };
         let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-        Self::persist_batch(&conn, batch)
+        Self::persist_batch_with_own(&conn, batch, &self.own_jids())
     }
 
     /// Durable history-chunk intake for the capture hook (F4): `Err` while
@@ -399,11 +438,44 @@ fn apply_media_meta(conn: &Connection, row: &MessageRow) {
     );
 }
 
-/// Idempotent receipt intake.
+/// D9 guard, prepared for the played emitter (W2/T13, Task 19 consumes
+/// it): view-once messages never emit `played`.
+pub fn should_emit_played(view_once: bool) -> bool {
+    !view_once
+}
+
+/// Idempotent receipt intake (W2/T13, store V7a/V7b): chat receipts land
+/// via `set_receipt` (retained offline when the row is missing, applied
+/// by its insert; `played` included — it was a no-op before V7b).
+/// Status-broadcast receipts mark the status itself seen instead of
+/// retaining against a timeline row that never exists. A `played` mark
+/// on a view-once row is dropped (D9 mirror of the emitter guard).
 pub fn persist_receipts(conn: &Connection, marks: &[ReceiptMark]) {
     for m in marks {
+        if m.chat == crate::backend::status::STATUS_BROADCAST_JID
+            && matches!(m.kind.as_str(), "read" | "read-self" | "played" | "played-self")
+        {
+            crate::store::status::mark_seen(conn, std::slice::from_ref(&m.msg_id));
+            continue;
+        }
+        if m.kind == "played" && is_view_once_row(conn, &m.chat, &m.msg_id) {
+            continue;
+        }
         set_receipt(conn, &m.chat, &m.msg_id, &m.participant, &m.kind, m.ts);
     }
+}
+
+/// Whether the stored row is a view-once placeholder (absent rows: false —
+/// an offline played mark retains and the insert-time apply re-checks).
+fn is_view_once_row(conn: &Connection, chat: &str, msg_id: &str) -> bool {
+    let canon = crate::store::chats::resolve_canonical(conn, chat);
+    conn.query_row(
+        "SELECT view_once FROM messages WHERE chat = ?1 AND id = ?2",
+        rusqlite::params![canon, msg_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(false)
 }
 
 /// Name intake for one history-sync chunk: LID∼PN pairs, push names, inline
@@ -758,6 +830,194 @@ mod tests {
             .unwrap();
         assert_eq!(duration, Some(9));
         assert_eq!(waveform_len, Some(64));
+    }
+
+    // W2/T13 helpers: a group text message mentioning `own`.
+    fn mention_inbound(chat: &str, id: &str, own: &str) -> InboundMessage {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+        let mut ctx = whatsapp_rust::waproto::whatsapp::ContextInfo::default();
+        ctx.mentioned_jid = vec![own.to_string()];
+        let mut ext = whatsapp_rust::waproto::whatsapp::message::ExtendedTextMessage::default();
+        ext.text = Some("oi".to_string());
+        ext.context_info = MessageField::some(ctx);
+        let mut msg = whatsapp_rust::waproto::whatsapp::Message::default();
+        msg.extended_text_message = MessageField::some(ext);
+        let info = MessageInfo {
+            source: MessageSource {
+                chat: chat.parse().unwrap(),
+                sender: "a@s.whatsapp.net".parse().unwrap(),
+                is_from_me: false,
+                is_group: true,
+                ..Default::default()
+            },
+            id: id.into(),
+            timestamp: Timestamp::from_secs(TS).unwrap(),
+            ..Default::default()
+        };
+        InboundMessage::builder()
+            .message(StdArc::new(msg))
+            .info(StdArc::new(info))
+            .build()
+    }
+
+    #[test]
+    fn mention_increments_unread_mention_even_muted_archived() {
+        let (_dir, conn) = test_db();
+        conn.execute(
+            "INSERT INTO chats(jid, archived, muted_until) VALUES ('g@g.us', 1, ?1)",
+            [i64::MAX],
+        )
+        .unwrap();
+        let batch = [mention_inbound("g@g.us", "M1", "5511987654321@s.whatsapp.net")];
+        assert_eq!(
+            IntakeHooks::persist_batch_with_own(
+                &conn,
+                &batch,
+                &["5511987654321@s.whatsapp.net".to_string()]
+            ),
+            Ok(())
+        );
+        let mention: i64 = conn
+            .query_row(
+                "SELECT unread_mention FROM chats WHERE jid = 'g@g.us'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mention, 1);
+        // Redelivery does not double-count.
+        assert_eq!(
+            IntakeHooks::persist_batch_with_own(
+                &conn,
+                &batch,
+                &["5511987654321@s.whatsapp.net".to_string()]
+            ),
+            Ok(())
+        );
+        let mention: i64 = conn
+            .query_row(
+                "SELECT unread_mention FROM chats WHERE jid = 'g@g.us'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mention, 1);
+    }
+
+    #[test]
+    fn receipt_before_row_applies_and_played_skips_view_once() {
+        let (_dir, conn) = test_db();
+        let chat = "c@s.whatsapp.net";
+        // Read receipt arrives before its message row (V7b retention).
+        persist_receipts(
+            &conn,
+            &[ReceiptMark {
+                chat: chat.to_string(),
+                msg_id: "M1".to_string(),
+                participant: "peer@s.whatsapp.net".to_string(),
+                kind: "read".to_string(),
+                ts: 50,
+            }],
+        );
+        let batch = [inbound(chat, "M1", "hi")];
+        assert_eq!(IntakeHooks::persist_batch(&conn, &batch), Ok(()));
+        let receipts = crate::store::messages::receipts_for(&conn, chat, "M1");
+        assert!(
+            receipts.iter().any(|(_, kind, _)| kind == "read"),
+            "receipts: {receipts:?}"
+        );
+        // View-once rows never record a played receipt (D9 guard).
+        let mut vo = row(chat, "VO1", 60);
+        vo.view_once = true;
+        vo.kind = "image".to_string();
+        assert!(crate::store::messages::upsert_message(&conn, &vo));
+        persist_receipts(
+            &conn,
+            &[ReceiptMark {
+                chat: chat.to_string(),
+                msg_id: "VO1".to_string(),
+                participant: "peer@s.whatsapp.net".to_string(),
+                kind: "played".to_string(),
+                ts: 70,
+            }],
+        );
+        assert!(crate::store::messages::receipts_for(&conn, chat, "VO1").is_empty());
+        assert!(!should_emit_played(true));
+        assert!(should_emit_played(false));
+    }
+
+    #[test]
+    fn status_receipt_marks_status_seen() {
+        let (_dir, conn) = test_db();
+        let status_row = crate::store::status::StatusRow {
+            status_id: "S1".to_string(),
+            sender_jid: "a@s.whatsapp.net".to_string(),
+            ts_ms: TS * 1000,
+            kind: "text".to_string(),
+            body: "hi".to_string(),
+            ..Default::default()
+        };
+        assert!(crate::store::status::upsert_status(&conn, &status_row));
+        persist_receipts(
+            &conn,
+            &[ReceiptMark {
+                chat: crate::backend::status::STATUS_BROADCAST_JID.to_string(),
+                msg_id: "S1".to_string(),
+                participant: "a@s.whatsapp.net".to_string(),
+                kind: "read".to_string(),
+                ts: TS,
+            }],
+        );
+        let seen: i64 = conn
+            .query_row(
+                "SELECT seen FROM statuses WHERE status_id = 'S1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn old_history_does_not_resurrect_read_chat() {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+        let (_dir, conn) = test_db();
+        let chat = "c@s.whatsapp.net";
+        // The phone says this chat was already read here: seed it through
+        // the real read-state path (watermark + seen flag), as a prior
+        // read would have left it.
+        conn.execute("INSERT INTO chats(jid) VALUES (?1)", [chat]).unwrap();
+        assert!(crate::store::chats::advance_read_state(
+            &conn,
+            chat,
+            1_700_000_000,
+            &[]
+        ) || crate::store::chats::set_chat_read(&conn, chat, true));
+        let mut key = wa::MessageKey::default();
+        key.id = Some("OLD1".to_string());
+        key.from_me = Some(false);
+        key.participant = Some("a@s.whatsapp.net".to_string());
+        let mut info = wa::WebMessageInfo::default();
+        info.key = MessageField::some(key);
+        info.message_timestamp = Some(1_600_000_000);
+        let mut payload = whatsapp_rust::waproto::whatsapp::Message::default();
+        payload.conversation = Some("old".to_string());
+        info.message = MessageField::some(payload);
+        let mut hmsg = wa::HistorySyncMsg::default();
+        hmsg.message = MessageField::some(info);
+        let mut conv = whatsapp_rust::waproto::whatsapp::Conversation::default();
+        conv.id = chat.to_string();
+        conv.unread_count = Some(5);
+        conv.messages = vec![hmsg];
+        let mut sync = whatsapp_rust::waproto::whatsapp::HistorySync::default();
+        sync.conversations = vec![conv];
+        let sink = VecSink(std::sync::Mutex::new(Vec::new()));
+        let imported = import_history_sync(&conn, &sink, &sync).expect("import lands");
+        assert_eq!(imported, 1);
+        let unread: i64 = conn
+            .query_row("SELECT unread FROM chats WHERE jid = ?1", [chat], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unread, 0);
     }
 
     fn row_count(conn: &Connection) -> i64 {

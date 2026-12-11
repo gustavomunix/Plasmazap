@@ -4595,6 +4595,7 @@ mod tests {
             quoted_id: None,
             push_name: "Ann".into(),
             view_once: false,
+            is_mention: false,
             content_blob: None,
             op: crate::backend::messages::ReceivedOp::Insert,
         }
@@ -5435,6 +5436,7 @@ mod tests {
             quoted_id: None,
             push_name: "Peer".into(),
             view_once: false,
+            is_mention: false,
             content_blob: None,
             op: ReceivedOp::Insert,
         };

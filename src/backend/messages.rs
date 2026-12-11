@@ -424,6 +424,12 @@ pub struct ReceivedMessage {
     /// placeholder. Carried so the actor backstop persists the same row the
     /// hook would have committed.
     pub view_once: bool,
+    /// Mention-of-me flag (W2/T13, D10): the single origin computed in
+    /// `translate` from the wire `mentionedJid` list against the account's
+    /// own JID forms. Counting (`unread_mention`) happens regardless of
+    /// mute/archive state; the plain (no-own-known) translation path
+    /// leaves it `false`.
+    pub is_mention: bool,
     /// Structured rich payload (Task 20 poll/event/location/contact blob).
     /// Carried so the actor backstop persists the same row the hook would
     /// have committed.
