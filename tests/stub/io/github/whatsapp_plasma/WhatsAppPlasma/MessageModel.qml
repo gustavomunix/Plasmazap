@@ -112,7 +112,7 @@ ListModel {
     function revokeMessage(a, b) { calls.push(["revokeMessage", a, b]); }
     function deleteMessageForMe(a, b) { calls.push(["deleteMessageForMe", a, b]); }
     function editMessage(a, b, c) { calls.push(["editMessage", a, b, c]); }
-    function unlockChat(jid) { calls.push(["unlockChat", jid]); }
+    function unlockChat(jid) { calls.push(["unlockChat", jid]); return true; }
     function loadOlder() { calls.push(["loadOlder"]); }
     function votePoll(chatJid, pollId, option) { calls.push(["votePoll", chatJid, pollId, option]); return true; }
     property string playAudioPrev: ""

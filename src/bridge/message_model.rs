@@ -951,8 +951,23 @@ impl MessageState {
         self.rows.iter().position(|r| r.id == id)
     }
 
-    pub fn unlock(&mut self, jid: &str) {
-        self.authed.insert(jid.to_string());
+    /// T60: OS-auth unlock (see ChatListState::unlock); proof core
+    /// is [`Self::unlock_with_proof`], relock forgets the session.
+    pub fn unlock(&mut self, jid: &str) -> bool {
+        self.unlock_with_proof(jid, crate::bridge::chat_list_model::os_authenticate_unlock())
+    }
+
+    pub fn unlock_with_proof(&mut self, jid: &str, proof_valid: bool) -> bool {
+        if proof_valid {
+            self.authed.insert(jid.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn relock_all(&mut self) {
+        self.authed.clear();
     }
 
     fn is_locked(conn: &Connection, chat: &str) -> bool {
@@ -2076,7 +2091,7 @@ pub mod qobject {
         fn load_older(self: Pin<&mut MessageModel>);
         #[qinvokable]
         #[cxx_name = "unlockChat"]
-        fn unlock_chat(self: Pin<&mut MessageModel>, jid: &QString);
+        fn unlock_chat(self: Pin<&mut MessageModel>, jid: &QString) -> bool;
         #[qinvokable]
         #[cxx_name = "refreshNow"]
         fn refresh_now(self: Pin<&mut MessageModel>);
@@ -2904,10 +2919,13 @@ impl qobject::MessageModel {
         self.as_mut().set_has_more(has_more);
     }
 
-    fn unlock_chat(mut self: Pin<&mut Self>, jid: &QString) {
+    fn unlock_chat(mut self: Pin<&mut Self>, jid: &QString) -> bool {
         let jid = jid.to_string();
-        self.as_mut().rust_mut().state.unlock(&jid);
+        if !self.as_mut().rust_mut().state.unlock(&jid) {
+            return false;
+        }
         self.as_mut().open_chat(&QString::from(&jid));
+        true
     }
 
     fn refresh_now(mut self: Pin<&mut Self>) {
@@ -3630,7 +3648,7 @@ mod tests {
         s.open(&conn, CHAT);
         assert!(s.rows().is_empty());
         assert!(s.is_open_locked(&conn));
-        s.unlock(CHAT);
+        s.unlock_with_proof(CHAT, true);
         s.open(&conn, CHAT);
         assert_eq!(s.rows().len(), 3);
         assert!(!s.is_open_locked(&conn));

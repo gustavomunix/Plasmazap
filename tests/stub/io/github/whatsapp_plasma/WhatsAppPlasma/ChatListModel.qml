@@ -26,7 +26,8 @@ ListModel {
     function unarchiveChat(jid, archived) { calls.push(["unarchiveChat", jid, archived]); }
     function favoriteChat(jid, fav) { calls.push(["favoriteChat", jid, fav]); }
     function lockChat(jid, locked) { calls.push(["lockChat", jid, locked]); }
-    function unlockChat(jid) { calls.push(["unlockChat", jid]); }
+    function unlockChat(jid) { calls.push(["unlockChat", jid]); return true; }
+    function relockAllChats() { calls.push(["relockAllChats"]); }
     function markChatRead(jid, read) { calls.push(["markChatRead", jid, read]); }
     function requestChatFilter(filter) { calls.push(["requestChatFilter", filter]); chat_filter = filter; }
     function setLabelFilter(labelId) { calls.push(["setLabelFilter", labelId]); }

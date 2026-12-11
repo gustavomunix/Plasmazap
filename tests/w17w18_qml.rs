@@ -100,3 +100,14 @@ fn appearance_wiring() {
     let tray = include_str!("../src/cpp/tray.cpp");
     assert!(tray.contains("wap_tray_set_connection_c") && tray.contains("NeedsAttention"), "T59: tray must support connection states");
 }
+
+#[test]
+fn locked_auth_wiring() {
+    let list = include_str!("../src/bridge/chat_list_model.rs");
+    assert!(list.contains("os_authenticate_unlock") && list.contains("unlock_with_proof"), "T60: unlock must require OS proof");
+    assert!(list.contains("relock_all"), "T60: auto-relock must exist");
+    let page = include_str!("../src/qml/chats/ChatListPage.qml");
+    assert!(page.contains("if (chatModel.unlockChat(jid))"), "T60: persistent unlock must gate on auth success");
+    let ready = include_str!("../src/qml/ReadyPage.qml");
+    assert!(ready.contains("relockAllChats"), "T60: section switch must auto-relock");
+}

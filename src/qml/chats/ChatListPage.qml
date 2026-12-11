@@ -565,7 +565,7 @@ Kirigami.ScrollablePage {
         onUnfavoriteRequested: (jid) => { if (typeof chatModel.favoriteChat === "function") chatModel.favoriteChat(jid, false); }
         onLabelsRequested: (jid) => labelEditor.openForChat(jid, [])
         onViewContactRequested: (jid) => page.contactInfoRequested(jid)
-        onUnlockRequested: (jid) => { chatModel.unlockChat(jid); chatModel.lockChat(jid, false); }
+        onUnlockRequested: (jid) => { if (chatModel.unlockChat(jid)) chatModel.lockChat(jid, false); }
         onLockRequested: (jid) => chatModel.lockChat(jid, true)
         onPinRequested: (jid) => chatModel.pinChat(jid, true)
         onUnpinRequested: (jid) => chatModel.pinChat(jid, false)

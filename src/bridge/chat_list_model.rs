@@ -464,6 +464,60 @@ pub fn unmute_command(jid: &str) -> Command {
     }
 }
 
+/// T60: verify a password against PAM via the setuid `unix_chkpwd`
+/// helper (the same check screensavers use). Fail-closed: any spawn
+/// or protocol error is `false`. The password travels only through
+/// the child's stdin, never argv.
+pub fn verify_os_password(password: &str, user: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if password.is_empty() || user.is_empty() {
+        return false;
+    }
+    for helper in ["/sbin/unix_chkpwd", "/usr/sbin/unix_chkpwd", "unix_chkpwd"] {
+        let mut child = match Command::new(helper)
+            .arg(user)
+            .arg("null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if let Some(stdin) = child.stdin.as_mut() {
+            if stdin.write_all(password.as_bytes()).is_err() {
+                let _ = child.kill();
+                return false;
+            }
+        }
+        return matches!(child.wait(), Ok(s) if s.success());
+    }
+    false
+}
+
+/// T60: OS authentication for unlocking a locked chat — a KDE
+/// password prompt (`kdialog --password`) whose answer is verified
+/// through PAM (`unix_chkpwd`). Cancel, missing helpers, or a wrong
+/// password all fail closed (`false`, chat stays locked).
+pub fn os_authenticate_unlock() -> bool {
+    let user = std::env::var("USER").unwrap_or_default();
+    if user.is_empty() {
+        return false;
+    }
+    let out = std::process::Command::new("kdialog")
+        .args(["--title", "Plasmazap", "--password", "Enter your password to unlock this chat"])
+        .output();
+    let Ok(out) = out else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    let password = String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string();
+    let ok = verify_os_password(&password, &user);
+    ok
+}
+
 pub fn lock_command(jid: &str, locked: bool) -> Command {
     Command::LockChat {
         chat: jid.to_string(),
@@ -1245,11 +1299,29 @@ impl ChatListState {
         self.authed.contains(jid)
     }
 
-    /// Per-session auth for a locked chat (P1 mechanism; lock/unlock actions
-    /// stay P3). Until authed, the row renders blurred (`isLocked`) and the
-    /// name stays hidden.
-    pub fn unlock(&mut self, jid: &str) {
-        self.authed.insert(jid.to_string());
+    /// T60/W18: per-session auth for a locked chat requires OS proof.
+    /// `unlock` runs the OS authenticator (kdialog password prompt
+    /// verified through PAM `unix_chkpwd`, fail-closed when any helper
+    /// is missing or the user cancels); `unlock_with_proof` is the
+    /// testable core. Until authed, the row renders blurred
+    /// (`isLocked`) and the name stays hidden.
+    pub fn unlock(&mut self, jid: &str) -> bool {
+        self.unlock_with_proof(jid, os_authenticate_unlock())
+    }
+
+    pub fn unlock_with_proof(&mut self, jid: &str, proof_valid: bool) -> bool {
+        if proof_valid {
+            self.authed.insert(jid.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// T60: auto-relock — forget every per-session unlock (section
+    /// switch / focus loss handled by the shell calling this).
+    pub fn relock_all(&mut self) {
+        self.authed.clear();
     }
 
     /// `muted_until` is seconds-epoch (store timestamps are `as_secs`); a
@@ -1792,7 +1864,11 @@ pub mod qobject {
         fn quick_replies(self: Pin<&mut ChatListModel>) -> QString;
         #[qinvokable]
         #[cxx_name = "unlockChat"]
-        fn unlock_chat(self: Pin<&mut ChatListModel>, jid: &QString);
+        fn unlock_chat(self: Pin<&mut ChatListModel>, jid: &QString) -> bool;
+        /// T60: auto-relock every per-session unlock (section switch).
+        #[qinvokable]
+        #[cxx_name = "relockAllChats"]
+        fn relock_all_chats(self: Pin<&mut ChatListModel>);
         #[qinvokable]
         #[cxx_name = "archiveChat"]
         fn archive_chat(self: Pin<&mut ChatListModel>, jid: &QString, archived: bool);
@@ -2442,14 +2518,28 @@ impl qobject::ChatListModel {
         QString::from(&quick_replies_json(conn))
     }
 
-    fn unlock_chat(mut self: Pin<&mut Self>, jid: &QString) {
-        self.as_mut().rust_mut().state.unlock(&jid.to_string());
+    fn unlock_chat(mut self: Pin<&mut Self>, jid: &QString) -> bool {
+        let ok = self.as_mut().rust_mut().state.unlock(&jid.to_string());
+        if !ok {
+            return false;
+        }
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return true;
+        };
+        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
+        // never calls `db.set`/`db.clear`.
+        let conn: &Connection = unsafe { &*ptr };
+        self.as_mut().reload_reset(conn);
+        true
+    }
+
+    fn relock_all_chats(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().state.relock_all();
         self.as_mut().flush_backlog();
         let Some(ptr) = self.as_mut().db_ptr() else {
             return;
         };
-        // SAFETY: `ptr` is this model's cached handle; `reload_reset`
-        // never calls `db.set`/`db.clear`.
         let conn: &Connection = unsafe { &*ptr };
         self.as_mut().reload_reset(conn);
     }
@@ -3255,9 +3345,32 @@ mod tests {
         s.replace(&conn);
         assert_eq!(s.cell(0, ROLE_NAME, 0), Cell::Text(String::new()));
         assert_eq!(s.cell(0, ROLE_LOCKED, 0), Cell::Bool(true));
-        s.unlock("l@x");
+        s.unlock_with_proof("l@x", true);
         assert_eq!(s.cell(0, ROLE_NAME, 0), Cell::Text("Secret".into()));
         assert_eq!(s.cell(0, ROLE_LOCKED, 0), Cell::Bool(false));
+    }
+
+    #[test]
+    fn t60_unlock_requires_proof_and_relocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        let mut locked = chat("l@x", 2, 40);
+        locked.locked = true;
+        locked.name = "Secret".into();
+        chats::upsert_chat(&conn, &locked);
+        let mut s = ChatListState::new();
+        s.replace(&conn);
+        // Cancel/failure keeps the row locked and hidden.
+        assert!(!s.unlock_with_proof("l@x", false));
+        assert_eq!(s.cell(0, ROLE_LOCKED, 0), Cell::Bool(true));
+        assert_eq!(s.cell(0, ROLE_NAME, 0), Cell::Text(String::new()));
+        assert!(!verify_os_password("", "someuser"));
+        // Success unlocks once; auto-relock hides it again.
+        assert!(s.unlock_with_proof("l@x", true));
+        assert_eq!(s.cell(0, ROLE_NAME, 0), Cell::Text("Secret".into()));
+        s.relock_all();
+        assert_eq!(s.cell(0, ROLE_LOCKED, 0), Cell::Bool(true));
+        assert_eq!(s.cell(0, ROLE_NAME, 0), Cell::Text(String::new()));
     }
 
     #[test]
@@ -3433,7 +3546,7 @@ mod tests {
         assert_eq!(s.cell(dm, ROLE_DISPLAY_NAME, 0), Cell::Text(String::new()));
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text(String::new()));
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE_IS_OWN, 0), Cell::Bool(false));
-        s.unlock("a@s.whatsapp.net");
+        s.unlock_with_proof("a@s.whatsapp.net", true);
         assert_eq!(s.cell(dm, ROLE_DISPLAY_NAME, 0), Cell::Text("Alice".into()));
         assert_eq!(s.cell(dm, ROLE_LAST_MESSAGE, 0), Cell::Text("hello".into()));
     }
@@ -3547,7 +3660,7 @@ mod tests {
         // The date column is row metadata: locked rows show no timestamp
         // until authed, matching the other hidden preview roles.
         assert_eq!(s.cell(dm, ROLE_LAST_TS, 0), Cell::Int(0));
-        s.unlock("a@s.whatsapp.net");
+        s.unlock_with_proof("a@s.whatsapp.net", true);
         assert_eq!(s.cell(dm, ROLE_LAST_TS, 0), Cell::Int(42));
     }
 
@@ -3570,7 +3683,7 @@ mod tests {
         // authed, matching the other hidden roles (the visible counter is
         // already forced to 0 QML-side).
         assert_eq!(s.cell(dm, ROLE_UNREAD, 0), Cell::Int(0));
-        s.unlock("a@s.whatsapp.net");
+        s.unlock_with_proof("a@s.whatsapp.net", true);
         assert_eq!(s.cell(dm, ROLE_UNREAD, 0), Cell::Int(5));
     }
 
@@ -3849,7 +3962,7 @@ mod tests {
         s.replace(&conn);
         assert_eq!(s.rows()[0].jid, "l@x");
         assert_eq!(s.cell(0, ROLE_LABEL_NAMES, 0), Cell::List(Vec::new()));
-        s.unlock("l@x");
+        s.unlock_with_proof("l@x", true);
         assert_eq!(
             s.cell(0, ROLE_LABEL_NAMES, 0),
             Cell::List(vec!["Secret".into()])
