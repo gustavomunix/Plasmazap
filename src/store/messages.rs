@@ -442,6 +442,30 @@ pub fn page_messages(conn: &Connection, chat: &str, before_ts: i64, limit: i64) 
     }
 }
 
+/// T51: media rows for one chat, newest first (gallery source).
+/// View-once rows are excluded: they never enter the persistent
+/// gallery (the viewer shows them single-shot only).
+pub fn media_messages(conn: &Connection, chat: &str, limit: i64) -> Vec<MessageRow> {
+    let canon = super::chats::resolve_canonical(conn, chat);
+    #[cfg(test)]
+    crate::store::test_count_query();
+    let sql = format!(
+        "SELECT {MESSAGE_COLS} FROM messages
+         WHERE chat = ?1 AND media_id IS NOT NULL AND view_once = 0
+         ORDER BY ts DESC, rowid DESC LIMIT ?2"
+    );
+    match conn.prepare_cached(&sql).and_then(|mut q| {
+        q.query_map((canon, limit), row_to_message)?
+            .collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("media_messages failed: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// Record one poll ballot; later ballots from the same voter replace earlier
 /// ones (last-vote-wins, mirroring the crate's `aggregate_votes`). Returns
 /// `true` when the table learned something new (new voter or changed hash).
@@ -1661,6 +1685,27 @@ mod tests {
             ]
         );
         assert!(event_guests(&conn, "chat1@s.whatsapp.net", "nope").is_empty());
+    }
+
+    #[test]
+    fn media_messages_excludes_view_once_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        seed_text(&conn, "m1", "hello", 100);
+        let mut img = msg("img1");
+        img.kind = "image".to_string();
+        img.media_id = Some("media-1".to_string());
+        img.ts = 200;
+        assert!(try_upsert_message(&conn, &img).unwrap());
+        let mut vo = msg("vo1");
+        vo.kind = "image".to_string();
+        vo.media_id = Some("media-vo".to_string());
+        vo.view_once = true;
+        vo.ts = 300;
+        assert!(try_upsert_message(&conn, &vo).unwrap());
+        let rows = media_messages(&conn, "chat1@s.whatsapp.net", 50);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "img1");
     }
 
     #[test]

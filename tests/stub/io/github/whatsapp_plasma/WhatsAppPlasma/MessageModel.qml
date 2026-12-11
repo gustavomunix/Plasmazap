@@ -56,6 +56,19 @@ ListModel {
         calls.push(["forwardMessage", toJid, fromJid, msgId]);
         return forwardResult;
     }
+    // T51: canned gallery + save recording.
+    function chatMedia(chatJid) {
+        calls.push(["chatMedia", chatJid]);
+        return JSON.stringify([
+            { msgId: "a", kind: "image", mediaUrl: "file:///tmp/a.jpg", caption: "first", senderName: "Ana", tsMs: 1700000000000 },
+            { msgId: "b", kind: "image", mediaUrl: "file:///tmp/b.jpg", caption: "second", senderName: "Bob", tsMs: 1700000100000 },
+            { msgId: "c", kind: "video", mediaUrl: "file:///tmp/c.mp4", caption: "third", senderName: "Ana", tsMs: 1700000200000 }
+        ]);
+    }
+    function saveMediaToDownloads(fileUrl) {
+        calls.push(["saveMediaToDownloads", fileUrl]);
+        return "saved.jpg";
+    }
     function openViewOnce(chatJid, msgId) {
         calls.push(["openViewOnce", chatJid, msgId]);
         return openViewOnceResult;

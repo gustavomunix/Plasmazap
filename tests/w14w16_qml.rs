@@ -183,6 +183,40 @@ fn hover_actions_wiring() {
     }
 }
 
+/// T51: full media viewer (gallery, save, video controls, zoom,
+/// view-once single-shot consumption).
+#[test]
+fn media_viewer_qml() {
+    run_qml_test("tst_MediaViewer.qml", "tst_MediaViewer.qml");
+}
+
+#[test]
+fn media_viewer_wiring() {
+    let viewer = include_str!("../src/qml/chat/MediaViewer.qml");
+    for needle in [
+        "openGallery",
+        "openSingle",
+        "closeViewer",
+        "saveRequested",
+        "viewOnceClosed",
+        "saveMediaButton",
+        "videoControls",
+        "seekSlider",
+        "mediaCounter",
+        "setZoom",
+    ] {
+        assert!(viewer.contains(needle), "T51: MediaViewer must contain `{needle}`");
+    }
+    let bridge = include_str!("../src/bridge/message_model.rs");
+    for needle in ["chatMedia", "saveMediaToDownloads", "safe_download_name"] {
+        assert!(bridge.contains(needle), "T51: bridge must contain `{needle}`");
+    }
+    let chat = include_str!("../src/qml/chat/ChatPage.qml");
+    for needle in ["openGallery(", "openSingle(", "consumeViewOnce(", "saveMediaToDownloads("] {
+        assert!(chat.contains(needle), "T51: ChatPage must route `{needle}`");
+    }
+}
+
 #[test]
 fn in_chat_search_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");

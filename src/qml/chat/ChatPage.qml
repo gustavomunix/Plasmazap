@@ -688,10 +688,7 @@ Kirigami.ScrollablePage {
         guestListDialog.close();
         forwardList.currentIndex = -1;
         headerMenu.close();
-        mediaViewer.visible = false;
-        mediaViewer.imageUrl = "";
-        mediaViewer.videoUrl = "";
-        mediaViewer.caption = "";
+        mediaViewer.closeViewer();
         page.peerOnline = false;
         page.presenceText = "";
         page.inChatSearchVisible = false;
@@ -813,27 +810,45 @@ Kirigami.ScrollablePage {
                     page.mediaDownloadRequested(page.chatJid, mediaId);
             }
             onViewOnceOpenRequested: (msgId) => {
-                // M-I4: download first when uncached (the M-C1 path),
-                // then consume exactly once; a refused download leaves
-                // the row untouched for another try.
+                // M-I4/T51: download first when uncached (the M-C1
+                // path), read the payload WITHOUT consuming, show it
+                // single-shot; consumption lands when the viewer
+                // closes (onViewOnceClosed below). A refused download
+                // leaves the row untouched for another try.
                 if (mediaId !== "" && mediaUrl === "" && !timelineModel.downloadMedia(mediaId))
                     return;
-                timelineModel.openViewOnce(page.chatJid, msgId);
+                let payload = {};
+                try {
+                    payload = JSON.parse(timelineModel.openViewOnce(page.chatJid, msgId) || "{}");
+                } catch (e) {
+                    payload = {};
+                }
+                const url = payload.mediaUrl ?? mediaUrl;
+                const voKind = payload.kind ?? kind;
+                mediaViewer.openSingle(url, voKind === "video" ? "video" : "image", payload.body ?? body, msgId);
             }
             onRetryRequested: (msgId) => timelineModel.retryMessage(page.chatJid, msgId)
             onOrderRefreshRequested: (msgId) => timelineModel.fetchOrder(page.chatJid, msgId)
             onMediaOpenRequested: (msgId, kind, mediaId, mediaUrl, caption) => {
                 page.mediaOpenRequested(page.chatJid, msgId, kind, mediaId, mediaUrl, caption);
-                if (kind === "image" || kind === "sticker") {
-                    mediaViewer.imageUrl = mediaUrl;
-                    mediaViewer.videoUrl = "";
-                    mediaViewer.caption = caption;
-                    mediaViewer.visible = true;
-                } else if (kind === "video") {
-                    mediaViewer.imageUrl = "";
-                    mediaViewer.videoUrl = mediaUrl;
-                    mediaViewer.caption = caption;
-                    mediaViewer.visible = true;
+                if (kind === "image" || kind === "sticker" || kind === "video") {
+                    // T51: gallery over the chat's cached media
+                    // (bridge chatMedia, view-once excluded); fall
+                    // back to the tapped item alone when the bridge
+                    // has no cached gallery row for it yet.
+                    let items = [];
+                    if (typeof timelineModel.chatMedia === "function") {
+                        try {
+                            items = JSON.parse(timelineModel.chatMedia(page.chatJid) || "[]");
+                        } catch (e) {
+                            items = [];
+                        }
+                    }
+                    const at = items.findIndex(it => it.msgId === msgId);
+                    if (at >= 0)
+                        mediaViewer.openGallery(items, at);
+                    else
+                        mediaViewer.openSingle(mediaUrl, kind === "video" ? "video" : "image", caption, "");
                 } else {
                     Qt.openUrlExternally(mediaUrl);
                 }
@@ -1329,6 +1344,21 @@ Kirigami.ScrollablePage {
             imageUrl = "";
             videoUrl = "";
             caption = "";
+            galleryItems = [];
+            currentIndex = -1;
+        }
+        // T51: view-once consumption lands exactly once, on close.
+        onViewOnceClosed: (msgId) => {
+            if (typeof timelineModel.consumeViewOnce === "function")
+                timelineModel.consumeViewOnce(page.chatJid, msgId);
+        }
+        onSaveRequested: (url) => {
+            let saved = "";
+            if (typeof timelineModel.saveMediaToDownloads === "function")
+                saved = timelineModel.saveMediaToDownloads(url) || "";
+            mediaViewer.saveStatusText = saved !== ""
+                ? i18nc("@info", "Saved to Downloads/%1", saved)
+                : i18nc("@info", "Could not save the file");
         }
     }
 }

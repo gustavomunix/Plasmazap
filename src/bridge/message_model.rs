@@ -1671,6 +1671,79 @@ pub fn event_guests_json(conn: &Connection, chat: &str, event_id: &str) -> Strin
     serde_json::Value::Array(rows).to_string()
 }
 
+/// T51: gallery JSON for one chat (`[{msgId, kind, mediaUrl,
+/// caption, senderName, tsMs}]`, newest first, view-once excluded,
+/// uncached rows without a local URL skipped).
+pub fn chat_media_json(conn: &Connection, chat: &str) -> String {
+    let rows: Vec<serde_json::Value> = messages::media_messages(conn, chat, 100)
+        .iter()
+        .filter_map(|row| {
+            let v = MessageView::enrich(conn, row);
+            if v.media_url.is_empty() {
+                return None;
+            }
+            Some(serde_json::json!({
+                "msgId": row.id,
+                "kind": row.kind,
+                "mediaUrl": v.media_url,
+                "caption": row.body,
+                "senderName": crate::store::names::resolve_sender_name(conn, &row.sender),
+                "tsMs": row.ts.saturating_mul(1000),
+            }))
+        })
+        .collect();
+    serde_json::Value::Array(rows).to_string()
+}
+
+/// T51: anti-traversal download name (WN `safe_name` pattern): only
+/// the final path component survives, unsafe bytes become `_`,
+/// leading dots are stripped, empty falls back to `media`.
+pub fn safe_download_name(file_url: &str) -> Option<String> {
+    let path = file_url_to_path(file_url)?;
+    let name = std::path::Path::new(&path)
+        .file_name()?
+        .to_string_lossy()
+        .to_string();
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_start_matches('.');
+    if cleaned.is_empty() {
+        Some("media".to_string())
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+/// T51: copy a cached media file into `dir` under its safe name;
+/// returns the saved file name on success.
+pub fn save_media_to_downloads_in(file_url: &str, dir: &std::path::Path) -> Option<String> {
+    let src = file_url_to_path(file_url)?;
+    let name = safe_download_name(file_url)?;
+    std::fs::create_dir_all(dir).ok()?;
+    std::fs::copy(&src, dir.join(&name)).ok()?;
+    Some(name)
+}
+
+/// The user's Downloads directory (XDG_DOWNLOAD_DIR, else
+/// `~/Downloads`).
+pub fn downloads_dir() -> Option<std::path::PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_DOWNLOAD_DIR")
+        && !xdg.trim().is_empty()
+    {
+        return Some(std::path::PathBuf::from(xdg));
+    }
+    let home = std::env::var("HOME").ok()?;
+    Some(std::path::PathBuf::from(home).join("Downloads"))
+}
+
 /// T39: view-once payload JSON for the viewer, read WITHOUT consuming
 /// the row (the consume lands when the viewer closes). `None` once the
 /// row was opened (body/media cleared) or is not view-once.
@@ -2145,6 +2218,15 @@ pub mod qobject {
             chat_jid: &QString,
             event_msg_id: &QString,
         ) -> QString;
+        /// T51: gallery JSON for the open chat (`[]` without a db).
+        #[qinvokable]
+        #[cxx_name = "chatMedia"]
+        fn chat_media(self: Pin<&mut MessageModel>, chat_jid: &QString) -> QString;
+        /// T51: copy a cached file into Downloads under a safe name;
+        /// returns the saved name, or "" on failure.
+        #[qinvokable]
+        #[cxx_name = "saveMediaToDownloads"]
+        fn save_media_to_downloads(self: &MessageModel, file_url: &QString) -> QString;
         #[qinvokable]
         #[cxx_name = "retryMessage"]
         fn retry_message(self: &MessageModel, chat_jid: &QString, msg_id: &QString) -> bool;
@@ -3091,6 +3173,22 @@ impl qobject::MessageModel {
         QString::from(
             event_guests_json(conn, &chat_jid.to_string(), &event_msg_id.to_string()).as_str(),
         )
+    }
+
+    fn chat_media(mut self: Pin<&mut Self>, chat_jid: &QString) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("[]");
+        };
+        // SAFETY: same cached-handle contract as other invokables.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(chat_media_json(conn, &chat_jid.to_string()).as_str())
+    }
+
+    fn save_media_to_downloads(&self, file_url: &QString) -> QString {
+        let saved = downloads_dir()
+            .and_then(|dir| save_media_to_downloads_in(&file_url.to_string(), &dir));
+        QString::from(saved.unwrap_or_default().as_str())
     }
 
     fn jump_to_id(mut self: Pin<&mut Self>, msg_id: &QString) -> i32 {
@@ -4976,6 +5074,38 @@ mod tests {
         assert_eq!(v[0]["participant"], "a@s.whatsapp.net");
         assert_eq!(v[0]["response"], "going");
         assert_eq!(event_guests_json(&conn, CHAT, "nope"), "[]");
+    }
+
+    #[test]
+    fn t51_safe_download_name_and_save_copy() {
+        assert_eq!(
+            safe_download_name("file:///tmp/photo.jpg").as_deref(),
+            Some("photo.jpg")
+        );
+        // Anti-traversal: only the final component survives.
+        assert_eq!(
+            safe_download_name("file:///../../etc/passwd").as_deref(),
+            Some("passwd")
+        );
+        assert_eq!(
+            safe_download_name("file:///tmp/my%20photo!.png").as_deref(),
+            Some("my_photo_.png")
+        );
+        assert_eq!(safe_download_name("https://x/y.jpg"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cached.jpg");
+        std::fs::write(&src, b"jpeg-bytes").unwrap();
+        let out_dir = dir.path().join("Downloads");
+        let url = format!("file://{}", src.display());
+        let saved = save_media_to_downloads_in(&url, &out_dir).expect("save");
+        assert_eq!(saved, "cached.jpg");
+        assert_eq!(
+            std::fs::read(out_dir.join("cached.jpg")).unwrap(),
+            b"jpeg-bytes"
+        );
+        // Empty chat galleries serialize as an empty array.
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        assert_eq!(chat_media_json(&conn, CHAT), "[]");
     }
 
     #[test]
