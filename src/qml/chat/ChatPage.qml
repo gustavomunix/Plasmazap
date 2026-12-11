@@ -42,6 +42,8 @@ Kirigami.ScrollablePage {
     // the MessageModel invokables directly.
     signal forwardRequested(string chatJid, string msgId)
     signal e2eeInfoRequested(string chatJid)
+    // T54: contact-card tap asks the shell to open that chat.
+    signal contactCardOpenRequested(string jid)
     // TODO(info-drawers): open the contact/group info drawer once its lot
     // lands; unwired like forward/star/delete above.
     signal infoRequested(string chatJid)
@@ -793,6 +795,7 @@ Kirigami.ScrollablePage {
             onPollVoteRequested: (msgId, index) => timelineModel.votePoll(page.chatJid, msgId, String(index))
             onEventRespondRequested: (msgId, response) => timelineModel.respondEvent(page.chatJid, msgId, response, 0)
             onReactionDetailRequested: (msgId) => page.openReactionDetail(msgId)
+            onContactCardOpenRequested: (jid) => page.contactCardOpenRequested(jid)
             onGuestsRequested: (msgId) => page.openGuestList(msgId)
             onForwardRequested: (msgId) => {
                 page._forwardMsgId = msgId;

@@ -33,12 +33,19 @@ Kirigami.Page {
     property string groupDescription: ""
     property string avatarUrl: ""
     property var participants: []
+    // T54: stored flags from ReadyPage (groupSettings): editing is
+    // open when unlocked, admin-only when locked.
+    property bool groupLocked: false
+    property bool isAdmin: false
+    property int ephemeralSecs: 0
 
     signal inviteRequested()
     signal addMembersRequested()
     signal settingsRequested()
     signal leaveRequested()
     signal participantSelected(string jid)
+    signal subjectEdited(string text)
+    signal descriptionEdited(string text)
 
     ColumnLayout {
         Kirigami.PlaceholderMessage {
@@ -58,11 +65,16 @@ Kirigami.Page {
             groupDescription: root.groupDescription
             avatarUrl: root.avatarUrl
             participants: root.participants
+            groupLocked: root.groupLocked
+            isAdmin: root.isAdmin
+            ephemeralSecs: root.ephemeralSecs
             onInviteRequested: root.inviteRequested()
             onAddMembersRequested: root.addMembersRequested()
             onSettingsRequested: root.settingsRequested()
             onLeaveRequested: root.leaveRequested()
             onParticipantSelected: jid => root.participantSelected(jid)
+            onSubjectEdited: text => root.subjectEdited(text)
+            onDescriptionEdited: text => root.descriptionEdited(text)
         }
     }
 
@@ -82,6 +94,8 @@ Kirigami.Page {
                     onSettingsRequested: root.settingsRequested()
                     onLeaveRequested: root.leaveRequested()
                     onParticipantSelected: jid => root.participantSelected(jid)
+            onSubjectEdited: text => root.subjectEdited(text)
+            onDescriptionEdited: text => root.descriptionEdited(text)
                 }
             }
         }
@@ -97,12 +111,33 @@ Kirigami.Page {
         property string groupDescription: ""
         property string avatarUrl: ""
         property var participants: []
+        property bool groupLocked: false
+        property bool isAdmin: false
+        property int ephemeralSecs: 0
+        readonly property bool editableInfo: !body.groupLocked || body.isAdmin
+
+        function ephemeralText(secs) {
+            switch (secs) {
+            case 86400:
+                return i18nc("@info", "Disappearing messages: 24 hours");
+            case 604800:
+                return i18nc("@info", "Disappearing messages: 7 days");
+            case 7776000:
+                return i18nc("@info", "Disappearing messages: 90 days");
+            case 0:
+                return i18nc("@info", "Disappearing messages: Off");
+            default:
+                return i18nc("@info", "Disappearing messages: %1 seconds", secs);
+            }
+        }
 
         signal inviteRequested()
         signal addMembersRequested()
         signal settingsRequested()
         signal leaveRequested()
         signal participantSelected(string jid)
+        signal subjectEdited(string text)
+        signal descriptionEdited(string text)
 
         Elements.Avatar {
             Layout.alignment: Qt.AlignHCenter
@@ -114,25 +149,45 @@ Kirigami.Page {
             isGroup: true
         }
 
-        Kirigami.Heading {
+        // T54: subject editable when unlocked (or admin when locked).
+        QQC2.TextField {
+            id: subjectField
+            objectName: "subjectField"
             Layout.fillWidth: true
             Layout.topMargin: Kirigami.Units.smallSpacing
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
             horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
-            maximumLineCount: 2
-            wrapMode: Text.Wrap
-            level: 2
-            text: body.subject !== "" ? body.subject : body.groupJid
+            enabled: body.editableInfo
+            text: body.subject
+            placeholderText: i18nc("@info:placeholder", "Group subject")
+            Accessible.name: i18nc("@info:accessibility", "Group subject")
+            onAccepted: body.subjectEdited(text)
         }
 
-        QQC2.Label {
+        QQC2.TextField {
+            id: descriptionField
+            objectName: "descriptionField"
             Layout.fillWidth: true
             Layout.leftMargin: Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
             horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.Wrap
-            visible: body.groupDescription !== ""
+            enabled: body.editableInfo
             text: body.groupDescription
+            placeholderText: i18nc("@info:placeholder", "Group description")
+            Accessible.name: i18nc("@info:accessibility", "Group description")
+            onAccepted: body.descriptionEdited(text)
+        }
+
+        QQC2.Label {
+            objectName: "ephemeralLabel"
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            horizontalAlignment: Text.AlignHCenter
+            color: Kirigami.Theme.disabledTextColor
+            font: Kirigami.Theme.smallFont
+            text: body.ephemeralText(body.ephemeralSecs)
         }
 
         FormCard.FormHeader {

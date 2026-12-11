@@ -21,6 +21,32 @@ ColumnLayout {
 
     spacing: Kirigami.Units.smallSpacing
 
+    // T54: tapping the card opens that contact's chat (JID derived
+    // from the first phone number's digits).
+    signal openRequested(string jid)
+
+    function firstPhoneJid() {
+        let phone = "";
+        if (root.vcards.length > 0 && (root.vcards[0].phones ?? []).length > 0)
+            phone = String(root.vcards[0].phones[0]);
+        else if (root.phones.length > 0)
+            phone = String(root.phones[0]);
+        const digits = phone.replace(/[^0-9]/g, "");
+        return digits !== "" ? digits + "@s.whatsapp.net" : "";
+    }
+
+    MouseArea {
+        objectName: "contactCardTapArea"
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        Accessible.name: i18nc("@info:accessibility", "Open chat with this contact")
+        onClicked: {
+            const jid = root.firstPhoneJid();
+            if (jid !== "")
+                root.openRequested(jid);
+        }
+    }
+
     RowLayout {
         Layout.fillWidth: true
         spacing: Kirigami.Units.smallSpacing

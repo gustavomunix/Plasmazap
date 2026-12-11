@@ -39,6 +39,7 @@ Item {
     // T46 remainder: reaction pill tap -> per-reactor detail sheet;
     // event guests tap -> RSVP list sheet (both over store rows).
     signal reactionDetailRequested(string msgId)
+    signal contactCardOpenRequested(string jid)
     signal guestsRequested(string msgId)
     // Task 11 transfers run behind these: tap the download affordance to
     // fetch, tap cached media to open the viewer / external app.
@@ -576,6 +577,7 @@ Item {
                         phones: message.richData.phones ?? []
                         vcards: message.richData.vcards ?? []
                         extraCount: Math.max(0, (message.richData.count ?? 1) - 1)
+                        onOpenRequested: (jid) => message.contactCardOpenRequested(jid)
                     }
 
                     // T46 business display-only branch (template/

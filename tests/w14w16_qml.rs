@@ -281,6 +281,46 @@ fn story_viewer_wiring() {
     }
 }
 
+/// T54: group admin UI, contact info media, guarded block/report.
+#[test]
+fn info_groups_qml() {
+    run_qml_test("tst_InfoGroups.qml", "tst_InfoGroups.qml");
+}
+
+#[test]
+fn info_groups_wiring() {
+    let ready = include_str!("../src/qml/ReadyPage.qml");
+    for needle in [
+        "selfIsAdminFor",
+        "groupSettingsFor",
+        "openParticipantPicker",
+        "participantPickerDialog",
+        "resetInviteLink",
+        "setMemberLabel",
+        "setContactSavedName",
+        "openMediaGrid",
+        "onContactCardOpenRequested",
+    ] {
+        assert!(ready.contains(needle), "T54: ReadyPage must contain `{needle}`");
+    }
+    assert!(
+        !ready.contains("\"isAdmin\": false"),
+        "T54: ReadyPage must not hardcode isAdmin:false anymore"
+    );
+    let bridge = include_str!("../src/bridge/chat_list_model.rs");
+    for needle in ["groupSettings", "resetInviteLink", "setMemberLabel", "setContactSavedName", "\"username\"", "\"lastIncoming\""] {
+        assert!(bridge.contains(needle), "T54: bridge must contain `{needle}`");
+    }
+    let content = include_str!("../src/qml/info/ContactInfoContent.qml");
+    for needle in ["blockReportDialog", "blockReportContext", "avatarFullDialog", "contactUsername", "businessSection", "mediaGridRequested"] {
+        assert!(content.contains(needle), "T54: ContactInfoContent must contain `{needle}`");
+    }
+    let invite = include_str!("../src/qml/groups/InvitePage.qml");
+    for needle in ["resetLinkDialog", "joinPendingLabel"] {
+        assert!(invite.contains(needle), "T54: InvitePage must contain `{needle}`");
+    }
+}
+
 #[test]
 fn in_chat_search_wiring() {
     let ready = include_str!("../src/qml/ReadyPage.qml");

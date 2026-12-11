@@ -586,10 +586,105 @@ pub fn group_participants_json(conn: &Connection, jid: &str) -> String {
             serde_json::json!({
                 "member": p.member,
                 "role": p.role,
+                "label": member_label(conn, &canon, &p.member),
             })
         })
         .collect();
     serde_json::Value::Array(items).to_string()
+}
+
+/// T54: rename the locally saved contact name (read-modify-write of
+/// the contact row so peer metadata survives).
+pub fn set_contact_saved_name(conn: &Connection, jid: &str, name: &str) -> bool {
+    let canon = chats::resolve_canonical(conn, jid);
+    let mut row = read_contact_row(conn, &canon).unwrap_or_default();
+    row.jid = canon;
+    row.saved_name = name.trim().to_string();
+    crate::store::contacts::upsert_contact(conn, &row);
+    true
+}
+
+/// T54: GUI-only member label (WN `member_label_dialog`): persisted
+/// in the existing `settings_kv` table under
+/// `member_label:<group>:<member>` (no schema change; empty clears).
+pub fn member_label_key(group_jid: &str, member_jid: &str) -> String {
+    format!("member_label:{group_jid}:{member_jid}")
+}
+
+pub fn set_member_label(
+    conn: &Connection,
+    group_jid: &str,
+    member_jid: &str,
+    label: &str,
+) -> bool {
+    let key = member_label_key(group_jid, member_jid);
+    let trimmed = label.trim();
+    let result = if trimmed.is_empty() {
+        conn.execute("DELETE FROM settings_kv WHERE key = ?1", [&key])
+    } else {
+        conn.execute(
+            "INSERT INTO settings_kv(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, trimmed],
+        )
+    };
+    match result {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("set_member_label failed: {e}");
+            false
+        }
+    }
+}
+
+pub fn member_label(conn: &Connection, group_jid: &str, member_jid: &str) -> String {
+    let key = member_label_key(group_jid, member_jid);
+    conn.query_row("SELECT value FROM settings_kv WHERE key = ?1", [&key], |r| {
+        r.get::<_, String>(0)
+    })
+    .unwrap_or_default()
+}
+
+/// T54: stored group settings as JSON for the settings/info pages
+/// (`{subject, description, announce, locked, approvalOn,
+/// ephemeralSecs}`; unknown group reads defaults).
+pub fn group_settings_json(conn: &Connection, jid: &str) -> String {
+    let canon = chats::resolve_canonical(conn, jid);
+    let meta = crate::store::groups::get_group(conn, &canon);
+    let ephemeral_secs: i64 = conn
+        .query_row(
+            "SELECT COALESCE(ephemeral_secs, 0) FROM chats WHERE jid = ?1",
+            [&canon],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let (subject, description, announce, locked, approval) = match &meta {
+        Some(m) => (
+            m.subject.clone(),
+            m.description.clone(),
+            m.announce,
+            m.locked,
+            m.approval.clone(),
+        ),
+        None => (String::new(), String::new(), false, false, String::new()),
+    };
+    serde_json::json!({
+        "subject": subject,
+        "description": description,
+        "announce": announce,
+        "locked": locked,
+        "approvalOn": approval == "on",
+        "ephemeralSecs": ephemeral_secs,
+    })
+    .to_string()
+}
+
+/// T54: reset invite link command (rotation rides FetchInviteLink).
+pub fn reset_invite_link_command(chat: &str) -> Option<Command> {
+    (!chat.trim().is_empty()).then(|| Command::FetchInviteLink {
+        chat: chat.to_string(),
+        reset: true,
+    })
 }
 
 /// M-I5: create a label (the bridge mints the id from the command's
@@ -727,6 +822,16 @@ pub fn contact_info_json(conn: &Connection, jid: &str) -> String {
     } else {
         0
     };
+    // T54: latest inbound message context for block/report dialogs.
+    let last_incoming = conn
+        .query_row(
+            "SELECT id, ts FROM messages WHERE chat = ?1 AND from_me = 0
+             ORDER BY ts DESC, rowid DESC LIMIT 1",
+            [&canon],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .ok()
+        .map(|(msg_id, ts)| serde_json::json!({ "msgId": msg_id, "tsMs": ts.saturating_mul(1000) }));
     serde_json::json!({
         "jid": canon,
         "displayName": names::resolve_display_name(conn, &canon),
@@ -737,6 +842,11 @@ pub fn contact_info_json(conn: &Connection, jid: &str) -> String {
         "blocked": contact.blocked,
         "isBusiness": !contact.business_name.trim().is_empty(),
         "participantCount": participants,
+        // T54: @username + business name + last-inbound context.
+        "username": contact.username,
+        "savedName": contact.saved_name,
+        "businessName": contact.business_name,
+        "lastIncoming": last_incoming,
     })
     .to_string()
 }
@@ -1600,6 +1710,32 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "groupParticipants"]
         fn group_participants(self: Pin<&mut ChatListModel>, chat_jid: &QString) -> QString;
+        /// T54: stored group settings as JSON (see
+        /// [`super::group_settings_json`]).
+        #[qinvokable]
+        #[cxx_name = "groupSettings"]
+        fn group_settings(self: Pin<&mut ChatListModel>, chat_jid: &QString) -> QString;
+        /// T54: rotate the invite link (FetchInviteLink reset).
+        #[qinvokable]
+        #[cxx_name = "resetInviteLink"]
+        fn reset_invite_link(self: Pin<&mut ChatListModel>, chat_jid: &QString) -> bool;
+        /// T54: set/clear a GUI-only member label (local kv write).
+        #[qinvokable]
+        #[cxx_name = "setMemberLabel"]
+        fn set_member_label(
+            self: Pin<&mut ChatListModel>,
+            group_jid: &QString,
+            member_jid: &QString,
+            label: &QString,
+        ) -> bool;
+        /// T54: rename the locally saved contact name.
+        #[qinvokable]
+        #[cxx_name = "setContactSavedName"]
+        fn set_contact_saved_name(
+            self: Pin<&mut ChatListModel>,
+            jid: &QString,
+            name: &QString,
+        ) -> bool;
         /// T48: per-chat composer draft read (`""` without a database).
         #[qinvokable]
         #[cxx_name = "getChatDraft"]
@@ -2315,6 +2451,55 @@ impl qobject::ChatListModel {
         // SAFETY: same cached-handle contract as `contact_info`.
         let conn: &Connection = unsafe { &*ptr };
         chats::set_draft(conn, &chat_jid.to_string(), &text.to_string())
+    }
+
+    fn group_settings(mut self: Pin<&mut Self>, chat_jid: &QString) -> QString {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return QString::from("{}");
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        QString::from(&group_settings_json(conn, &chat_jid.to_string()))
+    }
+
+    fn reset_invite_link(mut self: Pin<&mut Self>, chat_jid: &QString) -> bool {
+        let cmd = reset_invite_link_command(&chat_jid.to_string());
+        self.as_mut().send_built(cmd)
+    }
+
+    fn set_member_label(
+        mut self: Pin<&mut Self>,
+        group_jid: &QString,
+        member_jid: &QString,
+        label: &QString,
+    ) -> bool {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return false;
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        set_member_label(
+            conn,
+            &group_jid.to_string(),
+            &member_jid.to_string(),
+            &label.to_string(),
+        )
+    }
+
+    fn set_contact_saved_name(
+        mut self: Pin<&mut Self>,
+        jid: &QString,
+        name: &QString,
+    ) -> bool {
+        self.as_mut().flush_backlog();
+        let Some(ptr) = self.as_mut().db_ptr() else {
+            return false;
+        };
+        // SAFETY: same cached-handle contract as `contact_info`.
+        let conn: &Connection = unsafe { &*ptr };
+        set_contact_saved_name(conn, &jid.to_string(), &name.to_string())
     }
 
     fn create_label(mut self: Pin<&mut Self>, name: &QString, color: &QString) -> bool {
@@ -3320,6 +3505,16 @@ mod tests {
         assert_eq!(v["blocked"], true);
         assert_eq!(v["isBusiness"], true);
         assert_eq!(v["participantCount"], 0);
+        // T54: username/business/last-inbound keys ride along.
+        assert_eq!(v["username"], "");
+        assert_eq!(v["savedName"], "Ann");
+        assert!(set_contact_saved_name(&conn, "5511999999999@s.whatsapp.net", "Annie"));
+        let v: serde_json::Value =
+            serde_json::from_str(&contact_info_json(&conn, "5511999999999@s.whatsapp.net")).unwrap();
+        assert_eq!(v["savedName"], "Annie");
+        assert_eq!(v["displayName"], "Annie");
+        assert_eq!(v["businessName"], "Ann Shop");
+        assert!(v["lastIncoming"].is_null(), "no inbound rows yet: {v}");
         // Groups resolve the subject, count participants, carry no phone.
         upsert_group(
             &conn,
@@ -3691,6 +3886,52 @@ mod tests {
         assert_eq!(arr[1]["member"], "b@s.whatsapp.net");
         assert_eq!(arr[1]["role"], "member");
         assert_eq!(group_participants_json(&conn, "nope@g.us"), "[]");
+    }
+
+    #[test]
+    fn t54_group_settings_reset_and_member_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_p1(&dir.path().join("app.db"), KEY).unwrap();
+        crate::store::groups::upsert_group(
+            &conn,
+            &crate::store::groups::GroupMeta {
+                jid: "123@g.us".into(),
+                subject: "Hiking".into(),
+                description: "weekend".into(),
+                announce: true,
+                locked: true,
+                approval: "on".into(),
+                ..Default::default()
+            },
+        );
+        let v: serde_json::Value = serde_json::from_str(&group_settings_json(&conn, "123@g.us")).unwrap();
+        assert_eq!(v["subject"], "Hiking");
+        assert_eq!(v["announce"], true);
+        assert_eq!(v["locked"], true);
+        assert_eq!(v["approvalOn"], true);
+        assert_eq!(v["ephemeralSecs"], 0);
+        // Unknown group reads defaults, never zeros-as-meaning.
+        let v: serde_json::Value = serde_json::from_str(&group_settings_json(&conn, "nope@g.us")).unwrap();
+        assert_eq!(v["subject"], "");
+        assert_eq!(v["announce"], false);
+        // Reset rides FetchInviteLink with reset=true.
+        assert_eq!(
+            reset_invite_link_command("123@g.us"),
+            Some(Command::FetchInviteLink {
+                chat: "123@g.us".into(),
+                reset: true,
+            })
+        );
+        assert_eq!(reset_invite_link_command("  "), None);
+        // Member label round-trips through settings_kv and rides the roster JSON.
+        crate::store::groups::upsert_participant(&conn, "123@g.us", "a@s.whatsapp.net", "member");
+        assert!(set_member_label(&conn, "123@g.us", "a@s.whatsapp.net", "Driver"));
+        assert_eq!(member_label(&conn, "123@g.us", "a@s.whatsapp.net"), "Driver");
+        let v: serde_json::Value =
+            serde_json::from_str(&group_participants_json(&conn, "123@g.us")).unwrap();
+        assert_eq!(v[0]["label"], "Driver");
+        assert!(set_member_label(&conn, "123@g.us", "a@s.whatsapp.net", "  "));
+        assert_eq!(member_label(&conn, "123@g.us", "a@s.whatsapp.net"), "");
     }
 
     #[test]

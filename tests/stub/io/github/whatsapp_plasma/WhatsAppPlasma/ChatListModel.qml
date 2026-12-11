@@ -67,9 +67,23 @@ ListModel {
     function quickReplies() { return "[]"; }
     function contactInfo(jid) {
         calls.push(["contactInfo", jid]);
-        return JSON.stringify({ "jid": jid, "displayName": jid, "isGroup": jid.indexOf("@g.us") !== -1, "participantCount": 12 });
+        return JSON.stringify({ "jid": jid, "displayName": jid, "isGroup": jid.indexOf("@g.us") !== -1, "participantCount": 12, "username": "", "savedName": "", "businessName": "", "lastIncoming": null });
     }
-    function groupParticipants(jid) { calls.push(["groupParticipants", jid]); return "[]"; }
+    // T54: group settings / invite reset / member label / saved name.
+    function groupSettings(jid) {
+        calls.push(["groupSettings", jid]);
+        return JSON.stringify({ subject: "Hiking club", description: "weekend hikes", announce: true, locked: false, approvalOn: false, ephemeralSecs: 0 });
+    }
+    function resetInviteLink(jid) { calls.push(["resetInviteLink", jid]); return true; }
+    function setMemberLabel(groupJid, memberJid, label) { calls.push(["setMemberLabel", groupJid, memberJid, label]); return true; }
+    function setContactSavedName(jid, name) { calls.push(["setContactSavedName", jid, name]); return true; }
+    function groupParticipants(jid) {
+        calls.push(["groupParticipants", jid]);
+        return JSON.stringify([
+            { member: "111@s.whatsapp.net", role: "member", label: "" },
+            { member: "222@s.whatsapp.net", role: "admin", label: "Boss" }
+        ]);
+    }
     // T48: per-chat draft map (store-shaped round-trip).
     property var drafts: ({})
     function getChatDraft(jid) { calls.push(["getChatDraft", jid]); return drafts[jid] || ""; }

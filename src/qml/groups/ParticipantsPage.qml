@@ -28,6 +28,10 @@ FormCard.FormCardPage {
     signal demoteRequested(string jid)
     signal removeRequested(string jid)
     signal participantSelected(string jid)
+    // T54: GUI-only per-member label (WN member_label_dialog).
+    signal memberLabelRequested(string jid, string label)
+    property string _labelTargetJid: ""
+    property string _labelTargetLabel: ""
 
     FormCard.FormCard {
         FormCard.FormTextFieldDelegate {
@@ -80,24 +84,47 @@ FormCard.FormCardPage {
                         QQC2.Label {
                             color: Kirigami.Theme.disabledTextColor
                             font: Kirigami.Theme.smallFont
-                            text: modelData.role === "admin" || modelData.role === "superadmin"
+                            text: (modelData.role === "admin" || modelData.role === "superadmin")
                                 ? i18nc("@info", "Admin")
                                 : i18nc("@info", "Member")
                         }
+                        QQC2.Label {
+                            visible: (modelData.label ?? "") !== ""
+                            color: Kirigami.Theme.disabledTextColor
+                            font: Kirigami.Theme.smallFont
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
+                            text: modelData.label ?? ""
+                        }
                     }
                     QQC2.ToolButton {
+                        objectName: "memberLabelButton"
+                        icon.name: "tag"
+                        visible: page.isAdmin
+                        Accessible.name: i18nc("@info:accessibility", "Set member label")
+                        onClicked: {
+                            page._labelTargetJid = modelData.jid;
+                            page._labelTargetLabel = modelData.label ?? "";
+                            memberLabelField.text = page._labelTargetLabel;
+                            memberLabelDialog.open();
+                        }
+                    }
+                    QQC2.ToolButton {
+                        objectName: "promoteButton"
                         visible: page.isAdmin && modelData.role !== "admin" && modelData.role !== "superadmin"
                         icon.name: "document-edit"
                         Accessible.name: i18nc("@action:button", "Make admin")
                         onClicked: page.promoteRequested(modelData.jid)
                     }
                     QQC2.ToolButton {
+                        objectName: "demoteButton"
                         visible: page.isAdmin && (modelData.role === "admin")
                         icon.name: "edit-undo"
                         Accessible.name: i18nc("@action:button", "Remove admin rights")
                         onClicked: page.demoteRequested(modelData.jid)
                     }
                     QQC2.ToolButton {
+                        objectName: "removeButton"
                         visible: page.isAdmin
                         icon.name: "edit-delete"
                         Accessible.name: i18nc("@action:button", "Remove from group")
@@ -116,6 +143,62 @@ FormCard.FormCardPage {
             text: i18nc("@action:button", "Add members")
             icon.name: "contact-new"
             onClicked: page.addRequested()
+        }
+    }
+
+    // T54 member-label dialog (WN port).
+    Kirigami.Dialog {
+        id: memberLabelDialog
+        objectName: "memberLabelDialog"
+        title: i18nc("@title", "Member label")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 20
+        maximumWidth: preferredWidth
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: Kirigami.Theme.disabledTextColor
+                font: Kirigami.Theme.smallFont
+                text: i18nc("@info", "A local-only note shown next to this member in this group.")
+            }
+
+            QQC2.TextField {
+                id: memberLabelField
+                objectName: "memberLabelField"
+                Layout.fillWidth: true
+                placeholderText: i18nc("@info:placeholder", "Label (optional)")
+                Accessible.name: i18nc("@info:accessibility", "Member label text")
+                onAccepted: memberLabelSaveButton.clicked(null)
+            }
+        }
+
+        footer: RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Button {
+                Layout.fillWidth: true
+                text: i18nc("@action:button", "Cancel")
+                onClicked: memberLabelDialog.close()
+            }
+
+            QQC2.Button {
+                id: memberLabelSaveButton
+                objectName: "memberLabelSaveButton"
+                Layout.fillWidth: true
+                highlighted: true
+                text: i18nc("@action:button", "Save")
+                Accessible.name: i18nc("@info:accessibility", "Save member label")
+                onClicked: {
+                    page.memberLabelRequested(page._labelTargetJid, memberLabelField.text);
+                    memberLabelDialog.close();
+                }
+            }
         }
     }
 }

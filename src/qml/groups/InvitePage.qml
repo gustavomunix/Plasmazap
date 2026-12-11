@@ -7,6 +7,7 @@
 // them to Command::FetchInviteLink/JoinGroup.
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import org.kde.kirigamiaddons.formcard as FormCard
 
@@ -18,6 +19,8 @@ FormCard.FormCardPage {
     // Served by Command::FetchInviteLink; empty loads the placeholder so the
     // page opens backend-less (smoke gate).
     property string inviteLink: ""
+    // T54: true after a join request until the page is left.
+    property bool joinPending: false
 
     signal copyRequested(string link)
     signal shareRequested(string link)
@@ -62,14 +65,14 @@ FormCard.FormCardPage {
             onClicked: page.shareRequested(page.inviteLink)
         }
         FormCard.FormButtonDelegate {
-            // No backend reset command exists yet: stay visibly
-            // disabled instead of faking a rotation (backlog).
+            objectName: "resetLinkButton"
+            // T54: rotation rides FetchInviteLink(reset=true) behind
+            // an explicit confirmation (the old link stops working).
             text: i18nc("@action:button", "Reset link")
-            description: i18nc("@info", "Not available yet — the current link keeps working")
+            description: i18nc("@info", "The current link will stop working")
             icon.name: "view-refresh"
-            enabled: false
-            Accessible.name: i18nc("@info:accessibility", "Reset link (not available yet)")
-            onClicked: page.resetRequested()
+            Accessible.name: i18nc("@info:accessibility", "Reset invite link")
+            onClicked: resetLinkDialog.open()
         }
     }
 
@@ -80,6 +83,7 @@ FormCard.FormCardPage {
     FormCard.FormCard {
         FormCard.FormTextFieldDelegate {
             id: codeField
+            objectName: "codeField"
             label: i18nc("@label", "Invite link or code")
             placeholderText: i18nc("@info:placeholder", "https://chat.whatsapp.com/…")
             Accessible.name: i18nc("@info:accessibility", "Invite link or code")
@@ -87,8 +91,18 @@ FormCard.FormCardPage {
         }
     }
 
+    Kirigami.InlineMessage {
+        objectName: "joinPendingLabel"
+        Layout.fillWidth: true
+        Layout.margins: Kirigami.Units.largeSpacing
+        type: Kirigami.MessageType.Information
+        visible: page.joinPending
+        text: i18nc("@info", "Request sent. If this group requires approval, you'll join once an admin accepts.")
+    }
+
     FormCard.FormCard {
         FormCard.FormButtonDelegate {
+            objectName: "joinGroupButton"
             text: i18nc("@action:button", "Join group")
             icon.name: "list-add"
             enabled: codeField.text.trim() !== ""
@@ -99,6 +113,52 @@ FormCard.FormCardPage {
     function tryJoin() {
         if (codeField.text.trim() === "")
             return;
+        page.joinPending = true;
         page.joinRequested(codeField.text.trim());
+    }
+
+    // T54: reset confirmation (destructive for the old link).
+    Kirigami.Dialog {
+        id: resetLinkDialog
+        objectName: "resetLinkDialog"
+        title: i18nc("@title", "Reset invite link?")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 20
+        maximumWidth: preferredWidth
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: i18nc("@info", "The current invite link will stop working for everyone. A new link will be generated.")
+            }
+        }
+
+        footer: RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Button {
+                objectName: "resetLinkCancelButton"
+                Layout.fillWidth: true
+                text: i18nc("@action:button", "Cancel")
+                onClicked: resetLinkDialog.close()
+            }
+
+            QQC2.Button {
+                objectName: "resetLinkConfirmButton"
+                Layout.fillWidth: true
+                icon.name: "view-refresh"
+                text: i18nc("@action:button", "Reset link")
+                Accessible.name: i18nc("@info:accessibility", "Confirm reset invite link")
+                onClicked: {
+                    resetLinkDialog.close();
+                    page.resetRequested();
+                }
+            }
+        }
     }
 }

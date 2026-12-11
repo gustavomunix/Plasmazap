@@ -18,6 +18,9 @@ Kirigami.Dialog {
     property string contactJid: ""
     // Backend payload (F2a keys) or null while contactInfo is unavailable.
     property var info: null
+    // T54: forwarded content actions for the shell.
+    signal mediaGridRequested()
+    signal savedNameEdited(string name)
 
     title: root.info !== null && root.info.displayName !== "" ? root.info.displayName : i18nc("@title", "Contact info")
     padding: Kirigami.Units.largeSpacing
@@ -60,5 +63,7 @@ Kirigami.Dialog {
     ContactInfoContent {
         width: Kirigami.Units.gridUnit * 20
         info: root.info
+        onMediaGridRequested: root.mediaGridRequested()
+        onSavedNameEdited: (name) => root.savedNameEdited(name)
     }
 }

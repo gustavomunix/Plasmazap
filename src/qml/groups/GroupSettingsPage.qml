@@ -42,6 +42,7 @@ FormCard.FormCardPage {
     FormCard.FormCard {
         visible: page.groupJid !== "" && page.isAdmin
         FormCard.FormSwitchDelegate {
+            objectName: "announceSwitch"
             text: i18nc("@option:check", "Only admins can send messages")
             description: i18nc("@info", "Members can still read everything")
             checked: page.announceOnly
@@ -51,6 +52,7 @@ FormCard.FormCardPage {
             }
         }
         FormCard.FormSwitchDelegate {
+            objectName: "editLockedSwitch"
             text: i18nc("@option:check", "Only admins can edit group info")
             description: i18nc("@info", "Subject, description and picture")
             checked: page.editLocked

@@ -40,6 +40,44 @@ ColumnLayout {
         objectName: "securityCodeModel"
     }
 
+    // T54: media grid + saved-name edit ride signals to the shell.
+    signal mediaGridRequested()
+    signal savedNameEdited(string name)
+    property string _pendingBlockAction: ""
+
+    function openBlockReport(action) {
+        root._pendingBlockAction = action;
+        reportSpamCheckbox.checked = action === "report";
+        blockReportDialog.open();
+    }
+
+    function blockReportContextText() {
+        const last = root.info !== null ? (root.info.lastIncoming ?? null) : null;
+        if (!last || !last.msgId)
+            return typeof i18nc === "function" ? i18nc("@info", "No recent messages from this contact.") : "No recent messages from this contact.";
+        const when = (last.tsMs ?? 0) > 0 ? Qt.formatDateTime(new Date(last.tsMs), Qt.LocaleShortFormat) : "";
+        if (typeof i18nc === "function")
+            return i18nc("@info", "Last message from this contact: %1 %2", last.msgId, when);
+        return "Last message from this contact: " + last.msgId + " " + when;
+    }
+
+    function confirmBlockReport() {
+        const also = reportSpamCheckbox.checked;
+        if (root._pendingBlockAction === "block") {
+            if (typeof AppController.blockUser === "function")
+                AppController.blockUser(root.contactJid);
+            if (also && typeof AppController.reportSpam === "function")
+                AppController.reportSpam(root.contactJid);
+        } else {
+            if (typeof AppController.reportSpam === "function")
+                AppController.reportSpam(root.contactJid);
+            if (also && typeof AppController.blockUser === "function")
+                AppController.blockUser(root.contactJid);
+        }
+        root._pendingBlockAction = "";
+        blockReportDialog.close();
+    }
+
     function openSecurityCode() {
         if (root.contactJid === "")
             return;
@@ -48,6 +86,7 @@ ColumnLayout {
     }
 
     Elements.Avatar {
+        objectName: "contactAvatar"
         Layout.alignment: Qt.AlignHCenter
         Layout.topMargin: Kirigami.Units.largeSpacing * 2
         Layout.preferredWidth: Kirigami.Units.gridUnit * 8
@@ -55,6 +94,33 @@ ColumnLayout {
         avatarUrl: root.info !== null ? root.info.avatarUrl : ""
         displayName: root.info !== null ? root.info.displayName : ""
         isGroup: root.info !== null ? root.info.isGroup : false
+
+        // T54: tap the avatar for the full picture.
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            Accessible.name: i18nc("@info:accessibility", "Show profile picture full size")
+            onClicked: avatarFullDialog.open()
+        }
+    }
+
+    Kirigami.Dialog {
+        id: avatarFullDialog
+        objectName: "avatarFullDialog"
+        title: root.info !== null ? root.info.displayName : i18nc("@title", "Profile picture")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        maximumWidth: preferredWidth
+        standardButtons: Kirigami.Dialog.Close
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+
+        Image {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Kirigami.Units.gridUnit * 18
+            fillMode: Image.PreserveAspectFit
+            source: root.info !== null ? root.info.avatarUrl : ""
+            Accessible.name: i18nc("@info:accessibility", "Profile picture full size")
+        }
     }
 
     RowLayout {
@@ -103,6 +169,19 @@ ColumnLayout {
     }
 
     QQC2.Label {
+        objectName: "contactUsername"
+        Layout.fillWidth: true
+        Layout.leftMargin: Kirigami.Units.largeSpacing
+        Layout.rightMargin: Kirigami.Units.largeSpacing
+        horizontalAlignment: Text.AlignHCenter
+        elide: Text.ElideMiddle
+        color: Kirigami.Theme.linkColor
+        text: root.info !== null && (root.info.username ?? "") !== "" ? "@" + root.info.username : ""
+        visible: text !== ""
+        Accessible.name: i18nc("@info:accessibility", "Username")
+    }
+
+    QQC2.Label {
         Layout.fillWidth: true
         Layout.leftMargin: Kirigami.Units.largeSpacing
         Layout.rightMargin: Kirigami.Units.largeSpacing
@@ -110,6 +189,66 @@ ColumnLayout {
         wrapMode: Text.Wrap
         text: root.info !== null ? root.info.about : ""
         visible: root.info !== null && root.info.about !== ""
+    }
+
+    // T54: business identity section.
+    FormCard.FormCard {
+        objectName: "businessSection"
+        Layout.fillWidth: true
+        Layout.leftMargin: Kirigami.Units.largeSpacing
+        Layout.rightMargin: Kirigami.Units.largeSpacing
+        Layout.topMargin: Kirigami.Units.largeSpacing
+        visible: root.info !== null && root.info.isBusiness
+
+        FormCard.FormHeader {
+            title: i18nc("@title:group", "Business")
+        }
+
+        FormCard.FormTextDelegate {
+            text: root.info !== null && (root.info.businessName ?? "") !== "" ? root.info.businessName : i18nc("@label", "Business account")
+            description: i18nc("@info", "Verified business")
+            icon.name: "mail-signed-verified-symbolic"
+        }
+    }
+
+    // T54: locally saved name (peer push name stays untouched).
+    FormCard.FormCard {
+        Layout.fillWidth: true
+        Layout.leftMargin: Kirigami.Units.largeSpacing
+        Layout.rightMargin: Kirigami.Units.largeSpacing
+        Layout.topMargin: Kirigami.Units.largeSpacing
+        visible: root.info !== null && !root.info.isGroup
+
+        FormCard.FormHeader {
+            title: i18nc("@title:group", "Saved name")
+        }
+
+        FormCard.FormTextFieldDelegate {
+            id: savedNameField
+            objectName: "savedNameField"
+            label: i18nc("@label", "Save this contact as")
+            text: root.info !== null ? (root.info.savedName ?? "") : ""
+            placeholderText: i18nc("@info:placeholder", "Saved name")
+            Accessible.name: i18nc("@info:accessibility", "Saved contact name")
+            onAccepted: root.savedNameEdited(text)
+        }
+    }
+
+    // T54: shared-media entry (grid page carries the viewer).
+    FormCard.FormCard {
+        Layout.fillWidth: true
+        Layout.leftMargin: Kirigami.Units.largeSpacing
+        Layout.rightMargin: Kirigami.Units.largeSpacing
+        Layout.topMargin: Kirigami.Units.largeSpacing
+        visible: root.info !== null
+
+        FormCard.FormButtonDelegate {
+            objectName: "mediaGridButton"
+            icon.name: "folder-pictures"
+            text: i18nc("@action:button", "Media, links and docs")
+            Accessible.name: i18nc("@info:accessibility", "Open shared media")
+            onClicked: root.mediaGridRequested()
+        }
     }
 
     QQC2.Label {
@@ -163,7 +302,7 @@ ColumnLayout {
             text: root.info !== null && root.info.blocked ? i18nc("@action:button", "Unblock") : i18nc("@action:button", "Block")
             description: root.info !== null && root.info.blocked ? i18nc("@info", "This contact is blocked") : i18nc("@info", "Block this contact")
             Accessible.name: i18nc("@info:accessibility", "Block or unblock this contact")
-            onClicked: root.info.blocked ? AppController.unblockUser(root.contactJid) : AppController.blockUser(root.contactJid)
+            onClicked: root.info.blocked ? AppController.unblockUser(root.contactJid) : root.openBlockReport("block")
         }
 
         FormCard.FormButtonDelegate {
@@ -173,7 +312,65 @@ ColumnLayout {
             text: i18nc("@action:button", "Report spam")
             description: i18nc("@info", "Report this contact as spam")
             Accessible.name: i18nc("@info:accessibility", "Report this contact as spam")
-            onClicked: AppController.reportSpam(root.contactJid)
+            onClicked: root.openBlockReport("report")
+        }
+    }
+
+    // T54: block/report confirmation with last-message context.
+    Kirigami.Dialog {
+        id: blockReportDialog
+        objectName: "blockReportDialog"
+        title: root._pendingBlockAction === "report" ? i18nc("@title", "Report spam?") : i18nc("@title", "Block contact?")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 22
+        maximumWidth: preferredWidth
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Label {
+                objectName: "blockReportContext"
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: Kirigami.Theme.disabledTextColor
+                font: Kirigami.Theme.smallFont
+                text: root.blockReportContextText()
+            }
+
+            QQC2.CheckBox {
+                id: reportSpamCheckbox
+                objectName: "reportSpamCheckbox"
+                Layout.fillWidth: true
+                text: root._pendingBlockAction === "report"
+                    ? i18nc("@option:check", "Also block this contact")
+                    : i18nc("@option:check", "Also report spam")
+                Accessible.name: i18nc("@info:accessibility", "Also take the second action")
+            }
+        }
+
+        footer: RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Button {
+                objectName: "blockReportCancelButton"
+                Layout.fillWidth: true
+                text: i18nc("@action:button", "Cancel")
+                onClicked: {
+                    root._pendingBlockAction = "";
+                    blockReportDialog.close();
+                }
+            }
+
+            QQC2.Button {
+                objectName: "blockReportConfirmButton"
+                Layout.fillWidth: true
+                icon.name: root._pendingBlockAction === "report" ? "mail-mark-junk-symbolic" : "im-ban-user-symbolic"
+                text: root._pendingBlockAction === "report" ? i18nc("@action:button", "Report spam") : i18nc("@action:button", "Block")
+                Accessible.name: i18nc("@info:accessibility", "Confirm block or report")
+                onClicked: root.confirmBlockReport()
+            }
         }
     }
 

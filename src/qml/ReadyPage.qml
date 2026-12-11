@@ -377,14 +377,55 @@ Kirigami.Page {
             return [];
         try {
             const raw = JSON.parse(readyChatModel.groupParticipants(jid) || "[]");
-            return raw.map(p => ({
-                "jid": p.member ?? "",
-                "name": "",
-                "role": p.role ?? "member"
-            }));
+            // T54: resolve display names (contactInfo, JID user-part
+            // fallback) and carry the GUI-only member label.
+            return raw.map(p => {
+                const member = p.member ?? "";
+                const info = ready.contactInfoFor(member);
+                const named = info && info.displayName && info.displayName !== member ? info.displayName : "";
+                const at = member.indexOf("@");
+                return {
+                    "jid": member,
+                    "name": named !== "" ? named : (at > 0 ? member.slice(0, at) : member),
+                    "role": p.role ?? "member",
+                    "label": p.label ?? ""
+                };
+            });
         } catch (e) {
             return [];
         }
+    }
+
+    // T54: stored group settings snapshot ({} when unavailable).
+    function groupSettingsFor(jid) {
+        if (typeof readyChatModel.groupSettings !== "function")
+            return {};
+        try {
+            return JSON.parse(readyChatModel.groupSettings(jid) || "{}");
+        } catch (e) {
+            return {};
+        }
+    }
+
+    // T54: admin determination from the stored roster + own number
+    // (replaces the hardcoded isAdmin:false placeholders).
+    function selfIsAdminFor(jid) {
+        const phone = String(AppController.phoneNumber ?? "").replace(/[^0-9]/g, "");
+        if (phone === "")
+            return false;
+        const members = ready.groupParticipantsFor(jid);
+        for (let i = 0; i < members.length; i++) {
+            const m = members[i];
+            const digits = String(m.jid).replace(/[^0-9]/g, "");
+            if (digits === phone && (m.role === "admin" || m.role === "superadmin"))
+                return true;
+        }
+        return false;
+    }
+
+    // T54: open the shared-media grid page for a chat.
+    function openMediaGrid(jid) {
+        pushContent(mediaGridComp, { "chatJid": jid });
     }
 
     function groupMutate(jid, action, value) {
@@ -409,29 +450,51 @@ Kirigami.Page {
             if (typeof readyChatModel.joinGroup === "function")
                 readyChatModel.joinGroup(code);
         });
+        // T54: confirmed reset rotates the link (FetchInviteLink).
+        obj.resetRequested.connect(() => {
+            if (typeof readyChatModel.resetInviteLink === "function")
+                readyChatModel.resetInviteLink(jid);
+        });
     }
 
-    // Self role is not exposed to QML yet, so admin-only actions stay
-    // hidden (isAdmin false) rather than guessing from a phone number.
+    // T54: add-members contact picker over the shell ContactModel
+    // (replaces the invite-link fallback for the Add action).
+    property string _pickerGroupJid: ""
+
+    function openParticipantPicker(jid) {
+        ready._pickerGroupJid = jid;
+        participantPickerDialog.open();
+    }
+
     function openParticipantsPage(jid, members) {
+        const resolved = members ?? ready.groupParticipantsFor(jid);
         const obj = pushContent(participantsComp, {
             "groupJid": jid,
-            "members": members ?? ready.groupParticipantsFor(jid),
-            "isAdmin": false
+            "members": resolved,
+            // T54: real admin determination from the stored roster.
+            "isAdmin": ready.selfIsAdminFor(jid)
         });
         if (!obj)
             return;
-        obj.addRequested.connect(() => ready.openInvitePage(jid));
+        obj.addRequested.connect(() => ready.openParticipantPicker(jid));
         obj.promoteRequested.connect((memberJid) => ready.groupMutate(jid, "promote", memberJid));
         obj.demoteRequested.connect((memberJid) => ready.groupMutate(jid, "demote", memberJid));
         obj.removeRequested.connect((memberJid) => ready.groupMutate(jid, "remove", memberJid));
         obj.participantSelected.connect((memberJid) => ready.openContactInfo(memberJid));
+        obj.memberLabelRequested.connect((memberJid, label) => {
+            if (typeof readyChatModel.setMemberLabel === "function")
+                readyChatModel.setMemberLabel(jid, memberJid, label);
+            obj.members = ready.groupParticipantsFor(jid);
+        });
     }
 
     function openGroupSettingsPage(jid) {
+        const settings = ready.groupSettingsFor(jid);
         const obj = pushContent(groupSettingsPageComp, {
             "groupJid": jid,
-            "isAdmin": false
+            "isAdmin": ready.selfIsAdminFor(jid),
+            "announceOnly": settings.announce ?? false,
+            "editLocked": settings.locked ?? false
         });
         if (!obj)
             return;
@@ -441,12 +504,16 @@ Kirigami.Page {
     }
 
     function openGroupInfo(jid, info) {
+        const settings = ready.groupSettingsFor(jid);
         const obj = pushContent(groupInfoComp, {
             "groupJid": jid,
-            "subject": info.displayName ?? "",
-            "groupDescription": info.about ?? "",
+            "subject": settings.subject ?? info.displayName ?? "",
+            "groupDescription": settings.description ?? info.about ?? "",
             "avatarUrl": info.avatarUrl ?? "",
-            "participants": ready.groupParticipantsFor(jid)
+            "participants": ready.groupParticipantsFor(jid),
+            "groupLocked": settings.locked ?? false,
+            "isAdmin": ready.selfIsAdminFor(jid),
+            "ephemeralSecs": settings.ephemeralSecs ?? 0
         });
         if (!obj)
             return;
@@ -455,6 +522,8 @@ Kirigami.Page {
         obj.settingsRequested.connect(() => ready.openGroupSettingsPage(jid));
         obj.leaveRequested.connect(() => ready.leaveGroup(jid));
         obj.participantSelected.connect((memberJid) => ready.openContactInfo(memberJid));
+        obj.subjectEdited.connect((text) => ready.groupMutate(jid, "subject", text));
+        obj.descriptionEdited.connect((text) => ready.groupMutate(jid, "description", text));
     }
 
     // Row "View contact" and chat header info button land here: the info
@@ -477,12 +546,24 @@ Kirigami.Page {
                 console.warn("openContactInfo: cannot instantiate dialog");
                 return;
             }
+            dlg.mediaGridRequested.connect(() => ready.openMediaGrid(jid));
+            dlg.savedNameEdited.connect((name) => {
+                if (typeof readyChatModel.setContactSavedName === "function")
+                    readyChatModel.setContactSavedName(jid, name);
+            });
             dlg.open();
             return;
         }
-        pushContent(contactInfoComp, {
+        const pageObj = pushContent(contactInfoComp, {
             "contactJid": jid
         });
+        if (pageObj) {
+            pageObj.mediaGridRequested.connect(() => ready.openMediaGrid(jid));
+            pageObj.savedNameEdited.connect((name) => {
+                if (typeof readyChatModel.setContactSavedName === "function")
+                    readyChatModel.setContactSavedName(jid, name);
+            });
+        }
     }
 
     // Closes the open conversation in ALL widths (wide: back to the
@@ -588,12 +669,63 @@ Kirigami.Page {
         Chat.ChatPage {
             onInfoRequested: (jid) => ready.openContactInfo(jid)
             onE2eeInfoRequested: (jid) => ready.openSecurityInfo(jid)
+            onContactCardOpenRequested: (jid) => ready.openChatFromNotification(jid)
         }
     }
 
     Component {
         id: contactInfoComp
         Info.ContactInfoDrawer {
+        }
+    }
+
+    Component {
+        id: mediaGridComp
+        Info.MediaGrid {
+        }
+    }
+
+    // T54: add-members picker over the shell ContactModel roster.
+    Kirigami.Dialog {
+        id: participantPickerDialog
+        objectName: "participantPickerDialog"
+        title: i18nc("@title", "Add members")
+        padding: Kirigami.Units.largeSpacing
+        preferredWidth: Kirigami.Units.gridUnit * 22
+        maximumWidth: preferredWidth
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+
+            ListView {
+                id: pickerList
+                objectName: "participantPickerList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(count * Kirigami.Units.gridUnit * 3, Kirigami.Units.gridUnit * 15)
+                clip: true
+                model: groupContactModel
+
+                delegate: QQC2.ItemDelegate {
+                    required property var model
+                    width: pickerList.width
+                    text: (model.name ?? "") !== "" ? model.name : model.jid
+                    Accessible.name: i18nc("@info:accessibility", "Add %1 to the group", text)
+                    onClicked: {
+                        ready.groupMutate(ready._pickerGroupJid, "add", model.jid);
+                        participantPickerDialog.close();
+                    }
+                }
+            }
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                color: Kirigami.Theme.disabledTextColor
+                visible: pickerList.count === 0
+                text: i18nc("@info", "No contacts yet")
+            }
         }
     }
 
