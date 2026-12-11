@@ -77,3 +77,26 @@ fn calls_wiring() {
     let chat = include_str!("../src/qml/chat/ChatPage.qml");
     assert!(chat.contains("placeCall") && chat.contains("onCallBackRequested"), "T57: ChatPage call buttons + call-back wiring");
 }
+
+#[test]
+fn i18n_wiring() {
+    let general = include_str!("../src/qml/settings/GeneralPage.qml");
+    assert!(general.contains("languageCombo") && general.contains("requestLanguage"), "T58: GeneralPage must offer the language selector");
+    let cmake = include_str!("../CMakeLists.txt");
+    assert!(cmake.contains("pt_BR.po") && cmake.contains("whatsapp-plasma.mo"), "T58: CMake must compile+install the pt_BR catalog");
+    let nav = include_str!("../src/qml/nav/NavRail.qml");
+    assert!(nav.contains("i18ncp"), "T58: unread badges must use named plurals (i18ncp)");
+}
+
+#[test]
+fn appearance_qml() {
+    run_qml_test("tst_Appearance.qml", "tst_Appearance.qml");
+}
+
+#[test]
+fn appearance_wiring() {
+    let page = include_str!("../src/qml/settings/AppearancePage.qml");
+    assert!(page.contains("fontZoomSlider") && page.contains("applyFontZoomPercent"), "T59: AppearancePage must expose the zoom slider");
+    let tray = include_str!("../src/cpp/tray.cpp");
+    assert!(tray.contains("wap_tray_set_connection_c") && tray.contains("NeedsAttention"), "T59: tray must support connection states");
+}

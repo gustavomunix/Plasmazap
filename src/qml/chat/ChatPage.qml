@@ -75,7 +75,7 @@ Kirigami.ScrollablePage {
 
     // T41 restante: groups show "N members" under the name (typing
     // still outranks it); 1:1 keeps Online/last-seen.
-    readonly property string subtitleText: timelineModel.peer_typing ? page.loc("typing…") : (page.peerOnline ? page.loc("Online") : (page.chatIsGroup && page.chatParticipantCount > 0 ? page.loc("%1 members", page.chatParticipantCount) : page.presenceText))
+    readonly property string subtitleText: timelineModel.peer_typing ? page.loc("typing…") : (page.peerOnline ? page.loc("Online") : (page.chatIsGroup && page.chatParticipantCount > 0 ? (typeof i18ncp === "function" ? i18ncp("@info", "%1 member", "%1 members", page.chatParticipantCount) : page.loc("%1 members", page.chatParticipantCount)) : page.presenceText))
 
     title: page.chatName !== "" ? page.chatName : i18nc("@title", "Chat")
 

@@ -23,6 +23,10 @@ FormCard.FormCardPage {
         id: shellStore
         category: "Shell"
         property bool enterSends: true
+        // T58: language preference ("" = system). Applied on restart:
+        // KLocalizedString picks the locale at startup, so the combo
+        // says so plainly instead of pretending to switch live.
+        property string language: ""
     }
 
     function reloadPolicies() {
@@ -103,6 +107,39 @@ FormCard.FormCardPage {
             model: [i18nc("@item:inlistbox", "Plasmazap (default)"), i18nc("@item:inlistbox", "WhatsApp")]
             currentIndex: Desktop.launcherName === "WhatsApp" ? 1 : 0
             onActivated: index => Desktop.requestLauncherName(index === 1 ? "WhatsApp" : "Plasmazap")
+        }
+    }
+
+    FormCard.FormHeader {
+        title: i18nc("@title:group", "Language")
+    }
+
+    FormCard.FormCard {
+        FormCard.FormComboBoxDelegate {
+            id: languageCombo
+            objectName: "languageCombo"
+            text: i18nc("@label", "Language")
+            description: i18nc("@info", "Restart Plasmazap to apply the language")
+            model: [
+                { display: i18nc("@item:inlistbox", "System language"), value: "" },
+                { display: i18nc("@item:inlistbox", "English"), value: "en" },
+                { display: i18nc("@item:inlistbox", "Português (Brasil)"), value: "pt_BR" }
+            ]
+            textRole: "display"
+            valueRole: "value"
+            Accessible.name: i18nc("@info:accessibility", "Language")
+            currentIndex: {
+                const v = page.shellStore.language ?? "";
+                const i = page.languageCombo.find(v);
+                return i >= 0 ? i : 0;
+            }
+            onActivated: index => {
+                try {
+                    page.shellStore.language = model[index].value;
+                } catch (e) {}
+                if (typeof Desktop !== "undefined" && Desktop.requestLanguage)
+                    Desktop.requestLanguage(model[index].value);
+            }
         }
     }
 

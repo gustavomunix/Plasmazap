@@ -11,3 +11,4 @@ StatusModel 1.0 StatusModel.qml
 singleton AppController 1.0 AppController.qml
 singleton NotifierBridge 1.0 NotifierBridge.qml
 singleton CallsModel 1.0 CallsModel.qml
+singleton Desktop 1.0 Desktop.qml

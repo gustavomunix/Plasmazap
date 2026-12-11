@@ -4,6 +4,7 @@
 #include <KCrash>
 #include <KLocalizedQmlContext>
 #include <KLocalizedString>
+#include <QLocale>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QIcon>
 #include <QtGui/QWindow>
@@ -29,6 +30,18 @@ void kde_set_application_domain(rust::Str domain)
 }
 void kde_init_crash() { KCrash::initialize(); }
 void kde_setup_localized_context(QQmlApplicationEngine &engine) { KLocalization::setupLocalizedContext(&engine); }
+void kde_set_locale(rust::Str locale)
+{
+    const std::string l(locale);
+    if (!l.empty()) {
+        // KI18n 6.x: setLanguages overrides the locale-derived list
+        // (KLocalizedString::setLocale no longer exists).
+        KLocalizedString::setLanguages({QString::fromUtf8(l.c_str())});
+        QLocale::setDefault(QLocale(QString::fromUtf8(l.c_str())));
+    } else {
+        KLocalizedString::clearLanguages();
+    }
+}
 QString kde_i18nc(rust::Str context, rust::Str text)
 {
     const std::string c(context), t(text);

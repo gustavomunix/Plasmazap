@@ -86,7 +86,7 @@ Kirigami.Page {
                 visible: rail.labelled && entry.showCount && entry.count > 0
                 count: entry.count
                 maxCount: 99
-                Accessible.name: i18nc("@info:accessibility", "%1 unread chats", entry.count)
+                Accessible.name: (typeof i18ncp === "function" ? i18ncp("@info:accessibility", "%1 unread chat", "%1 unread chats", entry.count) : i18nc("@info:accessibility", "%1 unread chats", entry.count))
             }
             // Other entries keep the neutral text count.
             QQC2.Label {
@@ -112,7 +112,7 @@ Kirigami.Page {
             maxCount: 99
             width: Math.max(implicitWidth, Kirigami.Units.gridUnit)
             z: 1
-            Accessible.name: i18nc("@info:accessibility", "%1 unread chats", entry.count)
+            Accessible.name: (typeof i18ncp === "function" ? i18ncp("@info:accessibility", "%1 unread chat", "%1 unread chats", entry.count) : i18nc("@info:accessibility", "%1 unread chats", entry.count))
         }
 
         background: Rectangle {

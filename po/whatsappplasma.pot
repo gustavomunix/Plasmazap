@@ -1,0 +1,4563 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the PACKAGE package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-11 12:05-0300\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\n"
+
+#: src/bridge/desktop.rs:95 src/qml/settings/GeneralPage.qml:85
+msgctxt "@info"
+msgid "Receive messages while the window is closed"
+msgstr ""
+
+#: src/bridge/desktop.rs:106
+msgctxt "@info"
+msgid "Autostart was not allowed"
+msgstr ""
+
+#: src/bridge/bots_model.rs:106
+msgctxt "@info"
+msgid ""
+"Could not refresh the bot directory. Check your connection and try again."
+msgstr ""
+
+#: src/bridge/app_controller.rs:851
+msgctxt "@info"
+msgid "Enter the full phone number with country code (7 to 15 digits)."
+msgstr ""
+
+#: src/bridge/chat_list_model.rs:2027
+msgctxt "@info"
+msgid "The backend is not available; nothing was sent."
+msgstr ""
+
+#: src/cpp/tray.cpp:75
+msgctxt "@info:tooltip"
+msgid "%1 unread message"
+msgid_plural "%1 unread messages"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/cpp/tray.cpp:130
+msgctxt "@action:tray"
+msgid "Hide Plasmazap"
+msgstr ""
+
+#: src/cpp/tray.cpp:131
+msgctxt "@action:tray"
+msgid "Show Plasmazap"
+msgstr ""
+
+#: src/cpp/tray.cpp:135
+msgctxt "@action:tray"
+msgid "Quit"
+msgstr ""
+
+#: src/desktop/tray.rs:38 src/qml/chat/EmptyChatPage.qml:23 src/qml/Main.qml:36
+#: src/qml/Main.qml:93
+msgctxt "@title"
+msgid "Plasmazap"
+msgstr ""
+
+#: src/qml/onboarding/WelcomePage.qml:13
+msgctxt "@title"
+msgid "Welcome"
+msgstr ""
+
+#: src/qml/onboarding/WelcomePage.qml:28
+msgctxt "@info"
+msgid ""
+"Plasmazap is an unofficial client. It is not made or endorsed by WhatsApp or "
+"Meta. Using it may get your WhatsApp account temporarily or permanently "
+"banned."
+msgstr ""
+
+#: src/qml/onboarding/WelcomePage.qml:34
+msgctxt "@option:check"
+msgid "I understand the risk"
+msgstr ""
+
+#: src/qml/onboarding/WelcomePage.qml:39
+msgctxt "@title:group"
+msgid "Link this computer"
+msgstr ""
+
+#: src/qml/onboarding/WelcomePage.qml:45
+msgctxt "@action:button"
+msgid "Link with QR code"
+msgstr ""
+
+#: src/qml/onboarding/WelcomePage.qml:54
+msgctxt "@action:button"
+msgid "Link with phone number"
+msgstr ""
+
+#: src/qml/onboarding/LoggedOutPage.qml:21
+msgctxt "@title"
+msgid "Signed out"
+msgstr ""
+
+#: src/qml/onboarding/LoggedOutPage.qml:33
+msgctxt "@info:accessibility"
+msgid "Offline"
+msgstr ""
+
+#: src/qml/onboarding/LoggedOutPage.qml:40
+msgctxt "@title"
+msgid "You're signed out"
+msgstr ""
+
+#: src/qml/onboarding/LoggedOutPage.qml:57
+msgctxt "@info"
+msgid ""
+"Your chats are still on this device. You can read your history offline, but "
+"sending is unavailable until you link this device again."
+msgstr ""
+
+#: src/qml/onboarding/LoggedOutPage.qml:64
+msgctxt "@action:button"
+msgid "Read local history offline"
+msgstr ""
+
+#: src/qml/onboarding/LoggedOutPage.qml:65
+msgctxt "@info:accessibility"
+msgid "Read local history offline"
+msgstr ""
+
+#: src/qml/onboarding/LoggedOutPage.qml:73
+msgctxt "@action:button"
+msgid "Pair again"
+msgstr ""
+
+#: src/qml/onboarding/LoggedOutPage.qml:74
+msgctxt "@info:accessibility"
+msgid "Pair this device again"
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:14
+msgctxt "@title"
+msgid "Link with Phone Number"
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:76
+msgctxt "@info"
+msgid "This code has expired. Get a new code to link your phone."
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:85
+msgctxt "@action:button"
+msgid "Get a new code"
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:86
+msgctxt "@info:accessibility"
+msgid "Request a new pairing code"
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:99
+msgctxt "@info:placeholder"
+msgid "Phone number with country code"
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:100
+msgctxt "@info:accessibility"
+msgid "Phone number with country code"
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:110
+msgctxt "@action:button"
+msgid "Get code"
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:132
+msgctxt "@info"
+msgid "Sending code…"
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:160
+msgctxt "@action:button"
+msgid "Copy code"
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:176
+msgctxt "@info"
+msgid ""
+"On your phone open WhatsApp → Linked devices → Link with phone number, and "
+"enter this code."
+msgstr ""
+
+#: src/qml/onboarding/PairCodePage.qml:183
+#: src/qml/onboarding/PairQrPage.qml:148
+msgctxt "@info"
+msgid "The code expires in %1 second."
+msgid_plural "The code expires in %1 seconds."
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/qml/onboarding/PairCodePage.qml:194
+msgctxt "@action:button"
+msgid "Link with QR code instead"
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:17
+msgctxt "@title"
+msgid "Link with QR Code"
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:77
+msgctxt "@info"
+msgid "1. On your phone, open WhatsApp and go to Settings → Linked devices."
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:83
+msgctxt "@info"
+msgid "2. Tap Link a device."
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:89
+msgctxt "@info"
+msgid "3. Scan this code."
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:96
+msgctxt "@info:accessibility"
+msgid ""
+"QR code to link this device to your WhatsApp account. Scan it with your "
+"phone."
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:140
+msgctxt "@info"
+msgid "Waiting for a code…"
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:141
+msgctxt "@info:accessibility"
+msgid "Waiting for a pairing code."
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:149
+msgctxt "@info:accessibility"
+msgid "The pairing code expires in %1 second."
+msgid_plural "The pairing code expires in %1 seconds."
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/qml/onboarding/PairQrPage.qml:160
+msgctxt "@info:accessibility"
+msgid "Pairing code lifetime remaining"
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:168
+msgctxt "@info"
+msgid ""
+"This code expires very soon. If it expires, refresh it and scan the new code."
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:175
+msgctxt "@action:button"
+msgid "Refresh code"
+msgstr ""
+
+#: src/qml/onboarding/PairQrPage.qml:183
+msgctxt "@action:button"
+msgid "Link with phone number instead"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:15 src/qml/ReadyPage.qml:139
+msgctxt "@title"
+msgid "Calls"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:52 src/qml/media/MediaPage.qml:56
+msgctxt "@action:button"
+msgid "All"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:58
+msgctxt "@action:button"
+msgid "Missed"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:69
+msgctxt "@info"
+msgid "No calls yet"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:70
+msgctxt "@info"
+msgid "Voice and video calls you make or receive appear here."
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:99
+msgctxt "@title:group"
+msgid "Join a call by link"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:110
+msgctxt "@info:placeholder"
+msgid "Paste a call link"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:111
+msgctxt "@info:accessibility"
+msgid "Call link"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:117
+msgctxt "@action:button"
+msgid "Join"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:132
+msgctxt "@action:button"
+msgid "Create call link"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:134
+msgctxt "@info:accessibility"
+msgid "Create call link (not yet supported)"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:135
+msgctxt "@info:tooltip"
+msgid "Creating call links is not available yet"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:142
+msgctxt "@title:group"
+msgid "Call devices"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:148
+msgctxt "@info"
+msgid ""
+"Microphone and camera selection arrives with the capture support. Calls use "
+"the voice backend without device picking for now."
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:156
+msgctxt "@item:inlistbox"
+msgid "Default microphone"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:157
+msgctxt "@info:accessibility"
+msgid "Microphone (not yet supported)"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:158 src/qml/calls/CallsPage.qml:168
+msgctxt "@info:tooltip"
+msgid "Call devices are not available yet"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:166
+msgctxt "@item:inlistbox"
+msgid "Default camera"
+msgstr ""
+
+#: src/qml/calls/CallsPage.qml:167 src/qml/calls/CallCard.qml:141
+msgctxt "@info:accessibility"
+msgid "Camera (not yet supported)"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:35
+msgctxt "@info"
+msgid "Calling…"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:36 src/qml/calls/CallCard.qml:37
+msgctxt "@info"
+msgid "Ringing…"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:38
+msgctxt "@info"
+msgid "On call"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:87
+msgctxt "@action:button"
+msgid "Collapse call card"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:89
+msgctxt "@info:accessibility"
+msgid "Collapse call card"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:111
+msgctxt "@info"
+msgid "Video is not available yet"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:125
+msgctxt "@action:button"
+msgid "Mute"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:127
+msgctxt "@info:accessibility"
+msgid "Mute or unmute"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:138
+msgctxt "@action:button"
+msgid "Camera"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:142
+msgctxt "@info:tooltip"
+msgid "Camera is not available yet"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:150
+msgctxt "@action:button"
+msgid "Answer"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:153
+msgctxt "@info:accessibility"
+msgid "Answer call"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:160
+msgctxt "@action:button"
+msgid "Decline"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:163
+msgctxt "@info:accessibility"
+msgid "Decline call"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:171
+msgctxt "@action:button"
+msgid "End call"
+msgstr ""
+
+#: src/qml/calls/CallCard.qml:173
+msgctxt "@info:accessibility"
+msgid "End call"
+msgstr ""
+
+#: src/qml/chat/ReferencedMessage.qml:23
+msgctxt "@info:accessibility"
+msgid "Quoted message"
+msgstr ""
+
+#: src/qml/chat/ReferencedMessage.qml:40
+msgctxt "@info"
+msgid "Quoted message"
+msgstr ""
+
+#: src/qml/chat/EmptyChatPage.qml:36
+msgctxt "@info"
+msgid "Select a chat to start"
+msgstr ""
+
+#: src/qml/chat/media/AudioContent.qml:130
+msgctxt "@info:accessibility"
+msgid "Voice message"
+msgstr ""
+
+#: src/qml/chat/media/AudioContent.qml:156
+#: src/qml/chat/media/ImageContent.qml:122
+#: src/qml/chat/media/VideoContent.qml:155
+msgctxt "@action:button"
+msgid "Retry download"
+msgstr ""
+
+#: src/qml/chat/media/AudioContent.qml:156
+msgctxt "@action:button"
+msgid "Download voice message"
+msgstr ""
+
+#: src/qml/chat/media/AudioContent.qml:176
+#: src/qml/chat/media/FileContent.qml:109
+#: src/qml/chat/media/ImageContent.qml:143
+#: src/qml/chat/media/StickerContent.qml:95
+#: src/qml/chat/media/VideoContent.qml:240
+msgctxt "@info:accessibility"
+msgid "Download progress: %1 percent"
+msgstr ""
+
+#: src/qml/chat/media/AudioContent.qml:189
+msgctxt "@action:button"
+msgid "Pause"
+msgstr ""
+
+#: src/qml/chat/media/AudioContent.qml:189
+msgctxt "@action:button"
+msgid "Play"
+msgstr ""
+
+#: src/qml/chat/media/AudioContent.qml:205
+msgctxt "@info:accessibility"
+msgid "Voice message waveform. Activate to seek."
+msgstr ""
+
+#: src/qml/chat/media/AudioContent.qml:248
+msgctxt "@info:accessibility"
+msgid "Playback speed %1"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:35
+msgctxt "@info"
+msgid "%1 B"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:37
+msgctxt "@info"
+msgid "%1 KB"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:38
+msgctxt "@info"
+msgid "%1 MB"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:44
+msgctxt "@info:accessibility"
+msgid "File: %1"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:44
+msgctxt "@info:accessibility"
+msgid "File"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:75
+msgctxt "@info"
+msgid "Document"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:86
+msgctxt "@info"
+msgid "Downloading… %1%"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:89
+msgctxt "@info"
+msgid "Downloaded"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:89
+msgctxt "@info"
+msgid "Not downloaded"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:116
+msgctxt "@action:button"
+msgid "Save as"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:126
+msgctxt "@action:button"
+msgid "Show in folder"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:140
+msgctxt "@title"
+msgid "Save file as"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:152
+msgctxt "@action:button"
+msgid "Open file"
+msgstr ""
+
+#: src/qml/chat/media/FileContent.qml:152
+msgctxt "@action:button"
+msgid "Download file"
+msgstr ""
+
+#: src/qml/chat/media/ImageContent.qml:44
+msgctxt "@info:accessibility"
+msgid "Photo: %1"
+msgstr ""
+
+#: src/qml/chat/media/ImageContent.qml:44
+msgctxt "@info:accessibility"
+msgid "Photo"
+msgstr ""
+
+#: src/qml/chat/media/ImageContent.qml:122
+#: src/qml/chat/media/ImageContent.qml:124
+msgctxt "@action:button"
+msgid "Download photo"
+msgstr ""
+
+#: src/qml/chat/media/StickerContent.qml:34
+msgctxt "@info:accessibility"
+msgid "Sticker"
+msgstr ""
+
+#: src/qml/chat/media/StickerContent.qml:76
+#: src/qml/chat/media/StickerContent.qml:78
+msgctxt "@action:button"
+msgid "Download sticker"
+msgstr ""
+
+#: src/qml/chat/media/VideoContent.qml:66
+msgctxt "@info:accessibility"
+msgid "Video: %1"
+msgstr ""
+
+#: src/qml/chat/media/VideoContent.qml:66
+msgctxt "@info:accessibility"
+msgid "Video"
+msgstr ""
+
+#: src/qml/chat/media/VideoContent.qml:155
+msgctxt "@action:button"
+msgid "Pause video"
+msgstr ""
+
+#: src/qml/chat/media/VideoContent.qml:155
+msgctxt "@action:button"
+msgid "Play video"
+msgstr ""
+
+#: src/qml/chat/media/VideoContent.qml:155
+msgctxt "@action:button"
+msgid "Download video"
+msgstr ""
+
+#: src/qml/chat/media/VideoContent.qml:186
+msgctxt "@info"
+msgid "Couldn't play this video"
+msgstr ""
+
+#: src/qml/chat/media/VideoContent.qml:192 src/qml/chat/MessageDelegate.qml:706
+msgctxt "@action:button"
+msgid "Retry"
+msgstr ""
+
+#: src/qml/chat/media/VideoContent.qml:193
+msgctxt "@action:button"
+msgid "Retry playing video"
+msgstr ""
+
+#: src/qml/chat/media/VideoContent.qml:204
+msgctxt "@action:button"
+msgid "Open video viewer"
+msgstr ""
+
+#: src/qml/chat/content/ViewOnceContent.qml:40
+msgctxt "@info"
+msgid "Opened — view-once messages can only be viewed once"
+msgstr ""
+
+#: src/qml/chat/content/ViewOnceContent.qml:42
+msgctxt "@info"
+msgid "Photo — view once"
+msgstr ""
+
+#: src/qml/chat/content/ViewOnceContent.qml:44
+msgctxt "@info"
+msgid "Video — view once"
+msgstr ""
+
+#: src/qml/chat/content/ViewOnceContent.qml:45
+msgctxt "@info"
+msgid "View-once message"
+msgstr ""
+
+#: src/qml/chat/content/ViewOnceContent.qml:53
+msgctxt "@action:button"
+msgid "Open"
+msgstr ""
+
+#: src/qml/chat/content/ViewOnceContent.qml:54
+msgctxt "@action:button"
+msgid "Open view-once message"
+msgstr ""
+
+#: src/qml/chat/content/OrderContent.qml:27
+msgctxt "@info"
+msgid "Accepted"
+msgstr ""
+
+#: src/qml/chat/content/OrderContent.qml:29
+msgctxt "@info"
+msgid "Declined"
+msgstr ""
+
+#: src/qml/chat/content/OrderContent.qml:31
+msgctxt "@info"
+msgid "Inquiry"
+msgstr ""
+
+#: src/qml/chat/content/OrderContent.qml:60
+msgctxt "@info"
+msgid "Order"
+msgstr ""
+
+#: src/qml/chat/content/OrderContent.qml:98
+msgctxt "@info"
+msgid "1 item"
+msgstr ""
+
+#: src/qml/chat/content/OrderContent.qml:98
+msgctxt "@info"
+msgid "%1 items"
+msgstr ""
+
+#: src/qml/chat/content/OrderContent.qml:115
+msgctxt "@action:button"
+msgid "Refresh order"
+msgstr ""
+
+#: src/qml/chat/content/OrderContent.qml:117
+msgctxt "@info:accessibility"
+msgid "Refresh order status"
+msgstr ""
+
+#: src/qml/chat/content/BusinessContent.qml:89
+msgctxt "@info:tooltip"
+msgid "Business buttons are not available here"
+msgstr ""
+
+#: src/qml/chat/content/BusinessContent.qml:100
+msgctxt "@info"
+msgid "Payment — information only"
+msgstr ""
+
+#: src/qml/chat/content/BusinessContent.qml:100
+msgctxt "@info"
+msgid "Buttons aren't available for business messages here"
+msgstr ""
+
+#: src/qml/chat/content/LocationContent.qml:41
+msgctxt "@info"
+msgid "Location"
+msgstr ""
+
+#: src/qml/chat/content/LocationContent.qml:56
+#: src/qml/chat/content/EventContent.qml:134
+msgctxt "@info"
+msgid "%1, %2"
+msgstr ""
+
+#: src/qml/chat/content/LocationContent.qml:57
+msgctxt "@info:accessibility"
+msgid "Open location in maps"
+msgstr ""
+
+#: src/qml/chat/content/LocationContent.qml:73
+msgctxt "@info"
+msgid "Live location"
+msgstr ""
+
+#: src/qml/chat/content/LocationContent.qml:82
+msgctxt "@action:button"
+msgid "Open in maps"
+msgstr ""
+
+#: src/qml/chat/content/LocationContent.qml:83
+msgctxt "@action:button"
+msgid "Open location in maps"
+msgstr ""
+
+#: src/qml/chat/content/PollContent.qml:50
+msgctxt "@info"
+msgid "Poll"
+msgstr ""
+
+#: src/qml/chat/content/PollContent.qml:63
+msgctxt "@info:accessibility"
+msgid "Voted for %1"
+msgstr ""
+
+#: src/qml/chat/content/PollContent.qml:63
+msgctxt "@info:accessibility"
+msgid "Vote for %1"
+msgstr ""
+
+#: src/qml/chat/content/PollContent.qml:64
+msgctxt "@info:tooltip"
+msgid "Multi-choice polls can't be voted on here yet"
+msgstr ""
+
+#: src/qml/chat/content/PollContent.qml:124
+msgctxt "@info"
+msgid "Multi-choice polls can't be voted on here yet"
+msgstr ""
+
+#: src/qml/chat/content/PollContent.qml:132
+msgctxt "@info"
+msgid "1 vote"
+msgstr ""
+
+#: src/qml/chat/content/PollContent.qml:132
+msgctxt "@info"
+msgid "%1 votes"
+msgstr ""
+
+#: src/qml/chat/content/ContactCardContent.qml:62
+msgctxt "@info"
+msgid "Contact"
+msgstr ""
+
+#: src/qml/chat/content/ContactCardContent.qml:120
+msgctxt "@info"
+msgid "+ %1 more contacts"
+msgstr ""
+
+#: src/qml/chat/content/ContactCardContent.qml:128
+msgctxt "@info:accessibility"
+msgid "Open chat with this contact"
+msgstr ""
+
+#: src/qml/chat/content/EventContent.qml:67
+msgctxt "@info"
+msgid "Event"
+msgstr ""
+
+#: src/qml/chat/content/EventContent.qml:84
+msgctxt "@info"
+msgid "%1 – %2"
+msgstr ""
+
+#: src/qml/chat/content/EventContent.qml:135
+msgctxt "@info:accessibility"
+msgid "Open event location in maps"
+msgstr ""
+
+#: src/qml/chat/content/EventContent.qml:151
+msgctxt "@action:button"
+msgid "Going"
+msgstr ""
+
+#: src/qml/chat/content/EventContent.qml:152
+msgctxt "@action:button"
+msgid "Maybe"
+msgstr ""
+
+#: src/qml/chat/content/EventContent.qml:153
+msgctxt "@action:button"
+msgid "Declined"
+msgstr ""
+
+#: src/qml/chat/content/EventContent.qml:162
+msgctxt "@action:button"
+msgid "%1 (%2)"
+msgstr ""
+
+#: src/qml/chat/content/EventContent.qml:175
+msgctxt "@action:button"
+msgid "View guests"
+msgstr ""
+
+#: src/qml/chat/content/EventContent.qml:176
+msgctxt "@info:accessibility"
+msgid "View event guests and their responses"
+msgstr ""
+
+#: src/qml/chat/ScheduleDialog.qml:24
+msgctxt "@title"
+msgid "Schedule send"
+msgstr ""
+
+#: src/qml/chat/ScheduleDialog.qml:69 src/qml/chat/Composer.qml:947
+#: src/qml/chat/Composer.qml:949
+msgctxt "@action:button"
+msgid "Schedule send"
+msgstr ""
+
+#: src/qml/chat/ScheduleDialog.qml:86
+msgctxt "@label"
+msgid "Message:"
+msgstr ""
+
+#: src/qml/chat/ScheduleDialog.qml:96
+msgctxt "@label"
+msgid "Year:"
+msgstr ""
+
+#: src/qml/chat/ScheduleDialog.qml:104
+msgctxt "@label"
+msgid "Month:"
+msgstr ""
+
+#: src/qml/chat/ScheduleDialog.qml:112
+msgctxt "@label"
+msgid "Day:"
+msgstr ""
+
+#: src/qml/chat/ScheduleDialog.qml:120
+msgctxt "@label"
+msgid "Hour:"
+msgstr ""
+
+#: src/qml/chat/ScheduleDialog.qml:128
+msgctxt "@label"
+msgid "Minute:"
+msgstr ""
+
+#: src/qml/chat/ScheduleDialog.qml:137
+msgctxt "@info"
+msgid "Pick a future date and time."
+msgstr ""
+
+#: src/qml/chat/ScheduledListPage.qml:22 src/qml/ReadyPage.qml:157
+msgctxt "@title"
+msgid "Scheduled messages"
+msgstr ""
+
+#: src/qml/chat/ScheduledListPage.qml:61
+msgctxt "@info:accessibility"
+msgid "Scheduled for %1"
+msgstr ""
+
+#: src/qml/chat/ScheduledListPage.qml:88 src/qml/chat/ScheduledListPage.qml:90
+msgctxt "@action:button"
+msgid "Cancel scheduled message"
+msgstr ""
+
+#: src/qml/chat/ScheduledListPage.qml:102
+msgctxt "@info"
+msgid "No scheduled messages yet"
+msgstr ""
+
+#: src/qml/chat/ScheduledListPage.qml:103
+msgctxt "@info"
+msgid ""
+"Messages scheduled on this device send at the chosen time, or on next launch "
+"when due while the app was closed."
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:78
+msgctxt "@info"
+msgid "%1 member"
+msgid_plural "%1 members"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/qml/chat/ChatPage.qml:80
+msgctxt "@title"
+msgid "Chat"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:276 src/qml/search/GlobalSearchOverlay.qml:132
+msgctxt "@info"
+msgid "No results"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:316 src/qml/updates/ChannelPage.qml:71
+msgctxt "@info"
+msgid "Today"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:318 src/qml/chats/ChatDelegate.qml:104
+#: src/qml/updates/ChannelsPage.qml:58 src/qml/updates/ChannelPage.qml:73
+#: src/qml/updates/UpdatesPage.qml:108
+msgctxt "@info"
+msgid "Yesterday"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:365
+msgctxt "@info:accessibility"
+msgid "Open details for %1"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:365
+msgctxt "@info:accessibility"
+msgid "Open chat details"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:395
+msgctxt "@info"
+msgid "Chat"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:421
+msgctxt "@action:button"
+msgid "Voice call"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:424
+msgctxt "@info:accessibility"
+msgid "Start voice call"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:425
+msgctxt "@info:tooltip"
+msgid "Voice call"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:433
+msgctxt "@action:button"
+msgid "Video call"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:436
+msgctxt "@info:accessibility"
+msgid "Start video call"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:437
+msgctxt "@info:tooltip"
+msgid "Video call"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:447
+msgctxt "@action:button"
+msgid "Search in conversation"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:450 src/qml/chat/ChatPage.qml:514
+msgctxt "@info:accessibility"
+msgid "Search in conversation"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:451
+msgctxt "@info:tooltip"
+msgid "Search in conversation (Ctrl+F)"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:459
+msgctxt "@action:button"
+msgid "Conversation options"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:461
+msgctxt "@info:accessibility"
+msgid "Conversation options"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:472
+msgctxt "@action:button"
+msgid "View contact"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:477 src/qml/info/ContactInfoContent.qml:248
+msgctxt "@action:button"
+msgid "Media, links and docs"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:482
+msgctxt "@action:button"
+msgid "Search"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:488
+msgctxt "@action:button"
+msgid "Mute notifications"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:495
+msgctxt "@action:button"
+msgid "Clear chat"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:513
+msgctxt "@info:placeholder"
+msgid "Search in conversation"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:524
+msgctxt "@info:accessibility"
+msgid "Search result position"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:529
+msgctxt "@action:button"
+msgid "Previous result"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:531
+msgctxt "@info:accessibility"
+msgid "Previous search result"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:537
+msgctxt "@action:button"
+msgid "Next result"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:539
+msgctxt "@info:accessibility"
+msgid "Next search result"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:545
+msgctxt "@action:button"
+msgid "Close search"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:547
+msgctxt "@info:accessibility"
+msgid "Close in-conversation search"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:750
+msgctxt "@info"
+msgid ""
+"Messages are end-to-end encrypted. No one outside of this chat can read "
+"them. <a href=\"e2ee\">Click to learn more.</a>"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:958
+msgctxt "@action:button"
+msgid "Jump to latest messages"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1063
+msgctxt "@info"
+msgid "This chat is locked"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1069
+msgctxt "@action:button"
+msgid "Unlock chat"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1070
+msgctxt "@action:button"
+msgid "Unlock this chat for this session"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1144
+msgctxt "@title"
+msgid "Forward message"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1169
+msgctxt "@info:accessibility"
+msgid "Forward to %1"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1202
+msgctxt "@info"
+msgid "No chats yet"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1212
+msgctxt "@title"
+msgid "Reactions"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1231
+msgctxt "@info"
+msgid "No reactions"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1238
+msgctxt "@info:accessibility"
+msgid "%1 reacted %2"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1261
+msgctxt "@title"
+msgid "Guests"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1280
+msgctxt "@info"
+msgid "No responses yet"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1287
+msgctxt "@info:accessibility"
+msgid "%1: %2"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1311
+msgctxt "@title"
+msgid "Delete message"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1325
+msgctxt "@info"
+msgid "Delete this message for everyone in the chat? This cannot be undone."
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1326
+msgctxt "@info"
+msgid "Delete this message for you only?"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1336 src/qml/chat/Composer.qml:1212
+#: src/qml/chats/NewChatDialog.qml:242 src/qml/info/ContactInfoContent.qml:359
+#: src/qml/settings/BlocklistPage.qml:158 src/qml/settings/AccountPage.qml:152
+#: src/qml/settings/StoragePage.qml:117 src/qml/updates/ChannelDialog.qml:101
+#: src/qml/updates/StatusComposer.qml:484 src/qml/groups/CreateGroupPage.qml:90
+#: src/qml/groups/InvitePage.qml:147 src/qml/groups/ParticipantsPage.qml:186
+#: src/qml/labels/LabelEditor.qml:316
+msgctxt "@action:button"
+msgid "Cancel"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1344
+msgctxt "@action:button"
+msgid "Delete"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1345
+msgctxt "@info:accessibility"
+msgid "Confirm delete message"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1374
+msgctxt "@info"
+msgid "Saved to Downloads/%1"
+msgstr ""
+
+#: src/qml/chat/ChatPage.qml:1375
+msgctxt "@info"
+msgid "Could not save the file"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:572
+msgctxt "@info:accessibility"
+msgid "Reply preview"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:590
+msgctxt "@info"
+msgid "Editing message"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:590
+msgctxt "@info"
+msgid "Replying to %1"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:590
+msgctxt "@info"
+msgid "Replying to a message"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:604
+msgctxt "@action:button"
+msgid "Dismiss"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:606
+msgctxt "@info:accessibility"
+msgid "Dismiss reply preview"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:636
+msgctxt "@info"
+msgid "Recording… %1"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:638
+msgctxt "@info"
+msgid "Voice message · %1"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:640
+msgctxt "@info:accessibility"
+msgid "Voice recorder"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:649
+msgctxt "@info"
+msgid "Voice messages must be at least 1 second long"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:661
+msgctxt "@action:button"
+msgid "Discard"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:662
+msgctxt "@action:button"
+msgid "Discard recording"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:670 src/qml/chat/Composer.qml:671
+msgctxt "@action:button"
+msgid "Send voice message"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:726
+msgctxt "@action:button"
+msgid "Emoji"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:728
+msgctxt "@action:button"
+msgid "Insert emoji"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:756
+msgctxt "@info:accessibility"
+msgid "Insert emoji %1"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:775
+msgctxt "@info:placeholder"
+msgid "Message"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:776
+msgctxt "@info:accessibility"
+msgid "Message text"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:865
+msgctxt "@info:accessibility"
+msgid "Quick reply %1"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:928
+msgctxt "@info:accessibility"
+msgid "Mention %1"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:959
+msgctxt "@action:button"
+msgid "Attach"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:961
+msgctxt "@action:button"
+msgid "Attach a file"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1003
+msgctxt "@action:button"
+msgid "File"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1005
+msgctxt "@action:button"
+msgid "Photos and videos"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1057
+msgctxt "@action:button"
+msgid "Voice message"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1059
+msgctxt "@action:button"
+msgid "Hold to record a voice message"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1060
+msgctxt "@info:tooltip"
+msgid "Hold to record a voice message"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1089 src/qml/chat/Composer.qml:1220
+msgctxt "@action:button"
+msgid "Send"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1091
+msgctxt "@action:button"
+msgid "Send message"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1129
+msgctxt "@title"
+msgid "Attach a file"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1136
+msgctxt "@title"
+msgid "Attach photos and videos"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1138 src/qml/updates/StatusComposer.qml:263
+msgctxt "@info"
+msgid "Media files"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1151
+msgctxt "@title"
+msgid "Send attachment"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1166
+msgctxt "@info:accessibility"
+msgid "Attachment to send"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1175
+msgctxt "@info:accessibility"
+msgid "Send as"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1182
+msgctxt "@info:placeholder"
+msgid "Caption (optional)"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1183
+msgctxt "@info:accessibility"
+msgid "Caption"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1192
+msgctxt "@option:check"
+msgid "View once"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1193
+msgctxt "@info:accessibility"
+msgid "Send as view once"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1201
+msgctxt "@option:check"
+msgid "Send as voice message"
+msgstr ""
+
+#: src/qml/chat/Composer.qml:1202
+msgctxt "@info:accessibility"
+msgid "Send as voice message instead of audio file"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:49
+msgctxt "@info:accessibility"
+msgid "Media viewer"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:217
+msgctxt "@action:button"
+msgid "Previous media"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:219
+msgctxt "@info:accessibility"
+msgid "Previous media"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:231
+msgctxt "@action:button"
+msgid "Next media"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:233
+msgctxt "@info:accessibility"
+msgid "Next media"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:257
+msgctxt "@info:accessibility"
+msgid "Media position in gallery"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:268
+msgctxt "@info:accessibility"
+msgid "Media author and date"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:283
+msgctxt "@action:button"
+msgid "Reset zoom"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:285
+msgctxt "@info:accessibility"
+msgid "Reset zoom to fit"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:323
+msgctxt "@action:button"
+msgid "Play or pause video"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:325
+msgctxt "@info:accessibility"
+msgid "Play or pause video"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:341
+msgctxt "@info:accessibility"
+msgid "Seek video position"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:354
+msgctxt "@action:button"
+msgid "Mute or unmute video"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:356
+msgctxt "@info:accessibility"
+msgid "Mute or unmute video"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:363
+msgctxt "@action:button"
+msgid "Fullscreen video"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:365
+msgctxt "@info:accessibility"
+msgid "Toggle fullscreen video"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:387
+msgctxt "@action:button"
+msgid "Save to Downloads"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:389
+msgctxt "@action:button"
+msgid "Save media to Downloads folder"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:396
+msgctxt "@action:button"
+msgid "Open externally"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:398
+msgctxt "@action:button"
+msgid "Open in an external application"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:405
+msgctxt "@action:button"
+msgid "Close viewer"
+msgstr ""
+
+#: src/qml/chat/MediaViewer.qml:407
+msgctxt "@action:button"
+msgid "Close media viewer"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:44 src/qml/chat/MessageDelegate.qml:405
+msgctxt "@action:button"
+msgid "Reply"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:50 src/qml/chat/MessageDelegate.qml:416
+msgctxt "@action:button"
+msgid "Copy"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:63 src/qml/updates/ChannelPage.qml:473
+msgctxt "@action:button"
+msgid "React"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:67 src/qml/chat/MessageDelegate.qml:397
+#: src/qml/updates/ChannelPage.qml:484
+msgctxt "@info:accessibility"
+msgid "React with thumbs up"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:72 src/qml/updates/ChannelPage.qml:489
+msgctxt "@info:accessibility"
+msgid "React with heart"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:77 src/qml/updates/ChannelPage.qml:494
+msgctxt "@info:accessibility"
+msgid "React with laughter"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:82 src/qml/updates/ChannelPage.qml:499
+msgctxt "@info:accessibility"
+msgid "React with surprise"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:87 src/qml/updates/ChannelPage.qml:504
+msgctxt "@info:accessibility"
+msgid "React with sadness"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:92 src/qml/updates/ChannelPage.qml:509
+msgctxt "@info:accessibility"
+msgid "React with folded hands"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:99
+msgctxt "@action:button"
+msgid "Forward"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:107
+msgctxt "@action:button"
+msgid "Unpin"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:107
+msgctxt "@action:button"
+msgid "Pin"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:108
+msgctxt "@info:accessibility"
+msgid "Pin or unpin this message"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:115
+msgctxt "@action:button"
+msgid "Open link"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:122 src/qml/starred/StarredPage.qml:75
+msgctxt "@action:button"
+msgid "Unstar"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:122
+msgctxt "@action:button"
+msgid "Star"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:128
+msgctxt "@action:button"
+msgid "Edit"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:138
+msgctxt "@action:button"
+msgid "Delete for everyone"
+msgstr ""
+
+#: src/qml/chat/MessageContextMenu.qml:145
+msgctxt "@action:button"
+msgid "Delete for me"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:198
+msgctxt "@info:accessibility"
+msgid "Your message: %1"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:198
+msgctxt "@info:accessibility"
+msgid "Message from %1: %2"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:408
+msgctxt "@info:accessibility"
+msgid "Reply to this message"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:419
+msgctxt "@info:accessibility"
+msgid "Copy message text"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:533
+msgctxt "@info:accessibility"
+msgid "Call back"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:663
+msgctxt "@info"
+msgid "Unlock to view this message"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:665
+msgctxt "@info"
+msgid "This message was deleted"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:668 src/qml/starred/StarredPage.qml:59
+msgctxt "@info"
+msgid "(unsupported message — update to view)"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:683
+msgctxt "@info:accessibility"
+msgid "Starred message"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:697 src/qml/updates/ChannelPage.qml:452
+msgctxt "@info"
+msgid "(edited)"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:708
+msgctxt "@info:accessibility"
+msgid "Retry sending this message"
+msgstr ""
+
+#: src/qml/chat/MessageDelegate.qml:780
+msgctxt "@info:accessibility"
+msgid "See who reacted"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:34
+msgctxt "@title"
+msgid "New chat"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:101
+msgctxt "@label"
+msgid "Phone number or name"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:108
+msgctxt "@info:placeholder"
+msgid "+55 11 99999-0000"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:110
+msgctxt "@info:accessibility"
+msgid "Phone number or contact name"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:125
+msgctxt "@info:accessibility"
+msgid "Searching contacts"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:188
+msgctxt "@info"
+msgid "No results found"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:194
+msgctxt "@label"
+msgid "Name (optional)"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:201
+msgctxt "@info:placeholder"
+msgid "Ann"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:202
+msgctxt "@info:accessibility"
+msgid "Contact name (optional)"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:211
+msgctxt "@info"
+msgid "Enter a valid phone number."
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:223
+msgctxt "@action:button"
+msgid "New group"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:224
+msgctxt "@info:accessibility"
+msgid "Create a new group"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:243
+msgctxt "@info:accessibility"
+msgid "Cancel new chat"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:249
+msgctxt "@action:button"
+msgid "Start chat"
+msgstr ""
+
+#: src/qml/chats/NewChatDialog.qml:252
+msgctxt "@info:accessibility"
+msgid "Start chat"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:41
+msgctxt "@action:menu"
+msgid "Unlock chat"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:48
+msgctxt "@action:menu"
+msgid "Lock chat"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:54
+msgctxt "@action:menu"
+msgid "Unpin chat"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:54
+msgctxt "@action:menu"
+msgid "Pin chat"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:60
+msgctxt "@action:menu"
+msgid "Unmute chat"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:68
+msgctxt "@action:menu"
+msgid "Mute for 8 hours"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:74
+msgctxt "@action:menu"
+msgid "Mute for 1 week"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:80
+msgctxt "@action:menu"
+msgid "Mute always"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:86
+msgctxt "@action:menu"
+msgid "Unarchive chat"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:86
+msgctxt "@action:menu"
+msgid "Archive chat"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:92
+msgctxt "@action:menu"
+msgid "Mark as read"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:92
+msgctxt "@action:menu"
+msgid "Mark as unread"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:99
+msgctxt "@action:menu"
+msgid "Remove from favorites"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:99
+msgctxt "@action:menu"
+msgid "Add to favorites"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:107
+msgctxt "@action:menu"
+msgid "Labels"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:118
+msgctxt "@action:menu"
+msgid "View contact"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:125
+msgctxt "@action:menu"
+msgid "Export chat"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:131
+msgctxt "@action:menu"
+msgid "Clear chat"
+msgstr ""
+
+#: src/qml/chats/ChatContextMenu.qml:137
+msgctxt "@action:menu"
+msgid "Delete chat"
+msgstr ""
+
+#: src/qml/chats/ChatDelegate.qml:63
+msgctxt "@info"
+msgid "Locked chat"
+msgstr ""
+
+#: src/qml/chats/ChatDelegate.qml:231
+msgctxt "@info:accessibility"
+msgid "Group chat"
+msgstr ""
+
+#: src/qml/chats/ChatDelegate.qml:306
+msgctxt "@info:prefix"
+msgid "You:"
+msgstr ""
+
+#: src/qml/chats/ChatDelegate.qml:308
+msgctxt "@info:prefix"
+msgid "%1:"
+msgstr ""
+
+#: src/qml/chats/ChatDelegate.qml:337
+msgctxt "@info:accessibility"
+msgid "%1 unread mention"
+msgid_plural "%1 unread mentions"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/qml/chats/ChatDelegate.qml:345
+msgctxt "@info:accessibility"
+msgid "Pinned"
+msgstr ""
+
+#: src/qml/chats/ChatDelegate.qml:353
+msgctxt "@info:accessibility"
+msgid "Muted"
+msgstr ""
+
+#: src/qml/chats/ChatDelegate.qml:363
+msgctxt "@info:accessibility"
+msgid "%1 unread message"
+msgid_plural "%1 unread messages"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/qml/chats/ChatDelegate.qml:363
+msgctxt "@info:accessibility"
+msgid "%1 unread messages"
+msgstr ""
+
+#: src/qml/chats/ChatDelegate.qml:390
+msgctxt "@info:accessibility"
+msgid "Label %1"
+msgstr ""
+
+#: src/qml/chats/ChatDelegate.qml:421
+msgctxt "@info"
+msgid "+%1 more"
+msgstr ""
+
+#: src/qml/chats/ChatDelegate.qml:444
+msgctxt "@info:accessibility"
+msgid "Locked. Activate to unlock."
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:117
+msgctxt "@title"
+msgid "Archived"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:117 src/qml/nav/NavRail.qml:241
+#: src/qml/ReadyPage.qml:143
+msgctxt "@action:button"
+msgid "Locked"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:117 src/qml/ReadyPage.qml:161
+msgctxt "@title"
+msgid "Chats"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:123
+msgctxt "@option:check"
+msgid "Unread"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:124
+msgctxt "@option:check"
+msgid "Favorites"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:125
+msgctxt "@option:check"
+msgid "Groups"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:126
+msgctxt "@option:check"
+msgid "Archived"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:127
+msgctxt "@option:check"
+msgid "Pinned"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:128
+msgctxt "@option:check"
+msgid "All"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:134
+msgctxt "@option:check"
+msgid "Unread (%1)"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:201
+msgctxt "@info:accessibility"
+msgid "Chat list options"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:202
+msgctxt "@info:tooltip"
+msgid "Chat list options"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:212
+msgctxt "@info:placeholder"
+msgid "Search"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:213
+msgctxt "@info:accessibility"
+msgid "Search chats"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:241
+msgctxt "@info:accessibility"
+msgid "Filter chats (%1)"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:242
+msgctxt "@info:tooltip"
+msgid "Filter chats (%1)"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:257
+msgctxt "@info:accessibility"
+msgid "Show favorite chats"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:258
+msgctxt "@info:tooltip"
+msgid "Show favorite chats"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:266
+msgctxt "@info:accessibility"
+msgid "New chat"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:267 src/qml/chats/ChatListPage.qml:501
+msgctxt "@action:button"
+msgid "New chat"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:337
+msgctxt "@option:check"
+msgid "All labels"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:348
+msgctxt "@action:menu"
+msgid "New group"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:354
+msgctxt "@action:menu"
+msgid "New community"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:361
+msgctxt "@action:menu"
+msgid "Archived"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:366
+msgctxt "@action:menu"
+msgid "Starred"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:371
+msgctxt "@action:menu"
+msgid "Manage labels"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:382
+msgctxt "@action:menu"
+msgid "Settings"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:388
+msgctxt "@action:menu"
+msgid "Log out"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:408
+msgctxt "@info"
+msgid "Your personal messages are end-to-end encrypted"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:472
+msgctxt "@info"
+msgid "No archived chats"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:472
+msgctxt "@info"
+msgid "No locked chats"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:472
+msgctxt "@info"
+msgid "No chats here yet"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:473
+msgctxt "@info"
+msgid "Syncing chats… %1%"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:473
+msgctxt "@info"
+msgid "Chats will appear once history syncs."
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:484
+msgctxt "@action:button"
+msgid "Clear search"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:485
+msgctxt "@info:accessibility"
+msgid "Clear search"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:491
+msgctxt "@action:button"
+msgid "Show all"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:492
+msgctxt "@info:accessibility"
+msgid "Show all chats"
+msgstr ""
+
+#: src/qml/chats/ChatListPage.qml:502
+msgctxt "@info:accessibility"
+msgid "Start a new chat"
+msgstr ""
+
+#: src/qml/communities/CommunitiesPage.qml:9 src/qml/ReadyPage.qml:137
+msgctxt "@title"
+msgid "Communities"
+msgstr ""
+
+#: src/qml/communities/CommunitiesPage.qml:16
+msgctxt "@info"
+msgid "No communities yet"
+msgstr ""
+
+#: src/qml/communities/CommunitiesPage.qml:17
+msgctxt "@info"
+msgid "Communities arrive in phase P4."
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:57
+msgctxt "@info"
+msgid "No recent messages from this contact."
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:60
+msgctxt "@info"
+msgid "Last message from this contact: %1 %2"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:102
+msgctxt "@info:accessibility"
+msgid "Show profile picture full size"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:110
+msgctxt "@title"
+msgid "Profile picture"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:122
+msgctxt "@info:accessibility"
+msgid "Profile picture full size"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:152
+msgctxt "@info:accessibility"
+msgid "Verified business"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:181
+msgctxt "@info:accessibility"
+msgid "Username"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:204
+msgctxt "@title:group"
+msgid "Business"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:208
+msgctxt "@label"
+msgid "Business account"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:209
+msgctxt "@info"
+msgid "Verified business"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:223
+msgctxt "@title:group"
+msgid "Saved name"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:229
+msgctxt "@label"
+msgid "Save this contact as"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:231
+msgctxt "@info:placeholder"
+msgid "Saved name"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:232
+msgctxt "@info:accessibility"
+msgid "Saved contact name"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:249
+msgctxt "@info:accessibility"
+msgid "Open shared media"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:261
+msgctxt "@info"
+msgid "%1 participants"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:273
+msgctxt "@title:group"
+msgid "Security"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:280
+msgctxt "@action:button"
+msgid "Security code"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:281
+msgctxt "@info"
+msgid "Verify end-to-end encryption with this contact"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:282
+msgctxt "@info:accessibility"
+msgid "Show security code for this contact"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:295
+msgctxt "@title:group"
+msgid "Privacy"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:302
+#: src/qml/settings/BlocklistPage.qml:105
+#: src/qml/settings/BlocklistPage.qml:163
+msgctxt "@action:button"
+msgid "Unblock"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:302
+#: src/qml/info/ContactInfoContent.qml:370
+msgctxt "@action:button"
+msgid "Block"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:303
+msgctxt "@info"
+msgid "This contact is blocked"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:303
+msgctxt "@info"
+msgid "Block this contact"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:304
+msgctxt "@info:accessibility"
+msgid "Block or unblock this contact"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:312
+#: src/qml/info/ContactInfoContent.qml:370
+msgctxt "@action:button"
+msgid "Report spam"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:313
+msgctxt "@info"
+msgid "Report this contact as spam"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:314
+msgctxt "@info:accessibility"
+msgid "Report this contact as spam"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:323
+msgctxt "@title"
+msgid "Report spam?"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:323
+msgctxt "@title"
+msgid "Block contact?"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:347
+msgctxt "@option:check"
+msgid "Also block this contact"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:348
+msgctxt "@option:check"
+msgid "Also report spam"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:349
+msgctxt "@info:accessibility"
+msgid "Also take the second action"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:371
+msgctxt "@info:accessibility"
+msgid "Confirm block or report"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:380 src/qml/ReadyPage.qml:1174
+msgctxt "@title"
+msgid "Security code"
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:395
+msgctxt "@info"
+msgid ""
+"Compare this code with the code shown on this contact's device. If the codes "
+"differ, the conversation is not end-to-end encrypted."
+msgstr ""
+
+#: src/qml/info/ContactInfoContent.qml:405 src/qml/ReadyPage.qml:1199
+msgctxt "@info"
+msgid "Requesting code…"
+msgstr ""
+
+#: src/qml/info/ContactInfoDialog.qml:25 src/qml/info/ContactInfoDrawer.qml:49
+msgctxt "@title"
+msgid "Contact info"
+msgstr ""
+
+#: src/qml/info/ContactInfoDialog.qml:59 src/qml/info/ContactInfoDrawer.qml:56
+msgctxt "@info"
+msgid "No contact details yet"
+msgstr ""
+
+#: src/qml/info/ContactInfoDialog.qml:60 src/qml/info/ContactInfoDrawer.qml:57
+msgctxt "@info"
+msgid "Contact details are not available yet."
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:25
+msgctxt "@title"
+msgid "Group info"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:56 src/qml/groups/GroupSettingsPage.qml:33
+msgctxt "@info"
+msgid "No group selected"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:57
+msgctxt "@info"
+msgid "Open a group chat to see its details."
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:122
+msgctxt "@info"
+msgid "Disappearing messages: 24 hours"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:124
+msgctxt "@info"
+msgid "Disappearing messages: 7 days"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:126
+msgctxt "@info"
+msgid "Disappearing messages: 90 days"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:128
+msgctxt "@info"
+msgid "Disappearing messages: Off"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:130
+msgctxt "@info"
+msgid "Disappearing messages: %1 seconds"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:163
+msgctxt "@info:placeholder"
+msgid "Group subject"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:164 src/qml/groups/CreateGroupPage.qml:41
+msgctxt "@info:accessibility"
+msgid "Group subject"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:177
+msgctxt "@info:placeholder"
+msgid "Group description"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:178
+msgctxt "@info:accessibility"
+msgid "Group description"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:194
+msgctxt "@title:group"
+msgid "Actions"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:199
+msgctxt "@action:button"
+msgid "Invite via link"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:200
+msgctxt "@info"
+msgid "Copy or share the group invite link"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:205 src/qml/groups/ParticipantsPage.qml:143
+msgctxt "@action:button"
+msgid "Add members"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:210
+msgctxt "@action:button"
+msgid "Group settings"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:217
+msgctxt "@title:group"
+msgid "Participants (%1)"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:228 src/qml/groups/ParticipantsPage.qml:88
+msgctxt "@info"
+msgid "Admin"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:229 src/qml/groups/ParticipantsPage.qml:89
+msgctxt "@info"
+msgid "Member"
+msgstr ""
+
+#: src/qml/info/GroupInfoDrawer.qml:238 src/qml/groups/GroupSettingsPage.qml:81
+msgctxt "@action:button"
+msgid "Leave group"
+msgstr ""
+
+#: src/qml/info/MediaGrid.qml:15 src/qml/media/MediaPage.qml:14
+#: src/qml/ReadyPage.qml:141
+msgctxt "@title"
+msgid "Media"
+msgstr ""
+
+#: src/qml/info/MediaGrid.qml:62
+msgctxt "@action:button"
+msgid "All media"
+msgstr ""
+
+#: src/qml/info/MediaGrid.qml:67 src/qml/media/MediaPage.qml:61
+msgctxt "@action:button"
+msgid "Images"
+msgstr ""
+
+#: src/qml/info/MediaGrid.qml:72 src/qml/media/MediaPage.qml:66
+msgctxt "@action:button"
+msgid "Videos"
+msgstr ""
+
+#: src/qml/info/MediaGrid.qml:77 src/qml/media/MediaPage.qml:76
+msgctxt "@action:button"
+msgid "Documents"
+msgstr ""
+
+#: src/qml/info/MediaGrid.qml:82
+msgctxt "@action:button"
+msgid "Links"
+msgstr ""
+
+#: src/qml/info/MediaGrid.qml:96
+msgctxt "@info"
+msgid "No links in this chat yet"
+msgstr ""
+
+#: src/qml/info/MediaGrid.qml:115
+msgctxt "@info"
+msgid "No media in this chat yet"
+msgstr ""
+
+#: src/qml/info/MediaGrid.qml:116
+msgctxt "@info"
+msgid "Links and documents shared in this chat appear here too."
+msgstr ""
+
+#: src/qml/info/MediaGrid.qml:158 src/qml/media/MediaPage.qml:135
+msgctxt "@info:accessibility"
+msgid "Open media item"
+msgstr ""
+
+#: src/qml/media/MediaPage.qml:71
+msgctxt "@action:button"
+msgid "Audio"
+msgstr ""
+
+#: src/qml/media/MediaPage.qml:81
+msgctxt "@action:button"
+msgid "Stickers"
+msgstr ""
+
+#: src/qml/media/MediaPage.qml:92
+msgctxt "@info"
+msgid "No media yet"
+msgstr ""
+
+#: src/qml/media/MediaPage.qml:93
+msgctxt "@info"
+msgid "Photos, videos and files shared in any chat appear here."
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:42
+msgctxt "@info:accessibility"
+msgid "Sections"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:89 src/qml/nav/NavRail.qml:115
+msgctxt "@info:accessibility"
+msgid "%1 unread chat"
+msgid_plural "%1 unread chats"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/qml/nav/NavRail.qml:89 src/qml/nav/NavRail.qml:115
+msgctxt "@info:accessibility"
+msgid "%1 unread chats"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:96
+msgctxt "@info"
+msgid "99+"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:97
+msgctxt "@info:accessibility"
+msgid "%1 items"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:134 src/qml/nav/NavRail.qml:331
+msgctxt "@action:button"
+msgid "Chats"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:141 src/qml/nav/NavRail.qml:332
+msgctxt "@action:button"
+msgid "Updates"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:148 src/qml/updates/UpdatesPage.qml:205
+msgctxt "@action:button"
+msgid "Channels"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:153 src/qml/nav/NavRail.qml:333
+msgctxt "@action:button"
+msgid "Communities"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:158 src/qml/nav/NavRail.qml:334
+msgctxt "@action:button"
+msgid "Calls"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:165 src/qml/nav/NavRail.qml:335
+msgctxt "@action:button"
+msgid "Media"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:170
+msgctxt "@action:button"
+msgid "Scheduled"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:176
+msgctxt "@action:button"
+msgid "Bots"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:181
+msgctxt "@action:button"
+msgid "Business"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:204 src/qml/nav/NavRail.qml:229
+msgctxt "@action:button"
+msgid "More"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:206
+msgctxt "@info:accessibility"
+msgid "More sections"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:246 src/qml/ReadyPage.qml:145
+msgctxt "@action:button"
+msgid "Archived"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:253 src/qml/ReadyPage.qml:147
+msgctxt "@action:button"
+msgid "Starred"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:258
+msgctxt "@action:button"
+msgid "Blocklist"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:282 src/qml/nav/NavRail.qml:287
+#: src/qml/nav/NavRail.qml:319
+msgctxt "@info"
+msgid "You"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:292 src/qml/nav/NavRail.qml:304
+#: src/qml/nav/NavRail.qml:342
+msgctxt "@action:button"
+msgid "Settings"
+msgstr ""
+
+#: src/qml/nav/NavRail.qml:294 src/qml/nav/NavRail.qml:306
+#: src/qml/nav/NavRail.qml:344
+msgctxt "@info:accessibility"
+msgid "Open settings"
+msgstr ""
+
+#: src/qml/settings/BlocklistPage.qml:19 src/qml/ReadyPage.qml:159
+msgctxt "@title"
+msgid "Blocklist"
+msgstr ""
+
+#: src/qml/settings/BlocklistPage.qml:65 src/qml/settings/BlocklistPage.qml:107
+msgctxt "@info:accessibility"
+msgid "Unblock %1"
+msgstr ""
+
+#: src/qml/settings/BlocklistPage.qml:99
+msgctxt "@info"
+msgid "Blocked %1"
+msgstr ""
+
+#: src/qml/settings/BlocklistPage.qml:119
+msgctxt "@info"
+msgid "No blocked contacts"
+msgstr ""
+
+#: src/qml/settings/BlocklistPage.qml:120
+msgctxt "@info"
+msgid "Contacts you block will appear here."
+msgstr ""
+
+#: src/qml/settings/BlocklistPage.qml:127
+msgctxt "@title"
+msgid "Unblock contact?"
+msgstr ""
+
+#: src/qml/settings/BlocklistPage.qml:147
+msgctxt "@info"
+msgid ""
+"Unblock %1? They will be able to send you messages and see your status again."
+msgstr ""
+
+#: src/qml/settings/BlocklistPage.qml:147
+msgctxt "@info"
+msgid ""
+"Unblock this contact? They will be able to send you messages and see your "
+"status again."
+msgstr ""
+
+#: src/qml/settings/AboutPage.qml:13
+msgctxt "@title"
+msgid "About"
+msgstr ""
+
+#: src/qml/settings/AboutPage.qml:17
+msgctxt "@label"
+msgid "Version %1"
+msgstr ""
+
+#: src/qml/settings/AboutPage.qml:21
+msgctxt "@title:group"
+msgid "Plasmazap"
+msgstr ""
+
+#: src/qml/settings/AboutPage.qml:26
+msgctxt "@label"
+msgid "An unofficial WhatsApp client for Plasma"
+msgstr ""
+
+#: src/qml/settings/AboutPage.qml:27
+msgctxt "@info"
+msgid ""
+"Not made or endorsed by WhatsApp or Meta. Using it may get the account "
+"banned."
+msgstr ""
+
+#: src/qml/settings/AboutPage.qml:35
+msgctxt "@info"
+msgid "Plasmazap"
+msgstr ""
+
+#: src/qml/settings/AboutPage.qml:41
+msgctxt "@label"
+msgid "License"
+msgstr ""
+
+#: src/qml/settings/AboutPage.qml:42
+msgctxt "@info"
+msgid ""
+"GPL-3.0-or-later. Third-party components keep their own licenses (see the "
+"bundled notices)."
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:19
+msgctxt "@title"
+msgid "Account"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:36
+msgctxt "@title:group"
+msgid "Profile"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:60
+msgctxt "@action:button"
+msgid "Choose photo"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:61
+msgctxt "@info:accessibility"
+msgid "Choose a profile photo"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:68
+msgctxt "@action:button"
+msgid "Remove photo"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:70
+msgctxt "@info:accessibility"
+msgid "Remove profile photo"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:83 src/qml/labels/LabelEditor.qml:250
+msgctxt "@label"
+msgid "Name"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:85
+msgctxt "@info:placeholder"
+msgid "Your name"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:86
+msgctxt "@info:accessibility"
+msgid "Profile name"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:93
+msgctxt "@label"
+msgid "About"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:95
+msgctxt "@info:placeholder"
+msgid "About you"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:96
+msgctxt "@info:accessibility"
+msgid "Profile about text"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:105
+msgctxt "@title:group"
+msgid "Session"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:112 src/qml/settings/AccountPage.qml:160
+msgctxt "@action:button"
+msgid "Log out"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:113
+msgctxt "@info"
+msgid "Remove this account from this device"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:114
+msgctxt "@info:accessibility"
+msgid "Log out of this account"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:122
+msgctxt "@title"
+msgid "Log out?"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:135
+msgctxt "@info"
+msgid ""
+"Log out and delete the local account data on this device? Your chats on this "
+"device will be removed. This cannot be undone."
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:142
+msgctxt "@info"
+msgid ""
+"This is not switching accounts: to use a different account, link it instead "
+"of logging out."
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:161
+msgctxt "@info:accessibility"
+msgid "Confirm log out"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:172
+msgctxt "@title:group"
+msgid "Linked account"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:177
+msgctxt "@label"
+msgid "Phone number"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:178
+msgctxt "@info"
+msgid "Not linked yet"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:184
+msgctxt "@title"
+msgid "Choose profile photo"
+msgstr ""
+
+#: src/qml/settings/AccountPage.qml:186
+msgctxt "@info"
+msgid "Image files"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:75
+msgctxt "@title"
+msgid "General"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:78
+msgctxt "@title:group"
+msgid "Startup"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:84
+msgctxt "@option:check"
+msgid "Start at login, minimised to the tray"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:95
+msgctxt "@title:group"
+msgid "Launcher name"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:101
+msgctxt "@label"
+msgid "Application name"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:102
+msgctxt "@info"
+msgid "A local cosmetic choice. The default name stays Plasmazap."
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:103
+msgctxt "@item:inlistbox"
+msgid "Plasmazap (default)"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:103
+msgctxt "@item:inlistbox"
+msgid "WhatsApp"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:110
+#: src/qml/settings/NotificationsPage.qml:49
+msgctxt "@title:group"
+msgid "Messages"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:116
+msgctxt "@option:check"
+msgid "Show link previews"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:117
+msgctxt "@info"
+msgid "Applies to links you send, on all your devices"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:129
+msgctxt "@title:group"
+msgid "Media downloads"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:136
+msgctxt "@label"
+msgid "Automatic downloads"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:137
+msgctxt "@info"
+msgid "Photos download automatically; other media by this rule"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:139
+msgctxt "@item:inlistbox"
+msgid "Automatic (photos)"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:140
+msgctxt "@item:inlistbox"
+msgid "Always download"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:141
+msgctxt "@item:inlistbox"
+msgid "Ask me (never automatic)"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:145
+msgctxt "@info:accessibility"
+msgid "Automatic media downloads"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:154
+msgctxt "@label"
+msgid "Download size limit"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:155
+msgctxt "@info"
+msgid "Larger media always asks first"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:157
+msgctxt "@item:inlistbox"
+msgid "No limit"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:158
+msgctxt "@item:inlistbox"
+msgid "Up to 5 MiB"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:159
+msgctxt "@item:inlistbox"
+msgid "Up to 25 MiB"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:160
+msgctxt "@item:inlistbox"
+msgid "Up to 100 MiB"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:164
+msgctxt "@info:accessibility"
+msgid "Automatic download size limit"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:170
+msgctxt "@title:group"
+msgid "Chats"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:176
+msgctxt "@option:check"
+msgid "Keep chats archived"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:177
+msgctxt "@info"
+msgid "Archived chats stay in Archived when new messages arrive"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:192
+msgctxt "@option:check"
+msgid "Enter sends the message"
+msgstr ""
+
+#: src/qml/settings/GeneralPage.qml:193
+msgctxt "@info"
+msgid "When off, Enter adds a new line (Ctrl+Enter also adds a line)"
+msgstr ""
+
+#: src/qml/settings/HelpPage.qml:12
+msgctxt "@title"
+msgid "Help"
+msgstr ""
+
+#: src/qml/settings/HelpPage.qml:16
+msgctxt "@title:group"
+msgid "Linking this device"
+msgstr ""
+
+#: src/qml/settings/HelpPage.qml:21
+msgctxt "@info"
+msgid ""
+"On your phone open WhatsApp → Settings → Linked devices → Link a device, "
+"then scan the QR code shown here (or link with your phone number instead). "
+"Codes expire quickly; refresh them when they do."
+msgstr ""
+
+#: src/qml/settings/HelpPage.qml:26
+msgctxt "@title:group"
+msgid "Troubleshooting"
+msgstr ""
+
+#: src/qml/settings/HelpPage.qml:31
+msgctxt "@info"
+msgid ""
+"If something goes wrong, first try Reconnect from the banner at the top of "
+"the chat list. Logs are available in your system journal: journalctl --user "
+"-e | grep -i plasma"
+msgstr ""
+
+#: src/qml/settings/HelpPage.qml:37
+msgctxt "@info"
+msgid ""
+"Messages are stored locally in an encrypted database. Clearing the media "
+"storage cache removes downloaded files only; your history stays on this "
+"device."
+msgstr ""
+
+#: src/qml/settings/HelpPage.qml:43
+msgctxt "@title:group"
+msgid "Account risk"
+msgstr ""
+
+#: src/qml/settings/HelpPage.qml:48
+msgctxt "@info"
+msgid ""
+"Plasmazap is an unofficial client. WhatsApp may restrict or ban accounts "
+"that use unofficial clients — use it at your own risk, and keep a linked "
+"official device signed in."
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:17
+msgctxt "@title"
+msgid "Notifications"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:55
+msgctxt "@option:check"
+msgid "Notifications"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:56
+msgctxt "@info"
+msgid "Show notifications for new messages"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:65
+msgctxt "@option:check"
+msgid "Message preview"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:66
+msgctxt "@info"
+msgid "Show message text in notifications"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:75
+msgctxt "@option:check"
+msgid "Sound"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:76
+msgctxt "@info"
+msgid "Play a sound with notifications"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:85
+msgctxt "@option:check"
+msgid "Only mentions"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:86
+msgctxt "@info"
+msgid "Notify only when you are mentioned"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:93
+msgctxt "@title:group"
+msgid "Calls"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:99
+msgctxt "@option:check"
+msgid "Call notifications"
+msgstr ""
+
+#: src/qml/settings/NotificationsPage.qml:100
+msgctxt "@info"
+msgid "Show incoming and missed call prompts"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:20
+msgctxt "@title"
+msgid "Privacy"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:147
+msgctxt "@info"
+msgid "Not available yet — this setting syncs from your phone."
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:148
+msgctxt "@info:accessibility"
+msgid "Setting not available yet"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:153
+msgctxt "@title:group"
+msgid "Encryption"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:158
+msgctxt "@label"
+msgid "End-to-end encryption"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:159
+msgctxt "@info"
+msgid ""
+"Messages are encrypted on your devices. Verify a contact with their security "
+"code in their contact info."
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:165
+msgctxt "@title:group"
+msgid "Last seen and online"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:174
+msgctxt "@label"
+msgid "Last seen"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:175
+msgctxt "@info"
+msgid "Who can see when you were last active"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:183
+msgctxt "@label"
+msgid "Online"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:184
+msgctxt "@info"
+msgid "Who can see when you are online"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:189
+msgctxt "@title:group"
+msgid "Who can see my details"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:198
+msgctxt "@label"
+msgid "Profile photo"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:199
+msgctxt "@info"
+msgid "Who can see your profile photo"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:211
+msgctxt "@label"
+msgid "About and status"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:212
+msgctxt "@info"
+msgid "Who can see your about and status text"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:217
+msgctxt "@title:group"
+msgid "Groups and messages"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:226
+msgctxt "@label"
+msgid "Groups"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:227
+msgctxt "@info"
+msgid "Who can add you to groups"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:235
+msgctxt "@label"
+msgid "Read receipts"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:236
+msgctxt "@info"
+msgid "Send read receipts in chats you participate in"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:241
+msgctxt "@title:group"
+msgid "Blocked contacts"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:246
+msgctxt "@action:button"
+msgid "Blocked contacts"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:247
+msgctxt "@info"
+msgid "See and manage who you blocked"
+msgstr ""
+
+#: src/qml/settings/PrivacyPage.qml:249
+msgctxt "@info:accessibility"
+msgid "Open blocklist"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:20 src/qml/ReadyPage.qml:149
+msgctxt "@title"
+msgid "Settings"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:30
+msgctxt "@title:group"
+msgid "Application"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:36
+msgctxt "@action:button"
+msgid "General"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:38
+msgctxt "@info:accessibility"
+msgid "General settings"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:42
+msgctxt "@action:button"
+msgid "Account"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:44
+msgctxt "@info:accessibility"
+msgid "Account settings"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:48
+msgctxt "@action:button"
+msgid "Notifications"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:50
+msgctxt "@info:accessibility"
+msgid "Notification settings"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:54
+msgctxt "@action:button"
+msgid "Privacy"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:56
+msgctxt "@info:accessibility"
+msgid "Privacy settings"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:60
+msgctxt "@action:button"
+msgid "Storage"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:62
+msgctxt "@info:accessibility"
+msgid "Storage settings"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:66
+msgctxt "@action:button"
+msgid "Help"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:68
+msgctxt "@info:accessibility"
+msgid "Help and troubleshooting"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:72
+msgctxt "@action:button"
+msgid "About"
+msgstr ""
+
+#: src/qml/settings/SettingsPage.qml:74
+msgctxt "@info:accessibility"
+msgid "About this app"
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:16
+msgctxt "@title"
+msgid "Storage"
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:55
+msgctxt "@title:group"
+msgid "Usage"
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:62
+msgctxt "@label"
+msgid "Database and history"
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:71
+msgctxt "@label"
+msgid "Media cache"
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:77
+msgctxt "@title:group"
+msgid "Cache"
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:84
+msgctxt "@action:button"
+msgid "Clear media cache"
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:85
+msgctxt "@info"
+msgid ""
+"Removes downloaded media files. Your history stays — media downloads again "
+"when opened."
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:86
+msgctxt "@info:accessibility"
+msgid "Clear media cache"
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:94
+msgctxt "@title"
+msgid "Clear media cache?"
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:107
+msgctxt "@info"
+msgid ""
+"Downloaded media files will be removed from this device. Your message "
+"history stays; media downloads again when you open it."
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:125
+msgctxt "@action:button"
+msgid "Clear cache"
+msgstr ""
+
+#: src/qml/settings/StoragePage.qml:126
+msgctxt "@info:accessibility"
+msgid "Confirm clear media cache"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:79
+msgctxt "@title:notification"
+msgid "Incoming call"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:80
+msgctxt "@info:notification"
+msgid "Call from %1"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:99
+msgctxt "@info:notification"
+msgid "Missed call from %1"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:133
+msgctxt "@action:notification"
+msgid "Reply"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:134
+msgctxt "@info:notification"
+msgid "Reply…"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:135
+msgctxt "@action:notification"
+msgid "Send"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:150
+msgctxt "@action:notification"
+msgid "Open chat"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:156
+msgctxt "@action:notification"
+msgid "Mark as read"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:179
+msgctxt "@action:notification"
+msgid "Accept"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:185
+msgctxt "@action:notification"
+msgid "Decline"
+msgstr ""
+
+#: src/qml/system/Notifier.qml:201
+msgctxt "@title:notification"
+msgid "Missed call"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:27
+msgctxt "@title"
+msgid "Edit channel"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:27
+msgctxt "@title"
+msgid "Create channel"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:56
+msgctxt "@label"
+msgid "Channel name"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:62
+msgctxt "@info:placeholder"
+msgid "Daily news"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:63
+msgctxt "@info:accessibility"
+msgid "Channel name"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:71
+msgctxt "@label"
+msgid "Description (optional)"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:77
+msgctxt "@info:placeholder"
+msgid "What this channel posts about"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:78
+msgctxt "@info:accessibility"
+msgid "Channel description"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:87
+msgctxt "@info"
+msgid "Enter a channel name."
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:102
+msgctxt "@info:accessibility"
+msgid "edit"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:102
+msgctxt "@info:accessibility"
+msgid "creation"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:102
+msgctxt "@info:accessibility"
+msgid "Cancel channel %1"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:108
+#: src/qml/groups/ParticipantsPage.qml:195
+msgctxt "@action:button"
+msgid "Save"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:108 src/qml/updates/ChannelsPage.qml:96
+msgctxt "@action:button"
+msgid "Create channel"
+msgstr ""
+
+#: src/qml/updates/ChannelDialog.qml:111
+msgctxt "@info:accessibility"
+msgid "Save channel"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:28 src/qml/updates/ChannelsPage.qml:91
+#: src/qml/ReadyPage.qml:155
+msgctxt "@title"
+msgid "Channels"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:98
+msgctxt "@info:accessibility"
+msgid "Create a new channel"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:99
+msgctxt "@info:tooltip"
+msgid "Create a new channel"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:117
+msgctxt "@info:placeholder"
+msgid "Channel ID"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:118
+msgctxt "@info:accessibility"
+msgid "Channel ID to follow"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:125 src/qml/updates/ChannelPage.qml:193
+msgctxt "@action:button"
+msgid "Follow"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:127
+msgctxt "@info:accessibility"
+msgid "Follow channel by ID"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:140
+msgctxt "@info"
+msgid "Enter a channel ID to follow it."
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:162
+msgctxt "@info"
+msgid "No channels yet"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:163
+msgctxt "@info"
+msgid "Follow a channel by its ID above, or create your own channel."
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:246 src/qml/updates/ChannelPage.qml:265
+msgctxt "@info"
+msgid "No posts yet"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:254 src/qml/updates/ChannelPage.qml:44
+msgctxt "@info"
+msgid "1 subscriber"
+msgstr ""
+
+#: src/qml/updates/ChannelsPage.qml:254 src/qml/updates/ChannelPage.qml:44
+msgctxt "@info"
+msgid "%1 subscribers"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:46
+msgctxt "@title"
+msgid "Channel"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:141
+msgctxt "@action:button"
+msgid "Back"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:144
+msgctxt "@info:accessibility"
+msgid "Back to channels"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:166
+msgctxt "@info"
+msgid "Channel"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:193
+msgctxt "@action:button"
+msgid "Following"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:194
+msgctxt "@info:accessibility"
+msgid "Following this channel. Activate to unfollow."
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:194
+msgctxt "@info:accessibility"
+msgid "Follow this channel"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:206
+msgctxt "@action:button"
+msgid "Unfollow"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:215
+msgctxt "@action:button"
+msgid "Channel options"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:218
+msgctxt "@info:accessibility"
+msgid "Channel options"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:225
+msgctxt "@action:button"
+msgid "Edit channel"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:266
+msgctxt "@info"
+msgid "Posts from this channel will appear here."
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:370
+msgctxt "@info"
+msgid "%1 — %2 votes"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:431
+msgctxt "@info"
+msgid "This post was deleted"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:434
+msgctxt "@info"
+msgid "(unsupported post — update to view)"
+msgstr ""
+
+#: src/qml/updates/ChannelPage.qml:475
+msgctxt "@info:accessibility"
+msgid "React to this post"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:49
+msgctxt "@option"
+msgid "Default"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:50
+msgctxt "@option"
+msgid "System text"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:51
+msgctxt "@option"
+msgid "Script"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:52
+msgctxt "@option"
+msgid "Bold"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:53
+msgctxt "@option"
+msgid "Morning Breeze"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:54
+msgctxt "@option"
+msgid "Calistoga"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:55
+msgctxt "@option"
+msgid "Exo 2"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:56
+msgctxt "@option"
+msgid "Courier Prime"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:114
+msgctxt "@title"
+msgid "Add status update"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:166
+msgctxt "@info"
+msgid "Media upload is not available yet."
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:192
+msgctxt "@info"
+msgid "Upload timed out. Try again."
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:202
+msgctxt "@info"
+msgid "Could not upload the selected file."
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:261
+msgctxt "@title"
+msgid "Attach a photo or video"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:268
+msgctxt "@info"
+msgid "Unsupported media type."
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:292
+msgctxt "@action:button"
+msgid "Text"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:294
+msgctxt "@info:accessibility"
+msgid "Text status"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:302
+msgctxt "@action:button"
+msgid "Photo or video"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:304
+msgctxt "@info:accessibility"
+msgid "Photo or video status"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:344
+msgctxt "@info:placeholder"
+msgid "Type a status…"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:345
+msgctxt "@info:accessibility"
+msgid "Status text"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:365
+msgctxt "@info:accessibility"
+msgid "Status background %1"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:381
+msgctxt "@label"
+msgid "Font"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:389
+msgctxt "@info:accessibility"
+msgid "Status font"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:406
+msgctxt "@action:button"
+msgid "Attach photo or video"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:408
+msgctxt "@info:accessibility"
+msgid "Attach a photo or video"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:417
+msgctxt "@info"
+msgid "No media attached"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:423
+msgctxt "@info:accessibility"
+msgid "Uploading media"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:431
+msgctxt "@info:placeholder"
+msgid "Add a caption (optional)"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:432
+msgctxt "@info:accessibility"
+msgid "Status caption"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:448
+msgctxt "@label"
+msgid "Who can see this"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:458
+msgctxt "@info:accessibility"
+msgid "Status privacy"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:485
+msgctxt "@info:accessibility"
+msgid "Cancel status"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:491
+msgctxt "@action:button"
+msgid "Post"
+msgstr ""
+
+#: src/qml/updates/StatusComposer.qml:494
+msgctxt "@info:accessibility"
+msgid "Post status"
+msgstr ""
+
+#: src/qml/updates/StoryViewer.qml:281
+msgctxt "@info"
+msgid "No status updates"
+msgstr ""
+
+#: src/qml/updates/StoryViewer.qml:311
+msgctxt "@info:accessibility"
+msgid "Status %1 of %2"
+msgstr ""
+
+#: src/qml/updates/StoryViewer.qml:364
+msgctxt "@info:accessibility"
+msgid "Delete this status segment"
+msgstr ""
+
+#: src/qml/updates/StoryViewer.qml:365
+msgctxt "@action:button"
+msgid "Delete segment"
+msgstr ""
+
+#: src/qml/updates/StoryViewer.qml:373
+msgctxt "@info:accessibility"
+msgid "Close status viewer"
+msgstr ""
+
+#: src/qml/updates/StoryViewer.qml:374
+msgctxt "@action:button"
+msgid "Close"
+msgstr ""
+
+#: src/qml/updates/StoryViewer.qml:395
+msgctxt "@info:placeholder"
+msgid "Reply privately…"
+msgstr ""
+
+#: src/qml/updates/StoryViewer.qml:396
+msgctxt "@info:accessibility"
+msgid "Reply to this status"
+msgstr ""
+
+#: src/qml/updates/StoryViewer.qml:403
+msgctxt "@action:button"
+msgid "Send reply"
+msgstr ""
+
+#: src/qml/updates/StoryViewer.qml:405
+msgctxt "@info:accessibility"
+msgid "Send private reply"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:22 src/qml/updates/UpdatesPage.qml:198
+#: src/qml/ReadyPage.qml:135
+msgctxt "@title"
+msgid "Updates"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:204
+msgctxt "@info:accessibility"
+msgid "Open channels"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:213 src/qml/updates/UpdatesPage.qml:422
+msgctxt "@info:accessibility"
+msgid "Add status update"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:214
+msgctxt "@action:button"
+msgid "Add status update"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:331
+msgctxt "@info:accessibility"
+msgid "Status options for %1"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:364
+msgctxt "@title"
+msgid "My status"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:374
+msgctxt "@info:accessibility"
+msgid "My status"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:440
+msgctxt "@info"
+msgid "My status"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:449
+msgctxt "@info"
+msgid "Tap to add a status update"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:459
+msgctxt "@title"
+msgid "Recent updates"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:472
+msgctxt "@info"
+msgid "No status updates yet"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:473
+msgctxt "@info"
+msgid "Status updates from your contacts will appear here. Add your own above."
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:484
+msgctxt "@info:accessibility"
+msgid "Muted updates"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:495
+msgctxt "@title"
+msgid "Muted updates"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:523
+msgctxt "@action:menu"
+msgid "Unmute updates"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:523
+msgctxt "@action:menu"
+msgid "Mute updates"
+msgstr ""
+
+#: src/qml/updates/UpdatesPage.qml:532
+msgctxt "@action:menu"
+msgid "Delete latest status"
+msgstr ""
+
+#: src/qml/groups/CreateGroupPage.qml:17
+msgctxt "@title"
+msgid "New group"
+msgstr ""
+
+#: src/qml/groups/CreateGroupPage.qml:32
+msgctxt "@title:group"
+msgid "Subject"
+msgstr ""
+
+#: src/qml/groups/CreateGroupPage.qml:39
+msgctxt "@label"
+msgid "Group subject"
+msgstr ""
+
+#: src/qml/groups/CreateGroupPage.qml:40
+msgctxt "@info:placeholder"
+msgid "Hiking club"
+msgstr ""
+
+#: src/qml/groups/CreateGroupPage.qml:47
+msgctxt "@title:group"
+msgid "Members"
+msgstr ""
+
+#: src/qml/groups/CreateGroupPage.qml:54 src/qml/ReadyPage.qml:728
+msgctxt "@info"
+msgid "No contacts yet"
+msgstr ""
+
+#: src/qml/groups/CreateGroupPage.qml:55
+msgctxt "@info"
+msgid "Pair first: contacts appear here for selection."
+msgstr ""
+
+#: src/qml/groups/CreateGroupPage.qml:84
+msgctxt "@action:button"
+msgid "Create group"
+msgstr ""
+
+#: src/qml/groups/GroupSettingsPage.qml:16
+msgctxt "@title"
+msgid "Group settings"
+msgstr ""
+
+#: src/qml/groups/GroupSettingsPage.qml:34
+msgctxt "@info"
+msgid "Open a group chat to change its settings."
+msgstr ""
+
+#: src/qml/groups/GroupSettingsPage.qml:39
+msgctxt "@title:group"
+msgid "Permissions"
+msgstr ""
+
+#: src/qml/groups/GroupSettingsPage.qml:46
+msgctxt "@option:check"
+msgid "Only admins can send messages"
+msgstr ""
+
+#: src/qml/groups/GroupSettingsPage.qml:47
+msgctxt "@info"
+msgid "Members can still read everything"
+msgstr ""
+
+#: src/qml/groups/GroupSettingsPage.qml:56
+msgctxt "@option:check"
+msgid "Only admins can edit group info"
+msgstr ""
+
+#: src/qml/groups/GroupSettingsPage.qml:57
+msgctxt "@info"
+msgid "Subject, description and picture"
+msgstr ""
+
+#: src/qml/groups/GroupSettingsPage.qml:70
+msgctxt "@info"
+msgid "Only admins can change these settings."
+msgstr ""
+
+#: src/qml/groups/GroupSettingsPage.qml:75
+msgctxt "@title:group"
+msgid "Leaving"
+msgstr ""
+
+#: src/qml/groups/GroupSettingsPage.qml:82
+msgctxt "@info"
+msgid "Your history stays on this device"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:17
+msgctxt "@title"
+msgid "Invite link"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:35
+msgctxt "@info"
+msgid "No invite link yet"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:36
+msgctxt "@info"
+msgid "Fetch the link to share this group."
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:41
+msgctxt "@title:group"
+msgid "Link"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:48
+msgctxt "@label"
+msgid "Invite link"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:51
+msgctxt "@info:accessibility"
+msgid "Group invite link"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:58
+msgctxt "@action:button"
+msgid "Copy link"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:63
+msgctxt "@action:button"
+msgid "Share link"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:71 src/qml/groups/InvitePage.qml:155
+msgctxt "@action:button"
+msgid "Reset link"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:72
+msgctxt "@info"
+msgid "The current link will stop working"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:74
+msgctxt "@info:accessibility"
+msgid "Reset invite link"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:80
+msgctxt "@title:group"
+msgid "Join with a link"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:87
+msgctxt "@label"
+msgid "Invite link or code"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:88
+msgctxt "@info:placeholder"
+msgid "https://chat.whatsapp.com/…"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:89
+msgctxt "@info:accessibility"
+msgid "Invite link or code"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:100
+msgctxt "@info"
+msgid ""
+"Request sent. If this group requires approval, you'll join once an admin "
+"accepts."
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:106
+msgctxt "@action:button"
+msgid "Join group"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:124
+msgctxt "@title"
+msgid "Reset invite link?"
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:137
+msgctxt "@info"
+msgid ""
+"The current invite link will stop working for everyone. A new link will be "
+"generated."
+msgstr ""
+
+#: src/qml/groups/InvitePage.qml:156
+msgctxt "@info:accessibility"
+msgid "Confirm reset invite link"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:19
+msgctxt "@title"
+msgid "Participants"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:39
+msgctxt "@label"
+msgid "Search members"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:40
+msgctxt "@info:placeholder"
+msgid "Name or number"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:41
+msgctxt "@info:accessibility"
+msgid "Search members"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:49
+msgctxt "@info"
+msgid "No members found"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:104
+msgctxt "@info:accessibility"
+msgid "Set member label"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:116
+msgctxt "@action:button"
+msgid "Make admin"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:123
+msgctxt "@action:button"
+msgid "Remove admin rights"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:130
+msgctxt "@action:button"
+msgid "Remove from group"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:153
+msgctxt "@title"
+msgid "Member label"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:168
+msgctxt "@info"
+msgid "A local-only note shown next to this member in this group."
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:175
+msgctxt "@info:placeholder"
+msgid "Label (optional)"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:176
+msgctxt "@info:accessibility"
+msgid "Member label text"
+msgstr ""
+
+#: src/qml/groups/ParticipantsPage.qml:196
+msgctxt "@info:accessibility"
+msgid "Save member label"
+msgstr ""
+
+#: src/qml/starred/StarredPage.qml:18
+msgctxt "@title"
+msgid "Starred"
+msgstr ""
+
+#: src/qml/starred/StarredPage.qml:77
+msgctxt "@info:accessibility"
+msgid "Unstar this message"
+msgstr ""
+
+#: src/qml/starred/StarredPage.qml:90
+msgctxt "@info"
+msgid "No starred messages yet"
+msgstr ""
+
+#: src/qml/starred/StarredPage.qml:91
+msgctxt "@info"
+msgid "Star messages from any chat to find them here."
+msgstr ""
+
+#: src/qml/bots/BotsPage.qml:20 src/qml/ReadyPage.qml:151
+msgctxt "@title"
+msgid "Bots"
+msgstr ""
+
+#: src/qml/bots/BotsPage.qml:52
+msgctxt "@info:accessibility"
+msgid "Refresh bots"
+msgstr ""
+
+#: src/qml/bots/BotsPage.qml:53
+msgctxt "@info:tooltip"
+msgid "Refresh bots"
+msgstr ""
+
+#: src/qml/bots/BotsPage.qml:144
+msgctxt "@info"
+msgid "No bots yet"
+msgstr ""
+
+#: src/qml/bots/BotsPage.qml:145
+msgctxt "@info"
+msgid ""
+"Bots available to this account will appear here. Use the refresh button to "
+"fetch the directory again."
+msgstr ""
+
+#: src/qml/business/BusinessPage.qml:23 src/qml/ReadyPage.qml:153
+msgctxt "@title"
+msgid "Business"
+msgstr ""
+
+#: src/qml/business/BusinessPage.qml:78
+msgctxt "@info"
+msgid "No business selected"
+msgstr ""
+
+#: src/qml/business/BusinessPage.qml:79
+msgctxt "@info"
+msgid "Open a business chat to view its profile and catalog here."
+msgstr ""
+
+#: src/qml/business/BusinessPage.qml:86
+msgctxt "@title"
+msgid "Catalog"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:52
+msgctxt "@title"
+msgid "Labels for chat"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:52
+msgctxt "@title"
+msgid "Labels"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:207
+msgctxt "@info:accessibility"
+msgid "Apply label %1"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:214
+msgctxt "@action:button"
+msgid "Edit label"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:216
+msgctxt "@info:accessibility"
+msgid "Edit label %1"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:223
+msgctxt "@action:button"
+msgid "Confirm delete"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:223
+msgctxt "@action:button"
+msgid "Delete label"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:225
+msgctxt "@info:accessibility"
+msgid "Confirm deleting label %1"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:225
+msgctxt "@info:accessibility"
+msgid "Delete label %1"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:237
+msgctxt "@info"
+msgid "No labels yet"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:258
+msgctxt "@info:placeholder"
+msgid "Label name"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:259
+msgctxt "@info:accessibility"
+msgid "Label name"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:277 src/qml/labels/LabelEditor.qml:279
+msgctxt "@info:accessibility"
+msgid "Color %1"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:304
+msgctxt "@action:button"
+msgid "New label"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:306
+msgctxt "@info:accessibility"
+msgid "New label"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:317
+msgctxt "@info:accessibility"
+msgid "Cancel label editing"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:330
+msgctxt "@action:button"
+msgid "Rename label"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:330
+msgctxt "@action:button"
+msgid "Create label"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:331
+msgctxt "@info:accessibility"
+msgid "Save label"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:340
+msgctxt "@action:button"
+msgid "Apply labels"
+msgstr ""
+
+#: src/qml/labels/LabelEditor.qml:341
+msgctxt "@info:accessibility"
+msgid "Apply labels to chat"
+msgstr ""
+
+#: src/qml/Main.qml:23
+msgctxt "@title:window"
+msgid "Plasmazap"
+msgstr ""
+
+#: src/qml/Main.qml:101
+msgctxt "@info:accessibility"
+msgid "Linking in progress"
+msgstr ""
+
+#: src/qml/Main.qml:107
+msgctxt "@info"
+msgid "Linking…"
+msgstr ""
+
+#: src/qml/Main.qml:108
+msgctxt "@info:accessibility"
+msgid "Linking your account. Please wait."
+msgstr ""
+
+#: src/qml/Main.qml:118
+msgctxt "@info:accessibility"
+msgid "History sync progress"
+msgstr ""
+
+#: src/qml/Main.qml:123
+msgctxt "@info"
+msgid "Syncing history… %1%"
+msgstr ""
+
+#: src/qml/Main.qml:132 src/qml/ReadyPage.qml:1245
+msgctxt "@action:button"
+msgid "Try again"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:693
+msgctxt "@title"
+msgid "Add members"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:715
+msgctxt "@info:accessibility"
+msgid "Add %1 to the group"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:875
+msgctxt "@info"
+msgid "Coming in a later version"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:876
+msgctxt "@info"
+msgid "This section arrives with its own update."
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1109
+msgctxt "@title"
+msgid "Keyboard shortcuts"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1120
+msgctxt "@info"
+msgid "Ctrl+K — Search chats"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1121
+msgctxt "@info"
+msgid "Ctrl+F — Search in conversation"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1122
+msgctxt "@info"
+msgid "Ctrl+1…5 — Go to section"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1123
+msgctxt "@info"
+msgid "Ctrl+, — Settings"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1124
+msgctxt "@info"
+msgid "Ctrl+Shift+S — Starred messages"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1125
+msgctxt "@info"
+msgid "Ctrl+Shift+P — Pinned chats"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1126
+msgctxt "@info"
+msgid "PgUp / PgDn — Scroll"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1127
+msgctxt "@info"
+msgid "Esc — Close conversation"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1128
+msgctxt "@info"
+msgid "Ctrl+Q — Quit"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1187
+msgctxt "@info"
+msgid ""
+"Messages are end-to-end encrypted. Compare this code with the other person's "
+"device to verify the conversation."
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1216
+msgctxt "@info"
+msgid "Disconnected. You will not receive new messages until you reconnect."
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1219
+msgctxt "@action:button"
+msgid "Reconnect"
+msgstr ""
+
+#: src/qml/ReadyPage.qml:1235
+msgctxt "@info"
+msgid "This account is temporarily banned by WhatsApp."
+msgstr ""
+
+#: src/qml/search/GlobalSearchOverlay.qml:87
+msgctxt "@title"
+msgid "Search everywhere"
+msgstr ""
+
+#: src/qml/search/GlobalSearchOverlay.qml:94
+msgctxt "@info:placeholder"
+msgid "Search messages"
+msgstr ""
+
+#: src/qml/search/GlobalSearchOverlay.qml:95
+msgctxt "@info:accessibility"
+msgid "Global search"
+msgstr ""
+
+#: src/qml/search/GlobalSearchOverlay.qml:104
+msgctxt "@option:check"
+msgid "Only messages with media"
+msgstr ""
+
+#: src/main.rs:139
+msgctxt "@info"
+msgid "Unofficial WhatsApp client for Plasma"
+msgstr ""

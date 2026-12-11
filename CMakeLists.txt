@@ -34,6 +34,20 @@ install(FILES data/io.github.whatsapp_plasma.WhatsAppPlasma.svg DESTINATION ${KD
 install(FILES data/io.github.whatsapp_plasma.WhatsAppPlasma-light.svg DESTINATION ${KDE_INSTALL_ICONDIR}/hicolor/scalable/apps)
 install(FILES data/io.github.whatsapp_plasma.WhatsAppPlasma.notifyrc DESTINATION ${KDE_INSTALL_KNOTIFYRCDIR})
 
+# T58/W18: ship the pt_BR catalog (domain = BIN_NAME "whatsapp-plasma",
+# matching KLocalizedString::setApplicationDomain in src/main.rs).
+find_program(WHATSAPP_PLASMA_MSGFMT msgfmt)
+if(WHATSAPP_PLASMA_MSGFMT)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/whatsapp-plasma.mo
+        COMMAND ${WHATSAPP_PLASMA_MSGFMT} --check -o ${CMAKE_CURRENT_BINARY_DIR}/whatsapp-plasma.mo ${CMAKE_CURRENT_SOURCE_DIR}/po/pt_BR.po
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/po/pt_BR.po
+        COMMENT "Compiling po/pt_BR.po (whatsapp-plasma domain)"
+    )
+    add_custom_target(whatsapp-plasma-pt_BR ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/whatsapp-plasma.mo)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/whatsapp-plasma.mo DESTINATION ${KDE_INSTALL_LOCALEDIR}/pt_BR/LC_MESSAGES RENAME whatsapp-plasma.mo)
+endif()
+
 # Packaging: tarball + .deb + .rpm via CPack (spec §5.6; Flatpak stays experimental
 # under packaging/flatpak and is not built here).
 set(CPACK_GENERATOR "TGZ;DEB;RPM")

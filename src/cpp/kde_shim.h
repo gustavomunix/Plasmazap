@@ -11,6 +11,7 @@ void kde_set_about_data(const QString &component, const QString &display_name, c
 void kde_set_application_domain(rust::Str domain);
 void kde_init_crash();
 void kde_setup_localized_context(QQmlApplicationEngine &engine);
+void kde_set_locale(rust::Str locale);
 QString kde_i18nc(rust::Str context, rust::Str text);
 QObject *kde_root_object(QQmlApplicationEngine &engine);
 void kde_set_quit_on_last_window_closed(bool quit);

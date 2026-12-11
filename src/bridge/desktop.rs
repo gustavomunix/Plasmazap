@@ -26,6 +26,7 @@ pub mod qobject {
         #[qproperty(bool, autostart)]
         #[qproperty(QString, error_text)]
         #[qproperty(QString, launcher_name)]
+        #[qproperty(QString, language)]
         type Desktop = super::DesktopRust;
 
         #[qinvokable]
@@ -35,6 +36,10 @@ pub mod qobject {
         /// spec §7). The default deletes the user-level override.
         #[qinvokable]
         fn request_launcher_name(self: Pin<&mut Desktop>, name: QString);
+
+        /// T58: apply a UI language via KLocalizedString (empty = system).
+        #[qinvokable]
+        fn request_language(self: Pin<&mut Desktop>, locale: QString);
     }
 
     impl cxx_qt::Threading for Desktop {}
@@ -44,6 +49,7 @@ pub struct DesktopRust {
     autostart: bool,
     error_text: QString,
     launcher_name: QString,
+    language: QString,
 }
 
 impl Default for DesktopRust {
@@ -54,6 +60,7 @@ impl Default for DesktopRust {
             launcher_name: QString::from(
                 &autostart::current_launcher_name(&autostart::data_home()),
             ),
+            language: QString::default(),
         }
     }
 }
@@ -63,6 +70,21 @@ impl qobject::Desktop {
     /// codec work): the override is a few hundred bytes under
     /// `$XDG_DATA_HOME/applications/`. Errors surface via `error_text`,
     /// following the `AutostartError::Io` precedent below.
+    fn request_language(mut self: Pin<&mut Self>, locale: QString) {
+        let wanted = locale.to_string();
+        const ALLOWED: [&str; 3] = ["", "en", "pt_BR"];
+        if !ALLOWED.contains(&wanted.as_str()) {
+            self.as_mut()
+                .set_error_text(QString::from("unknown language"));
+            return;
+        }
+        if !wanted.is_empty() {
+            kde::kde_set_locale(&wanted);
+        }
+        self.as_mut().set_error_text(QString::default());
+        self.as_mut().set_language(QString::from(&wanted));
+    }
+
     fn request_launcher_name(mut self: Pin<&mut Self>, name: QString) {
         let wanted = name.to_string();
         if wanted != autostart::LAUNCHER_NAME_DEFAULT && wanted != autostart::LAUNCHER_NAME_SHORT {

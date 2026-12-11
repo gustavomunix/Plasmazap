@@ -24,6 +24,7 @@ pub mod ffi {
         fn kde_set_application_domain(domain: &str);
         fn kde_init_crash();
         fn kde_setup_localized_context(engine: Pin<&mut QQmlApplicationEngine>);
+        fn kde_set_locale(locale: &str);
         // Not extractable by xgettext from runtime strings: when Messages.sh is added, extract Rust msgids
         // with `xgettext --language=C -kkde_i18nc:1c,2` over src/**/*.rs.
         fn kde_i18nc(context: &str, text: &str) -> QString;
